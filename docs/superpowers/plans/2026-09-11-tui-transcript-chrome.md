@@ -27,7 +27,7 @@
 - Modify: `crates/protocol/src/conversation.rs` (`UserItem`, `AssistantItem`, `user` / `indexed_user` / `assistant` helpers)
 - Modify: `crates/chat/Cargo.toml` (add `chrono = { workspace = true }`)
 - Modify: `crates/chat/src/actor.rs` (`push` — stamp **before** `persistence.append`; there is no `persist::push`. Serializer is `write_item`.)
-- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/shell/src/session/turn.rs`, `compact.rs`, `crates/chat/src/session_preview.rs` tests, `crates/nanobuild/src/tui/{app,transcript,render}.rs` tests, `crates/protocol/tests/*.rs`, `crates/shell/tests/skills_history.rs`
+- Modify: every `UserItem {` / `AssistantItem {` struct literal in the workspace (compiler will list them). At least: `crates/shell/src/session/turn.rs`, `compact.rs`, `crates/chat/src/session_preview.rs` tests, `crates/tandrio/src/tui/{app,transcript,render}.rs` tests, `crates/protocol/tests/*.rs`, `crates/shell/tests/skills_history.rs`
 
 **Interfaces:**
 - Consumes: existing `ConversationItem` serde tag
@@ -103,7 +103,7 @@ Run the two filters separately. Expected: PASS. Then `cargo test --workspace --l
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/protocol crates/chat crates/shell crates/nanobuild
+git add crates/protocol crates/chat crates/shell crates/tandrio
 git commit -m "feat(chat): stamp created_at on persisted user and assistant rows"
 ```
 
@@ -112,7 +112,7 @@ git commit -m "feat(chat): stamp created_at on persisted user and assistant rows
 ### Task 2: Local clock on User/Assistant headers
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs` (user/assistant header line)
+- Modify: `crates/tandrio/src/tui/transcript.rs` (user/assistant header line)
 - Test: same file `#[cfg(test)]`
 
 **Interfaces:**
@@ -157,7 +157,7 @@ Also a render test: `replace_items` with a User that has `created_at`, snapshot 
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::transcript::tests::replay_clock -- --nocapture`
+Run: `cargo test -p tandrio --lib tui::transcript::tests::replay_clock -- --nocapture`
 
 Expected: FAIL (function missing).
 
@@ -167,14 +167,14 @@ Parse RFC3339 → `DateTime<Local>`. If local date == `now.date_naive()`: `forma
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild --lib tui::transcript::tests::replay_clock -- --nocapture`
+Run: `cargo test -p tandrio --lib tui::transcript::tests::replay_clock -- --nocapture`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs
+git add crates/tandrio/src/tui/transcript.rs
 git commit -m "feat(tui): show local clocks on user and assistant headers"
 ```
 
@@ -186,9 +186,9 @@ git commit -m "feat(tui): show local clocks on user and assistant headers"
 - Modify: `crates/shell/src/session/compact.rs` (`pub const SUMMARY_BUDGET_RESERVE_TOKENS`)
 - Modify: `crates/shell/src/session/mod.rs` (re-export)
 - Modify: `crates/shell/src/lib.rs` (re-export)
-- Modify: `crates/nanobuild/src/tui/render.rs` (`token_usage_style` or similar)
-- Modify: `crates/nanobuild/src/tui/app.rs` (`paint_header` takes used/window/threshold; `TuiApp` already has `used_tokens`, `context_window`; add `auto_compact_threshold_percent: u8` default 85, set from sampler/session at startup)
-- Test: `crates/nanobuild/src/tui/app.rs` existing header tests + new color tests
+- Modify: `crates/tandrio/src/tui/render.rs` (`token_usage_style` or similar)
+- Modify: `crates/tandrio/src/tui/app.rs` (`paint_header` takes used/window/threshold; `TuiApp` already has `used_tokens`, `context_window`; add `auto_compact_threshold_percent: u8` default 85, set from sampler/session at startup)
+- Test: `crates/tandrio/src/tui/app.rs` existing header tests + new color tests
 
 **Interfaces:**
 - Consumes: `used`, `window`, `threshold`
@@ -225,7 +225,7 @@ Headless render: after `set_context_window(256_000)` and usage at threshold, the
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::app::tests::token_usage_style -- --nocapture`
+Run: `cargo test -p tandrio --lib tui::app::tests::token_usage_style -- --nocapture`
 
 Expected: FAIL.
 
@@ -235,14 +235,14 @@ Make `SUMMARY_BUDGET_RESERVE_TOKENS` public and re-export. `paint_header` splits
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild --lib token_usage_style -- --nocapture` then `cargo test -p nanobuild --lib header -- --nocapture` (one filter each).
+Run: `cargo test -p tandrio --lib token_usage_style -- --nocapture` then `cargo test -p tandrio --lib header -- --nocapture` (one filter each).
 
 Expected: PASS. Existing `header.contains("12K")` still passes.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/compact.rs crates/shell/src/session/mod.rs crates/shell/src/lib.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
+git add crates/shell/src/session/compact.rs crates/shell/src/session/mod.rs crates/shell/src/lib.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): color header token counts at compact and window limits"
 ```
 
@@ -251,9 +251,9 @@ git commit -m "feat(tui): color header token counts at compact and window limits
 ### Task 4: Overlay scrollbar when n > 8
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/card.rs` (new helpers)
-- Modify: `crates/nanobuild/src/tui/app.rs` (help, session picker, rewind picker, mcps, skills draw paths — shrink `inner_width` by 1 and paint gutter when `n > 8`)
-- Test: `crates/nanobuild/src/tui/card.rs`
+- Modify: `crates/tandrio/src/tui/card.rs` (new helpers)
+- Modify: `crates/tandrio/src/tui/app.rs` (help, session picker, rewind picker, mcps, skills draw paths — shrink `inner_width` by 1 and paint gutter when `n > 8`)
+- Test: `crates/tandrio/src/tui/card.rs`
 
 **Interfaces:**
 - Consumes: `selected`, `n`, `MAX_BODY_ROWS` (8)
@@ -290,7 +290,7 @@ Render test on help overlay with >8 rows: the body right column is not empty; wi
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::card::tests::scrollbar -- --nocapture`
+Run: `cargo test -p tandrio --lib tui::card::tests::scrollbar -- --nocapture`
 
 Expected: FAIL.
 
@@ -300,14 +300,14 @@ When drawing a list card, if `scrollbar_thumb` is `Some`, `inner_width = width -
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild --lib tui::card::tests::scrollbar -- --nocapture`
+Run: `cargo test -p tandrio --lib tui::card::tests::scrollbar -- --nocapture`
 
-Expected: PASS. Also `cargo test -p nanobuild --lib tui::app::tests::help_overlay tui::app::tests::resume -- --nocapture` for no layout regressions.
+Expected: PASS. Also `cargo test -p tandrio --lib tui::app::tests::help_overlay tui::app::tests::resume -- --nocapture` for no layout regressions.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/card.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/card.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): draw overlay scrollbars when lists exceed eight rows"
 ```
 

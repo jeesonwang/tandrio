@@ -703,7 +703,7 @@ async fn v1_two_workspaces_prompt_in_parallel() {
 fn live_route(context_window: u64) -> RouteSnapshot {
     RouteSnapshot {
         route_name: "local".into(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -711,7 +711,7 @@ fn live_route(context_window: u64) -> RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window,
             max_completion_tokens: 4_096,
             context_window_overridden: true,
@@ -721,8 +721,11 @@ fn live_route(context_window: u64) -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: std::collections::BTreeMap::new(),
     }
@@ -1466,8 +1469,8 @@ async fn v1_get_task_output_waits_for_background_output_to_be_written() {
 
     let args = json!({
         "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
-        "background": true,
-        "timeout": 30_000,
+        "block_until_ms": 0,
+        "timeout_ms": 30_000,
     });
     let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),

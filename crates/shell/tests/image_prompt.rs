@@ -54,7 +54,7 @@ fn mismatched_span() -> ImageSpan {
 }
 
 fn write_skill(dir: &Path) {
-    let skill_dir = dir.join(".nanobuild").join("skills").join("review");
+    let skill_dir = dir.join(".tandrio").join("skills").join("review");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),

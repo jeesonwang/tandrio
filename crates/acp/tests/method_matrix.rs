@@ -68,7 +68,7 @@ fn matrix_covers_declared_methods_and_keeps_legacy_model_on_v1() {
     assert_eq!(model.stability, "extension");
     assert_eq!(
         model.capability_gate.as_deref(),
-        Some("nanobuild.legacyModelSelection")
+        Some("tandrio.legacyModelSelection")
     );
     assert!(MethodMatrix::run(2, &manifest)
         .rows
@@ -76,10 +76,10 @@ fn matrix_covers_declared_methods_and_keeps_legacy_model_on_v1() {
         .all(|row| row.method != "session/set_model"));
     assert!(!acp::legacy_model_selection(&json!({})));
     assert!(acp::legacy_model_selection(
-        &json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}})
+        &json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}})
     ));
     assert!(!acp::legacy_model_selection(
-        &json!({"_meta":{"nanobuild":{"version":2,"legacyModelSelection":{}}}})
+        &json!({"_meta":{"tandrio":{"version":2,"legacyModelSelection":{}}}})
     ));
 }
 
@@ -111,12 +111,12 @@ async fn live_errors_notifications_and_unknown_content() {
         let again_params = match version {
             ProtocolFlavor::V1 => json!({
                 "protocolVersion": 1,
-                "clientInfo": {"name": "nanobuild-client", "version": "0.1.0"},
+                "clientInfo": {"name": "tandrio-client", "version": "0.1.0"},
                 "clientCapabilities": {}
             }),
             ProtocolFlavor::V2 => json!({
                 "protocolVersion": 2,
-                "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                "info": {"name": "tandrio-client", "version": "0.1.0"},
                 "capabilities": {}
             }),
         };
@@ -142,14 +142,14 @@ async fn live_errors_notifications_and_unknown_content() {
         );
         let queue = rig
             .call(
-                "_nanobuild/queue",
+                "_tandrio/queue",
                 json!({"sessionId": "missing", "text": "nope"}),
             )
             .await;
         assert_code(
             &queue,
             ProtocolError::METHOD_NOT_FOUND,
-            "unnegotiated _nanobuild/queue",
+            "unnegotiated _tandrio/queue",
         );
         assert!(queue.get("result").is_none(), "{queue}");
         let model = rig
@@ -503,8 +503,11 @@ fn committed_route() -> shell::RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: true,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: true,
+        parallel_tool_calls: None,
         startup_thinking: Some(ThinkingLevel::High),
         thinking_map: BTreeMap::new(),
     }

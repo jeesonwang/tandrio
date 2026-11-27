@@ -7,19 +7,21 @@ use std::sync::Arc;
 
 use protocol::{ContentBudget, ContentReservation};
 use serde::Deserialize;
-use tools::{SubagentSnapshot, SubagentStatus};
+use tools::{AgentSnapshot, AgentStatus};
 
 #[derive(Deserialize)]
 pub(super) struct LiveRecord {
     pub version: u32,
+    pub root_session_id: String,
     pub parent_session_id: String,
     #[serde(default)]
     pub history_only: bool,
-    pub snapshot: SubagentSnapshot,
+    pub snapshot: AgentSnapshot,
 }
 #[derive(Deserialize)]
 struct MinimalRecord {
     version: u32,
+    root_session_id: String,
     parent_session_id: String,
     #[serde(default)]
     history_only: bool,
@@ -27,11 +29,16 @@ struct MinimalRecord {
 }
 #[derive(Deserialize)]
 struct MinimalSnapshot {
-    agent_id: String,
-    submission_id: Option<String>,
-    status: SubagentStatus,
+    root_session_id: String,
+    session_id: String,
+    parent_session_id: String,
+    canonical_path: String,
+    task_name: String,
+    role_name: String,
+    status: AgentStatus,
     resident: bool,
-    reloadable: bool,
+    resumable: bool,
+    last_turn_id: Option<String>,
     message: Option<String>,
     result_truncated: bool,
     session_path: Option<String>,
@@ -42,14 +49,20 @@ impl From<MinimalRecord> for LiveRecord {
         let s = record.snapshot;
         Self {
             version: record.version,
+            root_session_id: record.root_session_id,
             parent_session_id: record.parent_session_id,
             history_only: record.history_only,
-            snapshot: SubagentSnapshot {
-                agent_id: s.agent_id,
-                submission_id: s.submission_id,
+            snapshot: AgentSnapshot {
+                root_session_id: s.root_session_id,
+                session_id: s.session_id,
+                parent_session_id: s.parent_session_id,
+                canonical_path: s.canonical_path,
+                task_name: s.task_name,
+                role_name: s.role_name,
                 status: s.status,
                 resident: s.resident,
-                reloadable: s.reloadable,
+                resumable: s.resumable,
+                last_turn_id: s.last_turn_id,
                 message: s.message,
                 result_truncated: s.result_truncated,
                 session_path: s.session_path,
@@ -58,7 +71,6 @@ impl From<MinimalRecord> for LiveRecord {
                 activity_name: None,
                 activity_summary: None,
                 segment_started_at: None,
-                follow_up: None,
             },
         }
     }
@@ -141,16 +153,21 @@ fn selected_bound(
                         current.value_selected = if current.root {
                             matches!(
                                 name.as_str(),
-                                "version" | "parent_session_id" | "history_only"
+                                "version" | "root_session_id" | "parent_session_id" | "history_only"
                             )
                         } else {
                             matches!(
                                 name.as_str(),
-                                "agent_id"
-                                    | "submission_id"
+                                "root_session_id"
+                                    | "session_id"
+                                    | "parent_session_id"
+                                    | "canonical_path"
+                                    | "task_name"
+                                    | "role_name"
                                     | "status"
                                     | "resident"
-                                    | "reloadable"
+                                    | "resumable"
+                                    | "last_turn_id"
                                     | "message"
                                     | "result_truncated"
                                     | "session_path"
@@ -266,10 +283,12 @@ pub(super) fn read(
 mod tests {
     use super::*;
     fn value() -> serde_json::Value {
-        serde_json::json!({"version":1,"parent_session_id":"parent","history_only":false,
+        serde_json::json!({"version":1,"root_session_id":"root","parent_session_id":"parent","history_only":false,
             "creation_config":{"endpoint":"private".repeat(200_000)},
-            "snapshot":{"agent_id":"aa","submission_id":"turn","status":"completed",
-                "resident":true,"reloadable":true,"message":"done","result_truncated":false,
+            "snapshot":{"root_session_id":"root","session_id":"aa","parent_session_id":"parent",
+                "canonical_path":"/root/aa","task_name":"aa","role_name":"worker",
+                "last_turn_id":"turn","status":"completed",
+                "resident":true,"resumable":true,"message":"done","result_truncated":false,
                 "session_path":null,"reload_failure":null,"task_line":"title"}})
     }
     #[test]
@@ -318,7 +337,7 @@ mod tests {
         let escaped = valid.replacen("\"snapshot\"", "\"snap\\u0073hot\"", 1);
         std::fs::write(&path, escaped).unwrap();
         let (record, hold) = read(&path, true, &budget).unwrap();
-        assert_eq!(record.snapshot.agent_id, "aa");
+        assert_eq!(record.snapshot.session_id, "aa");
         drop((record, hold));
         assert_eq!(budget.snapshot().bytes, 0);
         #[cfg(unix)]

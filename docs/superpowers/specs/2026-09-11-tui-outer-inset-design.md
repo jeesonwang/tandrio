@@ -3,7 +3,7 @@
 日期：2026-09-11  
 状态：已实现  
 范围：全屏左右 inset；输入框改为圆角边框并落在 inset 里。  
-参考：Grok `LayoutConfig.outer_hpad_left/right = 2`；Codex `LIVE_PREFIX_COLS = 2`；nanobuild overlay 卡已用 `BorderType::Rounded`。  
+参考：Grok `LayoutConfig.outer_hpad_left/right = 2`；Codex `LIVE_PREFIX_COLS = 2`；Tandrio overlay 卡已用 `BorderType::Rounded`。\
 姊妹：`2026-09-11-tui-ux-backlog.md`。本档是 backlog 之外的视觉间距，不替代 transcript chrome / rename / copy 那些能力 spec。
 
 ## 1. 目标与非目标

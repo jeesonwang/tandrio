@@ -37,6 +37,13 @@ pub enum ScriptedResponse {
         release: Arc<Notify>,
         events: Vec<SamplingEvent>,
     },
+    /// Test-only: send `prefix`, notify `started`, wait for `release` or cancel, then send `suffix`.
+    PrefixGated {
+        prefix: Vec<SamplingEvent>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        suffix: Vec<SamplingEvent>,
+    },
 }
 
 #[derive(Clone)]
@@ -93,6 +100,7 @@ pub fn scripted_handle_with_event_capacity(
         crate::config::DEFAULT_CONTEXT_WINDOW,
         crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
         event_capacity.max(1),
+        false,
     )
 }
 
@@ -101,7 +109,7 @@ pub fn scripted_handle_with_limits(
     context_window: u64,
     max_completion_tokens: u32,
 ) -> (SamplerHandle, ScriptedProbe) {
-    scripted_handle_inner(scripts, context_window, max_completion_tokens, 1024)
+    scripted_handle_inner(scripts, context_window, max_completion_tokens, 1024, true)
 }
 
 fn scripted_handle_inner(
@@ -109,6 +117,7 @@ fn scripted_handle_inner(
     context_window: u64,
     max_completion_tokens: u32,
     event_capacity: usize,
+    yield_between_events: bool,
 ) -> (SamplerHandle, ScriptedProbe) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, _) = broadcast::channel(event_capacity);
@@ -151,6 +160,8 @@ fn scripted_handle_inner(
             max_completion_tokens,
             context_window_overridden: true,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
@@ -169,6 +180,7 @@ fn scripted_handle_inner(
         windows_tx,
         scripts,
         probe.clone(),
+        yield_between_events,
     ));
     (handle, probe)
 }
@@ -181,6 +193,7 @@ async fn scripted_actor(
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     scripts: Vec<ScriptedResponse>,
     probe: ScriptedProbe,
+    yield_between_events: bool,
 ) {
     let ScriptedProbe {
         submits,
@@ -223,7 +236,15 @@ async fn scripted_actor(
                 let finished_id = request_id.clone();
                 let request_finished = request_finished.clone();
                 tokio::spawn(async move {
-                    run_script(script, request_id, request, cancel, event_tx).await;
+                    run_script(
+                        script,
+                        request_id,
+                        request,
+                        cancel,
+                        event_tx,
+                        yield_between_events,
+                    )
+                    .await;
                     active_requests.fetch_sub(1, Ordering::SeqCst);
                     request_finished.notify_waiters();
                     let _ = cmd_tx.send(SamplerCommand::RequestFinished {
@@ -257,6 +278,7 @@ async fn scripted_actor(
                     let mut runtime = lock_runtime(&runtime);
                     runtime.context_window = update.context_window;
                     runtime.max_completion_tokens = update.max_completion_tokens;
+                    runtime.parallel_tool_calls = update.parallel_tool_calls;
                 }
                 publish_model_windows(
                     &windows_tx,
@@ -282,6 +304,7 @@ async fn run_script(
     _request: RequestPayload,
     cancel: CancellationToken,
     event_tx: crate::delivery::SamplingSink,
+    yield_between_events: bool,
 ) {
     if cancel.is_cancelled() {
         let _ = event_tx.send(SamplingEvent::Error {
@@ -322,6 +345,9 @@ async fn run_script(
                     return;
                 }
                 let _ = event_tx.send(bind_request_id(ev, &request_id));
+                if yield_between_events {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         Some(ScriptedResponse::HangUntilCancel) | None => {
@@ -375,9 +401,12 @@ async fn run_script(
             release,
             events,
         }) => {
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             started.notify_one();
             tokio::select! {
-                _ = release.notified() => {
+                _ = &mut released => {
                     for ev in events {
                         if cancel.is_cancelled() {
                             let _ = event_tx.send(SamplingEvent::Error {
@@ -425,6 +454,48 @@ async fn run_script(
                             return;
                         }
                         let _ = event_tx.send(bind_request_id(ev, &request_id));
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                }
+            }
+        }
+        Some(ScriptedResponse::PrefixGated {
+            prefix,
+            started,
+            release,
+            suffix,
+        }) => {
+            for ev in prefix {
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                    return;
+                }
+                let _ = event_tx.send(bind_request_id(ev, &request_id));
+                if yield_between_events {
+                    tokio::task::yield_now().await;
+                }
+            }
+            started.notify_one();
+            tokio::select! {
+                _ = release.notified() => {
+                    for ev in suffix {
+                        if cancel.is_cancelled() {
+                            let _ = event_tx.send(SamplingEvent::Error {
+                                request_id,
+                                error: SamplingError::Cancelled,
+                            });
+                            return;
+                        }
+                        let _ = event_tx.send(bind_request_id(ev, &request_id));
+                        tokio::task::yield_now().await;
                     }
                 }
                 _ = cancel.cancelled() => {
@@ -488,6 +559,15 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
             id: tool_id,
             name,
             arguments_delta,
+        },
+        SamplingEvent::ToolCallReady {
+            request_id: id,
+            tool_index,
+            call,
+        } => SamplingEvent::ToolCallReady {
+            request_id: bind(id),
+            tool_index,
+            call,
         },
         SamplingEvent::Retrying {
             request_id: id,

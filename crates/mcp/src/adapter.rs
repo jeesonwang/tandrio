@@ -229,7 +229,7 @@ fn decode_raw_base64(payload: &str) -> Option<Vec<u8>> {
 
 fn standard_decoded_len(payload: &str) -> Option<usize> {
     let bytes = payload.as_bytes();
-    if bytes.len() & 3 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let padding = if bytes.ends_with(b"==") {

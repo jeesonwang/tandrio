@@ -1,4 +1,4 @@
-# nanobuild 压缩策略：预采样闸 + 骨架拟合 + 会话 suppress
+# Tandrio 压缩策略：预采样闸 + 骨架拟合 + 会话 suppress
 
 日期：2026-09-18（闸门修订 2026-09-21）  
 状态：第 1 层骨架 / suppress / Hard 整窗预检已落地；第 2 层结构化 verbatim / fitted / lossy 阶梯已落地。**§3 / §11 闸门修订已落地**（同轮 85% 再压、occupancy 口径、上下文超限 Hard、权威用量超窗收轮 resample、tool result 16KiB 首尾顶）。第 3 层 two-pass / prefire 规格写死，默认不开。旧「+2 节 / 第 4 刀」仍属延后，不是本层。  
@@ -166,7 +166,7 @@ pub fn allow(&self, trigger: CompactTrigger, suppressed: u8, current_estimate: u
 | 防循环 | 总成功 ≤ 2 + 第二次 `after < before` + **Auto/Hard 在 `successful >= 1` 时都须 `occupancy > last_after`** + 拟合后仍超窗 Sticky | 只拆 `compacted` 布尔会在 `continue` 后立刻重入；旧「Auto 终身一次」会在 85%～整窗之间把同轮工具回填漏掉（§11） |
 | 闸门位置 | 只放采样前；工具后 `Continue` 复用；Completed 且 occupancy > 窗则 Hard+continue | 比 Grok 三现场简单；Hard 仍覆盖 Turn suppress 与截断收轮 |
 | Hard vs Auto | Hard = occupancy > 整窗，忽略 Turn；Auto 可在用量上升后再次 ≥ 85% | 对齐 Grok 可重入 85% Auto + 整窗 preflight；Occupancy 取 ledger/请求估计/conservative 的 max |
-| suppress | 会话级 Turn / Sticky，无 credit/auth；内存-only | nanobuild 没有账号闸；size 必须跨 Prompt |
+| suppress | 会话级 Turn / Sticky，无 credit/auth；内存-only | Tandrio 没有账号闸；size 必须跨 Prompt |
 | 骨架超窗 | 先结构化 fit tail，再丢 extra reminder，不回滚摘要 | 无 LLM；与 summarizer Fitted 同切点；16k assemble tail 仍保留 |
 | 拟合估点 | 候选 `ConversationRequest`，不读 ledger | 拟合发生在 replace/reseed 前 |
 | capture | compact 开始的 `&items` | 捕获骨架会丢掉 u1/u2；捕获拟合后会丢掉 tail |

@@ -25,6 +25,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,
@@ -877,3 +879,34 @@ fn redacted_thinking_item_limit_is_enforced() {
     ));
     assert!(acc.redacted.is_empty());
 }
+
+#[test]
+fn emits_tool_done_on_content_block_stop_before_message_stop() {
+    let mut acc = sampler::MessagesAccumulator::new(
+        ProviderScope::new(ApiBackend::Messages, "anthropic", "claude"),
+    );
+    acc.apply(
+        "content_block_start",
+        &serde_json::json!({"index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "list_dir"}}),
+    ).unwrap();
+    acc.apply(
+        "content_block_delta",
+        &serde_json::json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"target_directory\":\".\"}"}}),
+    ).unwrap();
+    let deltas = acc.apply(
+        "content_block_stop",
+        &serde_json::json!({"index": 0}),
+    ).unwrap();
+    assert_eq!(deltas.len(), 1);
+    match &deltas[0] {
+        sampler::Delta::ToolDone { index, call } => {
+            assert_eq!(*index, 0);
+            assert_eq!(call.id, "tu_1");
+            assert_eq!(call.name, "list_dir");
+            assert_eq!(call.arguments, r#"{"target_directory":"."}"#);
+        }
+        other => panic!("expected ToolDone, got {:?}", other),
+    }
+    assert!(!acc.stopped);
+}
+

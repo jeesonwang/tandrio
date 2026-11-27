@@ -30,6 +30,7 @@ pub fn route_snapshot_from_sampler(config: &SamplerConfig) -> RouteSnapshot {
         route_name: String::new(),
         model_id: config.model.clone(),
         endpoint: endpoint_from_sampler(config),
+        parallel_tool_calls: config.parallel_tool_calls,
         reasoning: false,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
@@ -60,6 +61,9 @@ pub fn sampler_config_from_route(
         context_window_overridden: endpoint.context_window_overridden,
         max_completion_tokens: endpoint.max_completion_tokens,
         max_completion_tokens_overridden: endpoint.max_completion_tokens_overridden,
+        parallel_tool_calls: snapshot.parallel_tool_calls.or(endpoint.parallel_tool_calls),
+        parallel_tool_calls_overridden: snapshot.parallel_tool_calls.is_some()
+            || endpoint.parallel_tool_calls_overridden,
         auto_compact_threshold_percent,
         model_discovery: endpoint.model_discovery,
         models_url: endpoint.models_url.clone(),
@@ -84,6 +88,8 @@ pub(crate) fn endpoint_from_sampler(config: &SamplerConfig) -> EndpointUpdate {
         max_completion_tokens: config.max_completion_tokens,
         context_window_overridden: config.context_window_overridden,
         max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+        parallel_tool_calls: config.parallel_tool_calls,
+        parallel_tool_calls_overridden: config.parallel_tool_calls_overridden,
         model_discovery: config.model_discovery,
         models_url: config.models_url.clone(),
         models_inherit_request_config: config.models_inherit_request_config,
@@ -204,6 +210,7 @@ pub(crate) fn publish_in_effect(
             route_name: state.route_name.clone(),
             model_id: model.clone(),
             endpoint: endpoint.clone(),
+            parallel_tool_calls: endpoint.parallel_tool_calls,
             reasoning: state.reasoning,
             startup_thinking: state.thinking,
             thinking_map: state.thinking_map.clone(),
@@ -285,11 +292,15 @@ fn ack_snapshot(
     current: RouteMemoryState,
     mut notices: Vec<String>,
 ) -> RouteBind {
+    let endpoint = snapshot
+        .endpoint
+        .clone()
+        .with_parallel_tool_calls(snapshot.parallel_tool_calls);
     let scope = match derive_provider_scope(
-        snapshot.endpoint.api_backend,
+        endpoint.api_backend,
         None,
         snapshot.model_id.clone(),
-        &snapshot.endpoint.base_url,
+        &endpoint.base_url,
     ) {
         Ok(scope) => scope,
         Err(_) => {
@@ -301,10 +312,9 @@ fn ack_snapshot(
             };
         }
     };
-    if (sampler.current_endpoint() != snapshot.endpoint
-        || current.route_name != snapshot.route_name)
+    if (sampler.current_endpoint() != endpoint || current.route_name != snapshot.route_name)
         && sampler
-            .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
+            .update_endpoint_for_route(endpoint, &snapshot.route_name)
             .is_err()
     {
         notices.push("model switch failed".to_string());

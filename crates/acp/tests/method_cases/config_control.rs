@@ -64,6 +64,8 @@ fn config(base: &str, model: &str) -> SamplerConfig {
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "named", model),
     }
@@ -89,8 +91,11 @@ fn route(base: &str, model: &str) -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: true,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     }
@@ -372,7 +377,7 @@ impl Capture {
 
     async fn initialize(&mut self, legacy: bool) {
         let caps = if legacy {
-            json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}})
+            json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}})
         } else {
             json!({})
         };
@@ -641,7 +646,7 @@ pub async fn run(flavor: ProtocolFlavor) -> Report {
         )
         .await;
         let opened = off.open().await;
-        assert!(opened["result"]["_meta"]["nanobuild"]
+        assert!(opened["result"]["_meta"]["tandrio"]
             .get("models")
             .is_none());
         let before = public_config(&off.state().await);
@@ -895,7 +900,7 @@ async fn configuration_cases(capture: &mut Capture, opened: &Value, report: &mut
             json!({"state":before}),
         );
 
-        let models = &opened["result"]["_meta"]["nanobuild"]["models"];
+        let models = &opened["result"]["_meta"]["tandrio"]["models"];
         let current = models["currentModelId"].as_str().unwrap();
         let other = models["availableModels"]
             .as_array()
@@ -971,7 +976,7 @@ pub async fn unknown_session_contract(flavor: ProtocolFlavor, method: &str) {
         }
         "session/set_mode" => json!({"sessionId":missing,"modeId":"default"}),
         "session/set_model" => json!({
-            "sessionId":missing,"modelId":opened["result"]["_meta"]["nanobuild"]["models"]["currentModelId"]
+            "sessionId":missing,"modelId":opened["result"]["_meta"]["tandrio"]["models"]["currentModelId"]
         }),
         "session/set_config_option" => {
             json!({"sessionId":missing,"configId":"mode","type":"id","value":"default"})

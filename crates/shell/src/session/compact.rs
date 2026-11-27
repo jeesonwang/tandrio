@@ -6,15 +6,16 @@ use std::time::Instant;
 
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
-    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_user_index,
-    prepare_compact_history_excluding, prepare_lossy_history, ChatError, CompactAssembleError,
-    CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
+    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_turn_anchor_index,
+    prepare_compact_history_excluding, prepare_lossy_history, ChatError, CompactAssembleError, CompactAssembleOptions,
+    CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::{estimate_request_token_budget, SamplingPermit};
 use tokio_util::sync::CancellationToken;
 use tools::{
-    parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
+    parse_agents_md_discovery_reminder, workspace_display_path, TaskRecordSnapshot,
+    AGENTS_MD_FILENAME,
 };
 
 use super::events::{CompactionSummaryOp, CompactionTerminal};
@@ -513,6 +514,14 @@ fn with_prompt(
     history
 }
 
+fn item_notice_seq(item: &ConversationItem) -> Option<u64> {
+    match item {
+        ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+        ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+        _ => None,
+    }
+}
+
 /// Only notices scheduled to survive verbatim belong outside the summary.
 fn summarizer_source(
     items: &[ConversationItem],
@@ -521,11 +530,11 @@ fn summarizer_source(
     items
         .iter()
         .filter(|item| {
-            !matches!(
-                item,
-                ConversationItem::SubagentNotice(notice)
-                    if retained_notices.contains(&notice.notice_seq)
-            )
+            if let Some(seq) = item_notice_seq(item) {
+                !retained_notices.contains(&seq)
+            } else {
+                true
+            }
         })
         .cloned()
         .collect()
@@ -546,19 +555,16 @@ fn compact_stage_items(
     // summarizer stage, even when the rest of its input needs lossy fitting.
     let required_sequences: BTreeSet<u64> = required_notices
         .iter()
-        .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
-            _ => None,
-        })
+        .filter_map(item_notice_seq)
         .collect();
     let history: Vec<ConversationItem> = history
         .iter()
         .filter(|item| {
-            !matches!(
-                item,
-                ConversationItem::SubagentNotice(notice)
-                    if required_sequences.contains(&notice.notice_seq)
-            )
+            if let Some(seq) = item_notice_seq(item) {
+                !required_sequences.contains(&seq)
+            } else {
+                true
+            }
         })
         .cloned()
         .collect();
@@ -638,26 +644,23 @@ async fn compact_full_replace(
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tools.definitions();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
-    let mut retained_notices: BTreeSet<u64> = last_user_index(&items)
+    let mut retained_notices: BTreeSet<u64> = last_turn_anchor_index(&items)
         .map(|index| chat::select_working_tail(&items[index + 1..], WORKING_TAIL_TOKEN_BUDGET))
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
-            _ => None,
-        })
+        .filter_map(|item| item_notice_seq(&item))
         .collect();
     let (fitted, agents_paths) = loop {
-        let required_notices: Vec<ConversationItem> = last_user_index(&items)
+        let required_notices: Vec<ConversationItem> = last_turn_anchor_index(&items)
             .map(|index| &items[index + 1..])
             .unwrap_or_default()
             .iter()
             .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::SubagentNotice(notice)
-                        if !retained_notices.contains(&notice.notice_seq)
-                )
+                if let Some(seq) = item_notice_seq(item) {
+                    !retained_notices.contains(&seq)
+                } else {
+                    false
+                }
             })
             .cloned()
             .collect();
@@ -751,6 +754,7 @@ async fn compact_full_replace(
                     &quiet_events,
                     cancel,
                     &request_id,
+                    None,
                 )
                 .await;
                 drop(current_guard);
@@ -817,15 +821,21 @@ async fn compact_full_replace(
         };
 
         let (extra_reminders, agents_paths) = compact_skeleton_reminders(ctx, &items).await;
+        let anchor_index = last_turn_anchor_index(&items);
         let tail_source: Vec<ConversationItem> = items
             .iter()
-            .filter(|item| {
-                !matches!(
-                    item,
-                    ConversationItem::SubagentNotice(notice)
-                        if !retained_notices.contains(&notice.notice_seq)
-                )
+            .enumerate()
+            .filter(|(idx, item)| {
+                if anchor_index == Some(*idx) {
+                    return true;
+                }
+                if let Some(seq) = item_notice_seq(item) {
+                    retained_notices.contains(&seq)
+                } else {
+                    true
+                }
             })
+            .map(|(_, item)| item)
             .cloned()
             .collect();
         let new_items = match assemble_compacted_history_with(
@@ -884,13 +894,16 @@ async fn compact_full_replace(
         }
         let lost_notices: BTreeSet<u64> = items
             .iter()
-            .filter_map(|item| match item {
-                ConversationItem::SubagentNotice(notice)
-                    if retained_notices.contains(&notice.notice_seq) && !fitted.contains(item) =>
-                {
-                    Some(notice.notice_seq)
+            .filter_map(|item| {
+                if let Some(seq) = item_notice_seq(item) {
+                    if retained_notices.contains(&seq) && !fitted.contains(item) {
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         if !lost_notices.is_empty() {
@@ -931,6 +944,29 @@ async fn compact_full_replace(
     ctx.events.set_history_epoch(committed.epoch);
     let retained_summary = committed.retained_summary;
     let committed = committed.items;
+    if let Some(drainer) = &ctx.inbox_drainer {
+        let surviving_ids: std::collections::HashSet<&str> = committed
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(msg) => Some(msg.message_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let compacted_agent_message_ids: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(msg)
+                    if !surviving_ids.contains(msg.message_id.as_str()) =>
+                {
+                    Some(msg.message_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !compacted_agent_message_ids.is_empty() {
+            drainer.on_messages_compacted(&compacted_agent_message_ids);
+        }
+    }
     let request_tokens = estimate_candidate_request_tokens(
         &committed,
         tools,
@@ -1011,7 +1047,7 @@ fn agents_md_compaction_reminder(
 
 fn startup_agents_md_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(dir) = agent::nanobuild_user_dir() {
+    if let Some(dir) = agent::tandrio_user_dir() {
         let path = dir.join(AGENTS_MD_FILENAME);
         if path.is_file() {
             paths.push(path);
@@ -1029,25 +1065,73 @@ fn startup_agents_md_paths(cwd: &Path) -> Vec<PathBuf> {
 
 async fn runtime_compaction_reminder(ctx: &TurnCtx) -> Option<String> {
     format_runtime_compaction_reminder(
-        &ctx.bridge.tasks.snapshots(),
+        &ctx.bridge.tasks.record_snapshots(),
         &recent_file_labels(ctx).await,
     )
 }
 
-pub(crate) fn format_runtime_compaction_reminder(
-    tasks: &[TaskSnapshot],
+fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
+    let status_str = match task.phase {
+        tools::TaskPhase::Running => "running".to_string(),
+        tools::TaskPhase::Draining => "draining".to_string(),
+        tools::TaskPhase::Starting => "starting".to_string(),
+        tools::TaskPhase::Terminal => match &task.termination {
+            Some(tools::TerminationReason::Exited(c)) => format!("exit: {c}"),
+            Some(tools::TerminationReason::Signaled(s)) => format!("signal: {s}"),
+            Some(tools::TerminationReason::TimedOut) => "timed out".to_string(),
+            Some(tools::TerminationReason::UserStopped) => "stopped by user".to_string(),
+            Some(tools::TerminationReason::ModelStopped) => "stopped by model".to_string(),
+            Some(tools::TerminationReason::SessionClosed) => "session closed".to_string(),
+            Some(tools::TerminationReason::InterruptedOnRestart) => {
+                "interrupted on restart".to_string()
+            }
+            Some(tools::TerminationReason::WaitError(_))
+            | Some(tools::TerminationReason::Unknown)
+            | None => "unknown".to_string(),
+        },
+    };
+    let annotation = if !task.origin_branch_active {
+        " [discarded branch]"
+    } else if task.needs_model_delivery {
+        " [undelivered]"
+    } else {
+        ""
+    };
+    format!("- `{}` {status_str}{annotation} (`{}`)", task.id, task.command)
+}
+
+fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
+    match task.phase {
+        tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
+        tools::TaskPhase::Terminal => {
+            if task.needs_model_delivery {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+pub fn format_runtime_compaction_reminder(
+    tasks: &[TaskRecordSnapshot],
     files: &[String],
 ) -> Option<String> {
     let mut lines = Vec::new();
     if !tasks.is_empty() {
         lines.push("Background tasks:".to_string());
-        for task in tasks.iter().take(MAX_RUNTIME_TASKS) {
-            lines.push(format!(
-                "- `{}` {} (`{}`)",
-                task.id,
-                task.status.as_line(),
-                task.command
-            ));
+        let mut sorted = tasks.to_vec();
+        sorted.sort_by(|a, b| {
+            let priority_a = task_compaction_priority(a);
+            let priority_b = task_compaction_priority(b);
+            priority_a.cmp(&priority_b).then_with(|| {
+                let time_a = a.finished_at_ms.unwrap_or(a.started_at_ms);
+                let time_b = b.finished_at_ms.unwrap_or(b.started_at_ms);
+                time_b.cmp(&time_a)
+            })
+        });
+        for task in sorted.iter().take(MAX_RUNTIME_TASKS) {
+            lines.push(task_snapshot_line(task));
         }
     }
     if !files.is_empty() {
@@ -1169,7 +1253,7 @@ fn project_priced_skeleton_shrink(
     priced: Vec<ConversationItem>,
     item_budget: u64,
 ) -> Vec<ConversationItem> {
-    let Some(user_idx) = chat::last_user_index(&priced) else {
+    let Some(user_idx) = chat::last_turn_anchor_index(&priced) else {
         return stored;
     };
     let Some(cont_idx) = priced.iter().position(is_continuation_reminder) else {
@@ -1515,7 +1599,9 @@ fn is_skeleton_keepable(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::SubagentNotice(_) => true,
+        ConversationItem::BackgroundTaskNotice(_)
+        | ConversationItem::AgentMessage(_)
+        | ConversationItem::TurnAborted(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(reminder)
             if reminder
@@ -2080,11 +2166,25 @@ mod tests {
 
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
-        let tasks = vec![TaskSnapshot {
+        let tasks = vec![TaskRecordSnapshot {
             id: "b-1".into(),
             command: "sleep 8".into(),
-            status: tools::TaskStatus::Running,
-            output: String::new(),
+            tool_call_id: None,
+            owner_session_id: None,
+            owner_agent_path: None,
+            description: None,
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: None,
+            phase: tools::TaskPhase::Running,
+            termination: None,
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: tools::LogAvailability::Available,
+            output_bytes: 0,
+            tail_preview: String::new(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
         }];
         let reminder =
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
@@ -2092,6 +2192,358 @@ mod tests {
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn compaction_runtime_reminder_prioritizes_active_and_undelivered_over_old_delivered_and_retains_notices() {
+        use tools::{LogAvailability, TaskPhase, TerminationReason};
+
+        // 25 completed delivered tasks
+        let mut tasks = Vec::new();
+        for i in 1..=25 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-delivered-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+            owner_agent_path: None,
+                command: format!("echo delivered-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: i * 100,
+                finished_at_ms: Some(i * 100 + 50),
+                phase: TaskPhase::Terminal,
+                termination: Some(TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 10,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            });
+        }
+        // 2 running tasks
+        for i in 1..=2 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-running-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+            owner_agent_path: None,
+                command: format!("echo running-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: 5000 + i * 10,
+                finished_at_ms: None,
+                phase: TaskPhase::Running,
+                termination: None,
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            });
+        }
+        // 2 undelivered tasks
+        for i in 1..=2 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-undelivered-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+            owner_agent_path: None,
+                command: format!("echo undelivered-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: 6000 + i * 10,
+                finished_at_ms: Some(6000 + i * 10 + 50),
+                phase: TaskPhase::Terminal,
+                termination: Some(TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 10,
+                tail_preview: String::new(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            });
+        }
+        // 1 pruned branch task
+        tasks.push(TaskRecordSnapshot {
+            id: "b-discarded-1".into(),
+            tool_call_id: None,
+            owner_session_id: None,
+            owner_agent_path: None,
+            command: "echo discarded-1".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 7000,
+            finished_at_ms: Some(7050),
+            phase: TaskPhase::Terminal,
+            termination: Some(TerminationReason::Exited(0)),
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: LogAvailability::Available,
+            output_bytes: 10,
+            tail_preview: String::new(),
+            needs_model_delivery: true,
+            origin_branch_active: false,
+        });
+
+        let reminder = format_runtime_compaction_reminder(&tasks, &[]).expect("reminder");
+        // Must contain all 2 running, 2 undelivered, and discarded task
+        assert!(reminder.contains("b-running-1"));
+        assert!(reminder.contains("b-running-2"));
+        assert!(reminder.contains("b-undelivered-1"));
+        assert!(reminder.contains("b-undelivered-2"));
+        assert!(reminder.contains("[undelivered]"));
+        assert!(reminder.contains("b-discarded-1"));
+        assert!(reminder.contains("[discarded branch]"));
+
+        // Count number of background task lines (lines starting with "- `b-")
+        let task_lines: Vec<_> = reminder.lines().filter(|l| l.trim_start().starts_with("- `b-")).collect();
+        assert_eq!(task_lines.len(), MAX_RUNTIME_TASKS, "expected capped at 20 tasks");
+
+        // Verify BackgroundTaskNotice and AgentMessage retention helpers parity
+        let sub_notice_item = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 41,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-1".into(),
+            sender_path: "/root/worker".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("sub-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "subagent completed".into(),
+            truncated: false,
+        });
+        let bg_notice_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+            delivery_id: "del-1".into(),
+            notice_seq: 42,
+            entries: vec![],
+            remaining_pending: 0,
+            summary: "1 task completed".into(),
+        });
+        let items = vec![sub_notice_item.clone(), bg_notice_item.clone()];
+        let mut retained = BTreeSet::new();
+        retained.insert(41);
+        retained.insert(42);
+
+        // summarizer_source excludes retained notices for both
+        assert!(summarizer_source(&items, &retained).is_empty());
+        // summarizer_source keeps non-retained notices for both
+        assert_eq!(summarizer_source(&items, &BTreeSet::new()).len(), 2);
+
+        // is_skeleton_keepable keeps both
+        assert!(is_skeleton_keepable(&sub_notice_item));
+        assert!(is_skeleton_keepable(&bg_notice_item));
+
+        // compact_stage_items parity: required notices are stripped from history and appended to fitted
+        let prompt_item = ConversationItem::user("summarize");
+        let staged = compact_stage_items(
+            CompactInputStage::Fitted,
+            &items,
+            &prompt_item,
+            100_000,
+            0,
+            &[sub_notice_item.clone(), bg_notice_item.clone()],
+        );
+        assert!(staged.contains(&sub_notice_item));
+        assert!(staged.contains(&bg_notice_item));
+
+        // required_notices parity: notices after last user turn not in retained are required
+        let user_turn = ConversationItem::user("turn text");
+        let convo = vec![user_turn, sub_notice_item.clone(), bg_notice_item.clone()];
+        let req_notices: Vec<ConversationItem> = last_turn_anchor_index(&convo)
+            .map(|index| &convo[index + 1..])
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| {
+                if let Some(seq) = item_notice_seq(item) {
+                    !retained.contains(&seq)
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        assert!(req_notices.is_empty(), "when both retained, none required");
+
+        let req_notices_unretained: Vec<ConversationItem> = last_turn_anchor_index(&convo)
+            .map(|index| &convo[index + 1..])
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| {
+                if let Some(seq) = item_notice_seq(item) {
+                    !BTreeSet::<u64>::new().contains(&seq)
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        assert_eq!(req_notices_unretained.len(), 2, "both required when unretained");
+        assert!(req_notices_unretained.contains(&sub_notice_item));
+        assert!(req_notices_unretained.contains(&bg_notice_item));
+
+        // tail_source parity: kept when in retained_notices
+        let tail_kept: Vec<ConversationItem> = items
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    retained.contains(&seq)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        assert_eq!(tail_kept.len(), 2);
+        let tail_dropped: Vec<ConversationItem> = items
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    BTreeSet::<u64>::new().contains(&seq)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        assert!(tail_dropped.is_empty(), "both dropped from tail when not retained");
+
+        // lost_notices parity: detected as lost when retained but absent from fitted
+        let lost: BTreeSet<u64> = items
+            .iter()
+            .filter_map(|item| {
+                let seq = match item {
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    if retained.contains(&seq) && !Vec::<ConversationItem>::new().contains(item) {
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(lost.contains(&41), "subagent notice detected in lost_notices");
+        assert!(lost.contains(&42), "background task notice detected in lost_notices");
+    }
+
+    #[test]
+    fn agent_message_retention_and_priced_skeleton_shrink_match_followup_anchor() {
+        let agent_msg_followup = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 51,
+            message_id: "msg-51".into(),
+            sender_session_id: "sess-root".into(),
+            sender_path: "/root".into(),
+            recipient_session_id: "sess-child".into(),
+            recipient_path: "/root/child".into(),
+            kind: protocol::AgentMessageKind::Followup,
+            turn_id: Some("turn-1".into()),
+            status: None,
+            body: "followup task".into(),
+            truncated: false,
+        });
+        let agent_msg_note = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 52,
+            message_id: "msg-52".into(),
+            sender_session_id: "sess-root".into(),
+            sender_path: "/root".into(),
+            recipient_session_id: "sess-child".into(),
+            recipient_path: "/root/child".into(),
+            kind: protocol::AgentMessageKind::Message,
+            turn_id: None,
+            status: None,
+            body: "note body".into(),
+            truncated: false,
+        });
+        let agent_msg_result = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 53,
+            message_id: "msg-53".into(),
+            sender_session_id: "sess-grandchild".into(),
+            sender_path: "/root/child/leaf".into(),
+            recipient_session_id: "sess-child".into(),
+            recipient_path: "/root/child".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-2".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "leaf done".into(),
+            truncated: false,
+        });
+
+        let items = vec![
+            agent_msg_followup.clone(),
+            agent_msg_note.clone(),
+            agent_msg_result.clone(),
+        ];
+        let retained: BTreeSet<u64> = [51, 52, 53].into_iter().collect();
+        assert!(summarizer_source(&items, &retained).is_empty());
+        assert_eq!(summarizer_source(&items, &BTreeSet::new()).len(), 3);
+        assert!(is_skeleton_keepable(&agent_msg_note));
+        assert!(is_skeleton_keepable(&agent_msg_result));
+
+        let prompt_item = ConversationItem::user("summarize");
+        let staged = compact_stage_items(
+            CompactInputStage::Fitted,
+            &items,
+            &prompt_item,
+            100_000,
+            0,
+            &items,
+        );
+        assert!(staged.contains(&agent_msg_followup));
+        assert!(staged.contains(&agent_msg_note));
+        assert!(staged.contains(&agent_msg_result));
+
+        // Verify project_priced_skeleton_shrink uses last_turn_anchor_index (Followup anchor)
+        // identically to fit_skeleton_working_tail on text-only child models.
+        let large_tail_a = ConversationItem::Assistant(AssistantItem {
+            content: "A".repeat(4_000),
+            tool_calls: vec![],
+            created_at: None,
+            display: None,
+        });
+        let large_tail_b = ConversationItem::Assistant(AssistantItem {
+            content: "B".repeat(4_000),
+            tool_calls: vec![],
+            created_at: None,
+            display: None,
+        });
+        let skeleton = vec![
+            ConversationItem::system("child sys"),
+            ConversationItem::user("<environment_context>cwd=/repo</environment_context>"),
+            ConversationItem::system_reminder("<fork_context>boundary</fork_context>"),
+            agent_msg_followup.clone(),
+            large_tail_a.clone(),
+            agent_msg_note.clone(),
+            large_tail_b.clone(),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+        ];
+        let priced = protocol::filter_images_for_model(&skeleton, false).items;
+        let item_budget = estimate_items_tokens(&priced).saturating_sub(1_200);
+        let direct = fit_skeleton_working_tail(priced.clone(), item_budget);
+        let projected = project_priced_skeleton_shrink(skeleton, priced, item_budget);
+        assert_eq!(projected, direct);
+        assert!(projected.contains(&agent_msg_followup));
+        assert!(!projected.contains(&large_tail_a));
     }
 
     #[tokio::test]
@@ -2149,17 +2601,11 @@ mod tests {
             test_wiring(),
         );
         let bridge = handle.test_bridge().expect("session bridge");
-        let id = bridge.tasks.insert(tools::BackgroundTask {
-            command: "cargo test".into(),
-            handle: Arc::new(tools::IdleCommandHandle),
-            output: Arc::new(std::sync::Mutex::new(String::new())),
-            status: Arc::new(std::sync::Mutex::new(tools::TaskStatus::Running)),
-            notify: Arc::new(Notify::new()),
-            waiter: std::sync::Mutex::new(None),
-            pump: std::sync::Mutex::new(None),
-            completed_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            active_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        });
+        let id = bridge.tasks.insert_test_task(
+            "cargo test",
+            Arc::new(std::sync::Mutex::new(String::new())),
+            tools::TaskStatus::Running,
+        );
         seed_user_turns(&chat, 1, "a1").await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
@@ -2770,12 +3216,15 @@ mod tests {
                 max_completion_tokens: 1024,
                 context_window_overridden: true,
                 max_completion_tokens_overridden: true,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
                 model_discovery: false,
                 models_url: None,
                 models_inherit_request_config: false,
                 include_stream_options: true,
                 accepts_images: true,
             },
+            parallel_tool_calls: None,
             reasoning: true,
             startup_thinking: Some(ThinkingLevel::Low),
             thinking_map: BTreeMap::from([

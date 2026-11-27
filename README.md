@@ -1,18 +1,18 @@
-# nanobuild
+# Tandrio
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A thin CLI coding assistant. Type `nanobuild` in a git checkout to read files, edit them, and run commands. Interactive session UI by default; `-p` for headless one-shot.
+A thin CLI coding assistant. Type `tandrio` in a git checkout to read files, edit them, and run commands. Interactive session UI by default; `-p` for headless one-shot.
 
-nanobuild is a Cargo workspace of small crates. The session UI and `-p` talk to the agent only through `SessionHandle`. Protocol conversion stays in the sampler.
+Tandrio is a Cargo workspace of small crates. The session UI and `-p` talk to the agent only through `SessionHandle`. Protocol conversion stays in the sampler.
 
 ## Features
 
 - Session UI (fullscreen TUI: slash overlay, Tab complete, single-key permission, token header; requires a TTY) and headless `-p`
 - One endpoint config, three request shapes: Chat Completions, Responses, Messages
 - Eight built-in tools: `read_file`, `list_dir`, `grep` (auto-allow); `write_file`, `search_replace`, `bash` (confirm); `get_task_output`, `kill_task` (auto-allow). `load_skill` is added only when the catalog has at least one model-invocable skill
-- MCP stdio and Streamable HTTP servers from personal `~/.nanobuild/config.toml` (default Ask; `/mcps` opens a centered modal of status, searchable and group-foldable; `/mcps reconnect <server>` reconnects when idle; `/mcp` is a hidden alias)
-- Local skills from `.nanobuild/skills`, `.agents/skills`, `~/.nanobuild/skills`, and `~/.agents/skills` (`/skills` opens a centered modal, searchable and group-foldable; `/skills reload` rescans when idle, `/skills <name> [args]` or `/<name>` invokes; Space writes `[skills].disabled`)
+- MCP stdio and Streamable HTTP servers from personal `~/.tandrio/config.toml` (default Ask; `/mcps` opens a centered modal of status, searchable and group-foldable; `/mcps reconnect <server>` reconnects when idle; `/mcp` is a hidden alias)
+- Local skills from `.tandrio/skills`, `.agents/skills`, `~/.tandrio/skills`, and `~/.agents/skills` (`/skills` opens a centered modal, searchable and group-foldable; `/skills reload` rescans when idle, `/skills <name> [args]` or `/<name>` invokes; Space writes `[skills].disabled`)
 - `--accept-edits` / `/accept-edits`: writes auto-allow, bash still confirms
 - `--bypass` / `--yolo` / `--always-approve` and `/always-approve` skip confirmations (not hard Deny / write boundary)
 - Permission prompt: `y` once / `a` this session / `n` deny
@@ -45,32 +45,50 @@ Parent rewind refuses when the target range contains `CheckpointTaint::Subagent`
 
 ## Requirements
 
-- Rust **1.85.0** (`rust-toolchain.toml`)
+- Rust **1.88.0** (`rust-toolchain.toml`)
 - `rg` (ripgrep) on `PATH` for the `grep` tool (`RG_BIN_PATH` overrides the binary)
 - An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers; set `auth_scheme = "none"`)
 
 ## Install
 
 ```bash
-cargo install --path crates/nanobuild
+cargo install --path crates/tandrio
 ```
 
 From a checkout:
 
 ```bash
-cargo run -p nanobuild -- [OPTIONS] [PROMPT]
+cargo run -p tandrio -- [OPTIONS] [PROMPT]
 ```
+
+### Upgrading after the rename
+
+The application is now Tandrio; the command and Cargo package are `tandrio`.
+Reinstall with `cargo install --path crates/tandrio`. Rename your environment
+variables to use the `TANDRIO_` prefix, including `TANDRIO_API_KEY` and
+`TANDRIO_HOME`. Copy your previous user directory to `~/.tandrio` to retain
+`config.toml`, `sessions/`, `skills/`, and `AGENTS.md`; move project-local
+skills into `.tandrio/skills`. Existing files are not migrated automatically.
+Session lookup still uses the working directory's canonical path, so keep
+your checkout at the same path to find existing sessions after copying them.
+
+Historical subagent records retain their original configuration file paths and
+credential environment variable names. Copying session history does not update
+those references: restoring an old subagent can fail with `source_missing` or
+`credential_missing` if the original configuration or variables are unavailable.
+Keep those original references available to resume old subagents, or create new
+subagents in Tandrio after upgrading.
 
 ## Quick start
 
 ```bash
-export NANOBUILD_API_KEY=...
-nanobuild
-nanobuild "what does this crate do?"
-nanobuild -p "summarize src/lib.rs"
-nanobuild --bypass -p "list the top-level modules"
-nanobuild --resume
-nanobuild --resume <id>
+export TANDRIO_API_KEY=...
+tandrio
+tandrio "what does this crate do?"
+tandrio -p "summarize src/lib.rs"
+tandrio --bypass -p "list the top-level modules"
+tandrio --resume
+tandrio --resume <id>
 ```
 
 Flags:
@@ -91,7 +109,7 @@ Flags:
 | `--acp` | Speak ACP on stdio instead of the TUI or `-p`. Cannot be combined with `-p`, a prompt, `--resume`, or `--acp-login` |
 | `--acp-state-dir PATH` | Absolute directory that owns ACP config and session files. Requires `--acp` |
 
-`nanobuild --acp` is the editor agent. Stdout is only ACP JSON. See [docs/acp/usage.md](docs/acp/usage.md) for the Zed command, state directory, permissions, helper, sessions, and capability fallback. `--acp-login` is the separate terminal credential prompt and is not an ACP session. What was actually run against the binary, the in-repo SDK reference client, and a real IDE is separated in [docs/acp/interop.md](docs/acp/interop.md). A real IDE was not verified.
+`tandrio --acp` is the editor agent. Stdout is only ACP JSON. See [docs/acp/usage.md](docs/acp/usage.md) for the Zed command, state directory, permissions, helper, sessions, and capability fallback. `--acp-login` is the separate terminal credential prompt and is not an ACP session. What was actually run against the binary, the in-repo SDK reference client, and a real IDE is separated in [docs/acp/interop.md](docs/acp/interop.md). A real IDE was not verified.
 
 Interactive mode is a fullscreen TUI and requires both stdin and stdout to be a TTY (otherwise use `-p`). Type `/` for the slash overlay (Tab completes; fuzzy match plus argument ghost text; `/help`, `/always-approve`, `/accept-edits`, `/new`, `/resume`, `/delete`, `/compact`, `/rewind`, `/mcps`, `/skills`, `/copy`, `/status`, `/model`, `/effort`, `/rename`, `/queue`, `/steer`, `/settings`, `/exit`; `/mcp` is a hidden alias). `/clear` remains a compatibility alias for `/new`. `/quit` is a hidden alias for `/exit`. `/help` (or `?` on an empty input, or Ctrl+.) opens a centered shortcuts modal (searchable, group-foldable) instead of dumping into the transcript. `/always-approve` and `/accept-edits` toggle off if you run them again. `/delete` asks for confirmation, removes the current session history and sidecars, then returns to the shell. Shift-Enter or Alt-Enter inserts a newline; a line-ending `\` also continues a multi-line prompt. The input grows up to six rows and keeps the cursor visible while editing or pasting longer prompts. `@` mentions workspace files; on submit their contents go to the model; oversize or binary files are skipped with a toast. During a turn, text Enter queues, or steers when `/steer` is on, and does not draw a user bubble; `/steer` writes config; text Ctrl+Enter / Ctrl+O injects; empty Enter / Ctrl+Enter / Ctrl+O while a turn is running send-nows the queue head. `/queue` or empty ↑ reviews (`e` edits, `d` delete, `j`/`k` reorder, Enter send now). Ctrl-C cancels the current turn and drops the queue; Send now only cancels the current turn. Ctrl-R opens the resume picker. Tool activity uses compact summaries; running tools show an animated blue accent and a `running` label, while directory and streaming previews show at most eight visual lines. Tool permission overlay: `y` once / `a` this session / `w` always / `n` or Esc deny (no Enter). `/rewind` opens a turn picker (↑/↓, PageUp/PageDown, Enter, Esc); `/rewind N` skips to confirmation. Confirm with `y` or `n`. `/resume` lists other sessions by last `/rename` title (else first user line) and relative mtime in a near-fullscreen modal (searchable; expand a session with ←/→); type to filter, `d` then `y` to delete a listed session (not the current one). `/copy` (or `/copy last`) opens a card of assistant replies (newest first) and copies the full selected content. `/status` shows a read-only session card (model, permission, tokens, session id, cwd, endpoint host). `/model` lists models from `config.toml` (re-read on open; the picker is not filled from `{base_url}/models`) and switches for this session only — it does not write the file; `/model <id>` switches without opening the card when the id is listed or is the current model. `/effort` changes this session and writes the chosen level to that model's `thinking_level` in `config.toml`; the model uses that level on the next launch. `/settings` opens a centered preferences modal. Permission mode changes this session only. Follow-up behavior, the startup `model`, the auto-compact threshold, Run and Edit cards, timestamps, and theme are written back to `config.toml`. `/rename [title | --reset]` sets the resume-list title from the last `/rename`, else the first user line; bare `/rename` opens an input card. Each user message shows a clock on its first line (replay uses `created_at`; older sessions may omit it). Assistant text does not. Timestamps set to off hides every clock. The header shows used / window tokens once usage arrives; that span turns warning color at the auto-compact threshold and error color near window exhaustion. The footer adds overlay hints (permission keys, picker, slash) beside the model and permission mode.
 
@@ -99,14 +117,14 @@ Ctrl+V / Alt+V pastes a clipboard image; a paste that is only image paths attach
 
 ## Configuration
 
-General configuration priority is **CLI flags > `NANOBUILD_*` env > `~/.nanobuild/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, nanobuild first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
+General configuration priority is **CLI flags > `TANDRIO_*` env > `~/.tandrio/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, Tandrio first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
 
-`/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `NANOBUILD_*` still win on the next launch.
+`/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `TANDRIO_*` still win on the next launch.
 
-The API key is never a CLI flag. It comes from `NANOBUILD_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
+The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 api = "chat_completions"          # or "responses" / "messages"
 base_url = "https://api.x.ai/v1"
 api_key = "..."
@@ -196,27 +214,27 @@ auto_compact_threshold_percent = 85
 
 | Env | Default |
 | --- | --- |
-| `NANOBUILD_API_KEY` | (required unless `auth_scheme = "none"`) |
-| `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
-| `NANOBUILD_MODEL` | `grok-4` |
-| `NANOBUILD_CONTEXT_WINDOW` | `256000` |
-| `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
-| `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
-| `NANOBUILD_HOME` | `~/.nanobuild` (user skills live in `$NANOBUILD_HOME/skills`) |
+| `TANDRIO_API_KEY` | (required unless `auth_scheme = "none"`) |
+| `TANDRIO_BASE_URL` | `https://api.x.ai/v1` |
+| `TANDRIO_MODEL` | `grok-4` |
+| `TANDRIO_CONTEXT_WINDOW` | `256000` |
+| `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
+| `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
+| `TANDRIO_HOME` | `~/.tandrio` (user skills live in `$TANDRIO_HOME/skills`) |
 
 Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
 
 `context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
 
-A file without `[[providers]]` is still the implicit provider: the top-level connection keys and `[[models]]` belong to that one provider. `[[providers]]` adds named providers; each repeats those connection fields and lists models under `[[providers.models]]`. A named provider's key is its own `api_key`, or `api_key_env` when `api_key` is omitted. `NANOBUILD_API_KEY` still applies only to the implicit provider. The `/model` picker is that file, not filled from `{base_url}/models`. Missing `[[models]]` on the implicit provider leaves a one-row list of the current session model. `/model` changes this session only and does not write the file. `/effort` changes this session and writes the chosen level to that model's `thinking_level`, so the next launch starts there. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise `model_discovery` may still fill the **selected** model.
+A file without `[[providers]]` is still the implicit provider: the top-level connection keys and `[[models]]` belong to that one provider. `[[providers]]` adds named providers; each repeats those connection fields and lists models under `[[providers.models]]`. A named provider's key is its own `api_key`, or `api_key_env` when `api_key` is omitted. `TANDRIO_API_KEY` still applies only to the implicit provider. The `/model` picker is that file, not filled from `{base_url}/models`. Missing `[[models]]` on the implicit provider leaves a one-row list of the current session model. `/model` changes this session only and does not write the file. `/effort` changes this session and writes the chosen level to that model's `thinking_level`, so the next launch starts there. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise `model_discovery` may still fill the **selected** model.
 
 Sessions are JSONL files:
 
 ```text
-~/.nanobuild/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
+~/.tandrio/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
 ```
 
-`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `nanobuild --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the last `/rename`, else the first user line; detail is relative mtime). Sessions can expand with ←/→ to show details. Leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
+`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `tandrio --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the last `/rename`, else the first user line; detail is relative mtime). Sessions can expand with ←/→ to show details. Leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
 
 JSONL conversation files keep header 1 or 2 until the first route, then the file is atomically rewritten with header 3. The usage meta sidecar stays at schema 2. A header greater than 3 is rejected and the file is left untouched.
 
@@ -228,7 +246,7 @@ Provider opaque state (Messages thinking signatures, Responses raw output items)
 
 ### MCP
 
-MCP servers are declared only in personal `~/.nanobuild/config.toml`. This release does not read repo `.mcp.json` or a project config. To run a project-local server, set `cwd` on that server in the personal file.
+MCP servers are declared only in personal `~/.tandrio/config.toml`. This release does not read repo `.mcp.json` or a project config. To run a project-local server, set `cwd` on that server in the personal file.
 
 Each table key is the **server id**. It must be ASCII `[A-Za-z0-9_-]+`, must not contain `__`, and together with each tool name must fit `<server>__<tool>` (two segments, at most 64 characters). The model sees that qualified name; the RPC still uses the server's original tool name.
 
@@ -237,7 +255,7 @@ Each table key is the **server id**. It must be ASCII `[A-Za-z0-9_-]+`, must not
 A server must set **either** `command` (stdio) **or** `url` (Streamable HTTP), never both. Unknown fields, illegal names, empty command/url, and out-of-range timeouts skip that server with a diagnostic; other servers still start. A TOML syntax error still fails the whole config.
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 
 # stdio: spawn a local process. command is an executable, not a shell string.
 [mcp_servers.files]
@@ -299,23 +317,23 @@ Status values: `disabled`, `connecting`, `ready`, `failed`, `auth required`, `st
 
 Not in this release: MCP resources/prompts/sampling, MCP Apps, native audio forwarding, a shared connection pool, or writing MCP config back from slash commands.
 
-Joint automated verification (2026-09-09): `cargo test -p shell --test extensions_e2e` and `cargo test -p nanobuild extensions_e2e_tests` against loopback `mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcps` reconnect, `/skills review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
+Joint automated verification (2026-09-09): `cargo test -p shell --test extensions_e2e` and `cargo test -p tandrio extensions_e2e_tests` against loopback `mcp_fixture_server` / `fixture_fault` and scripted Chat Completions / Responses / Messages. Tests do not connect to a real MCP login or paid model. Interactive TUI `/mcps` reconnect, `/skills review`, Ctrl-C, clear/resume, and narrow-terminal layout were **not manually driven** in that run.
 
 ### Skills
 
-A skill is a directory that contains `SKILL.md`. nanobuild discovers them at session start and on `/skills reload`. It does **not** download skills; you place directories on disk.
+A skill is a directory that contains `SKILL.md`. Tandrio discovers them at session start and on `/skills reload`. It does **not** download skills; you place directories on disk.
 
-Discovery order (closer wins; at the same layer `.nanobuild/skills` wins over `.agents/skills`):
+Discovery order (closer wins; at the same layer `.tandrio/skills` wins over `.agents/skills`):
 
-1. From the session cwd up through each ancestor to the git root (cwd only if there is no git root): `.nanobuild/skills`, then `.agents/skills`
-2. `$NANOBUILD_HOME/skills` (or `~/.nanobuild/skills` when `NANOBUILD_HOME` is unset)
+1. From the session cwd up through each ancestor to the git root (cwd only if there is no git root): `.tandrio/skills`, then `.agents/skills`
+2. `$TANDRIO_HOME/skills` (or `~/.tandrio/skills` when `TANDRIO_HOME` is unset)
 3. `~/.agents/skills`
 4. `[skills].paths`, in the order written
 
 Explicit `paths` are relative to the directory that contains `config.toml`; `~/` expands to home. You can point at a skills root or at a single `SKILL.md`. Directory walks do not follow symlinks; an explicit root is canonicalized first.
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 [skills]
 enabled = true
 paths = ["~/team-skills", "/absolute/path/special/SKILL.md"]
@@ -333,9 +351,9 @@ disabled = ["deploy"]
 Create a skill:
 
 ```text
-~/.nanobuild/skills/review/SKILL.md
+~/.tandrio/skills/review/SKILL.md
 # or, in a repo:
-.nanobuild/skills/review/SKILL.md
+.tandrio/skills/review/SKILL.md
 ```
 
 ```markdown
@@ -381,10 +399,10 @@ Limits: max depth 8, 10 000 directory entries per root, 256 KiB per `SKILL.m
 ## Repository layout
 
 ```text
-nanobuild/
+tandrio/
 ├── Cargo.toml                 # workspace: members, shared deps
 ├── Cargo.lock
-├── rust-toolchain.toml        # pin 1.85.0 + rustfmt/clippy
+├── rust-toolchain.toml        # pin 1.88.0 + rustfmt/clippy
 ├── rustfmt.toml
 ├── crates/                    # all library + binary crates
 │   ├── protocol/
@@ -395,7 +413,7 @@ nanobuild/
 │   ├── agent/
 │   ├── chat/
 │   ├── shell/
-│   └── nanobuild/             # the `nanobuild` binary
+│   └── tandrio/             # the `tandrio` binary
 └── docs/
     └── superpowers/
         ├── specs/             # MVP design
@@ -420,7 +438,7 @@ chat    → protocol
 sampler → protocol
 ```
 
-The `nanobuild` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
+The `tandrio` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
 
 ```mermaid
 flowchart BT
@@ -438,7 +456,7 @@ flowchart BT
   shell --> tools
   shell --> protocol
   shell --> mcp
-  bin[nanobuild] --> shell
+  bin[tandrio] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
@@ -447,7 +465,7 @@ flowchart BT
   bin --> mcp
 ```
 
-`PermissionHandle` is defined in `tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `nanobuild` depends on `tools` without forming a cycle.
+`PermissionHandle` is defined in `tools`. The binary crate injects the interactive or headless implementation into `SessionActor`. That is why `tandrio` depends on `tools` without forming a cycle.
 
 ## What each crate owns
 
@@ -460,7 +478,7 @@ flowchart BT
 | `agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
 | `shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
-| `nanobuild` | CLI, config, session UI, headless `-p`, `nanobuild --acp` |
+| `tandrio` | CLI, config, session UI, headless `-p`, `tandrio --acp` |
 
 ### `crates/protocol`
 
@@ -519,7 +537,7 @@ src/
 ├── config.rs      # AgentDefinition, PermissionMode, PromptMode
 ├── builder.rs     # AgentBuilder; injectable ToolBridge
 ├── agent.rs       # rendered system prompt + Arc<ToolBridge>
-└── prompt.rs      # builtin prompt, AGENTS.md from ~/.nanobuild then cwd → git root
+└── prompt.rs      # builtin prompt, AGENTS.md from ~/.tandrio then cwd → git root
 ```
 
 ### `crates/chat`
@@ -548,7 +566,7 @@ src/
     └── mod.rs      # RunningTurn, TurnCtx
 ```
 
-### `crates/nanobuild` (binary)
+### `crates/tandrio` (binary)
 
 ```text
 src/
@@ -582,7 +600,7 @@ CLI  ─┬─ (no -p) → SessionUi
 ## Runtime files
 
 ```text
-~/.nanobuild/                         # or $NANOBUILD_HOME
+~/.tandrio/                         # or $TANDRIO_HOME
 ├── config.toml                       # MCP servers, [skills], [[providers]], and [[models]] live here
 ├── skills/                           # user-level skills (each dir has SKILL.md)
 └── sessions/
@@ -591,12 +609,12 @@ CLI  ─┬─ (no -p) → SessionUi
             (+ <uuidv7>.jsonl.rewind_points sidecar, not listed as a session)
 
 # also discovered, when present:
-<repo>/.nanobuild/skills/
+<repo>/.tandrio/skills/
 <repo>/.agents/skills/
 ~/.agents/skills/
 ```
 
-`AGENTS.md` files from `~/.nanobuild/` (or `$NANOBUILD_HOME`) then git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). Only the filename `AGENTS.md` is recognized. When a tool first visits a directory outside that startup chain, nanobuild injects a path-only system reminder if a git root exists and the file is not gitignored; the model reads the file if it applies. `Claude.md` / extra rule dirs are not scanned.
+`AGENTS.md` files from `~/.tandrio/` (or `$TANDRIO_HOME`) then git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). Only the filename `AGENTS.md` is recognized. When a tool first visits a directory outside that startup chain, Tandrio injects a path-only system reminder if a git root exists and the file is not gitignored; the model reads the file if it applies. `Claude.md` / extra rule dirs are not scanned.
 
 ## Development
 

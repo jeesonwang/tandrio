@@ -6,7 +6,7 @@
 
 **Architecture:** TUI-only. `VisibleLine` carries an unpulsed `accent` RGB. `sweep_spans` colors each visible character along `trough`→`accent` with a cosine band driven by `animation_tick`. `line()` keeps today's truncate / right-side / spinner paint and replaces the single `DIM` label span.
 
-**Tech Stack:** Rust, ratatui `Span`/`Style`/`Color::Rgb`, `unicode_width`, `nanobuild` lib tests in `turn_status.rs`. No new crates.
+**Tech Stack:** Rust, ratatui `Span`/`Style`/`Color::Rgb`, `unicode_width`, `tandrio` lib tests in `turn_status.rs`. No new crates.
 
 **Spec:** [2026-09-21-tui-status-label-sweep-design.md](../specs/2026-09-21-tui-status-label-sweep-design.md). Read it before coding.
 
@@ -20,14 +20,14 @@
 - Reuse `STATUS_ANIMATION_INTERVAL` (133ms) and `animation_tick`. Period 15 ticks. Tick 0: band center at the label's left edge.
 - No rainbow, no two-line Working chrome, no spinner sweep, no config, no `NO_COLOR` fork, no new timer.
 - Do not change copy, priority, elapsed clocks, `allocate_screen`, actor, queue list, footer, or transcript diamonds.
-- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. `cargo test -p nanobuild --lib -- <filter>` (library tests; never `--bin nanobuild`, never `--workspace`).
+- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. `cargo test -p tandrio --lib -- <filter>` (library tests; never `--bin tandrio`, never `--workspace`).
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
 ## File map
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/turn_status.rs` | `sweep_spans`, `VisibleLine.accent`, `line()` label paint, unit tests |
+| `crates/tandrio/src/tui/turn_status.rs` | `sweep_spans`, `VisibleLine.accent`, `line()` label paint, unit tests |
 
 Task order: 1 → 2. Same file; do not start Task 2 until Task 1 is committed.
 
@@ -36,7 +36,7 @@ Task order: 1 → 2. Same file; do not start Task 2 until Task 1 is committed.
 ### Task 1: `sweep_spans`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/turn_status.rs`
+- Modify: `crates/tandrio/src/tui/turn_status.rs`
 
 **Interfaces:**
 - Consumes: `blend_channel`, `UnicodeWidthStr` / `UnicodeWidthChar`, `BACKGROUND`, `BRANCH`
@@ -162,7 +162,7 @@ Empty `text` → empty `Vec`. Otherwise one span per `char`. Column width matche
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline sweep_spans_tick_zero_peaks_on_the_left
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline sweep_spans_tick_zero_peaks_on_the_left
 ```
 
 Expected: compile error `cannot find function sweep_spans` (or similar). Do not stub a rainbow.
@@ -219,25 +219,25 @@ Do **not** call `line()` yet. Do **not** change the `DIM` label span.
 - [ ] **Step 4: Run the four new tests, one invocation each**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline sweep_spans_tick_zero_peaks_on_the_left
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline sweep_spans_tick_zero_peaks_on_the_left
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline sweep_spans_band_moves_right
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline sweep_spans_band_moves_right
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline sweep_spans_empty_is_empty
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline sweep_spans_empty_is_empty
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline sweep_spans_fullwidth_uses_column_centers
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline sweep_spans_fullwidth_uses_column_centers
 ```
 
 Expected: PASS
@@ -245,7 +245,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/turn_status.rs
+git add crates/tandrio/src/tui/turn_status.rs
 git commit -m "feat: add same-hue sweep_spans for status labels"
 ```
 
@@ -254,7 +254,7 @@ git commit -m "feat: add same-hue sweep_spans for status labels"
 ### Task 2: Wire `line()` and `VisibleLine.accent`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/turn_status.rs`
+- Modify: `crates/tandrio/src/tui/turn_status.rs`
 
 **Interfaces:**
 - Consumes: `sweep_spans`, `pulse_color`, `activity_style_and_label`, `ui_operation_style`, `shell_operation_style`
@@ -417,7 +417,7 @@ If a last label char somehow equals `DIM` gray (waiting-for-response peak), `lab
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline thinking_line_sweeps_branch_keeps_spinner_and_stop_dim
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline thinking_line_sweeps_branch_keeps_spinner_and_stop_dim
 ```
 
 Expected: FAIL — label is still one `DIM` span (`labels.iter().any(|s| span_rgb(s) != DIM)` is false, or `on_accent_segment` fails).
@@ -516,31 +516,31 @@ Replace the `Span::styled(label, DIM)` pair as shown in **Produces**. Keep spinn
 - [ ] **Step 4: Run the four new tests, then one existing spinner-color test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline thinking_line_sweeps_branch_keeps_spinner_and_stop_dim
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline thinking_line_sweeps_branch_keeps_spinner_and_stop_dim
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline cancelling_line_sweeps_failed
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline cancelling_line_sweeps_failed
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline permission_line_pulses_spinner_sweeps_unpulsed_branch
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline permission_line_pulses_spinner_sweeps_unpulsed_branch
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline truncated_label_is_swept_char_by_char
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline truncated_label_is_swept_char_by_char
 ```
 
 Expected: PASS
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline compacting_status_keeps_context_and_stop_hint
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline compacting_status_keeps_context_and_stop_hint
 ```
 
 Expected: PASS (spinner at `content_x` is still `BRANCH`; this lives in `app.rs`).
@@ -550,7 +550,7 @@ If `label_spans` misfires, keep `is_right_chrome`: trailing span is DIM **and** 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/turn_status.rs
+git add crates/tandrio/src/tui/turn_status.rs
 git commit -m "feat: sweep turn-status labels with the spinner accent"
 ```
 

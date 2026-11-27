@@ -15,14 +15,14 @@ pub(super) async fn record_extension_responses(
     let mut rig = AcpTestRig::start(flavor).await;
     rig.capture_sent_frames();
     rig.set_client_capabilities(
-        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+        json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
     rig.initialize().await;
     let session = rig.open_session().await;
     let methods = [
-        "_nanobuild/steer",
-        "_nanobuild/tasks/kill",
-        "_nanobuild/queue",
+        "_tandrio/steer",
+        "_tandrio/tasks/kill",
+        "_tandrio/queue",
     ];
     let ids = [
         RpcId::String("71".into()),
@@ -56,9 +56,9 @@ pub(super) async fn record_extension_responses(
         .await
         .expect("typed extension response");
         match methods[i] {
-            "_nanobuild/tasks/kill" => assert_eq!(response["result"]["outcome"], "notFound"),
+            "_tandrio/tasks/kill" => assert_eq!(response["result"]["outcome"], "notFound"),
             method => {
-                let reason = if method == "_nanobuild/queue" {
+                let reason = if method == "_tandrio/queue" {
                     "queue text is empty"
                 } else {
                     "steer target is not active"
@@ -144,12 +144,12 @@ fn assert_advertisement_controls(rig: &AcpTestRig, flavor: ProtocolFlavor) {
         .unwrap();
     let (client_path, agent_path) = match flavor {
         ProtocolFlavor::V1 => (
-            "/params/clientCapabilities/_meta/nanobuild",
-            "/result/agentCapabilities/_meta/nanobuild",
+            "/params/clientCapabilities/_meta/tandrio",
+            "/result/agentCapabilities/_meta/tandrio",
         ),
         ProtocolFlavor::V2 => (
-            "/params/capabilities/_meta/nanobuild",
-            "/result/_meta/nanobuild",
+            "/params/capabilities/_meta/tandrio",
+            "/result/_meta/tandrio",
         ),
     };
     for capability in ["queue", "steer", "taskKill"] {
@@ -232,9 +232,9 @@ async fn assert_version_report(flavor: ProtocolFlavor) {
             assert_eq!(probe["proof_kind"], "outbox_written");
             assert!(probe["physical_flush"].is_u64() && probe["ticket"].is_string());
             match row["method"].as_str().unwrap() {
-                "_nanobuild/queue" => assert_eq!(probe["id"], "72"),
-                "_nanobuild/steer" => assert_eq!(probe["id"], "71"),
-                "_nanobuild/tasks/kill" => assert_eq!(probe["id"], 71),
+                "_tandrio/queue" => assert_eq!(probe["id"], "72"),
+                "_tandrio/steer" => assert_eq!(probe["id"], "71"),
+                "_tandrio/tasks/kill" => assert_eq!(probe["id"], 71),
                 other => panic!("unexpected evidence for {other}"),
             }
             println!(

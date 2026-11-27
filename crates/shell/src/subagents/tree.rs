@@ -1,0 +1,2805 @@
+#![allow(dead_code)]
+
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use protocol::AgentTurnStatus;
+use sha2::{Digest, Sha256};
+use tokio::sync::{watch, OwnedRwLockReadGuard, RwLock};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+use tokio_util::task::TaskTracker;
+use tools::{
+    AgentInterruptResult, AgentListRow, AgentMessageMode, AgentPath, AgentSendResult,
+    AgentSnapshot, AgentSpawnResult, AgentStatus, ForkTurns, PathError, SubagentError, ToolScope,
+};
+
+use super::config::{PersistedChildConfig, ReloadConfigError};
+use super::inbox::{NodeActivityLog, NodeInbox};
+use super::store::AgentRecord;
+use crate::session::{NextAgentTurn, TurnOutcome};
+
+pub(crate) fn task_line_from(message: &str) -> Option<String> {
+    let line = message.lines().next()?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Two-phase path index entry; uncommitted placeholders stay invisible to target resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathEntry {
+    ReservedPlaceholder,
+    Committed(String),
+}
+
+/// Controls admission of new spawns, follow-up turns, and residency loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdmissionMode {
+    #[default]
+    Open,
+    Barrier,
+    Closed,
+}
+
+/// Logical identity and persistent in-memory state of one node in the agent tree.
+#[derive(Debug)]
+pub struct TreeNode {
+    pub root_session_id: String,
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub canonical_path: String,
+    pub task_name: String,
+    pub role_name: String,
+    pub fork_turns: ForkTurns,
+    pub effective_tool_scope: ToolScope,
+    pub status: AgentStatus,
+    pub resumable: bool,
+    pub reload_failure: Option<ReloadConfigError>,
+    pub creation_config: Option<PersistedChildConfig>,
+    pub session_path: Option<String>,
+    pub last_turn_id: Option<String>,
+    pub last_turn_message: Option<String>,
+    pub last_turn_truncated: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_seq: u64,
+    pub persist_seq: u64,
+    pub uninitialized_tombstone: bool,
+    pub inbox: NodeInbox,
+    pub activity_log: NodeActivityLog,
+    pub in_flight_delivery_count: usize,
+    pub in_flight_message_ids: HashSet<String>,
+    pub sampled_before_push: HashSet<String>,
+    pub reload_lock: Arc<tokio::sync::Mutex<()>>,
+    pub drain_lock: Arc<tokio::sync::Mutex<()>>,
+    pub undelivered_result_reason: Option<String>,
+    pub task_line: Option<String>,
+    pub activity_name: Option<String>,
+    pub activity_summary: Option<String>,
+    pub segment_started_at: Option<String>,
+}
+
+impl TreeNode {
+    pub fn root(root_session_id: impl Into<String>) -> Self {
+        let root_id = root_session_id.into();
+        Self {
+            root_session_id: root_id.clone(),
+            session_id: root_id,
+            parent_session_id: None,
+            canonical_path: AgentPath::ROOT_STR.to_string(),
+            task_name: "root".to_string(),
+            role_name: "default".to_string(),
+            fork_turns: ForkTurns::All,
+            effective_tool_scope: ToolScope::All,
+            status: AgentStatus::Completed,
+            resumable: true,
+            reload_failure: None,
+            creation_config: None,
+            session_path: None,
+            last_turn_id: None,
+            last_turn_message: None,
+            last_turn_truncated: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_seq: 0,
+            persist_seq: 0,
+            uninitialized_tombstone: false,
+            inbox: NodeInbox::new(),
+            activity_log: NodeActivityLog::new(),
+            in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
+            sampled_before_push: HashSet::new(),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
+            undelivered_result_reason: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_child(
+        root_session_id: String,
+        session_id: String,
+        parent_session_id: String,
+        canonical_path: String,
+        task_name: String,
+        role_name: String,
+        fork_turns: ForkTurns,
+        effective_tool_scope: ToolScope,
+    ) -> Self {
+        Self {
+            root_session_id,
+            session_id,
+            parent_session_id: Some(parent_session_id),
+            canonical_path,
+            task_name,
+            role_name,
+            fork_turns,
+            effective_tool_scope,
+            status: AgentStatus::PendingInit,
+            resumable: false,
+            reload_failure: None,
+            creation_config: None,
+            session_path: None,
+            last_turn_id: None,
+            last_turn_message: None,
+            last_turn_truncated: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_seq: 0,
+            persist_seq: 0,
+            uninitialized_tombstone: false,
+            inbox: NodeInbox::new(),
+            activity_log: NodeActivityLog::new(),
+            in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
+            sampled_before_push: HashSet::new(),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
+            undelivered_result_reason: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        }
+    }
+
+    pub fn from_record(record: &AgentRecord) -> Self {
+        Self {
+            root_session_id: record.root_session_id.clone(),
+            session_id: record.session_id.clone(),
+            parent_session_id: Some(record.parent_session_id.clone()),
+            canonical_path: record.canonical_path.clone(),
+            task_name: record.task_name.clone(),
+            role_name: record.role_name.clone(),
+            fork_turns: record.fork_turns,
+            effective_tool_scope: record.creation_config.effective_tool_scope.clone(),
+            status: record.status,
+            resumable: record.resumable,
+            reload_failure: record.reload_failure,
+            creation_config: Some(record.creation_config.clone()),
+            session_path: record.snapshot.session_path.clone(),
+            last_turn_id: record.last_turn_id.clone(),
+            last_turn_message: record.snapshot.message.clone(),
+            last_turn_truncated: record.snapshot.result_truncated,
+            created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+            last_used_seq: record.last_used_seq,
+            persist_seq: record.persist_seq,
+            uninitialized_tombstone: record.uninitialized_tombstone,
+            inbox: NodeInbox::new(),
+            activity_log: NodeActivityLog::new(),
+            in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
+            sampled_before_push: HashSet::new(),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
+            undelivered_result_reason: record.undelivered_result_reason.clone(),
+            task_line: record.snapshot.task_line.clone(),
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: record.snapshot.segment_started_at.clone(),
+        }
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.parent_session_id.is_none() || self.canonical_path == AgentPath::ROOT_STR
+    }
+
+    pub fn to_snapshot(&self, resident: bool) -> AgentSnapshot {
+        AgentSnapshot {
+            root_session_id: self.root_session_id.clone(),
+            session_id: self.session_id.clone(),
+            parent_session_id: self
+                .parent_session_id
+                .clone()
+                .unwrap_or_else(|| self.root_session_id.clone()),
+            canonical_path: self.canonical_path.clone(),
+            task_name: self.task_name.clone(),
+            role_name: self.role_name.clone(),
+            status: self.status,
+            resident,
+            resumable: self.resumable,
+            last_turn_id: self.last_turn_id.clone(),
+            message: self.last_turn_message.clone(),
+            result_truncated: self.last_turn_truncated,
+            session_path: self.session_path.clone(),
+            reload_failure: self.reload_failure.map(|err| err.as_str().to_string()),
+            task_line: self.task_line.clone(),
+            activity_name: self.activity_name.clone(),
+            activity_summary: self.activity_summary.clone(),
+            segment_started_at: self.segment_started_at.clone(),
+        }
+    }
+}
+
+/// Live runtime attachment for a currently loaded node.
+#[derive(Debug)]
+pub struct ResidentRuntime {
+    pub runtime_gen: u64,
+    pub residency_gate: Arc<RwLock<()>>,
+    pub active_turn_id: Option<String>,
+    pub permission_waiting_count: Arc<AtomicUsize>,
+    pub stopping: bool,
+    pub stop_failed: bool,
+    pub stop_rx: watch::Receiver<bool>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl ResidentRuntime {
+    pub fn new(runtime_gen: u64) -> Self {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        Self {
+            runtime_gen,
+            residency_gate: Arc::new(RwLock::new(())),
+            active_turn_id: None,
+            permission_waiting_count: Arc::new(AtomicUsize::new(0)),
+            stopping: false,
+            stop_failed: false,
+            stop_rx,
+            stop_tx,
+        }
+    }
+
+    pub fn mark_stopping(&mut self) {
+        self.stopping = true;
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub fn mark_stop_failed(&mut self) {
+        self.stop_failed = true;
+    }
+
+    pub fn try_pin_residency(&self) -> Option<OwnedRwLockReadGuard<()>> {
+        Arc::clone(&self.residency_gate).try_read_owned().ok()
+    }
+}
+
+/// Sortable candidate for 2-tier LRU eviction (tier 0: zero active Bash, tier 1: active Bash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictionCandidate {
+    pub session_id: String,
+    pub has_active_bash: bool,
+    pub last_used_seq: u64,
+}
+
+impl Ord for EvictionCandidate {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.has_active_bash
+            .cmp(&other.has_active_bash)
+            .then_with(|| self.last_used_seq.cmp(&other.last_used_seq))
+            .then_with(|| self.session_id.cmp(&other.session_id))
+    }
+}
+
+impl PartialOrd for EvictionCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Key for in-process tool-call idempotency.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IdempotencyKey {
+    pub caller_session_id: String,
+    pub tool_call_id: String,
+}
+
+impl IdempotencyKey {
+    pub fn new(caller_session_id: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
+        Self {
+            caller_session_id: caller_session_id.into(),
+            tool_call_id: tool_call_id.into(),
+        }
+    }
+}
+
+/// Compact argument fingerprint bound to each [`IdempotencyKey`] to reject inconsistent reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpFingerprint {
+    SpawnAgent {
+        parent_session_id: String,
+        task_name: String,
+        message_sha256: String,
+        agent_type: Option<String>,
+        fork_turns: ForkTurns,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    },
+    SendAgentMessage {
+        caller_session_id: String,
+        target: String,
+        mode: AgentMessageMode,
+        message_sha256: String,
+    },
+    InterruptAgent {
+        caller_session_id: String,
+        target: String,
+    },
+    Custom(String),
+}
+
+impl OpFingerprint {
+    pub fn spawn(
+        parent_session_id: impl Into<String>,
+        task_name: impl Into<String>,
+        message: &str,
+        agent_type: Option<&str>,
+        fork_turns: ForkTurns,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Self {
+        Self::SpawnAgent {
+            parent_session_id: parent_session_id.into(),
+            task_name: task_name.into(),
+            message_sha256: sha256_hex(message),
+            agent_type: agent_type.map(ToString::to_string),
+            fork_turns,
+            model: model.map(ToString::to_string),
+            reasoning_effort: reasoning_effort.map(ToString::to_string),
+        }
+    }
+
+    pub fn send(
+        caller_session_id: impl Into<String>,
+        target: impl Into<String>,
+        mode: AgentMessageMode,
+        message: &str,
+    ) -> Self {
+        Self::SendAgentMessage {
+            caller_session_id: caller_session_id.into(),
+            target: target.into(),
+            mode,
+            message_sha256: sha256_hex(message),
+        }
+    }
+
+    pub fn interrupt(caller_session_id: impl Into<String>, target: impl Into<String>) -> Self {
+        Self::InterruptAgent {
+            caller_session_id: caller_session_id.into(),
+            target: target.into(),
+        }
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Compact accepted receipt retained for the life of the in-process tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedOpResult {
+    Spawn(AgentSpawnResult),
+    Send(AgentSendResult),
+    Interrupt(AgentInterruptResult),
+}
+
+type OpWatchValue = Option<Result<CachedOpResult, SubagentError>>;
+
+#[derive(Debug)]
+enum OpEntry {
+    InFlight {
+        fingerprint: OpFingerprint,
+        attempt_id: u64,
+        tx: watch::Sender<OpWatchValue>,
+    },
+    Accepted {
+        fingerprint: OpFingerprint,
+        receipt: CachedOpResult,
+    },
+}
+
+#[derive(Debug)]
+pub struct OpWaiter {
+    rx: watch::Receiver<OpWatchValue>,
+}
+
+impl OpWaiter {
+    /// Awaits completion of the in-flight operation outside the `TreeState` mutex.
+    pub async fn wait(&mut self) -> Result<CachedOpResult, SubagentError> {
+        match self.rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => value
+                .as_ref()
+                .expect("wait_for guarantees Some(result)")
+                .clone(),
+            Err(_) => Err(SubagentError::Cancelled),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OpAttemptToken {
+    pub key: IdempotencyKey,
+    pub attempt_id: u64,
+}
+
+impl OpAttemptToken {
+    pub fn into_guard(self, tree: &Arc<Mutex<TreeState>>) -> OpGuard {
+        OpGuard {
+            tree: Arc::clone(tree),
+            key: self.key,
+            attempt_id: self.attempt_id,
+            settled: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RawOpAdmission {
+    Owner(OpAttemptToken),
+    Waiter(OpWaiter),
+    Accepted(CachedOpResult),
+}
+
+/// RAII handle for an in-flight idempotent operation; dropping unsettled rolls back and wakes waiters.
+#[derive(Debug)]
+pub struct OpGuard {
+    tree: Arc<Mutex<TreeState>>,
+    key: IdempotencyKey,
+    attempt_id: u64,
+    settled: bool,
+}
+
+impl OpGuard {
+    pub fn key(&self) -> &IdempotencyKey {
+        &self.key
+    }
+
+    pub fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    pub fn commit(mut self, result: CachedOpResult) {
+        let tree = Arc::clone(&self.tree);
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.commit_in_lock(&mut guard, result);
+    }
+
+    pub fn commit_in_lock(&mut self, tree: &mut TreeState, result: CachedOpResult) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        tree.commit_op(&self.key, self.attempt_id, result);
+    }
+
+    pub fn rollback(mut self, err: SubagentError) {
+        let tree = Arc::clone(&self.tree);
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.rollback_in_lock(&mut guard, err);
+    }
+
+    pub fn rollback_in_lock(&mut self, tree: &mut TreeState, err: SubagentError) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        tree.rollback_op(&self.key, self.attempt_id, err);
+    }
+
+    /// Wakes any concurrent `OpWaiter`s with an `Ok(result)` without persisting an `Accepted`
+    /// receipt in `ops_table` (used when an operation turns out to be a side-effect-free no-op).
+    pub fn finish_ephemeral_ok(mut self, result: CachedOpResult) {
+        let tree = Arc::clone(&self.tree);
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.finish_ephemeral_ok_in_lock(&mut guard, result);
+    }
+
+    pub fn finish_ephemeral_ok_in_lock(&mut self, tree: &mut TreeState, result: CachedOpResult) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        tree.finish_op_ephemeral_ok(&self.key, self.attempt_id, result);
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            let mut guard = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+            guard.rollback_op(&self.key, self.attempt_id, SubagentError::Cancelled);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum OpAdmission {
+    Owner(OpGuard),
+    Waiter(OpWaiter),
+    Accepted(CachedOpResult),
+}
+
+/// RAII guard for a two-phase `ReservedPlaceholder`; dropping without commit deletes the placeholder.
+#[derive(Debug)]
+pub struct PathReservationGuard {
+    tree: Arc<Mutex<TreeState>>,
+    canonical_path: String,
+    committed: bool,
+}
+
+impl PathReservationGuard {
+    pub fn canonical_path(&self) -> &str {
+        &self.canonical_path
+    }
+
+    pub fn commit(mut self, session_id: String) -> Result<(), SubagentError> {
+        let tree = Arc::clone(&self.tree);
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.commit_in_lock(&mut guard, session_id)
+    }
+
+    pub fn commit_in_lock(
+        &mut self,
+        tree: &mut TreeState,
+        session_id: String,
+    ) -> Result<(), SubagentError> {
+        if self.committed {
+            return Err(SubagentError::Runtime(
+                "path reservation already committed".into(),
+            ));
+        }
+        match tree.path_to_session.get_mut(&self.canonical_path) {
+            Some(entry @ PathEntry::ReservedPlaceholder) => {
+                *entry = PathEntry::Committed(session_id);
+                self.committed = true;
+                Ok(())
+            }
+            _ => Err(SubagentError::Runtime(format!(
+                "missing reserved placeholder for '{}'",
+                self.canonical_path
+            ))),
+        }
+    }
+}
+
+impl Drop for PathReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(
+                guard.path_to_session.get(&self.canonical_path),
+                Some(PathEntry::ReservedPlaceholder)
+            ) {
+                guard.path_to_session.remove(&self.canonical_path);
+            }
+        }
+    }
+}
+
+/// RAII guard reserving one subagent residency slot until committed or dropped.
+#[derive(Debug)]
+pub struct ResidencySlotGuard {
+    reserved_slots: Arc<AtomicUsize>,
+    committed: bool,
+}
+
+impl ResidencySlotGuard {
+    pub fn commit(
+        mut self,
+        tree: &mut TreeState,
+        session_id: String,
+        runtime: ResidentRuntime,
+    ) -> Result<(), SubagentError> {
+        if self.committed {
+            return Err(SubagentError::Runtime(
+                "residency slot already committed".into(),
+            ));
+        }
+        if tree.runtimes_by_session.contains_key(&session_id) {
+            return Err(SubagentError::Runtime(format!(
+                "session '{session_id}' already has a resident runtime"
+            )));
+        }
+        self.committed = true;
+        self.reserved_slots.fetch_sub(1, Ordering::SeqCst);
+        tree.runtimes_by_session.insert(session_id, runtime);
+        Ok(())
+    }
+
+    pub fn commit_shared(
+        self,
+        tree: &Arc<Mutex<TreeState>>,
+        session_id: String,
+        runtime: ResidentRuntime,
+    ) -> Result<(), SubagentError> {
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.commit(&mut guard, session_id, runtime)
+    }
+}
+
+impl Drop for ResidencySlotGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.reserved_slots.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExecutionPoolInner {
+    active_count: usize,
+    max_active_turns: usize,
+    next_permit_id: u64,
+    active_permits: HashSet<u64>,
+    turn_permits: HashMap<(String, String), u64>,
+}
+
+#[derive(Debug)]
+struct ExecutionPool {
+    inner: Mutex<ExecutionPoolInner>,
+}
+
+impl ExecutionPool {
+    fn new(max_active_turns: usize) -> Self {
+        Self {
+            inner: Mutex::new(ExecutionPoolInner {
+                active_count: 0,
+                max_active_turns,
+                next_permit_id: 1,
+                active_permits: HashSet::new(),
+                turn_permits: HashMap::new(),
+            }),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<ExecutionPermit, SubagentError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.active_count >= inner.max_active_turns {
+            return Err(SubagentError::CapacityExceeded);
+        }
+        let permit_id = inner.next_permit_id;
+        inner.next_permit_id = inner.next_permit_id.saturating_add(1);
+        inner.active_count += 1;
+        inner.active_permits.insert(permit_id);
+        Ok(ExecutionPermit {
+            pool: Arc::clone(self),
+            permit_id,
+        })
+    }
+
+    fn bind_turn(&self, session_id: &str, turn_id: &str, permit_id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.active_permits.contains(&permit_id) {
+            inner
+                .turn_permits
+                .insert((session_id.to_string(), turn_id.to_string()), permit_id);
+        }
+    }
+
+    fn release_turn(&self, session_id: &str, turn_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(permit_id) = inner
+            .turn_permits
+            .remove(&(session_id.to_string(), turn_id.to_string()))
+        {
+            if inner.active_permits.remove(&permit_id) {
+                inner.active_count = inner.active_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Atomically swaps `finished_turn_id`'s permit slot into a fresh permit for `next_turn_id`
+    /// without creating a capacity gap or exceeding `max_active_turns`.
+    fn handoff_or_acquire(
+        self: &Arc<Self>,
+        session_id: &str,
+        finished_turn_id: &str,
+        next_turn_id: &str,
+    ) -> Result<ExecutionPermit, SubagentError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let old_released = inner
+            .turn_permits
+            .remove(&(session_id.to_string(), finished_turn_id.to_string()))
+            .is_some_and(|old_id| inner.active_permits.remove(&old_id));
+        if old_released {
+            inner.active_count = inner.active_count.saturating_sub(1);
+        }
+        if inner.active_count >= inner.max_active_turns {
+            return Err(SubagentError::CapacityExceeded);
+        }
+        let permit_id = inner.next_permit_id;
+        inner.next_permit_id = inner.next_permit_id.saturating_add(1);
+        inner.active_count += 1;
+        inner.active_permits.insert(permit_id);
+        inner
+            .turn_permits
+            .insert((session_id.to_string(), next_turn_id.to_string()), permit_id);
+        Ok(ExecutionPermit {
+            pool: Arc::clone(self),
+            permit_id,
+        })
+    }
+
+    fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_count
+    }
+}
+
+/// RAII permit bounding concurrent active turns across the tree (`<= 1 + max_resident_subagents`).
+#[derive(Debug)]
+pub struct ExecutionPermit {
+    pool: Arc<ExecutionPool>,
+    permit_id: u64,
+}
+
+impl ExecutionPermit {
+    pub fn permit_id(&self) -> u64 {
+        self.permit_id
+    }
+}
+
+impl Drop for ExecutionPermit {
+    fn drop(&mut self) {
+        let mut inner = self.pool.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.active_permits.remove(&self.permit_id) {
+            inner.active_count = inner.active_count.saturating_sub(1);
+        }
+        inner
+            .turn_permits
+            .retain(|_, &mut mapped_id| mapped_id != self.permit_id);
+    }
+}
+
+#[derive(Debug)]
+struct FenceState {
+    barriers: usize,
+    permanently_closed: bool,
+    barrier_cancel: CancellationToken,
+    prior_barrier_cancels: Vec<CancellationToken>,
+}
+
+impl Default for FenceState {
+    fn default() -> Self {
+        Self {
+            barriers: 0,
+            permanently_closed: false,
+            barrier_cancel: CancellationToken::new(),
+            prior_barrier_cancels: Vec::new(),
+        }
+    }
+}
+
+/// RAII guard for a reversible admission barrier on [`TreeAdmissionFence`].
+#[derive(Debug)]
+pub struct FenceBarrierGuard {
+    fence: Option<Arc<TreeAdmissionFence>>,
+}
+
+impl Drop for FenceBarrierGuard {
+    fn drop(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            fence.exit_barrier();
+        }
+    }
+}
+
+/// Check-mint-recheck admission fence around background and admission tasks.
+#[derive(Debug, Default)]
+pub struct TreeAdmissionFence {
+    tracker: TaskTracker,
+    state: Mutex<FenceState>,
+}
+
+impl TreeAdmissionFence {
+    pub fn new() -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            state: Mutex::new(FenceState::default()),
+        }
+    }
+
+    /// Double-checks `is_closed()` before and after minting `TaskTrackerToken`.
+    pub fn admit_start(&self) -> Result<TaskTrackerToken, SubagentError> {
+        self.admit_start_with_barrier().map(|(token, _)| token)
+    }
+
+    /// Mints an extra fence token for async rollback/cleanup detached by an admitted caller.
+    pub fn mint_cleanup_token(&self, _owner: &TaskTrackerToken) -> TaskTrackerToken {
+        self.tracker.token()
+    }
+
+    /// Atomically checks open state, mints `TaskTrackerToken`, and clones the scoped barrier
+    /// cancellation token under `self.state` so concurrent `enter_barrier`/`exit_barrier`
+    /// transitions cannot orphan tokens.
+    pub fn admit_start_with_barrier(
+        &self,
+    ) -> Result<(TaskTrackerToken, CancellationToken), SubagentError> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.permanently_closed || guard.barriers > 0 || self.tracker.is_closed() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        let token = self.tracker.token();
+        if self.tracker.is_closed() {
+            drop(token);
+            return Err(SubagentError::ShuttingDown);
+        }
+        Ok((token, guard.barrier_cancel.clone()))
+    }
+
+    /// Atomically verifies the fence is open and returns the active barrier cancellation token
+    /// for callers that do not hold a `TaskTrackerToken` (e.g. `wait_agent`).
+    pub fn check_open_and_barrier_token(&self) -> Result<CancellationToken, SubagentError> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.permanently_closed || guard.barriers > 0 || self.tracker.is_closed() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        Ok(guard.barrier_cancel.clone())
+    }
+
+    /// Enters a reversible admission barrier, closing new starts until all active
+    /// guards drop (unless permanently closed via [`Self::close`]).
+    pub fn enter_barrier(self: &Arc<Self>) -> FenceBarrierGuard {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barriers = guard.barriers.saturating_add(1);
+        self.tracker.close();
+        FenceBarrierGuard {
+            fence: Some(Arc::clone(self)),
+        }
+    }
+
+    /// Cancels all operations holding the active or any retained prior barrier tokens.
+    pub fn cancel_barriers(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barrier_cancel.cancel();
+        for tok in &guard.prior_barrier_cancels {
+            tok.cancel();
+        }
+        if self.tracker.is_empty() {
+            guard.prior_barrier_cancels.clear();
+        }
+    }
+
+    fn exit_barrier(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barriers = guard.barriers.saturating_sub(1);
+        if guard.barriers == 0 && !guard.permanently_closed {
+            if self.tracker.is_empty() {
+                guard.prior_barrier_cancels.retain(|tok| !tok.is_cancelled());
+            }
+            // Only rotate barrier_cancel when it was actually cancelled during this barrier.
+            // If a barrier exited early before cancel_barriers(), keep the active token so
+            // any pre-barrier admitted operations or waiters are never orphaned.
+            if guard.barrier_cancel.is_cancelled() {
+                if !self.tracker.is_empty() {
+                    let prev = std::mem::replace(
+                        &mut guard.barrier_cancel,
+                        CancellationToken::new(),
+                    );
+                    guard.prior_barrier_cancels.push(prev);
+                } else {
+                    guard.barrier_cancel = CancellationToken::new();
+                }
+            }
+            self.tracker.reopen();
+        }
+    }
+
+    /// Permanently closes the fence for tree teardown. Never reopens.
+    pub fn close(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.permanently_closed = true;
+        guard.barrier_cancel.cancel();
+        for tok in guard.prior_barrier_cancels.drain(..) {
+            tok.cancel();
+        }
+        self.tracker.close()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tracker.is_closed()
+    }
+
+    pub fn is_permanently_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .permanently_closed
+    }
+
+    pub async fn wait(&self) {
+        self.tracker.wait().await;
+    }
+}
+
+/// Outcome of recording a turn's terminal event against admitted turn ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalDisposition {
+    Deliver {
+        parent_session_id: Option<String>,
+        initiator_session_id: Option<String>,
+        agent_status: AgentStatus,
+        superseded_or_retired: bool,
+    },
+    Duplicate,
+    StaleGeneration,
+    UnknownTurn,
+}
+
+#[derive(Debug, Clone)]
+struct AdmittedTurn {
+    runtime_gen: u64,
+    initiator_session_id: Option<String>,
+    origin_message_id: Option<String>,
+    turn_finished: bool,
+    claim_next_handled: bool,
+    result_delivered: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInitialTurn {
+    pub runtime_gen: u64,
+    pub turn_id: String,
+    pub early_terminal: Option<(TurnOutcome, bool)>,
+}
+
+/// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
+/// and never across `.await`.
+#[derive(Debug)]
+pub struct TreeState {
+    root_session_id: String,
+    max_resident_subagents: usize,
+    last_used_seq: u64,
+    next_runtime_gen: u64,
+    next_op_attempt_id: u64,
+    admission_mode: AdmissionMode,
+    barrier_holders: usize,
+    reserved_slots: Arc<AtomicUsize>,
+    execution_pool: Arc<ExecutionPool>,
+    pub nodes_by_session: HashMap<String, TreeNode>,
+    pub path_to_session: HashMap<String, PathEntry>,
+    pub runtimes_by_session: HashMap<String, ResidentRuntime>,
+    pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
+    admitted_turns: HashMap<(String, String), AdmittedTurn>,
+    ops_table: HashMap<IdempotencyKey, OpEntry>,
+}
+
+impl TreeState {
+    pub fn new(root_session_id: impl Into<String>, max_resident_subagents: usize) -> Self {
+        let root_id = root_session_id.into();
+        let mut nodes_by_session = HashMap::new();
+        nodes_by_session.insert(root_id.clone(), TreeNode::root(root_id.clone()));
+
+        let mut path_to_session = HashMap::new();
+        path_to_session.insert(
+            AgentPath::ROOT_STR.to_string(),
+            PathEntry::Committed(root_id.clone()),
+        );
+
+        let mut runtimes_by_session = HashMap::new();
+        runtimes_by_session.insert(root_id.clone(), ResidentRuntime::new(1));
+
+        Self {
+            root_session_id: root_id,
+            max_resident_subagents,
+            last_used_seq: 0,
+            next_runtime_gen: 2,
+            next_op_attempt_id: 1,
+            admission_mode: AdmissionMode::Open,
+            barrier_holders: 0,
+            reserved_slots: Arc::new(AtomicUsize::new(0)),
+            execution_pool: Arc::new(ExecutionPool::new(1usize.saturating_add(max_resident_subagents))),
+            nodes_by_session,
+            path_to_session,
+            runtimes_by_session,
+            pending_initial_turns: HashMap::new(),
+            admitted_turns: HashMap::new(),
+            ops_table: HashMap::new(),
+        }
+    }
+
+    pub fn new_shared(
+        root_session_id: impl Into<String>,
+        max_resident_subagents: usize,
+    ) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::new(root_session_id, max_resident_subagents)))
+    }
+
+    pub fn root_session_id(&self) -> &str {
+        &self.root_session_id
+    }
+
+    pub fn max_resident_subagents(&self) -> usize {
+        self.max_resident_subagents
+    }
+
+    pub fn max_active_turns(&self) -> usize {
+        1usize.saturating_add(self.max_resident_subagents)
+    }
+
+    pub fn reserved_slots(&self) -> usize {
+        self.reserved_slots.load(Ordering::SeqCst)
+    }
+
+    pub fn has_open_agents(&self) -> bool {
+        if self.reserved_slots() > 0 {
+            return true;
+        }
+        if self
+            .path_to_session
+            .values()
+            .any(|entry| matches!(entry, PathEntry::ReservedPlaceholder))
+        {
+            return true;
+        }
+        self.nodes_by_session.iter().any(|(sid, node)| {
+            if node.is_root() {
+                return false;
+            }
+            if node.status == AgentStatus::Shutdown {
+                return self.runtimes_by_session.contains_key(sid);
+            }
+            matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
+                || node.inbox.has_pending_followup()
+                || node.in_flight_delivery_count > 0
+        })
+    }
+
+    /// Collects `seed_ids` and all of their `parent_session_id` ancestors upward (cycle-safe).
+    pub fn collect_ancestors_and_self(&self, seed_ids: &[&str]) -> HashSet<String> {
+        let mut excluded = HashSet::new();
+        for &seed in seed_ids {
+            let mut cursor = Some(seed.to_string());
+            while let Some(sid) = cursor {
+                if !excluded.insert(sid.clone()) {
+                    break;
+                }
+                cursor = self
+                    .nodes_by_session
+                    .get(&sid)
+                    .and_then(|node| node.parent_session_id.clone());
+            }
+        }
+        excluded
+    }
+
+    pub fn resident_subagent_count(&self) -> usize {
+        self.runtimes_by_session
+            .keys()
+            .filter(|sid| *sid != &self.root_session_id)
+            .count()
+    }
+
+    pub fn active_turn_count(&self) -> usize {
+        self.execution_pool.active_count()
+    }
+
+    pub fn admission_mode(&self) -> AdmissionMode {
+        self.admission_mode
+    }
+
+    pub fn set_admission_mode(&mut self, mode: AdmissionMode) {
+        self.admission_mode = mode;
+    }
+
+    pub fn enter_admission_barrier(&mut self) -> bool {
+        if self.admission_mode == AdmissionMode::Closed {
+            return false;
+        }
+        self.barrier_holders = self.barrier_holders.saturating_add(1);
+        self.admission_mode = AdmissionMode::Barrier;
+        true
+    }
+
+    pub fn exit_admission_barrier(&mut self) {
+        self.barrier_holders = self.barrier_holders.saturating_sub(1);
+        if self.barrier_holders == 0 && self.admission_mode == AdmissionMode::Barrier {
+            self.admission_mode = AdmissionMode::Open;
+        }
+    }
+
+    pub fn close_permanently(&mut self) {
+        self.admission_mode = AdmissionMode::Closed;
+    }
+
+    pub fn allocate_runtime_gen(&mut self) -> u64 {
+        let gen = self.next_runtime_gen;
+        self.next_runtime_gen = self.next_runtime_gen.saturating_add(1);
+        gen
+    }
+
+    pub fn touch_lru(&mut self, session_id: &str) {
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            self.last_used_seq = self.last_used_seq.saturating_add(1);
+            node.last_used_seq = self.last_used_seq;
+        }
+    }
+
+    pub fn resolve_target(
+        &self,
+        caller_session_id: &str,
+        raw_target: &str,
+    ) -> Result<String, SubagentError> {
+        let caller_node = self
+            .nodes_by_session
+            .get(caller_session_id)
+            .ok_or(SubagentError::NotFound)?;
+        let caller_path = AgentPath::parse_absolute(&caller_node.canonical_path)
+            .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+        let resolved = match caller_path.resolve(raw_target) {
+            Ok(path) => path,
+            Err(PathError::NonPathId) => return Err(SubagentError::NotFound),
+            Err(PathError::InvalidPath(detail)) => {
+                return Err(SubagentError::InvalidArguments(detail))
+            }
+        };
+        match self.path_to_session.get(resolved.as_str()) {
+            Some(PathEntry::Committed(session_id)) => Ok(session_id.clone()),
+            Some(PathEntry::ReservedPlaceholder) | None => Err(SubagentError::NotFound),
+        }
+    }
+
+    pub fn reserve_path(
+        tree: &Arc<Mutex<Self>>,
+        parent_session_id: &str,
+        task_name: &str,
+    ) -> Result<PathReservationGuard, SubagentError> {
+        let mut state = tree.lock().unwrap_or_else(|p| p.into_inner());
+        state.ensure_admitting()?;
+        AgentPath::validate_task_name(task_name)
+            .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+        let parent_node = state
+            .nodes_by_session
+            .get(parent_session_id)
+            .ok_or(SubagentError::NotFound)?;
+        if parent_node.status == AgentStatus::Shutdown {
+            return Err(SubagentError::ShuttingDown);
+        }
+        if parent_node.status == AgentStatus::PendingInit
+            || parent_node.uninitialized_tombstone
+            || (!parent_node.is_root()
+                && !matches!(
+                    state.path_to_session.get(&parent_node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == parent_session_id
+                ))
+        {
+            return Err(SubagentError::Runtime(
+                "parent agent is not committed yet".into(),
+            ));
+        }
+        let parent_path = AgentPath::parse_absolute(&parent_node.canonical_path)
+            .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+        let child_path = parent_path
+            .child(task_name)
+            .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+        let canonical_path = child_path.as_str().to_string();
+        if state.path_to_session.contains_key(&canonical_path) {
+            return Err(SubagentError::NameConflict(format!(
+                "an agent with path '{canonical_path}' already exists"
+            )));
+        }
+        state
+            .path_to_session
+            .insert(canonical_path.clone(), PathEntry::ReservedPlaceholder);
+        Ok(PathReservationGuard {
+            tree: Arc::clone(tree),
+            canonical_path,
+            committed: false,
+        })
+    }
+
+    pub fn try_reserve_residency_slot(&self) -> Option<ResidencySlotGuard> {
+        if self.admission_mode != AdmissionMode::Open {
+            return None;
+        }
+        let used = self
+            .resident_subagent_count()
+            .saturating_add(self.reserved_slots.load(Ordering::SeqCst));
+        if used >= self.max_resident_subagents {
+            return None;
+        }
+        self.reserved_slots.fetch_add(1, Ordering::SeqCst);
+        Some(ResidencySlotGuard {
+            reserved_slots: Arc::clone(&self.reserved_slots),
+            committed: false,
+        })
+    }
+
+    pub fn acquire_execution_permit(&self) -> Result<ExecutionPermit, SubagentError> {
+        self.ensure_admitting()?;
+        self.execution_pool.acquire()
+    }
+
+    pub fn eviction_candidates(
+        &self,
+        excluded_session_ids: &HashSet<String>,
+        has_active_bash: &dyn Fn(&str) -> bool,
+    ) -> Vec<EvictionCandidate> {
+        let mut candidates = Vec::new();
+        for (session_id, runtime) in &self.runtimes_by_session {
+            if session_id == &self.root_session_id || excluded_session_ids.contains(session_id) {
+                continue;
+            }
+            let Some(node) = self.nodes_by_session.get(session_id) else {
+                continue;
+            };
+            if node.is_root() {
+                continue;
+            }
+            if matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running) {
+                continue;
+            }
+            if runtime.active_turn_id.is_some()
+                || runtime.stopping
+                || runtime.stop_failed
+                || runtime.permission_waiting_count.load(Ordering::SeqCst) > 0
+            {
+                continue;
+            }
+            if node.inbox.has_pending_followup() || node.in_flight_delivery_count > 0 {
+                continue;
+            }
+            candidates.push(EvictionCandidate {
+                session_id: session_id.clone(),
+                has_active_bash: has_active_bash(session_id),
+                last_used_seq: node.last_used_seq,
+            });
+        }
+        candidates.sort();
+        candidates
+    }
+
+    pub fn pick_eviction_victim(
+        &self,
+        excluded_session_ids: &HashSet<String>,
+        has_active_bash: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.eviction_candidates(excluded_session_ids, has_active_bash)
+            .into_iter()
+            .next()
+            .map(|candidate| candidate.session_id)
+    }
+
+    /// Lists currently resident agents (excluding uncommitted placeholders) without touching LRU.
+    pub fn list_resident_agents(
+        &self,
+        caller_session_id: &str,
+        path_prefix: Option<&str>,
+    ) -> Result<Vec<AgentListRow>, SubagentError> {
+        let caller_node = self
+            .nodes_by_session
+            .get(caller_session_id)
+            .ok_or(SubagentError::NotFound)?;
+        if caller_node.status == AgentStatus::Shutdown {
+            return Err(SubagentError::ShuttingDown);
+        }
+        if caller_node.status == AgentStatus::PendingInit
+            || caller_node.uninitialized_tombstone
+            || (!caller_node.is_root()
+                && !matches!(
+                    self.path_to_session.get(&caller_node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == caller_session_id
+                ))
+        {
+            return Err(SubagentError::Runtime(
+                "caller agent is not committed yet".into(),
+            ));
+        }
+        let filter_prefix = match path_prefix {
+            Some(raw) => {
+                let caller_path = AgentPath::parse_absolute(&caller_node.canonical_path)
+                    .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+                Some(caller_path.resolve(raw).map_err(|err| match err {
+                    PathError::NonPathId => SubagentError::NotFound,
+                    PathError::InvalidPath(msg) => SubagentError::InvalidArguments(msg),
+                })?)
+            }
+            None => None,
+        };
+
+        let mut rows = Vec::new();
+        for session_id in self.runtimes_by_session.keys() {
+            let Some(node) = self.nodes_by_session.get(session_id) else {
+                continue;
+            };
+            if let Some(ref prefix) = filter_prefix {
+                let Ok(node_path) = AgentPath::parse_absolute(&node.canonical_path) else {
+                    continue;
+                };
+                if !node_path.matches_prefix(prefix) {
+                    continue;
+                }
+            }
+            rows.push(AgentListRow {
+                agent_name: node.canonical_path.clone(),
+                agent_status: node.status,
+            });
+        }
+        rows.sort_by(|a, b| a.agent_name.cmp(&b.agent_name));
+        Ok(rows)
+    }
+
+    pub fn record_turn_started(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: impl Into<String>,
+        initiator_session_id: Option<String>,
+        permit: Option<&ExecutionPermit>,
+        origin_message_id: Option<String>,
+    ) -> Result<(), SubagentError> {
+        let turn_id = turn_id.into();
+        let runtime = self
+            .runtimes_by_session
+            .get_mut(session_id)
+            .ok_or(SubagentError::NotFound)?;
+        if runtime.runtime_gen != runtime_gen {
+            return Err(SubagentError::Runtime("stale runtime generation".into()));
+        }
+        if runtime.stopping {
+            return Err(SubagentError::ShuttingDown);
+        }
+        runtime.active_turn_id = Some(turn_id.clone());
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            node.status = AgentStatus::Running;
+        }
+        self.touch_lru(session_id);
+        self.admitted_turns.insert(
+            (session_id.to_string(), turn_id.clone()),
+            AdmittedTurn {
+                runtime_gen,
+                initiator_session_id,
+                origin_message_id,
+                turn_finished: false,
+                claim_next_handled: false,
+                result_delivered: false,
+            },
+        );
+        if let Some(permit) = permit {
+            self.execution_pool
+                .bind_turn(session_id, &turn_id, permit.permit_id());
+        }
+        Ok(())
+    }
+
+    pub fn record_turn_terminal(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        status: AgentTurnStatus,
+        message: Option<String>,
+        truncated: bool,
+    ) -> TerminalDisposition {
+        let key = (session_id.to_string(), turn_id.to_string());
+        let Some(admitted) = self.admitted_turns.get_mut(&key) else {
+            return TerminalDisposition::UnknownTurn;
+        };
+        if admitted.runtime_gen != runtime_gen {
+            return TerminalDisposition::StaleGeneration;
+        }
+        if admitted.result_delivered {
+            return TerminalDisposition::Duplicate;
+        }
+        admitted.result_delivered = true;
+        let initiator_session_id = admitted.initiator_session_id.clone();
+        let agent_status = agent_status_from_turn_status(status);
+
+        let is_active_on_current_runtime = self.runtimes_by_session.get(session_id).is_some_and(
+            |rt| rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id),
+        );
+        let same_runtime_idle_latest = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+            rt.runtime_gen == runtime_gen && rt.active_turn_id.is_none()
+        });
+        let unloaded_latest = !self.runtimes_by_session.contains_key(session_id);
+        let is_finished_latest_on_same_runtime =
+            (same_runtime_idle_latest || unloaded_latest)
+                && self.nodes_by_session.get(session_id).is_some_and(|node| {
+                    node.last_turn_id.as_deref() == Some(turn_id)
+                        && node.status != AgentStatus::Shutdown
+                });
+
+        let superseded_or_retired =
+            !(is_active_on_current_runtime || is_finished_latest_on_same_runtime);
+
+        if !admitted.turn_finished {
+            admitted.turn_finished = true;
+            self.execution_pool.release_turn(session_id, turn_id);
+        }
+
+        if is_active_on_current_runtime {
+            if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+                rt.active_turn_id = None;
+            }
+            if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status;
+                }
+                node.last_turn_id = Some(turn_id.to_string());
+                node.last_turn_message = message;
+                node.last_turn_truncated = truncated;
+            }
+            self.touch_lru(session_id);
+        } else if is_finished_latest_on_same_runtime {
+            if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status;
+                }
+                node.last_turn_message = message;
+                node.last_turn_truncated = truncated;
+            }
+        }
+
+        let parent_session_id = self
+            .nodes_by_session
+            .get(session_id)
+            .and_then(|node| node.parent_session_id.clone());
+
+        TerminalDisposition::Deliver {
+            parent_session_id,
+            initiator_session_id,
+            agent_status,
+            superseded_or_retired,
+        }
+    }
+
+    pub fn finish_turn_and_claim_next(
+        &mut self,
+        session_id: &str,
+        finished_turn_id: &str,
+        outcome: &TurnOutcome,
+        allow_chain: bool,
+    ) -> Option<NextAgentTurn> {
+        let (runtime_gen, stopping, active_turn_id) = {
+            let rt = self.runtimes_by_session.get(session_id)?;
+            (rt.runtime_gen, rt.stopping, rt.active_turn_id.clone())
+        };
+
+        let is_active_turn = active_turn_id.as_deref() == Some(finished_turn_id);
+        let turn_key = (session_id.to_string(), finished_turn_id.to_string());
+        let already_terminal_on_same_runtime = active_turn_id.is_none()
+            && self
+                .admitted_turns
+                .get(&turn_key)
+                .is_some_and(|admitted| {
+                    admitted.runtime_gen == runtime_gen && admitted.result_delivered
+                })
+            && self.nodes_by_session.get(session_id).is_some_and(|node| {
+                node.last_turn_id.as_deref() == Some(finished_turn_id)
+                    && node.status != AgentStatus::Shutdown
+            });
+
+        if !is_active_turn && !already_terminal_on_same_runtime {
+            return None;
+        }
+
+        let (was_result_delivered, admitted_origin_message_id) = {
+            let admitted = self.admitted_turns.get_mut(&turn_key)?;
+            if admitted.runtime_gen != runtime_gen || admitted.claim_next_handled {
+                return None;
+            }
+            admitted.claim_next_handled = true;
+            admitted.turn_finished = true;
+            (admitted.result_delivered, admitted.origin_message_id.clone())
+        };
+
+        let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
+            node.inbox.first_pending_followup().map(|env| {
+                (
+                    env.draft.message_id.clone(),
+                    env.draft.sender_session_id.clone(),
+                    task_line_from(&env.draft.body),
+                )
+            })
+        });
+        let is_shutdown = self
+            .nodes_by_session
+            .get(session_id)
+            .is_some_and(|node| node.status == AgentStatus::Shutdown);
+        let unconsumed_failing_origin = matches!(outcome, TurnOutcome::Error { .. })
+            && followup_meta.as_ref().is_some_and(|(mid, _, _)| {
+                admitted_origin_message_id.as_deref() == Some(mid.as_str())
+            });
+        let can_chain = self.admission_mode == AdmissionMode::Open
+            && !stopping
+            && !is_shutdown
+            && allow_chain
+            && !unconsumed_failing_origin
+            && followup_meta.is_some();
+
+        if can_chain {
+            let (origin_message_id, initiator_session_id, next_task_line) =
+                followup_meta.expect("checked Some");
+            let next_turn_id = uuid::Uuid::now_v7().to_string();
+            if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
+                session_id,
+                finished_turn_id,
+                &next_turn_id,
+            ) {
+                if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+                    rt.active_turn_id = Some(next_turn_id.clone());
+                }
+                if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                    node.status = AgentStatus::Running;
+                    if !was_result_delivered
+                        && node.last_turn_id.as_deref() != Some(finished_turn_id)
+                    {
+                        node.last_turn_message = None;
+                        node.last_turn_truncated = false;
+                    }
+                    node.last_turn_id = Some(finished_turn_id.to_string());
+                    if !node.is_root() {
+                        node.task_line = next_task_line;
+                    }
+                }
+                self.touch_lru(session_id);
+                self.admitted_turns.insert(
+                    (session_id.to_string(), next_turn_id.clone()),
+                    AdmittedTurn {
+                        runtime_gen,
+                        initiator_session_id: Some(initiator_session_id),
+                        origin_message_id: Some(origin_message_id.clone()),
+                        turn_finished: false,
+                        claim_next_handled: false,
+                        result_delivered: false,
+                    },
+                );
+                return Some(NextAgentTurn {
+                    turn_id: next_turn_id,
+                    origin_message_id: Some(origin_message_id),
+                    execution_permit: Some(Arc::new(new_permit)),
+                });
+            }
+        }
+
+        self.execution_pool
+            .release_turn(session_id, finished_turn_id);
+        if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+            rt.active_turn_id = None;
+        }
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            if !was_result_delivered {
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status_from_turn_outcome(outcome);
+                }
+                if node.last_turn_id.as_deref() != Some(finished_turn_id) {
+                    node.last_turn_message = None;
+                    node.last_turn_truncated = false;
+                }
+            }
+            node.last_turn_id = Some(finished_turn_id.to_string());
+        }
+        if is_active_turn {
+            self.touch_lru(session_id);
+        }
+        None
+    }
+
+    pub fn rollback_unstarted_turn(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        prev_status: AgentStatus,
+        prev_task_line: Option<String>,
+    ) {
+        let mut matched_active = false;
+        if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+            if rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id) {
+                rt.active_turn_id = None;
+                matched_active = true;
+            }
+        }
+        self.admitted_turns
+            .remove(&(session_id.to_string(), turn_id.to_string()));
+        self.execution_pool.release_turn(session_id, turn_id);
+        if matched_active {
+            if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                if node.status == AgentStatus::Running {
+                    node.status = prev_status;
+                    if !node.is_root() {
+                        node.task_line = prev_task_line;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rolls back an unstarted idle-wake turn (`turn_id`), or—when `allow_handoff` is true,
+    /// admission is open, the runtime generation matches without stopping, and another accepted
+    /// `Followup` already waits in `node.inbox`—atomically hands off the active slot and execution
+    /// permit to a freshly minted replacement `NextAgentTurn`.
+    pub fn rollback_or_handoff_unstarted_turn(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        prev_status: AgentStatus,
+        prev_task_line: Option<String>,
+        allow_handoff: bool,
+    ) -> Option<NextAgentTurn> {
+        let rt_matches = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+            rt.runtime_gen == runtime_gen
+                && !rt.stopping
+                && rt.active_turn_id.as_deref() == Some(turn_id)
+        });
+        let followup_meta = if allow_handoff && self.admission_mode == AdmissionMode::Open && rt_matches
+        {
+            self.nodes_by_session.get(session_id).and_then(|node| {
+                node.inbox.first_pending_followup().map(|env| {
+                    (
+                        env.draft.message_id.clone(),
+                        env.draft.sender_session_id.clone(),
+                        task_line_from(&env.draft.body),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
+        if let Some((origin_message_id, initiator_session_id, next_task_line)) = followup_meta {
+            let next_turn_id = uuid::Uuid::now_v7().to_string();
+            if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
+                session_id,
+                turn_id,
+                &next_turn_id,
+            ) {
+                self.admitted_turns
+                    .remove(&(session_id.to_string(), turn_id.to_string()));
+                if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+                    rt.active_turn_id = Some(next_turn_id.clone());
+                }
+                if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                    node.status = AgentStatus::Running;
+                    if !node.is_root() {
+                        node.task_line = next_task_line;
+                    }
+                }
+                self.touch_lru(session_id);
+                self.admitted_turns.insert(
+                    (session_id.to_string(), next_turn_id.clone()),
+                    AdmittedTurn {
+                        runtime_gen,
+                        initiator_session_id: Some(initiator_session_id),
+                        origin_message_id: Some(origin_message_id.clone()),
+                        turn_finished: false,
+                        claim_next_handled: false,
+                        result_delivered: false,
+                    },
+                );
+                return Some(NextAgentTurn {
+                    turn_id: next_turn_id,
+                    origin_message_id: Some(origin_message_id),
+                    execution_permit: Some(Arc::new(new_permit)),
+                });
+            }
+        }
+
+        self.rollback_unstarted_turn(
+            session_id,
+            runtime_gen,
+            turn_id,
+            prev_status,
+            prev_task_line,
+        );
+        None
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn claim_stranded_followup_wakes(
+        &mut self,
+    ) -> Vec<(
+        String,
+        u64,
+        AgentStatus,
+        Option<String>,
+        OwnedRwLockReadGuard<()>,
+        NextAgentTurn,
+    )> {
+        if self.admission_mode != AdmissionMode::Open {
+            return Vec::new();
+        }
+        let mut candidate_sids: Vec<String> = self
+            .runtimes_by_session
+            .iter()
+            .filter(|(sid, rt)| {
+                sid.as_str() != self.root_session_id
+                    && !rt.stopping
+                    && rt.active_turn_id.is_none()
+                    && self.nodes_by_session.get(*sid).is_some_and(|node| {
+                        !node.is_root()
+                            && node.status != AgentStatus::Shutdown
+                            && node.status != AgentStatus::Running
+                            && node.inbox.first_pending_followup().is_some()
+                    })
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        candidate_sids.sort();
+
+        let mut wakes = Vec::new();
+        for sid in candidate_sids {
+            let (runtime_gen, pin) = {
+                let Some(rt) = self.runtimes_by_session.get(&sid) else {
+                    continue;
+                };
+                if rt.stopping || rt.active_turn_id.is_some() {
+                    continue;
+                }
+                let Some(pin) = rt.try_pin_residency() else {
+                    continue;
+                };
+                (rt.runtime_gen, pin)
+            };
+            let Some((prev_status, prev_task_line, origin_msg_id, initiator_sid, next_task_line)) =
+                self.nodes_by_session.get(&sid).and_then(|node| {
+                    if node.is_root() || node.status == AgentStatus::Shutdown {
+                        return None;
+                    }
+                    let env = node.inbox.first_pending_followup()?;
+                    Some((
+                        node.status,
+                        node.task_line.clone(),
+                        env.draft.message_id.clone(),
+                        env.draft.sender_session_id.clone(),
+                        task_line_from(&env.draft.body),
+                    ))
+                })
+            else {
+                continue;
+            };
+            let Ok(permit) = self.acquire_execution_permit() else {
+                break;
+            };
+            let permit = Arc::new(permit);
+            let next_turn_id = uuid::Uuid::now_v7().to_string();
+            if self
+                .record_turn_started(
+                    &sid,
+                    runtime_gen,
+                    &next_turn_id,
+                    Some(initiator_sid),
+                    Some(permit.as_ref()),
+                    Some(origin_msg_id.clone()),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(node) = self.nodes_by_session.get_mut(&sid) {
+                if !node.is_root() {
+                    node.task_line = next_task_line;
+                }
+            }
+            self.touch_lru(&sid);
+            wakes.push((
+                sid,
+                runtime_gen,
+                prev_status,
+                prev_task_line,
+                pin,
+                NextAgentTurn {
+                    turn_id: next_turn_id,
+                    origin_message_id: Some(origin_msg_id),
+                    execution_permit: Some(permit),
+                },
+            ));
+        }
+        wakes
+    }
+
+    pub fn unload_runtime(&mut self, session_id: &str) -> Option<ResidentRuntime> {
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            if node.in_flight_delivery_count == 0 {
+                node.sampled_before_push.clear();
+            }
+        }
+        self.runtimes_by_session.remove(session_id)
+    }
+
+    pub fn has_admitted_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        self.admitted_turns
+            .contains_key(&(session_id.to_string(), turn_id.to_string()))
+    }
+
+    pub fn begin_op(
+        tree: &Arc<Mutex<Self>>,
+        key: IdempotencyKey,
+        fingerprint: OpFingerprint,
+    ) -> Result<OpAdmission, SubagentError> {
+        let mut state = tree.lock().unwrap_or_else(|p| p.into_inner());
+        match state.begin_op_in_lock(key, fingerprint)? {
+            RawOpAdmission::Owner(token) => Ok(OpAdmission::Owner(OpGuard {
+                tree: Arc::clone(tree),
+                key: token.key,
+                attempt_id: token.attempt_id,
+                settled: false,
+            })),
+            RawOpAdmission::Waiter(waiter) => Ok(OpAdmission::Waiter(waiter)),
+            RawOpAdmission::Accepted(receipt) => Ok(OpAdmission::Accepted(receipt)),
+        }
+    }
+
+    pub fn begin_op_in_lock(
+        &mut self,
+        key: IdempotencyKey,
+        fingerprint: OpFingerprint,
+    ) -> Result<RawOpAdmission, SubagentError> {
+        if let Some(existing) = self.ops_table.get(&key) {
+            return match existing {
+                OpEntry::InFlight {
+                    fingerprint: existing_fp,
+                    tx,
+                    ..
+                } => {
+                    if existing_fp != &fingerprint {
+                        return Err(SubagentError::InvalidArguments(
+                            "idempotency key reused with mismatched operation arguments".into(),
+                        ));
+                    }
+                    Ok(RawOpAdmission::Waiter(OpWaiter { rx: tx.subscribe() }))
+                }
+                OpEntry::Accepted {
+                    fingerprint: existing_fp,
+                    receipt,
+                } => {
+                    if existing_fp != &fingerprint {
+                        return Err(SubagentError::InvalidArguments(
+                            "idempotency key reused with mismatched operation arguments".into(),
+                        ));
+                    }
+                    Ok(RawOpAdmission::Accepted(receipt.clone()))
+                }
+            };
+        }
+
+        let attempt_id = self.next_op_attempt_id;
+        self.next_op_attempt_id = self.next_op_attempt_id.saturating_add(1);
+        let (tx, _rx) = watch::channel(None);
+        self.ops_table.insert(
+            key.clone(),
+            OpEntry::InFlight {
+                fingerprint,
+                attempt_id,
+                tx,
+            },
+        );
+        Ok(RawOpAdmission::Owner(OpAttemptToken { key, attempt_id }))
+    }
+
+    pub fn commit_op(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        result: CachedOpResult,
+    ) -> bool {
+        let matches = matches!(
+            self.ops_table.get(key),
+            Some(OpEntry::InFlight {
+                attempt_id: current_id,
+                ..
+            }) if *current_id == attempt_id
+        );
+        if !matches {
+            return false;
+        }
+        let Some(OpEntry::InFlight {
+            fingerprint, tx, ..
+        }) = self.ops_table.remove(key)
+        else {
+            return false;
+        };
+        let _ = tx.send(Some(Ok(result.clone())));
+        self.ops_table.insert(
+            key.clone(),
+            OpEntry::Accepted {
+                fingerprint,
+                receipt: result,
+            },
+        );
+        true
+    }
+
+    pub fn rollback_op(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        err: SubagentError,
+    ) -> bool {
+        self.resolve_in_flight_op(key, attempt_id, Err(err))
+    }
+
+    /// Resolves any waiting `OpWaiter`s with `Ok(result)` while removing the transient
+    /// `ops_table` entry so side-effect-free no-ops leave no `Accepted` receipt behind.
+    pub fn finish_op_ephemeral_ok(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        result: CachedOpResult,
+    ) -> bool {
+        self.resolve_in_flight_op(key, attempt_id, Ok(result))
+    }
+
+    fn resolve_in_flight_op(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        outcome: Result<CachedOpResult, SubagentError>,
+    ) -> bool {
+        let matches = matches!(
+            self.ops_table.get(key),
+            Some(OpEntry::InFlight {
+                attempt_id: current_id,
+                ..
+            }) if *current_id == attempt_id
+        );
+        if !matches {
+            return false;
+        }
+        let Some(OpEntry::InFlight { tx, .. }) = self.ops_table.remove(key) else {
+            return false;
+        };
+        let _ = tx.send(Some(outcome));
+        true
+    }
+
+    fn ensure_admitting(&self) -> Result<(), SubagentError> {
+        match self.admission_mode {
+            AdmissionMode::Open => Ok(()),
+            AdmissionMode::Barrier | AdmissionMode::Closed => Err(SubagentError::ShuttingDown),
+        }
+    }
+}
+
+pub fn agent_status_from_turn_status(status: AgentTurnStatus) -> AgentStatus {
+    match status {
+        AgentTurnStatus::Completed => AgentStatus::Completed,
+        AgentTurnStatus::Errored => AgentStatus::Errored,
+        AgentTurnStatus::Interrupted => AgentStatus::Interrupted,
+    }
+}
+
+pub fn agent_status_from_turn_outcome(outcome: &TurnOutcome) -> AgentStatus {
+    match outcome {
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty => AgentStatus::Completed,
+        TurnOutcome::Cancelled => AgentStatus::Interrupted,
+        TurnOutcome::Error { .. }
+        | TurnOutcome::MaxTurnsReached { .. }
+        | TurnOutcome::StationarityEnded
+        | TurnOutcome::Steered { .. } => AgentStatus::Errored,
+        TurnOutcome::PermissionDenied
+        | TurnOutcome::WaitingUser { .. }
+        | TurnOutcome::RejectedInteraction { .. } => AgentStatus::Interrupted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use protocol::{AgentMessageDraft, AgentMessageKind, AgentTurnStatus};
+    use tools::{
+        AgentMessageMode, AgentSpawnResult, AgentStatus, ForkTurns, SubagentError, ToolScope,
+    };
+
+    use super::{
+        CachedOpResult, IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, ResidentRuntime,
+        TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
+    };
+    use crate::session::TurnOutcome;
+    use crate::subagents::inbox::DeliveryTiming;
+
+    fn msg_draft(id: &str, kind: AgentMessageKind, recipient: &str) -> AgentMessageDraft {
+        AgentMessageDraft {
+            message_id: id.to_string(),
+            sender_session_id: "root-1".to_string(),
+            sender_path: "/root".to_string(),
+            recipient_session_id: recipient.to_string(),
+            recipient_path: format!("/root/{recipient}"),
+            kind,
+            turn_id: None,
+            status: None,
+            body: format!("body-{id}"),
+            truncated: false,
+        }
+    }
+
+    fn seed_resident_child(
+        tree: &mut TreeState,
+        sid: &str,
+        task_name: &str,
+        status: AgentStatus,
+        lru_seq: u64,
+    ) {
+        let path = format!("/root/{task_name}");
+        let mut node = TreeNode::new_child(
+            tree.root_session_id().to_string(),
+            sid.to_string(),
+            "root-1".to_string(),
+            path.clone(),
+            task_name.to_string(),
+            "default".to_string(),
+            ForkTurns::All,
+            ToolScope::All,
+        );
+        node.status = status;
+        node.last_used_seq = lru_seq;
+        let gen = tree.allocate_runtime_gen();
+        let mut rt = ResidentRuntime::new(gen);
+        if status == AgentStatus::Running {
+            rt.active_turn_id = Some(format!("turn-{sid}"));
+        }
+        tree.path_to_session
+            .insert(path, PathEntry::Committed(sid.to_string()));
+        tree.nodes_by_session.insert(sid.to_string(), node);
+        tree.runtimes_by_session.insert(sid.to_string(), rt);
+    }
+
+    #[test]
+    fn lru_eviction_prefers_zero_bash_idle_then_falls_back_to_bash_idle_and_respects_all_guards() {
+        let mut tree = TreeState::new("root-1", 4);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Running, 0);
+        seed_resident_child(&mut tree, "b", "b", AgentStatus::Completed, 0);
+        seed_resident_child(&mut tree, "c", "c", AgentStatus::Completed, 1);
+        seed_resident_child(&mut tree, "d", "d", AgentStatus::Interrupted, 5);
+        seed_resident_child(&mut tree, "e", "e", AgentStatus::Completed, 2);
+        seed_resident_child(&mut tree, "f", "f", AgentStatus::Completed, 0);
+        seed_resident_child(&mut tree, "g", "g", AgentStatus::Completed, 0);
+
+        // b has pending Followup -> must NOT be evicted.
+        tree.nodes_by_session
+            .get_mut("b")
+            .unwrap()
+            .inbox
+            .enqueue(
+                msg_draft("follow-b", AgentMessageKind::Followup, "b"),
+                DeliveryTiming::Queue,
+            );
+
+        // e has only Note/Message backlog -> note backlog does NOT block eviction.
+        tree.nodes_by_session
+            .get_mut("e")
+            .unwrap()
+            .inbox
+            .enqueue(
+                msg_draft("note-e", AgentMessageKind::Message, "e"),
+                DeliveryTiming::Note,
+            );
+
+        // f has permission_waiting_count = 1 -> must NOT be evicted.
+        tree.runtimes_by_session
+            .get("f")
+            .unwrap()
+            .permission_waiting_count
+            .store(1, Ordering::SeqCst);
+
+        let mut excluded = HashSet::new();
+        excluded.insert("g".to_string());
+
+        let has_active_bash = |sid: &str| sid == "c";
+
+        // list_resident_agents must NOT update LRU sequences, and /root is never eligible.
+        let before_lrus: Vec<(&str, u64)> = ["a", "b", "c", "d", "e", "f", "g"]
+            .into_iter()
+            .map(|sid| (sid, tree.nodes_by_session[sid].last_used_seq))
+            .collect();
+        let listed = tree.list_resident_agents("root-1", None).unwrap();
+        assert!(listed.iter().any(|r| r.agent_name == "/root"));
+        for (sid, seq) in before_lrus {
+            assert_eq!(tree.nodes_by_session[sid].last_used_seq, seq);
+        }
+
+        // First pick -> e (0 bash beats c even though c has lru=1 < e lru=2; f & g excluded).
+        assert_eq!(
+            tree.pick_eviction_victim(&excluded, &has_active_bash)
+                .as_deref(),
+            Some("e")
+        );
+        tree.unload_runtime("e");
+
+        // Second pick -> d (0 bash idle beats bash-active c).
+        assert_eq!(
+            tree.pick_eviction_victim(&excluded, &has_active_bash)
+                .as_deref(),
+            Some("d")
+        );
+        tree.unload_runtime("d");
+
+        // Third pick -> c (fallback to bash-active idle).
+        assert_eq!(
+            tree.pick_eviction_victim(&excluded, &has_active_bash)
+                .as_deref(),
+            Some("c")
+        );
+        tree.unload_runtime("c");
+
+        // Fourth pick -> None (a=Running, b=has pending followup, f=awaiting_permission, g=excluded, /root ineligible).
+        assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+
+        // Also verify in_flight_delivery_count, stopping, stop_failed, and PendingInit guards.
+        seed_resident_child(&mut tree, "h", "h", AgentStatus::Completed, 1);
+        tree.nodes_by_session
+            .get_mut("h")
+            .unwrap()
+            .in_flight_delivery_count = 1;
+        assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+        tree.nodes_by_session
+            .get_mut("h")
+            .unwrap()
+            .in_flight_delivery_count = 0;
+        tree.runtimes_by_session.get_mut("h").unwrap().mark_stopping();
+        assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+        tree.runtimes_by_session.get_mut("h").unwrap().stopping = false;
+        tree.runtimes_by_session
+            .get_mut("h")
+            .unwrap()
+            .mark_stop_failed();
+        assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+
+        seed_resident_child(&mut tree, "p", "p", AgentStatus::PendingInit, 0);
+        assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+    }
+
+    #[test]
+    fn late_terminal_delivers_once_without_releasing_new_turn() {
+        let mut tree = TreeState::new("root-1", 1);
+        let slot = tree.try_reserve_residency_slot().unwrap();
+        let gen1 = tree.allocate_runtime_gen();
+        let mut node = TreeNode::new_child(
+            "root-1".to_string(),
+            "child-1".to_string(),
+            "root-1".to_string(),
+            "/root/build".to_string(),
+            "build".to_string(),
+            "default".to_string(),
+            ForkTurns::All,
+            ToolScope::All,
+        );
+        node.status = AgentStatus::PendingInit;
+        tree.path_to_session.insert(
+            "/root/build".to_string(),
+            PathEntry::Committed("child-1".to_string()),
+        );
+        tree.nodes_by_session.insert("child-1".to_string(), node);
+        slot.commit(&mut tree, "child-1".to_string(), ResidentRuntime::new(gen1))
+            .unwrap();
+
+        // Hold an execution permit for root so child-1 uses the last execution slot (2 / 2).
+        let _root_permit = tree.acquire_execution_permit().unwrap();
+        let permit_a = tree.acquire_execution_permit().unwrap();
+        assert_eq!(tree.active_turn_count(), 2);
+
+        tree.record_turn_started(
+            "child-1",
+            gen1,
+            "turn-a",
+            Some("root-1".to_string()),
+            Some(&permit_a),
+            None,
+        )
+        .unwrap();
+
+        // Queue a followup for turn B and atomically chain from turn A -> turn B at full capacity!
+        tree.nodes_by_session
+            .get_mut("child-1")
+            .unwrap()
+            .inbox
+            .enqueue(
+                msg_draft("m-b", AgentMessageKind::Followup, "child-1"),
+                DeliveryTiming::Queue,
+            );
+        let next = tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                "turn-a",
+                &TurnOutcome::Completed {
+                    final_text: "a done".to_string(),
+                },
+                true,
+            )
+            .expect("must chain turn B atomically");
+        let turn_b_id = next.turn_id.clone();
+        assert_eq!(next.origin_message_id.as_deref(), Some("m-b"));
+        // Dropping old permit A after handoff must NOT release turn B's execution slot!
+        drop(permit_a);
+        assert_eq!(tree.active_turn_count(), 2);
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(turn_b_id.as_str())
+        );
+
+        // Release held terminal notification for turn A TWICE while turn B is running on same runtime.
+        let disp1 = tree.record_turn_terminal(
+            "child-1",
+            gen1,
+            "turn-a",
+            AgentTurnStatus::Completed,
+            Some("result A".to_string()),
+            false,
+        );
+        assert!(matches!(
+            disp1,
+            TerminalDisposition::Deliver {
+                superseded_or_retired: true,
+                ..
+            }
+        ));
+        let disp2 = tree.record_turn_terminal(
+            "child-1",
+            gen1,
+            "turn-a",
+            AgentTurnStatus::Completed,
+            Some("result A".to_string()),
+            false,
+        );
+        assert_eq!(disp2, TerminalDisposition::Duplicate);
+
+        // Turn B is STILL running with its execution slot intact and NOT LRU eligible!
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(turn_b_id.as_str())
+        );
+        assert_eq!(tree.active_turn_count(), 2);
+        assert_eq!(tree.pick_eviction_victim(&HashSet::new(), &|_| false), None);
+
+        // Finish turn B -> goes idle, releases turn B's execution slot cleanly.
+        assert!(tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                &turn_b_id,
+                &TurnOutcome::Completed {
+                    final_text: "b done".to_string(),
+                },
+                false,
+            )
+            .is_none());
+        drop(next.execution_permit);
+        assert_eq!(tree.active_turn_count(), 1);
+        assert!(matches!(
+            tree.record_turn_terminal(
+                "child-1",
+                gen1,
+                &turn_b_id,
+                AgentTurnStatus::Completed,
+                Some("result B".to_string()),
+                false,
+            ),
+            TerminalDisposition::Deliver {
+                superseded_or_retired: false,
+                ..
+            }
+        ));
+
+        // Repeat with a duplicate event from retired runtime gen1 after eviction + reload as gen2.
+        tree.unload_runtime("child-1");
+        let slot2 = tree.try_reserve_residency_slot().unwrap();
+        let gen2 = tree.allocate_runtime_gen();
+        slot2
+            .commit(&mut tree, "child-1".to_string(), ResidentRuntime::new(gen2))
+            .unwrap();
+        let permit_c = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            "child-1",
+            gen2,
+            "turn-c",
+            Some("root-1".to_string()),
+            Some(&permit_c),
+            None,
+        )
+        .unwrap();
+
+        // Duplicate from retired gen1 must NOT deliver or disturb turn C on gen2.
+        assert_eq!(
+            tree.record_turn_terminal(
+                "child-1",
+                gen1,
+                "turn-a",
+                AgentTurnStatus::Completed,
+                Some("result A".to_string()),
+                false,
+            ),
+            TerminalDisposition::Duplicate
+        );
+        // Stale runtime_gen on an active/new turn is rejected as StaleGeneration.
+        assert_eq!(
+            tree.record_turn_terminal(
+                "child-1",
+                gen1,
+                "turn-c",
+                AgentTurnStatus::Completed,
+                Some("bogus".to_string()),
+                false,
+            ),
+            TerminalDisposition::StaleGeneration
+        );
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some("turn-c")
+        );
+        assert_eq!(tree.active_turn_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_phase_path_reservation_raii_guards_and_admission_fence() {
+        let tree = TreeState::new_shared("root-1", 1);
+
+        // 1. Two-phase path reservation: ReservedPlaceholder blocks duplicate reserve_path with NameConflict,
+        //    returns NotFound to resolve_target, and is omitted from list_resident_agents.
+        let path_guard = TreeState::reserve_path(&tree, "root-1", "build").unwrap();
+        assert_eq!(path_guard.canonical_path(), "/root/build");
+        let conflict = TreeState::reserve_path(&tree, "root-1", "build");
+        assert!(matches!(conflict, Err(SubagentError::NameConflict(_))));
+        {
+            let st = tree.lock().unwrap();
+            assert_eq!(
+                st.resolve_target("root-1", "build"),
+                Err(SubagentError::NotFound)
+            );
+            assert_eq!(
+                st.resolve_target("root-1", "0193a2b4-1234-7000-8000-000000000099"),
+                Err(SubagentError::NotFound)
+            );
+            let listed = st.list_resident_agents("root-1", None).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].agent_name, "/root");
+        }
+
+        // Dropping PathReservationGuard without commit automatically releases ReservedPlaceholder.
+        drop(path_guard);
+        let path_guard2 = TreeState::reserve_path(&tree, "root-1", "build").unwrap();
+        path_guard2.commit("child-build".to_string()).unwrap();
+        assert_eq!(
+            tree.lock()
+                .unwrap()
+                .resolve_target("root-1", "build")
+                .unwrap(),
+            "child-build"
+        );
+
+        // 2. ResidencySlotGuard and ExecutionPermit auto-release on Drop without commit.
+        {
+            let st = tree.lock().unwrap();
+            let slot_guard = st.try_reserve_residency_slot().unwrap();
+            assert_eq!(st.reserved_slots(), 1);
+            assert!(st.try_reserve_residency_slot().is_none());
+            drop(slot_guard);
+            assert_eq!(st.reserved_slots(), 0);
+            assert!(st.try_reserve_residency_slot().is_some());
+
+            let p1 = st.acquire_execution_permit().unwrap();
+            let p2 = st.acquire_execution_permit().unwrap();
+            assert_eq!(st.active_turn_count(), 2);
+            assert!(matches!(
+                st.acquire_execution_permit(),
+                Err(SubagentError::CapacityExceeded)
+            ));
+            drop(p1);
+            drop(p2);
+            assert_eq!(st.active_turn_count(), 0);
+        }
+
+        // 3. max_resident_subagents = 0 allows 1 execution turn (/root) and 0 subagent residency slots;
+        //    no hardcoded depth limit exists when capacity allows deeper chains.
+        let zero_tree = TreeState::new("root-z", 0);
+        assert!(zero_tree.try_reserve_residency_slot().is_none());
+        let p_root = zero_tree.acquire_execution_permit().unwrap();
+        assert!(matches!(
+            zero_tree.acquire_execution_permit(),
+            Err(SubagentError::CapacityExceeded)
+        ));
+        drop(p_root);
+
+        let mut deep_tree = TreeState::new("root-d", 6);
+        let mut parent_sid = "root-d".to_string();
+        let mut parent_path = "/root".to_string();
+        for depth in 1..=6 {
+            let sid = format!("child-{depth}");
+            let name = format!("lvl_{depth}");
+            let cpath = format!("{parent_path}/{name}");
+            let mut n = TreeNode::new_child(
+                "root-d".to_string(),
+                sid.clone(),
+                parent_sid.clone(),
+                cpath.clone(),
+                name,
+                "default".to_string(),
+                ForkTurns::All,
+                ToolScope::All,
+            );
+            n.status = AgentStatus::Completed;
+            deep_tree
+                .path_to_session
+                .insert(cpath.clone(), PathEntry::Committed(sid.clone()));
+            deep_tree.nodes_by_session.insert(sid.clone(), n);
+            parent_sid = sid;
+            parent_path = cpath;
+        }
+        assert_eq!(
+            deep_tree
+                .resolve_target("root-d", "/root/lvl_1/lvl_2/lvl_3/lvl_4/lvl_5/lvl_6")
+                .unwrap(),
+            "child-6"
+        );
+
+        // 4. TreeAdmissionFence check-mint-recheck joins every admitted token cleanly.
+        let fence = Arc::new(TreeAdmissionFence::new());
+        let token = fence.admit_start().unwrap();
+        fence.close();
+        assert!(matches!(
+            fence.admit_start(),
+            Err(SubagentError::ShuttingDown)
+        ));
+
+        let waiter = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move {
+                fence.wait().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(token);
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn barrier_early_drop_retains_admitted_token_until_settled_and_cancels_on_subsequent_barrier(
+    ) {
+        let fence = Arc::new(TreeAdmissionFence::new());
+        let (tok1, cancel1) = fence.admit_start_with_barrier().unwrap();
+        let wait_token = fence.check_open_and_barrier_token().unwrap();
+
+        // Early barrier exit (before cancel_barriers(), simulating rewind refusal after hooks.close)
+        // must NOT orphan tok1/cancel1 or wait_token.
+        let early_barrier = fence.enter_barrier();
+        assert!(matches!(
+            fence.admit_start_with_barrier(),
+            Err(SubagentError::ShuttingDown)
+        ));
+        assert!(matches!(
+            fence.check_open_and_barrier_token(),
+            Err(SubagentError::ShuttingDown)
+        ));
+        drop(early_barrier);
+
+        let (tok2, cancel2) = fence.admit_start_with_barrier().unwrap();
+        assert!(!cancel1.is_cancelled());
+        assert!(!cancel2.is_cancelled());
+        assert!(!wait_token.is_cancelled());
+
+        // Subsequent barrier cancelling operations must cancel both prior and new tokens.
+        let second_barrier = fence.enter_barrier();
+        fence.cancel_barriers();
+        assert!(cancel1.is_cancelled());
+        assert!(cancel2.is_cancelled());
+        assert!(wait_token.is_cancelled());
+
+        // Even if the barrier drops before tok1 finishes releasing, once another barrier runs
+        // later and cancels, any newly admitted token is also cancelled and prior tokens stay
+        // cancelled.
+        drop(second_barrier);
+        let (tok3, cancel3) = fence.admit_start_with_barrier().unwrap();
+        assert!(!cancel3.is_cancelled());
+        let third_barrier = fence.enter_barrier();
+        fence.cancel_barriers();
+        assert!(cancel3.is_cancelled());
+        drop(tok1);
+        drop(tok2);
+        drop(tok3);
+        fence.wait().await;
+        drop(third_barrier);
+    }
+
+    #[tokio::test]
+    async fn operation_table_joins_inflight_validates_fingerprint_retains_receipt_and_allows_retry_after_rollback(
+    ) {
+        let tree = TreeState::new_shared("root-1", 4);
+        let key = IdempotencyKey::new("root-1", "call-1");
+        let fp1 = OpFingerprint::spawn(
+            "root-1",
+            "build",
+            "build the project",
+            None,
+            ForkTurns::All,
+            None,
+            None,
+        );
+        let fp_other = OpFingerprint::send("root-1", "/root/build", AgentMessageMode::Note, "hi");
+
+        // Owner admits first.
+        let mut owner = match TreeState::begin_op(&tree, key.clone(), fp1.clone()).unwrap() {
+            OpAdmission::Owner(owner) => owner,
+            _ => panic!("expected owner admission"),
+        };
+
+        // Inconsistent reuse while InFlight must fail with InvalidArguments.
+        assert!(matches!(
+            TreeState::begin_op(&tree, key.clone(), fp_other.clone()),
+            Err(SubagentError::InvalidArguments(_))
+        ));
+
+        // Equivalent retry joins in-flight completion outside TreeState mutex.
+        let mut waiter = match TreeState::begin_op(&tree, key.clone(), fp1.clone()).unwrap() {
+            OpAdmission::Waiter(waiter) => waiter,
+            _ => panic!("expected waiter admission"),
+        };
+
+        let waiter_task = tokio::spawn(async move { waiter.wait().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter_task.is_finished());
+
+        // Commit accepted receipt under TreeState lock.
+        let expected = CachedOpResult::Spawn(AgentSpawnResult {
+            task_name: "/root/build".to_string(),
+        });
+        {
+            let mut st = tree.lock().unwrap();
+            owner.commit_in_lock(&mut st, expected.clone());
+        }
+        assert_eq!(waiter_task.await.unwrap().unwrap(), expected);
+
+        // Receipt stays retained even after runtime unload & replacement.
+        {
+            let mut st = tree.lock().unwrap();
+            seed_resident_child(&mut st, "child-1", "build", AgentStatus::Completed, 1);
+            st.unload_runtime("child-1");
+            let gen2 = st.allocate_runtime_gen();
+            st.runtimes_by_session
+                .insert("child-1".to_string(), ResidentRuntime::new(gen2));
+            st.unload_runtime("root-1");
+            let root_gen2 = st.allocate_runtime_gen();
+            st.runtimes_by_session
+                .insert("root-1".to_string(), ResidentRuntime::new(root_gen2));
+        }
+
+        match TreeState::begin_op(&tree, key.clone(), fp1.clone()).unwrap() {
+            OpAdmission::Accepted(receipt) => assert_eq!(receipt, expected),
+            _ => panic!("expected retained accepted receipt"),
+        }
+        // Inconsistent reuse after Accepted still rejects.
+        assert!(matches!(
+            TreeState::begin_op(&tree, key.clone(), fp_other),
+            Err(SubagentError::InvalidArguments(_))
+        ));
+
+        // Rollback wakes waiters and allows a fresh attempt with the same key.
+        let key2 = IdempotencyKey::new("root-1", "call-2");
+        let fp2 = OpFingerprint::interrupt("root-1", "/root/build");
+        let owner2 = match TreeState::begin_op(&tree, key2.clone(), fp2.clone()).unwrap() {
+            OpAdmission::Owner(owner) => owner,
+            _ => panic!("expected owner2"),
+        };
+        let mut waiter2 = match TreeState::begin_op(&tree, key2.clone(), fp2.clone()).unwrap() {
+            OpAdmission::Waiter(waiter) => waiter,
+            _ => panic!("expected waiter2"),
+        };
+        let w2_task = tokio::spawn(async move { waiter2.wait().await });
+        owner2.rollback(SubagentError::CapacityExceeded);
+        assert_eq!(w2_task.await.unwrap(), Err(SubagentError::CapacityExceeded));
+
+        // After confirmed rollback, same key can be re-attempted as a new Owner;
+        // dropping OpGuard without commit/rollback also wakes waiters and clears InFlight.
+        let owner3 = match TreeState::begin_op(&tree, key2.clone(), fp2.clone()).unwrap() {
+            OpAdmission::Owner(owner) => owner,
+            _ => panic!("expected owner3 after rollback"),
+        };
+        let mut waiter3 = match TreeState::begin_op(&tree, key2.clone(), fp2.clone()).unwrap() {
+            OpAdmission::Waiter(waiter) => waiter,
+            _ => panic!("expected waiter3"),
+        };
+        let w3_task = tokio::spawn(async move { waiter3.wait().await });
+        drop(owner3);
+        assert_eq!(w3_task.await.unwrap(), Err(SubagentError::Cancelled));
+
+        assert!(matches!(
+            TreeState::begin_op(&tree, key2, fp2).unwrap(),
+            OpAdmission::Owner(_)
+        ));
+    }
+
+    #[test]
+    fn early_record_turn_terminal_does_not_block_queue_chaining() {
+        let mut tree = TreeState::new("root-1", 1);
+        let slot = tree.try_reserve_residency_slot().unwrap();
+        let gen1 = tree.allocate_runtime_gen();
+        let mut node = TreeNode::new_child(
+            "root-1".to_string(),
+            "child-1".to_string(),
+            "root-1".to_string(),
+            "/root/build".to_string(),
+            "build".to_string(),
+            "default".to_string(),
+            ForkTurns::All,
+            ToolScope::All,
+        );
+        node.status = AgentStatus::PendingInit;
+        tree.path_to_session.insert(
+            "/root/build".to_string(),
+            PathEntry::Committed("child-1".to_string()),
+        );
+        tree.nodes_by_session.insert("child-1".to_string(), node);
+        slot.commit(&mut tree, "child-1".to_string(), ResidentRuntime::new(gen1))
+            .unwrap();
+
+        let permit_a = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            "child-1",
+            gen1,
+            "turn-a",
+            Some("root-1".to_string()),
+            Some(&permit_a),
+            None,
+        )
+        .unwrap();
+
+        // Enqueue a Queue followup while turn A is running.
+        tree.nodes_by_session
+            .get_mut("child-1")
+            .unwrap()
+            .inbox
+            .enqueue(
+                msg_draft("m-queue", AgentMessageKind::Followup, "child-1"),
+                DeliveryTiming::Queue,
+            );
+
+        // Observer reacts to TurnEnded and calls record_turn_terminal BEFORE finish_turn_and_claim_next.
+        let disp = tree.record_turn_terminal(
+            "child-1",
+            gen1,
+            "turn-a",
+            AgentTurnStatus::Completed,
+            Some("result A".to_string()),
+            false,
+        );
+        assert!(matches!(
+            disp,
+            TerminalDisposition::Deliver {
+                superseded_or_retired: false,
+                ..
+            }
+        ));
+
+        // Now SessionActor calls finish_turn_and_claim_next for turn-a: MUST still claim NextAgentTurn once!
+        let next = tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                "turn-a",
+                &TurnOutcome::Completed {
+                    final_text: "a done".to_string(),
+                },
+                true,
+            )
+            .expect("must still chain queued followup after early record_turn_terminal");
+        assert_eq!(next.origin_message_id.as_deref(), Some("m-queue"));
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(next.turn_id.as_str())
+        );
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
+        assert_eq!(tree.active_turn_count(), 1);
+        drop(permit_a);
+        assert_eq!(tree.active_turn_count(), 1);
+
+        // A duplicate finish_turn_and_claim_next for turn-a MUST be rejected.
+        assert!(tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                "turn-a",
+                &TurnOutcome::Completed {
+                    final_text: "a done".to_string(),
+                },
+                true,
+            )
+            .is_none());
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(next.turn_id.as_str())
+        );
+        assert_eq!(tree.active_turn_count(), 1);
+    }
+
+    #[test]
+    fn list_resident_agents_maps_non_path_id_to_not_found() {
+        let tree = TreeState::new("root-1", 2);
+        let err = tree
+            .list_resident_agents("root-1", Some("01960f80-0000-7000-8000-000000000001"))
+            .expect_err("non-path UUID must fail");
+        assert_eq!(err, SubagentError::NotFound);
+
+        let bad_path = tree
+            .list_resident_agents("root-1", Some("/other/foo"))
+            .expect_err("non-/root absolute path must fail");
+        assert!(matches!(bad_path, SubagentError::InvalidArguments(_)));
+    }
+
+    #[test]
+    fn finish_turn_error_before_consuming_origin_message_id_does_not_rechain() {
+        let mut tree = TreeState::new("root-1", 2);
+        let mut child = TreeNode::new_child(
+            "root-1".into(),
+            "child-1".into(),
+            "root-1".into(),
+            "/root/c1".into(),
+            "c1".into(),
+            "worker".into(),
+            ForkTurns::None,
+            tools::ToolScope::All,
+        );
+        child.status = AgentStatus::Running;
+        let msg_id = "m-unconsumed".to_string();
+        child.inbox.enqueue(
+            protocol::AgentMessageDraft {
+                message_id: msg_id.clone(),
+                sender_session_id: "root-1".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "child-1".into(),
+                recipient_path: "/root/c1".into(),
+                kind: protocol::AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "follow up".into(),
+                truncated: false,
+            },
+            super::super::inbox::DeliveryTiming::Queue,
+        );
+        tree.nodes_by_session.insert("child-1".into(), child);
+        tree.path_to_session
+            .insert("/root/c1".into(), PathEntry::Committed("child-1".into()));
+        tree.runtimes_by_session
+            .insert("child-1".into(), ResidentRuntime::new(1));
+        let permit = tree.execution_pool.acquire().unwrap();
+        tree.record_turn_started(
+            "child-1",
+            1,
+            "turn-err",
+            Some("root-1".into()),
+            Some(&permit),
+            Some(msg_id),
+        )
+        .unwrap();
+
+        let next = tree.finish_turn_and_claim_next(
+            "child-1",
+            "turn-err",
+            &TurnOutcome::Error {
+                message: "boom before drain".into(),
+            },
+            true,
+        );
+        assert!(
+            next.is_none(),
+            "TurnOutcome::Error with unconsumed origin_message_id must not infinitely re-chain"
+        );
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Errored);
+        drop(permit);
+    }
+}

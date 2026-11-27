@@ -148,6 +148,10 @@ impl Drop for NativeHandle {
 
 #[async_trait]
 impl CommandBackend for NativeCommandBackend {
+    fn is_native(&self) -> bool {
+        true
+    }
+
     async fn spawn(
         &self,
         spec: CommandSpec,

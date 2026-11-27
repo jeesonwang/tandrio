@@ -690,8 +690,11 @@ fn image_route_for_replay() -> shell::RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: Default::default(),
     }
@@ -923,9 +926,13 @@ async fn legal_32mib_raw_image_loads_with_original_block_in_another_process() {
         .unwrap();
     bytes.resize(32 * 1024 * 1024, 0);
     let block = json!({"type":"image","mimeType":"image/gif","data":base64::engine::general_purpose::STANDARD.encode(bytes),"annotations":{"priority":0.75}});
-    let prompt = rig
-        .call("session/prompt", json!({"sessionId":id,"prompt":[block]}))
+    let prompt_id = rig
+        .begin_call("session/prompt", json!({"sessionId":id,"prompt":[block]}))
         .await;
+    let prompt = rig
+        .try_wait_id(&prompt_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("32mib prompt timed out");
     assert!(prompt.get("result").is_some(), "{prompt}");
     let closed = rig.call("session/close", json!({"sessionId":id})).await;
     assert!(closed.get("result").is_some(), "{closed}");

@@ -20,7 +20,7 @@ impl SessionStorageLayout {
     /// Same directory `sessions_dir` would use when `self.root` is the home.
     pub fn session_dir(&self, workspace: &WorkspaceIdentity) -> ChatResult<PathBuf> {
         let hash = workspace_hash(workspace)?;
-        Ok(self.root.join(".nanobuild").join("sessions").join(hash))
+        Ok(self.root.join(".tandrio").join("sessions").join(hash))
     }
 }
 
@@ -79,10 +79,7 @@ pub fn workspace_hash(workspace: &WorkspaceIdentity) -> io::Result<String> {
 }
 
 pub fn sessions_dir(home: &Path, cwd: &Path) -> io::Result<PathBuf> {
-    Ok(home
-        .join(".nanobuild")
-        .join("sessions")
-        .join(cwd_hash(cwd)?))
+    Ok(home.join(".tandrio").join("sessions").join(cwd_hash(cwd)?))
 }
 
 pub fn create_session_file(dir: &Path) -> io::Result<(String, PathBuf)> {

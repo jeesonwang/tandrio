@@ -14,6 +14,7 @@ pub struct ChatCompletionsAccumulator {
     pub content: String,
     pub reasoning: String,
     pub tools: Vec<AccumTool>,
+    pub emitted_tool_done: usize,
     pub saw_output: bool,
     pub saw_done: bool,
     pub usage: Option<TokenUsage>,
@@ -34,6 +35,7 @@ impl ChatCompletionsAccumulator {
             content: String::new(),
             reasoning: String::new(),
             tools: Vec::new(),
+            emitted_tool_done: 0,
             saw_output: false,
             saw_done: false,
             usage: None,
@@ -47,6 +49,19 @@ impl ChatCompletionsAccumulator {
     fn note_fault(&mut self, body: String, fatal: bool) {
         remember_fault(&mut self.fault, body, fatal);
         self.saw_done = true;
+    }
+
+    fn flush_remaining_tools(&mut self, out: &mut Vec<Delta>) {
+        for idx in self.emitted_tool_done..self.tools.len() {
+            let tool = &self.tools[idx];
+            if !tool.id.is_empty() && !tool.name.is_empty() {
+                out.push(Delta::ToolDone {
+                    index: idx as u32,
+                    call: tool.to_tool_call(),
+                });
+            }
+        }
+        self.emitted_tool_done = self.tools.len();
     }
 
     pub fn apply_chunk(&mut self, v: &serde_json::Value) -> Vec<Delta> {
@@ -84,7 +99,28 @@ impl ChatCompletionsAccumulator {
             if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                 for call in calls {
                     let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                    while self.tools.len() <= index as usize {
+                    let index_usize = index as usize;
+                    if index_usize > self.emitted_tool_done {
+                        for prev_idx in self.emitted_tool_done..index_usize {
+                            if let Some(tool) = self.tools.get(prev_idx) {
+                                if !tool.id.is_empty()
+                                    && !tool.name.is_empty()
+                                    && serde_json::from_str::<serde_json::Value>(&tool.arguments).is_ok()
+                                {
+                                    out.push(Delta::ToolDone {
+                                        index: prev_idx as u32,
+                                        call: tool.to_tool_call(),
+                                    });
+                                    self.emitted_tool_done = prev_idx + 1;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    while self.tools.len() <= index_usize {
                         self.tools.push(AccumTool {
                             id: String::new(),
                             name: String::new(),
@@ -92,7 +128,7 @@ impl ChatCompletionsAccumulator {
                             provider_item_id: None,
                         });
                     }
-                    let slot = &mut self.tools[index as usize];
+                    let slot = &mut self.tools[index_usize];
                     let id = call.get("id").and_then(|x| x.as_str()).map(str::to_string);
                     let name = call
                         .pointer("/function/name")
@@ -141,9 +177,15 @@ impl ChatCompletionsAccumulator {
                 match reason {
                     "length" => self.stop_reason = Some(StopReason::MaxTokens),
                     "tool_calls" | "function_call" => {
-                        self.stop_reason = Some(StopReason::ToolCalls)
+                        self.stop_reason = Some(StopReason::ToolCalls);
+                        self.flush_remaining_tools(&mut out);
                     }
-                    "stop" | "end" => self.stop_reason = Some(StopReason::Stop),
+                    "stop" | "end" => {
+                        self.stop_reason = Some(StopReason::Stop);
+                        if self.emitted_tool_done < self.tools.len() {
+                            self.flush_remaining_tools(&mut out);
+                        }
+                    }
                     "content_filter" => {
                         self.stop_reason = Some(StopReason::ProviderRefusal);
                         self.note_fault("Provider finish_reason: content_filter".into(), true)

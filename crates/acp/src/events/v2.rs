@@ -726,7 +726,12 @@ impl V2Events {
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
-            | SessionEvent::SubagentTranscript { .. } => {}
+            | SessionEvent::SubagentTranscript { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::BackgroundWakeStarted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. } => {}
         }
         Ok(updates)
     }

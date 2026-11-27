@@ -10,7 +10,7 @@
 
 **Spec（设计依据）：**`docs/superpowers/specs/2026-10-12-subagent-tui-display-design.md`。
 
-**日期：**2026-10-12。**实现位置：**`/Users/wjs/work/ossp/nanobuild/.worktrees/subagents` 的 `feat/subagents`。不推送，不合并到本地 `main`。
+**日期：**2026-10-12。**实现位置：**`/Users/wjs/work/ossp/tandrio/.worktrees/subagents` 的 `feat/subagents`。不推送，不合并到本地 `main`。
 
 ## 全局约束
 
@@ -19,7 +19,7 @@
 - 不实现会话切换、`Alt+Left` / `Alt+Right`、从子记录发送或关闭，也不改 headless。
 - `Ctrl+C` 仍作用于父会话，不取消子代理当前回合。
 - rustc 1.98。不写 let-chain，不用 `is_multiple_of`。
-- 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`。不使用 `cargo test --workspace`、`cargo test --bin nanobuild` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
+- 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`。不使用 `cargo test --workspace`、`cargo test --bin tandrio` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 - 本文中的测试命令是后续验证要求，不能据此宣称已经测试通过。
 - 现有 `docs/superpowers/plans/2026-10-08-subagent.md` 的任务复选框不要改。
 
@@ -39,13 +39,13 @@
 `supervise_child` 看到子会话的 `ToolStarted` 时，把 `name` 和 `summary` 写入上面两个动作字段，再发 `SubagentUpdated`。不在 shell 里调用 `tool_label`。`TextDelta`、`ReasoningDelta` 和 `Usage` 仍不进入父快照正文。`PromptStarted` 清空两个动作字段。
 
 - [x] 在 `manager_tests` 增加 `segment_display_tracks_the_accepted_task`。接受一段任务后，快照的 `task_line` 是第一行，`segment_started_at` 有值，两个动作字段为空。随后一条子会话 `ToolStarted { name: "read_file", summary: "src/auth.rs" }` 使 `activity_name` 为 `read_file`、`activity_summary` 为 `src/auth.rs`。下一段新 `submission_id` 替换任务句并清空动作。同一段的 steer 保留任务句和开始时间，并让 `follow_up` 成为 `Steer`。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- segment_display_tracks_the_accepted_task`，确认失败。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- segment_display_tracks_the_accepted_task`，确认失败。
 - [x] 实现字段、serde 默认值和上述更新。磁盘上的旧记录缺少这些字段时读成 `None`。
-- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p tools --lib --offline -- -D warnings` 和 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p shell --lib --offline -- -D warnings`。
+- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tools --lib --offline -- -D warnings` 和 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p shell --lib --offline -- -D warnings`。
 
 ## 2. 子记录镜像
 
-**文件：**`crates/shell/src/session/events.rs`，`crates/shell/src/subagents/manager.rs`、`control_slot.rs`，`crates/shell/src/session/handle.rs`，`crates/tools/src/subagents.rs`，`crates/tools/tests/subagents.rs`，`crates/nanobuild/src/headless.rs`，`crates/nanobuild/src/tui/turn_status.rs`，`activity.rs`，`transcript.rs`，`scrollback.rs`，`crates/shell/src/subagents/manager_tests.rs`。其余穷尽匹配 `SessionEvent` 的位置由编译一起找出来。
+**文件：**`crates/shell/src/session/events.rs`，`crates/shell/src/subagents/manager.rs`、`control_slot.rs`，`crates/shell/src/session/handle.rs`，`crates/tools/src/subagents.rs`，`crates/tools/tests/subagents.rs`，`crates/tandrio/src/headless.rs`，`crates/tandrio/src/tui/turn_status.rs`，`activity.rs`，`transcript.rs`，`scrollback.rs`，`crates/shell/src/subagents/manager_tests.rs`。其余穷尽匹配 `SessionEvent` 的位置由编译一起找出来。
 
 **产出：**父事件增加 `SessionEvent::SubagentTranscript { agent_id, event: Box<SessionEvent> }`。内部事件不能直接嵌套，必须放进 `Box`。`event` 只携带子会话里已经存在的显示事件：`PromptStarted`、`TextDelta`、`ReasoningDelta`、`ToolCallPrepared`、`ToolStarted`、`ToolFinished`、`TurnEnded`。父会话的 `apply_event` 必须单独匹配这层包装，不能让里面的文本或工具落到父转录。
 
@@ -60,13 +60,13 @@ TUI 为每个驻留子代理保留这份镜像。子代理卸掉且子记录画�
 headless 的 `write_headless_event` 对 `SubagentTranscript` 走现有的忽略分支，不新增 stderr 行。
 
 - [x] 在 `manager_tests` 增加 `child_transcript_is_mirrored_without_parent_text`。子会话发出文本和 `ToolStarted` 后，父测试订阅能收到对应的 `SubagentTranscript`，父 `items()` 里没有这段子文本。符号链接路径的 `read_transcript` 返回错误，链接对面的文件仍在。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- child_transcript_is_mirrored_without_parent_text`，确认失败。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- child_transcript_is_mirrored_without_parent_text`，确认失败。
 - [x] 实现镜像、只读回放和 headless 忽略。
-- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --test subagents_cli --offline -- subagent_headless`，确认 stderr 没有新的镜像文本。
+- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --test subagents_cli --offline -- subagent_headless`，确认 stderr 没有新的镜像文本。
 
 ## 3. 父 scrollback 的一行
 
-**文件：**`crates/nanobuild/src/tui/transcript.rs`，`render.rs`，`scrollback.rs`，`crates/nanobuild/src/tui/app/tests/subagents.rs`。
+**文件：**`crates/tandrio/src/tui/transcript.rs`，`render.rs`，`scrollback.rs`，`crates/tandrio/src/tui/app/tests/subagents.rs`。
 
 **产出：**新的转录项 `SubagentRow` 和 `SubagentWait`。五个管理工具不再生成 `TranscriptEntry::Tool`。
 
@@ -87,14 +87,14 @@ headless 的 `write_headless_event` 对 `SubagentTranscript` 走现有的忽略�
 
 更新 `subagent_view_isolated_from_parent`：父缓冲区含 `Subagent` 和 `running`，不含子正文，也不再要求独立通知卡。通知项仍能从 `items()` 读到。
 
-- [x] 在 `crates/nanobuild/src/tui/app/tests/subagents.rs` 增加 `subagent_row_replaces_the_tool_card`、`subagent_row_updates_in_place`、`subagent_row_wait_does_not_open` 和 `subagent_row_list_adds_no_row`。四个名字都含 `subagent_row`。断言覆盖规格第 6 节里关于父 scrollback 的条目，包括占位不落到末尾、`Pending` 画成 `running`，以及动作和 `· steer` 的顺序。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_row`，确认失败。
+- [x] 在 `crates/tandrio/src/tui/app/tests/subagents.rs` 增加 `subagent_row_replaces_the_tool_card`、`subagent_row_updates_in_place`、`subagent_row_wait_does_not_open` 和 `subagent_row_list_adds_no_row`。四个名字都含 `subagent_row`。断言覆盖规格第 6 节里关于父 scrollback 的条目，包括占位不落到末尾、`Pending` 画成 `running`，以及动作和 `· steer` 的顺序。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_row`，确认失败。
 - [x] 实现转录项、调用位置占位、隐藏五个工具卡、历史投影和绘制。
-- [x] 再运行同一条命令，然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_view_isolated_from_parent`。
+- [x] 再运行同一条命令，然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_view_isolated_from_parent`。
 
 ## 4. `/agents` 一人一行
 
-**文件：**`crates/nanobuild/src/tui/overlays/subagents.rs`，`crates/nanobuild/src/tui/app/cards.rs`，`crates/nanobuild/src/tui/app/tests/subagents.rs`。
+**文件：**`crates/tandrio/src/tui/overlays/subagents.rs`，`crates/tandrio/src/tui/app/cards.rs`，`crates/tandrio/src/tui/app/tests/subagents.rs`。
 
 **产出：**`render_lines` 每个快照一行。顺序仍是 `snapshots()` 的顺序。行内是状态词、任务引号，以及一个行尾。行尾只取一项，优先级是 `activity`、再加载原因的现有稳定标签、`resident`。没有这三项时行尾为空。空列表仍是 `No subagents`。
 
@@ -103,13 +103,13 @@ headless 的 `write_headless_event` 对 `SubagentTranscript` 走现有的忽略�
 `subagent_view_agents_list_scrolls_to_later_id` 现在靠一字段一行堆出滚动。改成用足够多的子代理使目标行落在首屏之外，再断言滚动后可见且被选中。
 
 - [x] 改写 `subagent_view_agents_list_scrolls_to_later_id`，并增加 `subagent_agents_list_is_one_row`。断言没有逐字段的 `session_path`，有任务引号和 `resident` 或动作。滚动测试用足够多的子代理让目标行落在首屏之外。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_agents_list_is_one_row`，确认失败。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_agents_list_is_one_row`，确认失败。
 - [x] 实现一行绘制。回车的打开动作在第 5 节接通；这一步先让回车发出一个可测试的打开请求。
-- [x] 再运行同一条命令，然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_view_agents_list_scrolls_to_later_id`。
+- [x] 再运行同一条命令，然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_view_agents_list_scrolls_to_later_id`。
 
 ## 5. 子记录画面
 
-**文件：**`crates/nanobuild/src/tui/app.rs`，`app/frame.rs`，`app/session_view.rs`，`session_ui/event_loop.rs`，`crates/nanobuild/src/tui/app/tests/subagents.rs`。
+**文件：**`crates/tandrio/src/tui/app.rs`，`app/frame.rs`，`app/session_view.rs`，`session_ui/event_loop.rs`，`crates/tandrio/src/tui/app/tests/subagents.rs`。
 
 **产出：**TUI 持有一个可选的子记录视图，记录 `agent_id` 和一份独立的 `Transcript`。它替换滚动区，不替换输入框、底部状态栏或父会话。
 
@@ -125,10 +125,10 @@ headless 的 `write_headless_event` 对 `SubagentTranscript` 走现有的忽略�
 权限卡继续画在最上面。回答后子记录仍打开。父回合结束不清掉仍有效的子权限卡；现有测试 `subagent_view_isolated_from_parent` 里关于权限的断言保持成立。
 
 - [x] 增加 `subagent_transcript_opens_and_returns` 与 `subagent_transcript_replays_file`。覆盖回车、`Esc`、父输入框提交、卸掉后的回放和 `No transcript`。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_transcript`，确认失败。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_transcript`，确认失败。
 - [x] 实现视图、事件路由和 `/agents` 回车接通。
-- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- subagent_view`。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p nanobuild --lib --offline -- -D warnings`。
+- [x] 再运行同一条命令。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- subagent_view`。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tandrio --lib --offline -- -D warnings`。
 
 ## 6. 收尾
 

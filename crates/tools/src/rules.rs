@@ -131,6 +131,7 @@ pub enum PolicyCompileError {
     },
 }
 
+#[derive(Clone)]
 struct CompiledRule {
     action: RuleAction,
     tool: RuleTool,
@@ -142,14 +143,16 @@ struct CompiledRule {
 
 #[derive(Clone, Default)]
 pub struct PermissionPolicy {
-    rules: Arc<Vec<CompiledRule>>,
+    layers: Arc<Vec<Vec<CompiledRule>>>,
     remote_paths: bool,
 }
 
 impl std::fmt::Debug for PermissionPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rule_count: usize = self.layers.iter().map(Vec::len).sum();
         f.debug_struct("PermissionPolicy")
-            .field("rule_count", &self.rules.len())
+            .field("rule_count", &rule_count)
+            .field("layer_count", &self.layers.len())
             .finish()
     }
 }
@@ -265,14 +268,35 @@ impl WritePathGuard {
 
 impl PermissionPolicy {
     pub fn compile(rules: &[PermissionRule]) -> Result<Self, PolicyCompileError> {
-        let mut compiled = Vec::with_capacity(rules.len());
-        for (index, rule) in rules.iter().enumerate() {
-            compiled.push(compile_rule(index, rule)?);
-        }
+        let compiled = Self::compile_layer(0, rules)?;
         Ok(Self {
-            rules: Arc::new(compiled),
+            layers: Arc::new(vec![compiled]),
             remote_paths: false,
         })
+    }
+
+    pub fn compile_layers(layers: &[Vec<PermissionRule>]) -> Result<Self, PolicyCompileError> {
+        let mut compiled_layers = Vec::with_capacity(layers.len());
+        let mut offset = 0usize;
+        for layer in layers {
+            compiled_layers.push(Self::compile_layer(offset, layer)?);
+            offset += layer.len();
+        }
+        Ok(Self {
+            layers: Arc::new(compiled_layers),
+            remote_paths: false,
+        })
+    }
+
+    fn compile_layer(
+        offset: usize,
+        rules: &[PermissionRule],
+    ) -> Result<Vec<CompiledRule>, PolicyCompileError> {
+        let mut compiled = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            compiled.push(compile_rule(offset + index, rule)?);
+        }
+        Ok(compiled)
     }
 
     /// Match logical paths for an independently verified remote workspace.
@@ -309,27 +333,79 @@ impl PermissionPolicy {
             .any(|root| target.starts_with(normalize_lexically(root)))
     }
 
-    /// Rules this policy was compiled from, in order. Glob matchers stay private.
+    /// Rules this policy was compiled from, in order across all layers. Glob matchers stay private.
     pub fn source_rules(&self) -> Vec<PermissionRule> {
-        self.rules
+        self.layers
             .iter()
-            .map(|rule| PermissionRule {
-                action: rule.action,
-                tool: rule.tool,
-                pattern: rule.raw_pattern.clone(),
-            })
+            .flatten()
+            .map(Self::to_source_rule)
             .collect()
     }
 
-    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
-        self.rules
+    /// Rule layers this policy was compiled from, preserving meet boundaries.
+    pub fn source_rule_layers(&self) -> Vec<Vec<PermissionRule>> {
+        self.layers
             .iter()
-            .enumerate()
-            .filter_map(|(index, rule)| {
+            .map(|layer| layer.iter().map(Self::to_source_rule).collect())
+            .collect()
+    }
+
+    fn to_source_rule(rule: &CompiledRule) -> PermissionRule {
+        PermissionRule {
+            action: rule.action,
+            tool: rule.tool,
+            pattern: rule.raw_pattern.clone(),
+        }
+    }
+
+    fn layers_equal(a: &[CompiledRule], b: &[CompiledRule]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|(x, y)| {
+                x.action == y.action && x.tool == y.tool && x.raw_pattern == y.raw_pattern
+            })
+    }
+
+    /// Combine two policies using strict lattice meet (`Deny > Ask > None > Allow`).
+    pub fn tighten_with(&self, live: &PermissionPolicy) -> PermissionPolicy {
+        let empty = Vec::new();
+        let left = if self.layers.is_empty() {
+            std::slice::from_ref(&empty)
+        } else {
+            self.layers.as_slice()
+        };
+        let right = if live.layers.is_empty() {
+            std::slice::from_ref(&empty)
+        } else {
+            live.layers.as_slice()
+        };
+        let mut combined = Vec::with_capacity(left.len() + right.len());
+        combined.extend(left.iter().cloned());
+        for layer in right {
+            if !combined
+                .iter()
+                .any(|existing| Self::layers_equal(existing, layer))
+            {
+                combined.push(layer.clone());
+            }
+        }
+        PermissionPolicy {
+            layers: Arc::new(combined),
+            remote_paths: self.remote_paths || live.remote_paths,
+        }
+    }
+
+    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for layer in self.layers.iter() {
+            for (local_idx, rule) in layer.iter().enumerate() {
+                let index = offset + local_idx;
                 if !matches!(rule.tool, RuleTool::Read | RuleTool::Any) {
-                    return None;
+                    continue;
                 }
-                let pattern = rule.raw_pattern.clone()?;
+                let Some(pattern) = rule.raw_pattern.clone() else {
+                    continue;
+                };
                 let exclude = match rule.action {
                     RuleAction::Deny => true,
                     RuleAction::Ask => match phase {
@@ -338,19 +414,23 @@ impl PermissionPolicy {
                     },
                     RuleAction::Allow => false,
                 };
-                exclude.then_some(pattern)
-            })
-            .collect()
+                if exclude {
+                    out.push(pattern);
+                }
+            }
+            offset += layer.len();
+        }
+        out
     }
 
     pub fn has_bash_deny_rules(&self) -> bool {
-        self.rules.iter().any(|r| {
+        self.layers.iter().flatten().any(|r| {
             matches!(r.action, RuleAction::Deny) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
         })
     }
 
     pub fn has_bash_ask_rules(&self) -> bool {
-        self.rules.iter().any(|r| {
+        self.layers.iter().flatten().any(|r| {
             matches!(r.action, RuleAction::Ask) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
         })
     }
@@ -360,29 +440,43 @@ impl PermissionPolicy {
     }
 
     pub fn evaluate_all(&self, accesses: &[ToolAccess], cwd: &Path) -> PolicyEvaluation {
-        let mut verdict = None;
-        let mut ask_matches = Vec::new();
-        for access in accesses {
-            let ev = match access {
-                ToolAccess::Bash(command) => PolicyEvaluation {
-                    verdict: self.evaluate_bash(command),
-                    ask_matches: Vec::new(),
-                },
-                ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
-                ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
-                ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
-                ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
-            };
-            verdict = combine_verdicts(verdict, ev.verdict);
-            ask_matches.extend(ev.ask_matches);
-        }
-        if matches!(verdict, Some(PolicyVerdict::Deny(_))) {
-            ask_matches.clear();
-        }
-        PolicyEvaluation {
-            verdict,
-            ask_matches,
-        }
+        let has_non_read = accesses
+            .iter()
+            .any(|access| !matches!(access, ToolAccess::Read(_)));
+        combine_evaluations(accesses.iter().map(|access| match access {
+            ToolAccess::Bash(command) => PolicyEvaluation {
+                verdict: self.evaluate_bash(command),
+                ask_matches: Vec::new(),
+            },
+            ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
+            ToolAccess::Read(Some(path)) => {
+                let mut ev = self.evaluate_path_inner(path, cwd, RuleTool::Read);
+                if has_non_read && ev.verdict.is_none() {
+                    ev.verdict = Some(PolicyVerdict::Allow);
+                }
+                ev
+            }
+            ToolAccess::Read(None) => {
+                let mut ev = self.evaluate_pathless(RuleTool::Read);
+                if has_non_read && ev.verdict.is_none() {
+                    ev.verdict = Some(PolicyVerdict::Allow);
+                }
+                ev
+            }
+            ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
+        }))
+    }
+
+    fn evaluate_layers<F>(&self, mut eval_layer: F) -> PolicyEvaluation
+    where
+        F: FnMut(&[CompiledRule], usize) -> PolicyEvaluation,
+    {
+        let mut offset = 0usize;
+        combine_evaluations(self.layers.iter().map(|layer| {
+            let ev = eval_layer(layer, offset);
+            offset += layer.len();
+            ev
+        }))
     }
 
     fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
@@ -394,13 +488,38 @@ impl PermissionPolicy {
         let exact = canonical
             .clone()
             .unwrap_or_else(|| normalize_lexically(path));
+        self.evaluate_layers(|layer, offset| {
+            Self::evaluate_path_layer(
+                layer,
+                offset,
+                path,
+                cwd,
+                canonical.as_deref(),
+                &exact,
+                tool,
+                self.remote_paths,
+            )
+        })
+    }
+
+    fn evaluate_path_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        path: &Path,
+        cwd: &Path,
+        canonical: Option<&Path>,
+        exact: &Path,
+        tool: RuleTool,
+        remote: bool,
+    ) -> PolicyEvaluation {
         let mut verdict = None;
         let mut ask_matches = Vec::new();
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, tool) {
                 continue;
             }
-            if !path_rule_matches(rule, path, cwd, canonical.as_deref(), self.remote_paths) {
+            if !path_rule_matches(rule, path, cwd, canonical, remote) {
                 continue;
             }
             match rule.action {
@@ -411,7 +530,7 @@ impl PermissionPolicy {
                     let scope = if rule.raw_pattern.is_none() {
                         ApprovalScope::CallWide
                     } else {
-                        ApprovalScope::Exact(exact.clone())
+                        ApprovalScope::Exact(exact.to_path_buf())
                     };
                     ask_matches.push(AskMatch {
                         rule_index: index,
@@ -438,9 +557,18 @@ impl PermissionPolicy {
     }
 
     fn evaluate_pathless(&self, tool: RuleTool) -> PolicyEvaluation {
+        self.evaluate_layers(|layer, offset| Self::evaluate_pathless_layer(layer, offset, tool))
+    }
+
+    fn evaluate_pathless_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        tool: RuleTool,
+    ) -> PolicyEvaluation {
         let mut verdict = None;
         let mut ask_matches = Vec::new();
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, tool) {
                 continue;
             }
@@ -477,9 +605,19 @@ impl PermissionPolicy {
     }
 
     fn evaluate_mcp(&self, server: &str, tool: &str) -> PolicyEvaluation {
+        self.evaluate_layers(|layer, offset| Self::evaluate_mcp_layer(layer, offset, server, tool))
+    }
+
+    fn evaluate_mcp_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        server: &str,
+        tool: &str,
+    ) -> PolicyEvaluation {
         let qualified = format!("{server}__{tool}");
         let mut verdict = None;
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, RuleTool::Mcp) {
                 continue;
             }
@@ -509,13 +647,31 @@ impl PermissionPolicy {
     }
 
     fn evaluate_bash(&self, command: &str) -> Option<PolicyVerdict> {
+        self.evaluate_layers(|layer, offset| PolicyEvaluation {
+            verdict: Self::evaluate_bash_layer(layer, offset, command),
+            ask_matches: Vec::new(),
+        })
+        .verdict
+    }
+
+    fn evaluate_bash_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        command: &str,
+    ) -> Option<PolicyVerdict> {
         match split_shell_commands(command) {
             None => {
-                if self.has_bash_deny_rules() {
+                if rules.iter().any(|r| {
+                    matches!(r.action, RuleAction::Deny)
+                        && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+                }) {
                     Some(PolicyVerdict::Deny(
                         "command could not be parsed, fail closed".to_string(),
                     ))
-                } else if self.has_bash_ask_rules() {
+                } else if rules.iter().any(|r| {
+                    matches!(r.action, RuleAction::Ask)
+                        && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+                }) {
                     Some(PolicyVerdict::Ask(
                         "command could not be parsed".to_string(),
                     ))
@@ -523,20 +679,26 @@ impl PermissionPolicy {
                     None
                 }
             }
-            Some(segments) => {
-                let mut verdict = None;
-                for segment in segments {
-                    verdict = combine_verdicts(verdict, self.evaluate_bash_segment(&segment));
-                }
-                verdict
+            Some(segments) if segments.is_empty() => {
+                Self::evaluate_bash_segment_layer(rules, offset, "")
             }
+            Some(segments) => combine_evaluations(segments.into_iter().map(|segment| PolicyEvaluation {
+                verdict: Self::evaluate_bash_segment_layer(rules, offset, &segment),
+                ask_matches: Vec::new(),
+            }))
+            .verdict,
         }
     }
 
-    fn evaluate_bash_segment(&self, segment: &str) -> Option<PolicyVerdict> {
+    fn evaluate_bash_segment_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        segment: &str,
+    ) -> Option<PolicyVerdict> {
         let command = segment.trim_start();
         let mut verdict = None;
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !matches!(rule.tool, RuleTool::Bash | RuleTool::Any) {
                 continue;
             }
@@ -571,6 +733,70 @@ impl SessionPolicy {
             ))
         } else {
             None
+        }
+    }
+
+    pub fn tighten_with(&self, live: &SessionPolicy) -> SessionPolicy {
+        let bash_enforcement = match (self.bash_enforcement, live.bash_enforcement) {
+            (BashEnforcement::RequireSandbox, _) | (_, BashEnforcement::RequireSandbox) => {
+                BashEnforcement::RequireSandbox
+            }
+            (BashEnforcement::Unrestricted, BashEnforcement::Unrestricted) => {
+                BashEnforcement::Unrestricted
+            }
+        };
+        let sandbox_available = self.sandbox_available && live.sandbox_available;
+        let enforce_workspace_boundary =
+            self.enforce_workspace_boundary || live.enforce_workspace_boundary;
+
+        let canonicalize_roots = |roots: &[PathBuf]| -> Vec<PathBuf> {
+            roots
+                .iter()
+                .map(|root| {
+                    canonicalize_nearest_existing(root)
+                        .unwrap_or_else(|_| normalize_lexically(root))
+                })
+                .collect()
+        };
+        let self_canon = canonicalize_roots(&self.writable_roots);
+        let live_canon = canonicalize_roots(&live.writable_roots);
+        let mut candidates = Vec::new();
+        for s in &self_canon {
+            for l in &live_canon {
+                let candidate = if s == l || s.starts_with(l) {
+                    Some(s.clone())
+                } else if l.starts_with(s) {
+                    Some(l.clone())
+                } else {
+                    None
+                };
+                if let Some(c) = candidate {
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        let writable_roots = candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                !candidates
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| *i != j && c.starts_with(other))
+            })
+            .map(|(_, c)| c.clone())
+            .collect();
+
+        let policy = self.policy.tighten_with(&live.policy);
+
+        SessionPolicy {
+            policy,
+            writable_roots,
+            enforce_workspace_boundary,
+            bash_enforcement,
+            sandbox_available,
         }
     }
 }
@@ -725,20 +951,62 @@ fn rule_reason(rule: &CompiledRule, index: usize, kind: &str) -> String {
     }
 }
 
-fn combine_verdicts(a: Option<PolicyVerdict>, b: Option<PolicyVerdict>) -> Option<PolicyVerdict> {
-    if verdict_rank(&b) > verdict_rank(&a) {
-        b
-    } else {
-        a
+fn combine_evaluations<I>(evals: I) -> PolicyEvaluation
+where
+    I: IntoIterator<Item = PolicyEvaluation>,
+{
+    let mut total = 0usize;
+    let mut deny: Option<String> = None;
+    let mut ask_reason: Option<String> = None;
+    let mut ask_matches = Vec::new();
+    let mut allow_count = 0usize;
+    for ev in evals {
+        total += 1;
+        match ev.verdict {
+            Some(PolicyVerdict::Deny(reason)) => {
+                if deny.is_none() {
+                    deny = Some(reason);
+                }
+            }
+            Some(PolicyVerdict::Ask(reason)) => {
+                if ask_reason.is_none() {
+                    ask_reason = Some(reason);
+                }
+                ask_matches.extend(ev.ask_matches);
+            }
+            Some(PolicyVerdict::Allow) => {
+                allow_count += 1;
+            }
+            None => {}
+        }
     }
-}
-
-fn verdict_rank(verdict: &Option<PolicyVerdict>) -> u8 {
-    match verdict {
-        None => 0,
-        Some(PolicyVerdict::Allow) => 1,
-        Some(PolicyVerdict::Ask(_)) => 2,
-        Some(PolicyVerdict::Deny(_)) => 3,
+    if total == 0 {
+        return PolicyEvaluation {
+            verdict: None,
+            ask_matches: Vec::new(),
+        };
+    }
+    if let Some(reason) = deny {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Deny(reason)),
+            ask_matches: Vec::new(),
+        };
+    }
+    if let Some(reason) = ask_reason {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Ask(reason)),
+            ask_matches,
+        };
+    }
+    if allow_count == total {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Allow),
+            ask_matches: Vec::new(),
+        };
+    }
+    PolicyEvaluation {
+        verdict: None,
+        ask_matches: Vec::new(),
     }
 }
 
@@ -1129,7 +1397,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc", &link).unwrap();
         assert!(!within_write_boundary(&link.join("passwd"), cwd, &[]));
         let dangling = cwd.join("dangling");
-        std::os::unix::fs::symlink("/tmp/nanobuild-missing-root", &dangling).unwrap();
+        std::os::unix::fs::symlink("/tmp/tandrio-missing-root", &dangling).unwrap();
         assert!(!within_write_boundary(&dangling.join("file.txt"), cwd, &[]));
     }
 
@@ -1166,5 +1434,353 @@ mod tests {
         assert_eq!(accesses.len(), 2);
         assert!(matches!(accesses[0], ToolAccess::Read(Some(_))));
         assert!(matches!(accesses[1], ToolAccess::Edit(_)));
+    }
+
+    #[test]
+    fn tighten_with_merges_strictly_and_ignores_live_allow_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        let root_b_sub = root_b.join("sub");
+        let root_c = dir.path().join("c");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b_sub).unwrap();
+        std::fs::create_dir_all(&root_c).unwrap();
+        let link_b = dir.path().join("link_b");
+        std::os::unix::fs::symlink(&root_b, &link_b).unwrap();
+
+        let saved = SessionPolicy {
+            policy: PermissionPolicy::compile(&[
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/**".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: RuleTool::Bash,
+                    pattern: Some("git *".into()),
+                },
+            ])
+            .unwrap(),
+            writable_roots: vec![root_a.clone(), link_b],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let live = SessionPolicy {
+            policy: PermissionPolicy::compile(&[
+                // Looser Allow must NOT be copied onto saved.
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Bash,
+                    pattern: Some("git *".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Read,
+                    pattern: Some("**/*.secret".into()),
+                },
+                // Stricter Ask and Deny MUST be appended.
+                PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/locked.rs".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/main.rs".into()),
+                },
+            ])
+            .unwrap(),
+            writable_roots: vec![root_b_sub.clone(), root_c],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+
+        let tightened = saved.tighten_with(&live);
+        assert_eq!(tightened.bash_enforcement, BashEnforcement::RequireSandbox);
+        assert!(!tightened.sandbox_available);
+        assert!(tightened.enforce_workspace_boundary);
+        assert!(matches!(
+            tightened.bash_verdict(),
+            Some(PolicyVerdict::Deny(_))
+        ));
+        assert_eq!(
+            tightened.writable_roots,
+            vec![canonicalize_nearest_existing(&root_b_sub).unwrap()]
+        );
+
+        let cwd = dir.path();
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Bash("git status".into()), cwd),
+            Some(PolicyVerdict::Ask(_))
+        ));
+        assert!(tightened
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.join("x.secret"))), cwd)
+            .is_none());
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/locked.rs")), cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/main.rs")), cwd),
+            Some(PolicyVerdict::Ask(_))
+        ));
+        // Live did not carry saved's `Allow(Edit, "src/**")`, so strict meet revokes
+        // the auto-allow and falls back to default approval (`None`).
+        assert!(tightened
+            .policy
+            .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+            .is_none());
+    }
+
+    #[test]
+    fn tighten_with_enforces_strict_lattice_meet_for_allow_and_ask_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let make_policy = |rules: Vec<PermissionRule>| SessionPolicy {
+            policy: PermissionPolicy::compile(&rules).unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let saved_broad = make_policy(vec![PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/**".into()),
+        }]);
+        let live_narrow = make_policy(vec![PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/safe/**".into()),
+        }]);
+        let live_revoked = make_policy(vec![]);
+
+        let narrowed = saved_broad.tighten_with(&live_narrow);
+        assert!(matches!(
+            narrowed
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd),
+            Some(PolicyVerdict::Allow)
+        ));
+        assert!(
+            narrowed
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+                .is_none(),
+            "narrowed live policy must revoke Allow outside intersection"
+        );
+
+        let revoked = saved_broad.tighten_with(&live_revoked);
+        assert!(
+            revoked
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd)
+                .is_none(),
+            "empty live policy must revoke saved Allow"
+        );
+
+        let default_tightened = SessionPolicy {
+            policy: PermissionPolicy::default(),
+            ..live_narrow.clone()
+        }
+        .tighten_with(&live_narrow);
+        assert!(default_tightened
+            .policy
+            .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd)
+            .is_none());
+
+        // Independent Ask rules across two layers must emit distinct global rule_index values
+        // so ReadGuardPhase / ApprovedAccessSet cannot conflate them.
+        let layer0 = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("secrets/**".into()),
+        }])
+        .unwrap();
+        let layer1 = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("secrets/prod/**".into()),
+        }])
+        .unwrap();
+        let multi = layer0.tighten_with(&layer1);
+        let ev = multi.evaluate_all(
+            &[ToolAccess::Read(Some(cwd.join("secrets/prod/key.txt")))],
+            cwd,
+        );
+        assert!(matches!(ev.verdict, Some(PolicyVerdict::Ask(_))));
+        assert_eq!(ev.ask_matches.len(), 2);
+        assert_ne!(
+            ev.ask_matches[0].rule_index,
+            ev.ask_matches[1].rule_index,
+            "layered ask_matches must preserve disjoint global rule indices"
+        );
+    }
+
+    #[test]
+    fn compound_bash_and_multi_access_and_tighten_enforce_strict_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let bash_echo_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Bash,
+            pattern: Some("echo *".into()),
+        }])
+        .unwrap();
+        assert_eq!(
+            bash_echo_only.evaluate(&ToolAccess::Bash("echo ok".into()), cwd),
+            Some(PolicyVerdict::Allow)
+        );
+        assert_eq!(
+            bash_echo_only.evaluate(&ToolAccess::Bash("echo ok && rm -rf /tmp/target".into()), cwd),
+            None,
+            "compound bash command with uncovered segment must not be auto-allowed"
+        );
+
+        let read_all_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Read,
+            pattern: Some("**".into()),
+        }])
+        .unwrap();
+        let path = cwd.join("src/lib.rs");
+        assert_eq!(
+            read_all_only
+                .evaluate_all(&[ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)], cwd)
+                .verdict,
+            None,
+            "Allow(Read) must not auto-allow multi-access tool containing Edit"
+        );
+
+        let bash_ls_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Bash,
+            pattern: Some("ls *".into()),
+        }])
+        .unwrap();
+        let tightened = bash_echo_only.tighten_with(&bash_ls_only);
+        assert_eq!(
+            tightened.evaluate(&ToolAccess::Bash("echo ok && ls -la".into()), cwd),
+            None,
+            "tighten_with of disjoint bash allow rules must not allow compound join"
+        );
+    }
+
+    #[test]
+    fn search_replace_allow_edit_allows_while_read_deny_ask_and_read_only_allow_still_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let target = cwd.join("src/lib.rs");
+
+        let allow_edit = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/**".into()),
+        }])
+        .unwrap();
+        assert_eq!(
+            allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .verdict,
+            Some(PolicyVerdict::Allow),
+            "Allow(Edit) must auto-allow search_replace when Read has no explicit rule"
+        );
+        assert_eq!(
+            allow_edit.evaluate(&ToolAccess::Read(Some(target.clone())), cwd),
+            None,
+            "pure Read without explicit rule must remain None"
+        );
+
+        let deny_read_allow_edit = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("src/**".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            deny_read_allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .verdict,
+            Some(PolicyVerdict::Deny(_))
+        ));
+
+        let ask_read_allow_edit = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: Some("src/**".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            ask_read_allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target)], cwd)
+                .verdict,
+            Some(PolicyVerdict::Ask(_))
+        ));
+    }
+
+    #[test]
+    fn empty_or_separator_only_bash_respects_patternless_deny_and_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let deny_bash = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Bash,
+            pattern: None,
+        }])
+        .unwrap();
+        let ask_any = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Any,
+            pattern: None,
+        }])
+        .unwrap();
+
+        for cmd in ["", "   ", ";", "&&", "\n"] {
+            assert!(
+                matches!(
+                    deny_bash.evaluate(&ToolAccess::Bash(cmd.into()), cwd),
+                    Some(PolicyVerdict::Deny(_))
+                ),
+                "empty/separator command {cmd:?} must be denied"
+            );
+            assert!(
+                matches!(
+                    ask_any.evaluate(&ToolAccess::Bash(cmd.into()), cwd),
+                    Some(PolicyVerdict::Ask(_))
+                ),
+                "empty/separator command {cmd:?} must ask"
+            );
+        }
     }
 }

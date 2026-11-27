@@ -493,7 +493,7 @@ impl V1Events {
             SessionEvent::SubagentStatusChanged { patch } => {
                 let state = if matches!(
                     patch.status,
-                    tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+                    tools::AgentStatus::PendingInit | tools::AgentStatus::Running
                 ) {
                     v1::StateUpdate::Running(v1::RunningStateUpdate::new())
                 } else {
@@ -507,17 +507,17 @@ impl V1Events {
             }
             SessionEvent::SubagentUpdated { snapshot } => {
                 let state = match snapshot.status {
-                    tools::SubagentStatus::Pending | tools::SubagentStatus::Running => {
+                    tools::AgentStatus::PendingInit | tools::AgentStatus::Running => {
                         v1::StateUpdate::Running(v1::RunningStateUpdate::new())
                     }
-                    tools::SubagentStatus::Completed
-                    | tools::SubagentStatus::Failed
-                    | tools::SubagentStatus::Cancelled
-                    | tools::SubagentStatus::Interrupted => {
+                    tools::AgentStatus::Completed
+                    | tools::AgentStatus::Interrupted
+                    | tools::AgentStatus::Errored
+                    | tools::AgentStatus::Shutdown => {
                         v1::StateUpdate::Idle(v1::IdleStateUpdate::new())
                     }
                 };
-                let mut update = v1::SubagentUpdate::new(snapshot.agent_id.clone()).state(state);
+                let mut update = v1::SubagentUpdate::new(snapshot.session_id.clone()).state(state);
                 if let Some(title) = snapshot
                     .task_line
                     .clone()
@@ -549,7 +549,12 @@ impl V1Events {
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::InteractionOpened { .. }
-            | SessionEvent::InteractionClosed { .. } => Vec::new(),
+            | SessionEvent::InteractionClosed { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::BackgroundWakeStarted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. } => Vec::new(),
         };
         Ok((updates, refs))
     }
@@ -936,6 +941,14 @@ mod child_usage_tests {
                     source: None,
                     generation: 1,
                     agent_id: "child".into(),
+                    correlation: shell::AgentEventCorrelation {
+                        root_session_id: String::new(),
+                        parent_session_id: None,
+                        session_id: "child".into(),
+                        agent_path: "/root/child".into(),
+                        turn_id: None,
+                        tool_call_id: None,
+                    },
                     event: Box::new(SessionEvent::Usage {
                         used_tokens: 9_000_000,
                     }),

@@ -1,0 +1,506 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
+use std::sync::{Arc, Mutex};
+
+use mcp::McpServerInfo;
+use protocol::{ConversationItem, ThinkingLevel};
+use sampler::SamplerConfig;
+use shell::session::{LiveRouteConfig, RouteCatalogOrigins, RouteOriginBinding};
+use shell::{
+    route_snapshot_from_sampler, ProviderOrigin, RestoredQueueItem, RewindReport, RouteSnapshot,
+    SessionEvent, SessionHandle, SessionWiring, SubagentOrigins, TurnKey,
+};
+use skills::SkillInfo;
+use tokio::sync::oneshot;
+
+use crate::config::{
+    available_provider_count, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
+    RunEditCards, ShowTimestamps, ThemePreference,
+};
+use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::settings_menu::StartupWrite;
+use crate::tui::{model_status_label, SystemKind};
+use crate::ui::{OverlayCommand, OverlayKind, OverlayRefresh, PromptQueueView, SessionView};
+
+use super::restore::RestoreCapture;
+use super::session_ops::{SessionFactory, SessionReplacePhase};
+
+pub(crate) struct CancelWait {
+    pub rx: oneshot::Receiver<Vec<RestoredQueueItem>>,
+    pub restore: Option<RestoreCapture>,
+    pub exit_ack: bool,
+    /// This ack must clear prompts that never appeared in the queue view.
+    pub ack_clears_unconfirmed: bool,
+}
+
+pub(crate) struct StatusSnapshot {
+    /// `/status` model row and the unhosted `model {label}` line.
+    /// Bare id, or `(provider) id` when more than one provider has models.
+    pub(crate) model: String,
+    pub(crate) route_name: String,
+    pub(crate) model_id: String,
+    pub(crate) reasoning: bool,
+    pub(crate) thinking: Option<ThinkingLevel>,
+    pub(crate) thinking_map: BTreeMap<ThinkingLevel, String>,
+    pub(crate) accepts_images: bool,
+    pub(crate) max_completion_tokens: u32,
+    pub(crate) used_tokens: Option<u64>,
+    pub(crate) context_window: u64,
+    pub(crate) auto_compact_threshold_percent: u8,
+    pub(crate) base_url: String,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum AfterCancel {
+    #[default]
+    None,
+    Exit(i32),
+    Delete,
+}
+
+/// Route list and default thinking shared with the session factory.
+#[derive(Clone)]
+struct SharedRouteCatalog {
+    inner: Arc<Mutex<SharedRouteCatalogInner>>,
+}
+
+struct SharedRouteCatalogInner {
+    routes: Vec<RouteSnapshot>,
+    default_thinking_level: ThinkingLevel,
+    origins: SubagentOrigins,
+    child_resolver: Option<Arc<dyn shell::ChildConfigResolver>>,
+}
+
+pub(crate) struct RootSessionConfig {
+    pub chosen: RouteSnapshot,
+    pub routes: Vec<RouteSnapshot>,
+    pub default_thinking_level: ThinkingLevel,
+    pub origins: SubagentOrigins,
+    pub catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
+}
+
+/// Process startup route, plus the live route `/new` and `/clear` read at call time.
+#[derive(Clone)]
+pub(crate) struct RouteMemory {
+    pub startup: RouteSnapshot,
+    pub live: Arc<Mutex<RouteSnapshot>>,
+    catalog: SharedRouteCatalog,
+    pub live_config: LiveRouteConfig,
+    startup_origin: Option<ProviderOrigin>,
+    /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
+    pub endpoint_inputs: ProcessEndpointInputs,
+}
+
+impl RouteMemory {
+    pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        let startup_origin = wiring
+            .startup_route
+            .as_ref()
+            .or(wiring.active_route.as_ref())
+            .and_then(|route| {
+                wiring
+                    .subagent_origins()
+                    .providers
+                    .get(&route.route_name)
+                    .cloned()
+            });
+        let child_resolver = wiring.child_config_resolver();
+        if let Some(ref resolver) = child_resolver {
+            resolver.sync_catalog_provider_origins(&wiring.subagent_origins().providers);
+        }
+        let catalog = SharedRouteCatalog {
+            inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
+                routes: wiring.routes.clone(),
+                default_thinking_level: wiring.default_thinking_level,
+                origins: wiring.subagent_origins().clone(),
+                child_resolver,
+            })),
+        };
+        if let Some(startup) = wiring.startup_route.clone() {
+            if let Some(live) = wiring.live_route.clone() {
+                return Self {
+                    startup,
+                    live,
+                    catalog,
+                    live_config: Arc::new(Mutex::new(None)),
+                    startup_origin,
+                    endpoint_inputs: ProcessEndpointInputs::default(),
+                };
+            }
+        }
+        let startup = match wiring.startup_route.clone() {
+            Some(startup) => startup,
+            None => route_snapshot_from_sampler(sampler),
+        };
+        let live = match wiring.live_route.clone() {
+            Some(live) => live,
+            None => Arc::new(Mutex::new(startup.clone())),
+        };
+        Self {
+            startup,
+            live,
+            catalog,
+            live_config: Arc::new(Mutex::new(None)),
+            startup_origin,
+            endpoint_inputs: ProcessEndpointInputs::default(),
+        }
+    }
+
+    pub(crate) fn routes(&self) -> Vec<RouteSnapshot> {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .routes
+            .clone()
+    }
+
+    pub(crate) fn default_thinking_level(&self) -> ThinkingLevel {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_thinking_level
+    }
+
+    pub(crate) fn set_routes(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+    ) {
+        let mut guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.routes = routes;
+        guard.default_thinking_level = default_thinking_level;
+        if let Some(ref resolver) = guard.child_resolver {
+            resolver.sync_catalog_routes(&guard.routes);
+        }
+    }
+
+    pub(crate) fn set_catalog_with_provider_origins(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+        providers: BTreeMap<String, ProviderOrigin>,
+    ) {
+        let mut guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.routes = routes;
+        guard.default_thinking_level = default_thinking_level;
+        guard.origins.providers = providers;
+        if let Some(ref resolver) = guard.child_resolver {
+            resolver.sync_catalog_routes(&guard.routes);
+            resolver.sync_catalog_provider_origins(&guard.origins.providers);
+        }
+    }
+
+    pub(crate) fn configuration_for_call(&self, resume: bool) -> RootSessionConfig {
+        let guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut config = RootSessionConfig {
+            chosen: self.for_call(resume),
+            routes: guard.routes.clone(),
+            default_thinking_level: guard.default_thinking_level,
+            origins: guard.origins.clone(),
+            catalog_provider_origins: guard.origins.providers.clone(),
+        };
+        drop(guard);
+        if !resume {
+            if let Some(active) = self
+                .live_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                let route = active.route;
+                match active.origins.providers.get(&route.route_name) {
+                    Some(origin) => {
+                        config
+                            .origins
+                            .providers
+                            .insert(route.route_name.clone(), origin.clone());
+                    }
+                    None => {
+                        config.origins.providers.remove(&route.route_name);
+                    }
+                }
+                config.chosen = route;
+            }
+        }
+        config
+    }
+
+    pub(crate) fn route_catalog_origins(
+        &self,
+        providers: BTreeMap<String, ProviderOrigin>,
+        bind_active: Option<RouteOriginBinding>,
+    ) -> RouteCatalogOrigins {
+        RouteCatalogOrigins {
+            providers,
+            startup: self.startup_origin.clone(),
+            live: self.live_config.clone(),
+            bind_active,
+        }
+    }
+
+    /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.
+    pub(crate) fn install(wiring: &mut SessionWiring, sampler: &SamplerConfig) -> Self {
+        let memory = Self::from_wiring(wiring, sampler);
+        if wiring.startup_route.is_none() {
+            wiring.startup_route = Some(memory.startup.clone());
+        }
+        if wiring.live_route.is_none() {
+            wiring.live_route = Some(memory.live.clone());
+        }
+        if wiring.active_route.is_none() {
+            wiring.active_route = Some(memory.for_call(false));
+        }
+        memory
+    }
+
+    pub(crate) fn for_call(&self, resume: bool) -> RouteSnapshot {
+        if resume {
+            return self.startup.clone();
+        }
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+pub(crate) struct SessionRuntime {
+    pub handle: SessionHandle,
+    pub permission: Arc<InteractivePermission>,
+    pub factory: SessionFactory,
+    pub config_path: Option<PathBuf>,
+    pub skill_user_dir: Option<PathBuf>,
+    pub skill_home: Option<PathBuf>,
+    pub queue: PromptQueueView,
+    pub active_ask: Option<PermissionAsk>,
+    pub queued_asks: VecDeque<PermissionAsk>,
+    pub cancel_wait: Option<CancelWait>,
+    pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
+    pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
+    pub mcp_rx: Option<oneshot::Receiver<Result<(), String>>>,
+    pub mcp_cache: Vec<McpServerInfo>,
+    pub skills_rx: Option<oneshot::Receiver<Result<(), String>>>,
+    pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
+    pub skills_cache: Vec<SkillInfo>,
+    pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
+    pub pending_delete: bool,
+    pub pending_rewind: Option<u64>,
+    pub after_cancel: AfterCancel,
+    pub pending_line: Option<String>,
+    pub replace_phase: Option<SessionReplacePhase>,
+    pub status: StatusSnapshot,
+    pub catalog: ProviderCatalog,
+    pub follow_up: FollowUpBehavior,
+    pub running_key: Option<TurnKey>,
+    pub echoed: HashSet<String>,
+    pub reported_completed_tasks: HashSet<String>,
+    pub startup_model: String,
+    pub startup_choices: Vec<String>,
+    pub startup_writes: Vec<StartupWrite>,
+    pub images_omitted_noted: bool,
+    pub theme: ThemePreference,
+    pub run_edit: RunEditCards,
+    pub show_timestamps: ShowTimestamps,
+    pub live_auto_compact_threshold: Arc<AtomicU8>,
+    pub route_memory: RouteMemory,
+}
+
+impl SessionRuntime {
+    pub(crate) fn sync_status_from_live(&mut self) {
+        let live = self
+            .route_memory
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if live.model_id.is_empty() {
+            return;
+        }
+        let unnamed = live.route_name.is_empty();
+        self.status.route_name = if unnamed {
+            "default".to_string()
+        } else {
+            live.route_name.clone()
+        };
+        self.status.model_id = live.model_id.clone();
+        self.status.model = model_status_label(
+            &self.status.model_id,
+            &self.status.route_name,
+            available_provider_count(&self.catalog),
+        );
+        self.status.reasoning = live.reasoning;
+        self.status.thinking = live.startup_thinking;
+        self.status.thinking_map = live.thinking_map;
+        self.status.accepts_images = live.endpoint.accepts_images;
+        self.status.max_completion_tokens = live.endpoint.max_completion_tokens;
+        if live.endpoint.context_window > 0 {
+            self.status.context_window = live.endpoint.context_window;
+        }
+        if !live.endpoint.base_url.is_empty() {
+            self.status.base_url = live.endpoint.base_url;
+        }
+    }
+
+    pub(crate) fn seed_completed_tasks(&mut self, items: &[ConversationItem]) {
+        for item in items {
+            if let ConversationItem::BackgroundTaskNotice(notice) = item {
+                for entry in &notice.entries {
+                    self.reported_completed_tasks.insert(entry.task_id.clone());
+                }
+            }
+        }
+        if let Some(tasks) = self.handle.tasks() {
+            for snapshot in tasks.snapshots() {
+                if !snapshot.status.is_running() {
+                    self.reported_completed_tasks.insert(snapshot.id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_task_event(&mut self, event: &SessionEvent, view: &mut dyn SessionView) {
+        if let SessionEvent::TaskCompleted {
+            task_id,
+            label,
+            termination,
+            output_drain_incomplete,
+            cleanup_unconfirmed,
+            log_availability,
+            ..
+        } = event
+        {
+            if self.reported_completed_tasks.insert(task_id.clone()) {
+                let is_err = *cleanup_unconfirmed
+                    || *output_drain_incomplete
+                    || matches!(
+                        termination,
+                        tools::TerminationReason::TimedOut
+                            | tools::TerminationReason::Signaled(_)
+                            | tools::TerminationReason::WaitError(_)
+                    )
+                    || matches!(termination, tools::TerminationReason::Exited(code) if *code != 0)
+                    || matches!(
+                        log_availability,
+                        tools::LogAvailability::Evicted | tools::LogAvailability::Incomplete(_)
+                    );
+                let kind = if is_err {
+                    SystemKind::Error
+                } else {
+                    SystemKind::Info
+                };
+                let msg = format_task_completion_line(
+                    task_id,
+                    label,
+                    termination,
+                    *output_drain_incomplete,
+                    *cleanup_unconfirmed,
+                    log_availability,
+                );
+                view.system(&msg, kind);
+            }
+        }
+    }
+
+    pub(crate) async fn apply_task_lifecycle_event(
+        &mut self,
+        event: &SessionEvent,
+        view: &mut dyn SessionView,
+    ) {
+        self.apply_task_event(event, view);
+        let is_task_lifecycle = matches!(
+            event,
+            SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
+        ) || matches!(
+            event,
+            SessionEvent::SubagentTranscript { event: inner, .. }
+                if matches!(
+                    inner.as_ref(),
+                    SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
+                )
+        );
+        if is_task_lifecycle && view.overlay_open(OverlayKind::Tasks) {
+            match self.handle.list_tree_tasks().await {
+                Ok(tasks) => {
+                    let _ = view
+                        .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
+                }
+                Err(err) => view.system(
+                    &format!("failed to refresh background tasks: {err}"),
+                    SystemKind::Error,
+                ),
+            }
+        }
+    }
+}
+
+pub(crate) fn format_task_completion_line(
+    task_id: &str,
+    label: &str,
+    termination: &tools::TerminationReason,
+    output_drain_incomplete: bool,
+    cleanup_unconfirmed: bool,
+    log_availability: &tools::LogAvailability,
+) -> String {
+    let status_str = if cleanup_unconfirmed {
+        "cleanup unconfirmed".to_string()
+    } else {
+        match termination {
+            tools::TerminationReason::Exited(0) => "completed (exit 0)".to_string(),
+            tools::TerminationReason::Exited(code) => format!("failed (exit {code})"),
+            tools::TerminationReason::Signaled(sig) => format!("failed (signal {sig})"),
+            tools::TerminationReason::TimedOut => "timed out".to_string(),
+            tools::TerminationReason::UserStopped => "stopped by user".to_string(),
+            tools::TerminationReason::ModelStopped => "stopped by model".to_string(),
+            tools::TerminationReason::SessionClosed => "session closed".to_string(),
+            tools::TerminationReason::InterruptedOnRestart => "interrupted on restart".to_string(),
+            tools::TerminationReason::WaitError(err) => format!("wait error: {err}"),
+            tools::TerminationReason::Unknown => "unknown".to_string(),
+        }
+    };
+    let mut qualifiers = String::new();
+    if output_drain_incomplete {
+        qualifiers.push_str(" [drain incomplete]");
+    }
+    match log_availability {
+        tools::LogAvailability::Incomplete(reason) => {
+            qualifiers.push_str(&format!(" [log incomplete: {reason}]"));
+        }
+        tools::LogAvailability::Evicted => {
+            qualifiers.push_str(" [log evicted]");
+        }
+        tools::LogAvailability::Unavailable => {
+            qualifiers.push_str(" [log unavailable]");
+        }
+        tools::LogAvailability::Available => {}
+    }
+    format!("background task {task_id} ({label}): {status_str}{qualifiers}")
+}
+
+/// Paint the status bar from the live model id. One provider stays a bare id.
+pub(crate) fn publish_model_footer(
+    view: &mut dyn SessionView,
+    status: &StatusSnapshot,
+    catalog: &ProviderCatalog,
+) {
+    view.set_model_footer(
+        &status.model_id,
+        &status.route_name,
+        available_provider_count(catalog),
+        status.thinking.map(|level| level.as_str()),
+    );
+}

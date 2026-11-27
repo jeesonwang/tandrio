@@ -1063,8 +1063,11 @@ fn model_fixture_route(model: &str) -> shell::RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: std::collections::BTreeMap::new(),
     }
@@ -1090,7 +1093,7 @@ pub async fn register_legacy_model_selection(coverage: &mut ExecutionCoverage) {
     };
     let mut init = init_params(1);
     init["clientCapabilities"] =
-        json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}});
+        json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}});
     let (_, initialized) = live.exchange("initialize", init, None).await;
     assert!(initialized.get("result").is_some(), "{initialized}");
     let (open_id, created) = live
@@ -1098,7 +1101,7 @@ pub async fn register_legacy_model_selection(coverage: &mut ExecutionCoverage) {
         .await;
     assert!(created.get("result").is_some(), "{created}");
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let model_id = created["result"]["_meta"]["nanobuild"]["models"]["availableModels"]
+    let model_id = created["result"]["_meta"]["tandrio"]["models"]["availableModels"]
         .as_array()
         .unwrap()
         .iter()
@@ -1301,11 +1304,11 @@ pub async fn register_legacy_model_selection(coverage: &mut ExecutionCoverage) {
             LegacyRejectKind::Missing => (),
             LegacyRejectKind::WrongVersion => {
                 init["clientCapabilities"] =
-                    json!({"_meta":{"nanobuild":{"version":2,"legacyModelSelection":{}}}})
+                    json!({"_meta":{"tandrio":{"version":2,"legacyModelSelection":{}}}})
             }
             LegacyRejectKind::NonObject => {
                 init["clientCapabilities"] =
-                    json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":false}}})
+                    json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":false}}})
             }
             LegacyRejectKind::RawModel => unreachable!(),
         }
@@ -1520,7 +1523,7 @@ pub async fn reject_unknown_session_with_unusable_model() {
     };
     let mut init = init_params(1);
     init["clientCapabilities"] =
-        json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}});
+        json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}});
     live.exchange("initialize", init, None).await;
     let (open_id, created) = live
         .exchange("session/new", open_params(&live, None), None)

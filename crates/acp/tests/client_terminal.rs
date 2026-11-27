@@ -234,12 +234,12 @@ async fn terminal_cancel_and_background_ownership() {
     let dir = tempfile::tempdir().unwrap();
     let tasks = Arc::new(TaskRegistry::new());
     let backend: Arc<dyn CommandBackend> = Arc::clone(&terminal) as Arc<dyn CommandBackend>;
-    let tool = BashTool {
-        registry: Arc::new(BashRegistry::new()),
-        state: Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
-        tasks: Arc::clone(&tasks),
-        backend,
-    };
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        Arc::clone(&tasks),
+    )
+    .with_backend(backend);
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
         .with_execution(execution("background"));
     let run_tool = tool;
@@ -251,8 +251,7 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "printf hello-from-term".into(),
                     timeout: None,
                     description: None,
-                    background: Some(true),
-                    block_until_ms: None,
+                    block_until_ms: Some(0),
                 },
             )
             .await
@@ -295,6 +294,8 @@ async fn terminal_cancel_and_background_ownership() {
         TaskOutputArgs {
             task_ids: vec![task_id.clone()],
             timeout: Some(0),
+            offset: None,
+            length: None,
         },
     )
     .await;
@@ -303,12 +304,12 @@ async fn terminal_cancel_and_background_ownership() {
 
     script.reset_counts();
     script.exited.lock().expect("exited").clear();
-    let kill_tool = BashTool {
-        registry: Arc::new(BashRegistry::new()),
-        state: Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
-        tasks: Arc::clone(&tasks),
-        backend: Arc::clone(&terminal) as Arc<dyn CommandBackend>,
-    };
+    let kill_tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        Arc::clone(&tasks),
+    )
+    .with_backend(Arc::clone(&terminal) as Arc<dyn CommandBackend>);
     let kill_ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
         .with_execution(execution("subagent"));
     let kill_run = tokio::spawn(async move {
@@ -319,8 +320,7 @@ async fn terminal_cancel_and_background_ownership() {
                     command: "sleep 30".into(),
                     timeout: None,
                     description: None,
-                    background: Some(true),
-                    block_until_ms: None,
+                    block_until_ms: Some(0),
                 },
             )
             .await
@@ -794,12 +794,12 @@ async fn terminal_rpc_wait_error_is_redacted_from_bash_result() {
         .remote();
     let backend = Arc::new(ClientTerminalBackend::new(caps, registry));
     let dir = tempfile::tempdir().unwrap();
-    let tool = BashTool {
-        registry: Arc::new(BashRegistry::new()),
-        state: Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
-        tasks: Arc::new(TaskRegistry::new()),
-        backend: backend as Arc<dyn CommandBackend>,
-    };
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        Arc::new(TaskRegistry::new()),
+    )
+    .with_backend(backend as Arc<dyn CommandBackend>);
     let context = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
         .with_execution(execution("redact-sess"));
     let task = tokio::spawn(async move {
@@ -809,7 +809,6 @@ async fn terminal_rpc_wait_error_is_redacted_from_bash_result() {
                 command: "true".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -1487,7 +1486,7 @@ async fn private_script_stays_outside_the_workspace() {
     let gateway = rig.gateway();
     let registry = gateway.lifecycle().registry();
     let workspace = tempfile::tempdir().unwrap();
-    let inside = workspace.path().join(".nanobuild").join("terminals");
+    let inside = workspace.path().join(".tandrio").join("terminals");
     let script = Script::new();
     let caps = TerminalCaps::new(true)
         .with_timeout(Duration::from_secs(5))
@@ -1513,7 +1512,7 @@ async fn private_script_stays_outside_the_workspace() {
     );
     assert!(
         !inside.exists() || dir_is_empty(&inside),
-        "must not write {{cwd}}/.nanobuild/terminals"
+        "must not write {{cwd}}/.tandrio/terminals"
     );
     let job_dir = script_path.parent().expect("job dir");
     assert_mode(job_dir, 0o700);
@@ -1545,7 +1544,7 @@ async fn private_script_stays_outside_the_workspace() {
         .run(
             &ctx,
             tools::implementations::read_file::ReadFileArgs {
-                target_file: ".nanobuild/terminals".into(),
+                target_file: ".tandrio/terminals".into(),
                 offset: None,
                 limit: None,
             },
@@ -1611,18 +1610,18 @@ async fn terminal_capability_without_shared_filesystem_is_remote() {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let terminals = rig.cwd().join(".nanobuild").join("terminals");
+    let terminals = rig.cwd().join(".tandrio").join("terminals");
     assert!(
         !terminals.exists(),
         "terminal capability wrote a workspace terminal dir at {}",
         terminals.display()
     );
     assert!(
-        !command.contains(".nanobuild/terminals"),
+        !command.contains(".tandrio/terminals"),
         "client received an agent-local workspace path: {command} args={args:?}"
     );
     assert!(
-        args.iter().all(|arg| !arg.contains(".nanobuild/terminals")),
+        args.iter().all(|arg| !arg.contains(".tandrio/terminals")),
         "client args point at the agent workspace: {args:?}"
     );
     assert!(
@@ -1677,10 +1676,10 @@ async fn helper_channel_is_the_client_argv() {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    assert_eq!(command, "nanobuild-acp-helper");
+    assert_eq!(command, "tandrio-acp-helper");
     assert_eq!(args, vec![format!("nbjob1_{token}")]);
     assert!(
-        !rig.cwd().join(".nanobuild").join("terminals").exists(),
+        !rig.cwd().join(".tandrio").join("terminals").exists(),
         "helper channel wrote an agent-local terminal directory"
     );
     assert!(
@@ -1704,7 +1703,7 @@ impl acp::TerminalHelper for FakeHelper {
         spec: tools::CommandSpec,
     ) -> tools::BackendResult<tools::PreparedShellJob> {
         Ok(tools::PreparedShellJob {
-            program: "nanobuild-acp-helper".into(),
+            program: "tandrio-acp-helper".into(),
             args: vec![format!("nbjob1_{}", self.token)],
             cwd: spec.cwd.clone(),
             job: tools::HelperJobId {
@@ -1902,7 +1901,7 @@ fn scripted_bash_background(command: &str) -> sampler::ScriptedResponse {
         vec![protocol::ToolCall {
             id: "bash-owned".into(),
             name: "bash".into(),
-            arguments: format!(r#"{{"command":"{command}","background":true}}"#),
+            arguments: format!(r#"{{"command":"{command}","block_until_ms":0}}"#),
         }],
     );
     response.stop_reason = Some(protocol::StopReason::ToolCalls);
@@ -2291,7 +2290,7 @@ impl acp::TerminalHelper for RealSnapshotHelper {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires cargo build -p nanobuild --bin nanobuild-acp-helper first"]
+#[ignore = "requires cargo build -p tandrio --bin tandrio-acp-helper first"]
 async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
     let bin = std::env::current_exe()
         .unwrap()
@@ -2299,7 +2298,7 @@ async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("nanobuild-acp-helper");
+        .join("tandrio-acp-helper");
     assert!(
         bin.is_file(),
         "build the actual helper binary before this opt-in integration test"
@@ -2312,7 +2311,7 @@ async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
     let mut cfg = mcp::McpServerConfig::stdio("helper", bin.display().to_string());
     cfg.role = mcp::McpServerRole::WorkspaceHelper;
     cfg.env.insert(
-        "NANOBUILD_HELPER_ROOT".into(),
+        "TANDRIO_HELPER_ROOT".into(),
         root.path().display().to_string(),
     );
     let mut configs = std::collections::BTreeMap::new();
@@ -2350,7 +2349,7 @@ async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
     let (program, args) = last_create_argv(&script);
     let child = tokio::process::Command::new(program)
         .args(args)
-        .env("NANOBUILD_HELPER_ROOT", root.path())
+        .env("TANDRIO_HELPER_ROOT", root.path())
         .output()
         .await
         .unwrap();

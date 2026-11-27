@@ -1,0 +1,756 @@
+use super::*;
+
+fn changes_paint_key(
+    snapshot: &tools::SessionChangesSnapshot,
+) -> (
+    tools::ChangesAvailability,
+    bool,
+    Vec<tools::FileChangeSnapshot>,
+) {
+    (
+        snapshot.availability,
+        snapshot.durable,
+        snapshot.files.clone(),
+    )
+}
+
+impl TuiView {
+    pub(crate) fn bind_changes(&mut self, session_id: &str) {
+        self.changes_generation = self.changes_generation.saturating_add(1);
+        self.bound_changes_session = session_id.to_string();
+        self.changes = tools::SessionChangesSnapshot {
+            parent_session_id: session_id.to_string(),
+            revision: 0,
+            availability: tools::ChangesAvailability::Loading,
+            durable: false,
+            files: Vec::new(),
+        };
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_generation(&self) -> u64 {
+        self.changes_generation
+    }
+
+    pub(crate) fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        if !crate::tui::changes_snapshot_applies(
+            &self.bound_changes_session,
+            self.changes_generation,
+            self.changes_generation,
+            snapshot,
+        ) {
+            return;
+        }
+        if snapshot.revision < self.changes.revision {
+            return;
+        }
+        if snapshot == &self.changes {
+            return;
+        }
+        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot);
+        self.changes = snapshot.clone();
+        if paint_changed {
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn set_branch_segment(&mut self, segment: Option<BranchSegment>) {
+        self.branch_segment = segment;
+        self.dirty = true;
+    }
+
+    pub(super) fn poll_branch(&mut self, now: Instant) {
+        let before = self.branch_cache.shown().cloned();
+        let after = self.branch_cache.poll(now).cloned();
+        if before != after {
+            self.set_branch_segment(after);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn branch_refresh_requested(&self) -> bool {
+        self.branch_cache.refresh_requested()
+    }
+
+    pub(crate) fn set_subagents(&mut self, rows: &[tools::AgentSnapshot]) {
+        self.subagents = rows
+            .iter()
+            .filter(|row| row.canonical_path != "/root")
+            .cloned()
+            .collect();
+        subagents_overlay::sort_snapshots_owned(&mut self.subagents);
+        self.transcript.sync_subagent_rows(&self.subagents);
+        for view in &mut self.subagent_view_stack {
+            view.transcript.sync_subagent_rows(&self.subagents);
+        }
+        self.reconcile_subagent_mirrors();
+        self.sync_agents_row_count();
+        self.dirty = true;
+    }
+
+    pub(crate) fn sync_agents_row_count(&mut self) {
+        if self.overlays.agents.is_none() {
+            return;
+        }
+        let width = self.content_cols().saturating_sub(2).max(1);
+        let rows = subagents_overlay::render_lines(&self.subagents, width).len();
+        let Some(state) = self.overlays.agents.as_mut() else {
+            return;
+        };
+        state.rows = rows;
+        if rows == 0 {
+            state.selected = 0;
+        } else if state.selected >= rows {
+            state.selected = rows.saturating_sub(1);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshot] {
+        &self.subagents
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subagent_open_request(&self) -> Option<&str> {
+        self.subagent_open_request.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subagent_row_status_label(&self, agent_path: &str) -> Option<&'static str> {
+        self.transcript
+            .subagent_status(agent_path)
+            .map(subagents_overlay::status_word)
+    }
+
+    pub(super) fn record_selected_subagent_open(&mut self) {
+        if self.overlays.agents.is_none() {
+            return;
+        }
+        self.sync_agents_row_count();
+        let selected = match self.overlays.agents.as_ref() {
+            Some(state) => state.selected,
+            None => return,
+        };
+        let ordered = subagents_overlay::sort_snapshots(&self.subagents);
+        let agent_id = match ordered.get(selected) {
+            Some(snap) => snap.canonical_path.clone(),
+            None => return,
+        };
+        self.overlays.agents = None;
+        self.subagent_open_request = Some(agent_id);
+    }
+
+    fn live_subagent_rail_clock(&self) -> bool {
+        self.geometry.rail_area.width > 0
+            && self.geometry.rail_area.height > 0
+            && self.subagents.iter().any(|snap| {
+                matches!(
+                    snap.status,
+                    tools::AgentStatus::PendingInit | tools::AgentStatus::Running
+                )
+            })
+    }
+
+    fn subagent_elapsed_signature(&self) -> Option<String> {
+        if !self.live_subagent_rail_clock() {
+            return None;
+        }
+        super::super::rail::subagent_clock_signature(&self.subagents, chrono::Utc::now())
+    }
+
+    fn subagent_elapsed_due(&self) -> bool {
+        match self.subagent_elapsed_signature() {
+            Some(next) => self.painted_subagent_elapsed.as_deref() != Some(next.as_str()),
+            None => false,
+        }
+    }
+
+    pub(super) fn note_painted_subagent_elapsed(&mut self) {
+        self.painted_subagent_elapsed = self.subagent_elapsed_signature();
+    }
+}
+
+fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshot>, snapshot: tools::AgentSnapshot) {
+    if snapshot.canonical_path == "/root" {
+        return;
+    }
+    if let Some(slot) = rows
+        .iter_mut()
+        .find(|row| row.canonical_path == snapshot.canonical_path)
+    {
+        *slot = snapshot;
+    } else {
+        rows.push(snapshot);
+    }
+    subagents_overlay::sort_snapshots_owned(rows);
+}
+
+impl SessionView for TuiView {
+    fn echo_user(&mut self, text: &str) {
+        self.return_to_bottom();
+        self.transcript.echo_user(text, Local::now());
+        self.dirty = true;
+    }
+
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.return_to_bottom();
+        self.transcript
+            .echo_skill_user(prompt_id, name, original_input, Local::now());
+        self.dirty = true;
+    }
+
+    fn begin_turn(&mut self) {
+        let now = Instant::now();
+        self.transcript.begin_turn(now);
+        self.turn_status.begin_turn(now);
+        self.dirty = true;
+    }
+
+    fn apply_event(&mut self, event: &SessionEvent) {
+        // The wrapper is the child stream. Keep it off the parent transcript.
+        if let SessionEvent::SubagentTranscript {
+            correlation, event, ..
+        } = event
+        {
+            self.note_subagent_transcript(correlation, event);
+            return;
+        }
+        if let SessionEvent::Notice { text } = event {
+            self.toast(text, Duration::from_secs(2), ToastKind::Info);
+            return;
+        }
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            self.branch_cache.request_refresh();
+        }
+        if let SessionEvent::TodosUpdated {
+            items, generation, ..
+        } = event
+        {
+            if *generation > self.todo_generation {
+                self.todo_generation = *generation;
+                self.todos = items.clone();
+                self.todo_scroll_manual = false;
+                self.todo_scroll = clamp_todo_scroll(self.todos.len(), self.todo_scroll);
+            }
+        }
+        if let SessionEvent::SubagentUpdated { snapshot } = event {
+            if snapshot.canonical_path != "/root" {
+                upsert_subagent(&mut self.subagents, snapshot.clone());
+                self.note_subagent_unloaded(snapshot);
+                let now_local = Local::now();
+                let now_instant = Instant::now();
+                for view in &mut self.subagent_view_stack {
+                    view.transcript.apply_event(event, now_local, now_instant);
+                }
+                self.sync_agents_row_count();
+                self.dirty = true;
+            }
+        }
+        if let SessionEvent::ForegroundBashSpawned { call_id } = event {
+            self.foreground_bash_spawned(call_id);
+        }
+        if let SessionEvent::ForegroundBashCleared { call_id } = event {
+            self.foreground_bash_cleared(call_id);
+        }
+        let now = Instant::now();
+        let child_permission = self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.source_agent_id.is_some());
+        if matches!(
+            event,
+            SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
+        ) && self.permission.is_some()
+            && !child_permission
+        {
+            permission_overlay::clear_state(self);
+            self.transcript.permission_resolved(false);
+        }
+        self.turn_status.apply_event(event, now);
+        if let SessionEvent::Usage { used_tokens } = event {
+            self.used_tokens = Some(*used_tokens);
+        }
+        self.transcript
+            .apply_event(event, Local::now(), Instant::now());
+        self.note_new_output();
+        self.dirty = true;
+    }
+
+    fn system(&mut self, text: &str, kind: SystemKind) {
+        self.transcript.system(text, kind);
+        self.note_new_output();
+        self.dirty = true;
+    }
+
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.cancel_esc_arm();
+        if ask.is_some() {
+            self.overlays.help = None;
+            self.overlays.settings = None;
+            self.overlays.copy = None;
+            self.overlays.status = None;
+            self.overlays.agents = None;
+            self.overlays.model = None;
+            self.overlays.effort = None;
+            self.overlays.rename = None;
+            self.overlays.yield_queue();
+        }
+        permission_overlay::clear_state(self);
+        match ask {
+            Some((name, summary)) => {
+                self.transcript.set_permission_ask(name, summary);
+                self.note_new_output();
+                self.permission = Some(PermissionCardState::new(name, summary));
+                self.last_permission_click = None;
+                self.turn_status
+                    .set_permission_waiting(true, Instant::now());
+            }
+            None => {
+                self.turn_status
+                    .set_permission_waiting(false, Instant::now());
+                self.restore_queue_if_pending();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+        self.cancel_esc_arm();
+        self.overlays.help = None;
+        self.overlays.settings = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.agents = None;
+        self.overlays.model = None;
+        self.overlays.effort = None;
+        self.overlays.rename = None;
+        self.overlays.yield_queue();
+        permission_overlay::clear_state(self);
+        let source_agent = preview
+            .source_agent_path
+            .as_ref()
+            .or(preview.source_session_id.as_ref())
+            .or(preview.source_agent_id.as_ref())
+            .cloned();
+        // A child preview shares call ids with the parent transcript. Its tool
+        // row lives on the child mirror; completion never reaches this scrollback.
+        if source_agent.is_none() {
+            self.transcript.set_permission_preview(name, preview);
+        }
+        let mut state = PermissionCardState::new(name, &preview.summary);
+        state.source_agent_id = source_agent.clone();
+        state.source_agent_path = preview.source_agent_path.clone();
+        state.command = match &preview.display {
+            Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
+            Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
+                Some(mcp.arguments_preview.clone())
+            }
+            _ => None,
+        };
+        if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
+            state.edit_preview = true;
+            state.summary = format!(
+                "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
+                tools::workspace_display_path(&self.cwd, &edit.path)
+            );
+        }
+        self.permission = Some(state);
+        self.note_new_output();
+        // A child ask stays on screen after the parent turn ends. It must not
+        // light the parent status line while the session is idle.
+        if source_agent.is_none() {
+            self.turn_status
+                .set_permission_waiting(true, Instant::now());
+        }
+        self.dirty = true;
+    }
+
+    fn permission_resolved(&mut self, allowed: bool) {
+        let child = self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.source_agent_id.is_some());
+        if !child {
+            self.transcript.permission_resolved(allowed);
+        }
+        self.note_new_output();
+        permission_overlay::clear_state(self);
+        self.turn_status
+            .set_permission_waiting(false, Instant::now());
+        self.restore_queue_if_pending();
+        self.dirty = true;
+    }
+
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+        self.bypass = bypass;
+        self.accept_edits = accept_edits;
+        self.dirty = true;
+    }
+
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        self.steer = behavior == FollowUpBehavior::Steer;
+        self.dirty = true;
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference) {
+        self.theme = theme;
+        self.dirty = true;
+    }
+
+    fn set_run_edit_cards(&mut self, cards: RunEditCards) {
+        self.run_edit = cards;
+        self.transcript.set_run_edit_cards(cards);
+        self.sync_open_child_settings();
+        self.dirty = true;
+    }
+
+    fn set_show_timestamps(&mut self, show: ShowTimestamps) {
+        self.transcript.set_show_timestamps(show.enabled());
+        self.sync_open_child_settings();
+        self.dirty = true;
+    }
+
+    fn set_cancelling(&mut self) {
+        self.turn_status.set_cancelling(Instant::now());
+        self.dirty = true;
+    }
+
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        let previous_ids: Vec<String> = self
+            .queued
+            .iter()
+            .map(|row| row.prompt_id.clone())
+            .collect();
+        let prev_selected = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        let prev_len = self.overlays.queue_prev_len;
+        self.queued = queue.queued.clone();
+        let new_len = self.queued.len();
+        if new_len == 0 {
+            self.overlays.hide_queue();
+        } else if self.overlays.queue.is_some() {
+            let prev_len = self.overlays.queue_prev_len;
+            if let Some(pane) = self.overlays.queue.as_mut() {
+                pane.selected = pane.selected.min(new_len - 1);
+                if new_len > prev_len {
+                    pane.selected = newest_queued_index(&previous_ids, &self.queued);
+                }
+            }
+            self.overlays.queue_prev_len = new_len;
+        } else if (self.overlays.queue_prev_len == 0 || new_len > self.overlays.queue_prev_len)
+            && !self.queue_slot_occupied()
+        {
+            self.auto_show_unfocused_queue();
+        } else {
+            self.overlays.queue_prev_len = new_len;
+        }
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
+        if let Some(session) = self.editing_queue.as_ref() {
+            let id = session.prompt_id.as_str();
+            if queue.queued.iter().any(|row| row.prompt_id == id) {
+                if let Some(pane) = self.overlays.queue.as_mut() {
+                    if let Some(idx) = queue.queued.iter().position(|row| row.prompt_id == id) {
+                        pane.selected = idx;
+                    }
+                }
+            } else if queue.running_prompt_id.as_deref() == Some(id) {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+            } else {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+                self.toast(
+                    "queued prompt is no longer in the queue",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+            }
+        }
+        let selected_now = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        // A non-tail delete keeps the same index. Length is what says the row changed.
+        if new_len > 0 && (new_len != prev_len || selected_now != prev_selected) {
+            self.overlays.reveal_queue();
+        }
+        self.dirty = true;
+    }
+
+    fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        self.model_provider.clear();
+        self.model_provider_count = 0;
+        self.thinking_level = None;
+        self.dirty = true;
+    }
+
+    fn set_model_footer(
+        &mut self,
+        model_id: &str,
+        provider: &str,
+        provider_count: usize,
+        thinking: Option<&str>,
+    ) {
+        self.model = model_id.to_string();
+        self.model_provider = provider.to_string();
+        self.model_provider_count = provider_count;
+        self.thinking_level = thinking.map(str::to_string);
+        self.dirty = true;
+    }
+
+    fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
+        let _ = branch;
+        self.cwd = cwd.to_path_buf();
+        self.transcript.set_cwd(cwd);
+        self.sync_open_child_settings();
+        self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
+        self.branch_cache.set_cwd(cwd);
+        self.branch_cache.request_refresh();
+        self.set_branch_segment(self.branch_cache.shown().cloned());
+    }
+
+    fn set_context_window(&mut self, window: u64) {
+        self.context_window = window;
+        self.dirty = true;
+    }
+
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        self.auto_compact_threshold_percent = percent;
+        self.dirty = true;
+    }
+
+    fn clear_todos(&mut self) {
+        TuiView::clear_todos(self);
+    }
+
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshot]) {
+        TuiView::set_subagents(self, snapshots);
+    }
+
+    fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        self.replace_running_tasks(tasks);
+    }
+
+    fn set_rewind_background_warning(&mut self, warning: Option<String>) {
+        self.overlays.rewind_background_warning = warning;
+    }
+
+    fn bind_changes(&mut self, session_id: &str) {
+        TuiView::bind_changes(self, session_id);
+    }
+
+    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        TuiView::set_changes(self, snapshot);
+    }
+
+    fn needs_running_task_poll(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
+        self.subagent_reader = reader;
+    }
+
+    fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.transcript
+            .replace_items_with_subagents(items, &self.subagents);
+        self.activity_state.clear();
+        self.activity_units.clear();
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.return_to_bottom();
+        self.selection = None;
+        self.text_selection = None;
+        self.geometry.header_hits.clear();
+        self.geometry.body_hits.clear();
+        self.anchor = None;
+        self.active_spawned_foreground_bashes.clear();
+        self.dirty = true;
+    }
+
+    fn foreground_bash_spawned(&mut self, call_id: &str) {
+        self.active_spawned_foreground_bashes.insert(call_id.to_string());
+        self.dirty = true;
+    }
+
+    fn foreground_bash_cleared(&mut self, call_id: &str) {
+        self.active_spawned_foreground_bashes.remove(call_id);
+        self.dirty = true;
+    }
+
+    fn reset_for_session(&mut self) {
+        self.active_spawned_foreground_bashes.clear();
+        self.subagent_view_stack.clear();
+        self.subagent_mirrors.clear();
+        self.subagent_seen_resident.clear();
+        self.subagent_reloaded_needs_disk.clear();
+        self.subagent_open_request = None;
+        self.dirty = true;
+    }
+
+    fn reset_usage(&mut self) {
+        self.used_tokens = None;
+        self.dirty = true;
+    }
+
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(16)
+    }
+
+    fn branch_poll_interval(&self) -> Option<Duration> {
+        Some(crate::tui::BRANCH_REFRESH_INTERVAL)
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.dirty
+            || self.tool_animation_active()
+            || self.turn_status.animation_active()
+            || self.toast.as_ref().is_some_and(|toast| toast.visible)
+            || self.copy_in_flight > 0
+            || self.paste_in_flight > 0
+            || self.branch_cache.refresh_requested()
+            || self.branch_cache.probe_in_flight()
+            || self.live_subagent_rail_clock()
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.poll_branch(now);
+        self.drain_copy_results();
+        self.drain_paste_results();
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.visible && now >= toast.until)
+        {
+            self.toast = None;
+            self.dirty = true;
+        }
+        let tool_animate = self.tool_animation_active()
+            && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
+        if tool_animate {
+            self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
+            self.last_animation_frame = now;
+        }
+        let status_animate = self.turn_status.advance(now);
+        let elapsed_due = self.subagent_elapsed_due();
+        if self.dirty || tool_animate || status_animate || elapsed_due {
+            let _ = self.draw_frame(now);
+        }
+    }
+
+    fn input_is_empty(&self) -> bool {
+        self.input.is_empty()
+    }
+
+    fn input_text(&self) -> String {
+        self.input.buffer().to_string()
+    }
+
+    fn clear_input(&mut self) {
+        self.cancel_esc_arm();
+        self.input.clear();
+        self.note_composer_replaced();
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.cancel_esc_arm();
+        self.input.set_text(text);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input(&mut self) -> Option<String> {
+        self.cancel_esc_arm();
+        if !self.input.image_spans().is_empty() {
+            return None;
+        }
+        let text = self.input.submit();
+        self.note_composer_replaced();
+        self.sync_mention_list();
+        self.dirty = true;
+        text
+    }
+
+    fn input_draft(&self) -> ComposerDraft {
+        let (text, image_spans) = self.input.materialized_draft();
+        ComposerDraft {
+            text,
+            image_spans,
+            image_counter: self.input.image_counter(),
+        }
+    }
+
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.cancel_esc_arm();
+        self.input
+            .restore_draft(&draft.text, &draft.image_spans, draft.image_counter);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input_submission(&mut self) -> Option<Submission> {
+        self.cancel_esc_arm();
+        let composer_was_empty =
+            self.input.buffer().is_empty() && self.input.image_spans().is_empty();
+        let had_parked = self.input.has_pending_continuation();
+        let submission = self.input.take_submission();
+        let empty_noop = submission.is_none() && composer_was_empty && !had_parked;
+        if !empty_noop {
+            self.note_composer_replaced();
+            self.sync_mention_list();
+            self.dirty = true;
+        }
+        submission
+    }
+
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        if operation.is_some() {
+            self.turn_status.clear_cancelling();
+        }
+        self.turn_status.set_ui_operation(operation, Instant::now());
+        self.dirty = true;
+    }
+
+    fn set_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        self.install_session_image_store(session_id, store);
+    }
+
+    fn set_session_replace_pending(&mut self, pending: bool) {
+        self.replace_pending = pending;
+        self.dirty = true;
+    }
+
+    fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+        self.show_toast(text, duration, kind);
+    }
+
+    fn hosts_overlays(&self) -> bool {
+        true
+    }
+
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        self.overlays.is_open(kind)
+    }
+
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        self.handle_overlay_command(cmd)
+    }
+
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.skill_slash = entries.to_vec();
+        self.input.set_skill_slash_entries(entries);
+        self.dirty = true;
+    }
+
+    fn add_exit_warnings(&mut self, warnings: Vec<String>) {
+        self.exit_warnings.extend(warnings);
+    }
+}

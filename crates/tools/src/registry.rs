@@ -8,6 +8,7 @@ use skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatal
 
 use crate::dispatch::ErasedTool;
 use crate::rules::{accesses_for, ToolAccess};
+use crate::subagents::ToolScope;
 use crate::tool::{ToolContext, ToolRunResult};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -169,22 +170,43 @@ pub enum RegistrationError {
 pub struct ToolSnapshot {
     pub generation: u64,
     tools: BTreeMap<String, RegisteredTool>,
+    scope: ToolScope,
 }
 
 impl ToolSnapshot {
     pub fn definitions(&self) -> Vec<ToolSpec> {
         self.tools
-            .values()
-            .map(|registered| registered.tool.definition())
+            .iter()
+            .filter(|(name, _)| self.scope.allows(name))
+            .map(|(_, registered)| registered.tool.definition())
             .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<RegisteredTool> {
+        if !self.scope.allows(name) {
+            return None;
+        }
         self.tools.get(name).cloned()
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
+        self.scope.allows(name) && self.tools.contains_key(name)
+    }
+
+    pub(crate) fn has_registered(&self, name: &str) -> bool {
         self.tools.contains_key(name)
+    }
+
+    pub(crate) fn scope(&self) -> &ToolScope {
+        &self.scope
+    }
+
+    pub(crate) fn with_scope(&self, scope: ToolScope) -> Self {
+        Self {
+            generation: self.generation,
+            tools: self.tools.clone(),
+            scope,
+        }
     }
 
     pub async fn call(
@@ -193,7 +215,7 @@ impl ToolSnapshot {
         name: &str,
         args: serde_json::Value,
     ) -> ToolRunResult {
-        let Some(registered) = self.tools.get(name) else {
+        let Some(registered) = self.get(name) else {
             return ToolRunResult::new(
                 false,
                 format!("unknown tool: {name}"),
@@ -222,7 +244,37 @@ impl ToolSnapshot {
         Ok(Self {
             generation: self.generation,
             tools,
+            scope: self.scope.clone(),
         })
+    }
+
+    pub(crate) fn replace_host(
+        &self,
+        registered: RegisteredTool,
+    ) -> Result<Self, RegistrationError> {
+        if matches!(registered.origin, ToolOrigin::Mcp { .. }) {
+            return Err(RegistrationError::InvalidOrigin {
+                name: registered.tool.id().to_string(),
+            });
+        }
+        let name = validate_registered(&registered)?;
+        let mut tools = self.tools.clone();
+        tools.insert(name, registered);
+        Ok(Self {
+            generation: self.generation,
+            tools,
+            scope: self.scope.clone(),
+        })
+    }
+
+    pub(crate) fn remove_host(&self, name: &str) -> Self {
+        let mut tools = self.tools.clone();
+        tools.remove(name);
+        Self {
+            generation: self.generation,
+            tools,
+            scope: self.scope.clone(),
+        }
     }
 
     pub(crate) fn replace_mcp(
@@ -261,6 +313,7 @@ impl ToolSnapshot {
         Ok(Self {
             generation,
             tools: preserved,
+            scope: self.scope.clone(),
         })
     }
 
@@ -279,6 +332,7 @@ impl ToolSnapshot {
         Ok(Self {
             generation: self.generation,
             tools,
+            scope: self.scope.clone(),
         })
     }
 
@@ -293,6 +347,7 @@ impl ToolSnapshot {
         Self {
             generation: self.generation,
             tools,
+            scope: self.scope.clone(),
         }
     }
 }

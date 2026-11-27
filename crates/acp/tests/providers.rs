@@ -283,6 +283,8 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             generation: 0,
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
@@ -328,8 +330,11 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     };
@@ -509,6 +514,8 @@ async fn selecting_a_discovered_model_samples_that_provider_and_model() {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             generation: 0,
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
@@ -553,8 +560,11 @@ async fn selecting_a_discovered_model_samples_that_provider_and_model() {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     };

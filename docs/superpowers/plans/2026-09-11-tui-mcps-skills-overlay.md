@@ -6,7 +6,7 @@
 
 **Architecture:** 纯函数表格与路径/诊断文案放在 `extensions_ui`。解析与内置撞名集合放在 `input`。catalog 原地打标 + actor 同步命令放在 shell。个人配置用 `toml_edit` 只改 `disabled`。`session_ui` 打开叠层或回退打印表格，并做调用预检。`TuiView` 画卡片、吞键、把 r/Enter/Space 变成 `InputEvent`。动态 Skill 行注入现有 slash 浮层。
 
-**Tech Stack:** 现有 ratatui/crossterm TUI；workspace 新增 `toml_edit = "0.22"`（与 Grok Build 同主版本），仅 `nanobuild` crate 使用。
+**Tech Stack:** 现有 ratatui/crossterm TUI；workspace 新增 `toml_edit = "0.22"`（与 Grok Build 同主版本），仅 `tandrio` crate 使用。
 
 **Spec:** [2026-09-11-tui-mcps-skills-overlay-design.md](../specs/2026-09-11-tui-mcps-skills-overlay-design.md)
 
@@ -22,7 +22,7 @@
 - 先写个人配置再打内存 catalog。配置路径是启动时 `config_path(home)`，经 `SessionUiOptions` 传入，禁止 toggle 时再猜 `dirs::home_dir()`。
 - `SessionView::set_mcps_overlay` / `set_skills_overlay` 返回是否承接。`TuiView` true；`NullView` 与 session 测试假视图 false，走回退表格。
 - 每个任务单独提交；不要 `git add .`；不要把无关的 tui-activity-group / compaction 文档塞进本功能提交。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试用 `cargo test -p <crate> …`，先 `cd` 到仓库根。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试用 `cargo test -p <crate> …`，先 `cd` 到仓库根。
 
 ---
 
@@ -30,14 +30,14 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/extensions_ui.rs` | 回退表格、徽章、诊断文案、路径缩短、截断、MCP 工具名聚合 |
-| `crates/nanobuild/src/input.rs` | `/mcps` 解析、`/skills <name>` 调用、`/skill` 迁移提示、内置撞名集合 |
-| `crates/nanobuild/src/tui/slash.rs` | 静态 `/mcps` `/skills`；动态 Skill 行匹配 |
-| `crates/nanobuild-skills/src/catalog.rs` | `with_skill_enabled` 克隆目录打标 |
-| `crates/nanobuild-shell/src/session/{mod,commands,handle,actor}.rs` | `SetSkillEnabled`、内存 `disabled` + `publish_skills` |
-| `crates/nanobuild/src/config.rs` | `write_skills_disabled`（toml_edit + 原子写） |
-| `crates/nanobuild/src/session_ui.rs` | 叠层类型、打开/刷新/关闭、预检、回执、toggle 写盘 |
-| `crates/nanobuild/src/tui/{mod,app}.rs` | SessionView 新方法；卡片绘制与键盘 |
+| `crates/tandrio/src/extensions_ui.rs` | 回退表格、徽章、诊断文案、路径缩短、截断、MCP 工具名聚合 |
+| `crates/tandrio/src/input.rs` | `/mcps` 解析、`/skills <name>` 调用、`/skill` 迁移提示、内置撞名集合 |
+| `crates/tandrio/src/tui/slash.rs` | 静态 `/mcps` `/skills`；动态 Skill 行匹配 |
+| `crates/tandrio-skills/src/catalog.rs` | `with_skill_enabled` 克隆目录打标 |
+| `crates/tandrio-shell/src/session/{mod,commands,handle,actor}.rs` | `SetSkillEnabled`、内存 `disabled` + `publish_skills` |
+| `crates/tandrio/src/config.rs` | `write_skills_disabled`（toml_edit + 原子写） |
+| `crates/tandrio/src/session_ui.rs` | 叠层类型、打开/刷新/关闭、预检、回执、toggle 写盘 |
+| `crates/tandrio/src/tui/{mod,app}.rs` | SessionView 新方法；卡片绘制与键盘 |
 | `README.md` / `README.zh-CN.md` | 公开命令表 |
 
 执行顺序：**T1 → T2 → T3 → T4 → T5 → T6 → T7**。
@@ -49,7 +49,7 @@
 3. **`SessionCommand` exhaustive match 共两处 mailbox，不是「idle/busy」口头两处：** `actor.rs` 主循环 `run()`（约 688 行）以及 **`run_manual_compact` 内层**（约 574 行）。compact 内层对 `SetSkillEnabled` 回 `Err("busy")`。漏一处编不过。`session_ui_tests.rs` 里还有多处假 actor match（搜 `SessionCommand::SkillsReload`）。
 4. **`InputBox::selected_slash` 今天返回 `Option<&'static SlashEntry>`。** T7 动态 Skill 不能是 `'static`。必须改成拥有数据的 `SlashEntryView { command, help, tab: String }`（或 `Cow<'static, str>`），`tab_complete` / `entry_for` / `overlay_open` 一起改。
 5. **叠层开着时 `SessionEvent::McpServersUpdated` 要刷新 MCP 叠层**（保住 selected name 与 expanded）。只在 reconnect 完成时刷新不够，Connecting→Ready 也要变。
-6. **T5 的 session_ui 测试必须抄现有注入夹具**（`slash_help_then_exit_returns_zero` / RecordingView），禁止只写注释。`SessionUiOptions` 还要改 `crates/nanobuild/tests/mcp_config.rs` 两处。`/mcp` 仍是别名，e2e 里的 `Line("/mcp")` 可保留。
+6. **T5 的 session_ui 测试必须抄现有注入夹具**（`slash_help_then_exit_returns_zero` / RecordingView），禁止只写注释。`SessionUiOptions` 还要改 `crates/tandrio/tests/mcp_config.rs` 两处。`/mcp` 仍是别名，e2e 里的 `Line("/mcp")` 可保留。
 7. **T6 Esc 必须在 `try_handle_esc_policy` 之前处理**（与 slash 卡相同），否则第一下 Esc 会武装 rewind 而不是关叠层。滚轮走现有 `handle_wheel` 的 picker 分支，把 mcps/skills 加进去。
 
 ---
@@ -57,7 +57,7 @@
 ### Task 1: 回退表格与展示纯函数
 
 **Files:**
-- Modify: `crates/nanobuild/src/extensions_ui.rs`
+- Modify: `crates/tandrio/src/extensions_ui.rs`
 - Test: 同文件 `#[cfg(test)]`
 
 **Interfaces:**
@@ -77,7 +77,7 @@
 ```rust
 #[test]
 fn skills_fallback_truncates_description_and_labels_diagnostics() {
-    use nanobuild_skills::{SkillDiagnostic, SkillDiagnosticKind};
+    use tandrio_skills::{SkillDiagnostic, SkillDiagnosticKind};
     use std::path::PathBuf;
     let skill = SkillInfo {
         name: "codebase-memory".into(),
@@ -113,8 +113,8 @@ fn compact_source_prefers_cwd_then_home() {
     let cwd = Path::new("/repo");
     let home = Path::new("/Users/me");
     assert_eq!(
-        compact_source(Path::new("/repo/.nanobuild/skills"), cwd, Some(home)),
-        ".nanobuild/skills"
+        compact_source(Path::new("/repo/.tandrio/skills"), cwd, Some(home)),
+        ".tandrio/skills"
     );
     assert_eq!(
         compact_source(Path::new("/Users/me/.agents/skills"), cwd, Some(home)),
@@ -127,7 +127,7 @@ fn compact_source_prefers_cwd_then_home() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --lib extensions_ui -- --nocapture`
+Run: `cargo test -p tandrio --lib extensions_ui -- --nocapture`
 
 Expected: `skills_fallback_truncates_description_and_labels_diagnostics` 因仍含 `InvalidName` 或整段 description 而 FAIL。
 
@@ -145,7 +145,7 @@ Expected: `skills_fallback_truncates_description_and_labels_diagnostics` 因仍�
 
 ```text
 No MCP servers configured
-Add [mcp_servers.<name>] in ~/.nanobuild/config.toml
+Add [mcp_servers.<name>] in ~/.tandrio/config.toml
 ```
 
 有服务器：`{name}  {status}  {n} tools` 加截断错误。status 文案沿用现有 `status_label`（含 `auth required`）。
@@ -160,12 +160,12 @@ Add [mcp_servers.<name>] in ~/.nanobuild/config.toml
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p nanobuild --lib extensions_ui`
+Run: `cargo test -p tandrio --lib extensions_ui`
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/extensions_ui.rs crates/nanobuild/src/session_ui.rs
+git add crates/tandrio/src/extensions_ui.rs crates/tandrio/src/session_ui.rs
 git commit -m "$(cat <<'EOF'
 feat: format MCP and skills status as truncated tables
 
@@ -178,10 +178,10 @@ EOF
 ### Task 2: 斜杠解析与静态菜单
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs`
-- Modify: `crates/nanobuild/src/tui/slash.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`（`parse_slash_commands`）
-- Test: `crates/nanobuild/src/input.rs` 现有 `#[cfg(test)]`
+- Modify: `crates/tandrio/src/input.rs`
+- Modify: `crates/tandrio/src/tui/slash.rs`
+- Modify: `crates/tandrio/src/session_ui_tests.rs`（`parse_slash_commands`）
+- Test: `crates/tandrio/src/input.rs` 现有 `#[cfg(test)]`
 
 **Interfaces:**
 - Consumes: 无
@@ -243,7 +243,7 @@ fn parse_skills_invoke_and_reject_skill_command() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --lib input::tests slash::tests parse_slash_commands`
+Run: `cargo test -p tandrio --lib input::tests slash::tests parse_slash_commands`
 
 Expected: FAIL（仍解析 `/skill review` 为 SkillInvoke，菜单仍是 `/mcp`）。
 
@@ -276,14 +276,14 @@ T5 会把提示文案钉成 spec 原句。本任务 `session_ui` Unknown 仍是 
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p nanobuild --lib input::tests tui::slash::tests parse_slash_commands`
+Run: `cargo test -p tandrio --lib input::tests tui::slash::tests parse_slash_commands`
 
-Expected: PASS。再 `cargo test -p nanobuild --lib` 修因 `/skill` 解析变化而红的测试。
+Expected: PASS。再 `cargo test -p tandrio --lib` 修因 `/skill` 解析变化而红的测试。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/input.rs crates/nanobuild/src/tui/slash.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/input.rs crates/tandrio/src/tui/slash.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "$(cat <<'EOF'
 feat: parse /mcps and /skills invoke; drop /skill
 
@@ -296,13 +296,13 @@ EOF
 ### Task 3: catalog 打标与 SetSkillEnabled
 
 **Files:**
-- Modify: `crates/nanobuild-skills/src/catalog.rs`
-- Modify: `crates/nanobuild-shell/src/session/mod.rs`（`ExtensionOps`）
-- Modify: `crates/nanobuild-shell/src/session/commands.rs`
-- Modify: `crates/nanobuild-shell/src/session/handle.rs`
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`（idle 与 busy 两处 exhaustive match）
-- Modify: 所有 exhaustive `match SessionCommand`（`crates/nanobuild/src/session_ui_tests.rs` 多处、`crates/nanobuild/src/extensions_e2e_tests.rs` 若有）
-- Test: `crates/nanobuild-skills/src/catalog.rs`；`crates/nanobuild/tests/skills_cli.rs`
+- Modify: `crates/tandrio-skills/src/catalog.rs`
+- Modify: `crates/tandrio-shell/src/session/mod.rs`（`ExtensionOps`）
+- Modify: `crates/tandrio-shell/src/session/commands.rs`
+- Modify: `crates/tandrio-shell/src/session/handle.rs`
+- Modify: `crates/tandrio-shell/src/session/actor.rs`（idle 与 busy 两处 exhaustive match）
+- Modify: 所有 exhaustive `match SessionCommand`（`crates/tandrio/src/session_ui_tests.rs` 多处、`crates/tandrio/src/extensions_e2e_tests.rs` 若有）
+- Test: `crates/tandrio-skills/src/catalog.rs`；`crates/tandrio/tests/skills_cli.rs`
 
 **Interfaces:**
 - Produces:
@@ -348,7 +348,7 @@ fn with_skill_enabled_toggles_only_that_name() {
 
 - [ ] **Step 2: 跑 catalog 测试确认失败**
 
-Run: `cargo test -p nanobuild-skills --lib catalog::tests::with_skill_enabled_toggles_only_that_name`
+Run: `cargo test -p tandrio-skills --lib catalog::tests::with_skill_enabled_toggles_only_that_name`
 
 Expected: FAIL（方法不存在）。
 
@@ -405,10 +405,10 @@ async fn set_skill_enabled_busy_during_turn() {
 Run:
 
 ```bash
-cargo test -p nanobuild-skills --lib catalog::tests::with_skill_enabled_toggles_only_that_name
-cargo test -p nanobuild --test skills_cli set_skill_enabled
-cargo test -p nanobuild-shell --lib
-cargo test -p nanobuild --lib
+cargo test -p tandrio-skills --lib catalog::tests::with_skill_enabled_toggles_only_that_name
+cargo test -p tandrio --test skills_cli set_skill_enabled
+cargo test -p tandrio-shell --lib
+cargo test -p tandrio --lib
 ```
 
 Expected: PASS。
@@ -416,14 +416,14 @@ Expected: PASS。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild-skills/src/catalog.rs \
-  crates/nanobuild-shell/src/session/mod.rs \
-  crates/nanobuild-shell/src/session/commands.rs \
-  crates/nanobuild-shell/src/session/handle.rs \
-  crates/nanobuild-shell/src/session/actor.rs \
-  crates/nanobuild/src/session_ui_tests.rs \
-  crates/nanobuild/src/extensions_e2e_tests.rs \
-  crates/nanobuild/tests/skills_cli.rs
+git add crates/tandrio-skills/src/catalog.rs \
+  crates/tandrio-shell/src/session/mod.rs \
+  crates/tandrio-shell/src/session/commands.rs \
+  crates/tandrio-shell/src/session/handle.rs \
+  crates/tandrio-shell/src/session/actor.rs \
+  crates/tandrio/src/session_ui_tests.rs \
+  crates/tandrio/src/extensions_e2e_tests.rs \
+  crates/tandrio/tests/skills_cli.rs
 git commit -m "$(cat <<'EOF'
 feat: toggle skill enabled in the live catalog
 
@@ -439,10 +439,10 @@ EOF
 
 **Files:**
 - Modify: `Cargo.toml`（workspace.dependencies 加 `toml_edit = "0.22"`）
-- Modify: `crates/nanobuild/Cargo.toml` 依赖 `toml_edit = { workspace = true }`
-- Modify: `crates/nanobuild/src/config.rs`
-- Modify: `crates/nanobuild/src/lib.rs`（re-export `write_skills_disabled`）
-- Test: `crates/nanobuild/tests/cli_config.rs` 或同文件 `config.rs` 的 `#[cfg(test)]`
+- Modify: `crates/tandrio/Cargo.toml` 依赖 `toml_edit = { workspace = true }`
+- Modify: `crates/tandrio/src/config.rs`
+- Modify: `crates/tandrio/src/lib.rs`（re-export `write_skills_disabled`）
+- Test: `crates/tandrio/tests/cli_config.rs` 或同文件 `config.rs` 的 `#[cfg(test)]`
 
 **Interfaces:**
 - Produces:
@@ -494,7 +494,7 @@ fn write_skills_disabled_rejects_non_array_disabled() {
 #[test]
 fn write_skills_disabled_creates_file() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(".nanobuild").join("config.toml");
+    let path = dir.path().join(".tandrio").join("config.toml");
     write_skills_disabled(&path, "review", false).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("[skills]"), "{text}");
@@ -504,13 +504,13 @@ fn write_skills_disabled_creates_file() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --test cli_config write_skills_disabled -- --nocapture`
+Run: `cargo test -p tandrio --test cli_config write_skills_disabled -- --nocapture`
 
-Expected: FAIL（符号不存在）。若测试放在 `config.rs` 内：`cargo test -p nanobuild --lib config::`
+Expected: FAIL（符号不存在）。若测试放在 `config.rs` 内：`cargo test -p tandrio --lib config::`
 
 - [ ] **Step 3: 实现**
 
-Workspace `Cargo.toml` `[workspace.dependencies]` 加 `toml_edit = "0.22"`。`nanobuild` crate 依赖它。
+Workspace `Cargo.toml` `[workspace.dependencies]` 加 `toml_edit = "0.22"`。`tandrio` crate 依赖它。
 
 ```rust
 pub fn write_skills_disabled(path: &Path, name: &str, enabled: bool) -> Result<(), SkillsDisabledError> {
@@ -546,14 +546,14 @@ pub fn write_skills_disabled(path: &Path, name: &str, enabled: bool) -> Result<(
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p nanobuild --lib config::` 以及 `cargo test -p nanobuild --test cli_config write_skills_disabled`
+Run: `cargo test -p tandrio --lib config::` 以及 `cargo test -p tandrio --test cli_config write_skills_disabled`
 
 Expected: PASS。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml crates/nanobuild/Cargo.toml Cargo.lock crates/nanobuild/src/config.rs crates/nanobuild/src/lib.rs crates/nanobuild/tests/cli_config.rs
+git add Cargo.toml crates/tandrio/Cargo.toml Cargo.lock crates/tandrio/src/config.rs crates/tandrio/src/lib.rs crates/tandrio/tests/cli_config.rs
 git commit -m "$(cat <<'EOF'
 feat: persist skills.disabled with toml_edit
 
@@ -566,11 +566,11 @@ EOF
 ### Task 5: session_ui 叠层类型、回退、预检、回执
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`SessionView` 默认方法）
-- Modify: `crates/nanobuild/src/tui/app.rs`（TuiView 先返回 true 的空实现也可放到 T6；本任务 TuiView 可仍默认 false，T6 再改 true——**本任务 TuiView 保持 false**，避免半成品叠层）
-- Modify: `crates/nanobuild/src/lib.rs`（`SessionUiOptions` 加 `config_path: Option<PathBuf>`，`run()` 传入 `home.as_ref().map(config_path)`）
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`、`extensions_e2e_tests.rs` 的 `SessionView` impl
+- Modify: `crates/tandrio/src/session_ui.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`（`SessionView` 默认方法）
+- Modify: `crates/tandrio/src/tui/app.rs`（TuiView 先返回 true 的空实现也可放到 T6；本任务 TuiView 可仍默认 false，T6 再改 true——**本任务 TuiView 保持 false**，避免半成品叠层）
+- Modify: `crates/tandrio/src/lib.rs`（`SessionUiOptions` 加 `config_path: Option<PathBuf>`，`run()` 传入 `home.as_ref().map(config_path)`）
+- Modify: `crates/tandrio/src/session_ui_tests.rs`、`extensions_e2e_tests.rs` 的 `SessionView` impl
 - Test: `session_ui_tests.rs` 注入 `/mcps` `/skills` `/skills nosuch`
 
 **Interfaces:**
@@ -647,7 +647,7 @@ pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
 }
 ```
 
-`SkillSlashEntry` 与 `skill_slash_entries` 放 `crates/nanobuild/src/tui/slash.rs`。T7 使用。
+`SkillSlashEntry` 与 `skill_slash_entries` 放 `crates/tandrio/src/tui/slash.rs`。T7 使用。
 
 `SessionUiOptions.config_path: Option<PathBuf>`。所有构造处补 `config_path: None`（测试）或 `home.map(config_path)`（`run()`）。
 
@@ -672,11 +672,11 @@ async fn mcps_lists_without_single_line_dump() {
 
 `skill_command_prints_migration_hint`：发 `/skill review`，systems 含 `use /skills <name> [args] or /<name>`。
 
-`SessionUiOptions` 所有字面量补 `config_path: None`：`session_ui.rs` 两个 helper、`lib.rs` 的 `run()`（那里用 `home.as_ref().map(config_path)`）、`crates/nanobuild/tests/mcp_config.rs` 两处。`Line("/mcp")` 的 e2e/mcp_config 测试保留（别名）。把 `parse_slash_commands` 与 session_ui 里 `/skill review` 调用测试改 `/skills review`。
+`SessionUiOptions` 所有字面量补 `config_path: None`：`session_ui.rs` 两个 helper、`lib.rs` 的 `run()`（那里用 `home.as_ref().map(config_path)`）、`crates/tandrio/tests/mcp_config.rs` 两处。`Line("/mcp")` 的 e2e/mcp_config 测试保留（别名）。把 `parse_slash_commands` 与 session_ui 里 `/skill review` 调用测试改 `/skills review`。
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --lib mcps_lists_without_single_line_dump skills_unknown_does_not_echo_user skill_command_prints_migration_hint`
+Run: `cargo test -p tandrio --lib mcps_lists_without_single_line_dump skills_unknown_does_not_echo_user skill_command_prints_migration_hint`
 
 Expected: FAIL。
 
@@ -701,14 +701,14 @@ Unknown `/<name>`：先 `unknown_skill_parts`；若 catalog 有该名则预检�
 
 - [ ] **Step 4: 跑测试**
 
-Run: `cargo test -p nanobuild --lib` 与 `cargo test -p nanobuild --test skills_cli`
+Run: `cargo test -p tandrio --lib` 与 `cargo test -p tandrio --test skills_cli`
 
 Expected: PASS。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/lib.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/extensions_e2e_tests.rs crates/nanobuild/src/tui/slash.rs
+git add crates/tandrio/src/session_ui.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/lib.rs crates/tandrio/src/session_ui_tests.rs crates/tandrio/src/extensions_e2e_tests.rs crates/tandrio/src/tui/slash.rs
 git commit -m "$(cat <<'EOF'
 feat: gate skill invoke and list MCP/skills as tables
 
@@ -721,8 +721,8 @@ EOF
 ### Task 6: TuiView 叠层绘制与键盘
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`（若类型 re-export）
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`（若类型 re-export）
 - Test: `app.rs` 内现有 `headless_for_test` 测试模块（对齐 `resume_picker_overlays_history_and_emits_selected_path`）
 
 **Interfaces:**
@@ -775,9 +775,9 @@ fn mcps_overlay_lists_servers_and_reconnects_selected() {
 fn skills_overlay_enter_invokes_and_space_toggles() {
     let mut v = TuiView::headless_for_test(80, 24);
     let skill = SkillInfo { name: "review".into(), description: "Review the diff.".into(),
-        path: PathBuf::from("/repo/.nanobuild/skills/review/SKILL.md"),
-        base_directory: PathBuf::from("/repo/.nanobuild/skills/review"),
-        source: "/repo/.nanobuild/skills".into(), hash: "h".into(),
+        path: PathBuf::from("/repo/.tandrio/skills/review/SKILL.md"),
+        base_directory: PathBuf::from("/repo/.tandrio/skills/review"),
+        source: "/repo/.tandrio/skills".into(), hash: "h".into(),
         enabled: true, user_invocable: true, disable_model_invocation: false, argument_hint: None };
     assert!(v.set_skills_overlay(Some(SkillsOverlay {
         items: vec![SkillsOverlayItem::Skill(skill)],
@@ -807,7 +807,7 @@ fn mcps_overlay_swallows_space_and_paste() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --lib mcps_overlay_lists_servers skills_overlay_enter mcps_overlay_swallows`
+Run: `cargo test -p tandrio --lib mcps_overlay_lists_servers skills_overlay_enter mcps_overlay_swallows`
 
 Expected: FAIL（`set_mcps_overlay` 仍 false）。
 
@@ -825,14 +825,14 @@ TuiView 存 `mcps: Option<McpsOverlay>`、`skills: Option<SkillsOverlay>`。`set
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p nanobuild --lib mcps_overlay skills_overlay resume_picker slash_card`
+Run: `cargo test -p tandrio --lib mcps_overlay skills_overlay resume_picker slash_card`
 
 Expected: PASS。现有 picker/slash 测试不得红。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/mod.rs
 git commit -m "$(cat <<'EOF'
 feat: render MCP and skills picker overlays
 
@@ -845,10 +845,10 @@ EOF
 ### Task 7: 动态 slash、toggle 联通、文档
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/slash.rs`（`slash_matches_with`）
-- Modify: `crates/nanobuild/src/tui/input_box.rs`（`slash_matches` / `overlay_open` / Tab 必须看见动态 Skill，否则 `/review` 对内置表匹配为空，浮层不会出现）
-- Modify: `crates/nanobuild/src/tui/app.rs`（`set_skill_slash_entries` 写入 InputBox + 自己的副本）
-- Modify: `crates/nanobuild/src/session_ui.rs`（叠层开着时 reload/reconnect/toggle 完成走 toast + `refresh_*_overlay`；`hosts` 为 true）
+- Modify: `crates/tandrio/src/tui/slash.rs`（`slash_matches_with`）
+- Modify: `crates/tandrio/src/tui/input_box.rs`（`slash_matches` / `overlay_open` / Tab 必须看见动态 Skill，否则 `/review` 对内置表匹配为空，浮层不会出现）
+- Modify: `crates/tandrio/src/tui/app.rs`（`set_skill_slash_entries` 写入 InputBox + 自己的副本）
+- Modify: `crates/tandrio/src/session_ui.rs`（叠层开着时 reload/reconnect/toggle 完成走 toast + `refresh_*_overlay`；`hosts` 为 true）
 - Modify: `README.md`、`README.zh-CN.md` 命令表
 - Test: `slash.rs`；`app.rs` slash 动态行；`session_ui_tests` 若有 TUI 则不强制 PTY
 
@@ -900,7 +900,7 @@ pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<Slash
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --lib slash_matches_includes_skill_rows slash_static_table_excludes`
+Run: `cargo test -p tandrio --lib slash_matches_includes_skill_rows slash_static_table_excludes`
 
 Expected: FAIL。
 
@@ -919,10 +919,10 @@ README 两语种：公开命令改为 `/mcps`、`/mcps reconnect <server>`、`/s
 Run:
 
 ```bash
-cargo test -p nanobuild --lib
-cargo test -p nanobuild --test skills_cli
-cargo test -p nanobuild-shell --lib
-cargo test -p nanobuild-skills --lib catalog
+cargo test -p tandrio --lib
+cargo test -p tandrio --test skills_cli
+cargo test -p tandrio-shell --lib
+cargo test -p tandrio-skills --lib catalog
 ```
 
 Expected: PASS。
@@ -930,7 +930,7 @@ Expected: PASS。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/slash.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/input_box.rs crates/nanobuild/src/session_ui.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/slash.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/input_box.rs crates/tandrio/src/session_ui.rs README.md README.zh-CN.md
 git commit -m "$(cat <<'EOF'
 feat: advertise invocable skills in the slash menu
 

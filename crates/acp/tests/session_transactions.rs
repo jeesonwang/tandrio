@@ -316,25 +316,32 @@ async fn sdk_fork_preserves_resident_and_offline_child_history_without_reexecuti
         .unwrap();
         let control = source.subagent_control().unwrap();
         let child = control
-            .spawn(
+            .spawn_agent(
+                "worker",
                 "child source input".into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-tx-1",
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let child_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if control.list().await.unwrap().agents.iter().any(|a| {
-                    a.agent_id == child.agent_id && a.status == tools::SubagentStatus::Completed
+                if let Some(found) = control.snapshots().await.unwrap().into_iter().find(|a| {
+                    a.canonical_path == child.task_name && a.status == tools::AgentStatus::Completed
                 }) {
-                    break;
+                    break found.session_id;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert!(control.read_transcript(&child.agent_id).unwrap().iter().any(|i|matches!(i,protocol::ConversationItem::Assistant(a) if a.content=="historical answer")));
+        assert!(control.read_transcript(&child.task_name).unwrap().iter().any(|i|matches!(i,protocol::ConversationItem::Assistant(a) if a.content=="historical answer")));
         factory.turn_release.notify_one();
         let parent = rig.wait_id("parent-checkpoint").await;
         assert!(parent["result"].is_object(), "{parent}");
@@ -364,19 +371,27 @@ async fn sdk_fork_preserves_resident_and_offline_child_history_without_reexecuti
             );
             let branch = factory.handles.lock().unwrap().last().unwrap().clone();
             let copied = branch.subagent_control().unwrap();
-            let rows = copied.list().await.unwrap();
-            assert_eq!(rows.agents.len(), 1);
-            let row = &rows.agents[0];
-            assert!(!row.resident && !row.reloadable);
-            assert_ne!(row.agent_id, child.agent_id);
-            assert!(!copied_ids.contains(&row.agent_id));
-            copied_ids.push(row.agent_id.clone());
-            assert!(copied.read_transcript(&row.agent_id).unwrap().iter().any(|i|matches!(i,protocol::ConversationItem::Assistant(a) if a.content=="historical answer")));
+            let rows: Vec<_> = copied
+                .snapshots()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.session_id != row.root_session_id)
+                .collect();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert!(!row.resident && !row.resumable);
+            assert_ne!(row.session_id, child_id);
+            assert!(!copied_ids.contains(&row.session_id));
+            copied_ids.push(row.session_id.clone());
+            assert!(copied.read_transcript(&row.canonical_path).unwrap().iter().any(|i|matches!(i,protocol::ConversationItem::Assistant(a) if a.content=="historical answer")));
             assert!(copied
-                .send_message(
-                    &row.agent_id,
+                .send_agent_message(
+                    &row.canonical_path,
                     "forbidden resume".into(),
-                    tools::SubagentDelivery::Queue,
+                    tools::AgentMessageMode::Queue,
+                    None,
+                    "call-tx-msg",
                     &tokio_util::sync::CancellationToken::new()
                 )
                 .await
@@ -706,15 +721,22 @@ async fn sdk_delete_confirms_running_root_and_resident_child_writers() {
         .unwrap();
         let control = source.subagent_control().unwrap();
         let child = control
-            .spawn(
+            .spawn_agent(
+                "worker",
                 "resident child before delete".into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-tx-del",
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while !control.list().await.unwrap().agents.iter().any(|row| {
-                row.agent_id == child.agent_id && row.status == tools::SubagentStatus::Completed
+            while !control.snapshots().await.unwrap().iter().any(|row| {
+                row.canonical_path == child.task_name && row.status == tools::AgentStatus::Completed
             }) {
                 tokio::task::yield_now().await;
             }
@@ -722,7 +744,13 @@ async fn sdk_delete_confirms_running_root_and_resident_child_writers() {
         .await
         .unwrap();
         let child_path = std::path::PathBuf::from(
-            control.snapshots().await.unwrap()[0]
+            control
+                .snapshots()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|row| row.canonical_path == child.task_name)
+                .unwrap()
                 .session_path
                 .clone()
                 .unwrap(),

@@ -336,22 +336,32 @@ async fn child_live_case(flavor: ProtocolFlavor) {
             .clone();
         let control = handle.subagent_control().unwrap();
         let spawned = control
-            .spawn(
+            .spawn_agent(
+                "worker",
                 "IDE_CHILD_EXACT_USER_BODY".into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-ide-child",
                 &CancellationToken::new(),
             )
             .await
             .unwrap();
-        let child_path = tokio::time::timeout(Duration::from_secs(10), async {
+        let (child_id, child_path) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 scene.rig.collect().await;
                 scene.ingest();
                 let rows = control.snapshots().await.unwrap();
                 if let Some(row) = rows.iter().find(|row| {
-                    row.agent_id == spawned.agent_id
-                        && row.status == tools::SubagentStatus::Completed
+                    row.canonical_path == spawned.task_name
+                        && row.status == tools::AgentStatus::Completed
                 }) {
-                    break row.session_path.clone().expect("real child history");
+                    break (
+                        row.session_id.clone(),
+                        row.session_path.clone().expect("real child history"),
+                    );
                 }
             }
         })
@@ -360,7 +370,7 @@ async fn child_live_case(flavor: ProtocolFlavor) {
         println!(
             "IDE_CHILD_COMPLETED_PROTOCOL_PREFIX={}",
             json!({
-                "flavor":format!("{flavor:?}"),"agent_id":spawned.agent_id,
+                "flavor":format!("{flavor:?}"),"agent_id":child_id,
                 "capabilities":scene.rig.observed_capabilities(),
                 "frames":scene.rig.trace().frames,
             })
@@ -418,7 +428,7 @@ async fn child_live_case(flavor: ProtocolFlavor) {
                 .lines()
                 .filter(|line| {
                     let row: Value = serde_json::from_str(line).unwrap();
-                    row["type"] == "user" && row["content"] == "IDE_CHILD_EXACT_USER_BODY"
+                    row["type"] == "agent_message" && row["body"] == "IDE_CHILD_EXACT_USER_BODY"
                 })
                 .count(),
             1

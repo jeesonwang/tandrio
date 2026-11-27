@@ -1,14 +1,28 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use agent::RoleCatalog;
+use protocol::{ConversationItem, ThinkingLevel};
 use sampler::SamplerHandle;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tools::{FileOpLock, PermissionHandle};
+use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy, SubagentError};
 
+use super::fork::{
+    build_child_config_for_spawn_with_source, build_child_initial_items,
+    copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
+    preview_child_agent_surface_with, resolve_child_route_and_effort_with_source, resolve_role,
+    tighten_session_policy, ChildBridgeOverrides, PreflightBudgetReport,
+};
 use super::permission::ChildPermissionHandle;
-use super::ChildSessionConfig;
+use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy, SubagentOrigins};
+use crate::host::{
+    build_child_bridge_overrides, finish_child_session, load_child_chat, prepare_child_discovery,
+    ChildSessionWiring,
+};
+use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
+use crate::HostError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnPause {
@@ -55,13 +69,117 @@ impl SpawnTestGate {
         }
     }
 }
-use crate::host::{finish_child_session, load_child_chat};
-use crate::session::SessionHandle;
-use crate::HostError;
 
 pub(crate) type ChildSamplerFactory =
     Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
 pub(crate) type ChildSessionObserver = Arc<dyn Fn(&SessionHandle) + Send + Sync>;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedChildArtifacts {
+    pub session_id: String,
+    pub session_path: PathBuf,
+    pub images_dir: PathBuf,
+}
+
+#[allow(dead_code)]
+pub struct StagedSpawnFilesGuard {
+    session_path: PathBuf,
+    images_dir: PathBuf,
+    disarmed: bool,
+}
+
+#[allow(dead_code)]
+impl StagedSpawnFilesGuard {
+    pub fn new(session_path: PathBuf, images_dir: PathBuf) -> Self {
+        Self {
+            session_path,
+            images_dir,
+            disarmed: false,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    pub fn cleanup_now(&self) {
+        remove_staged_artifacts_sync(&self.session_path, &self.images_dir);
+    }
+}
+
+impl Drop for StagedSpawnFilesGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            remove_staged_artifacts_sync(&self.session_path, &self.images_dir);
+        }
+    }
+}
+
+pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(images_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            let _ = std::fs::remove_file(images_dir);
+        } else {
+            let _ = std::fs::remove_dir_all(images_dir);
+        }
+    }
+    for path in chat::session_artifact_paths(session_path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct SpawnRequest {
+    pub parent_config: ChildSessionConfig,
+    pub parent_origins: SubagentOrigins,
+    pub parent_items: Vec<ConversationItem>,
+    pub parent_is_mid_turn: bool,
+    pub parent_session_path: PathBuf,
+    pub parent_session_id: String,
+    pub parent_path: String,
+    pub root_session_id: String,
+    pub agent_path: String,
+    pub initial_task: String,
+    pub agent_type: Option<String>,
+    pub fork_turns: ForkTurns,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub role_catalog: RoleCatalog,
+    pub default_thinking_level: ThinkingLevel,
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    pub caller_taint: Option<Arc<CallerTaintSession>>,
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    pub waiting_counter: Option<Arc<AtomicUsize>>,
+    pub child_control_slot: Option<Arc<dyn AgentControl>>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct SpawnedChild {
+    pub config: ChildSessionConfig,
+    pub artifacts: StagedChildArtifacts,
+    pub preflight: PreflightBudgetReport,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct ReloadRequest {
+    pub config: ChildSessionConfig,
+    pub origins: SubagentOrigins,
+    pub session_path: PathBuf,
+    pub root_session_id: String,
+    pub parent_session_id: String,
+    pub session_id: String,
+    pub agent_path: String,
+    pub role_catalog: RoleCatalog,
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    pub caller_taint: Option<Arc<CallerTaintSession>>,
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    pub waiting_counter: Option<Arc<AtomicUsize>>,
+    pub child_control_slot: Option<Arc<dyn AgentControl>>,
+}
 
 struct FactoryHooks {
     sampler_factory: Mutex<Option<ChildSamplerFactory>>,
@@ -153,7 +271,6 @@ pub struct ChildSessionFactory {
     resident_budget: Option<Arc<protocol::ContentBudget>>,
     diagnostic_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
-    file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
     changes: Option<Arc<crate::ChangesLedger>>,
@@ -161,9 +278,29 @@ pub struct ChildSessionFactory {
     delivery: FactoryDelivery,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
+    task_log_limit_bytes: Option<u64>,
+    session_log_limit_bytes: Option<u64>,
 }
 
 impl ChildSessionFactory {
+    pub fn new(permission: Arc<dyn PermissionHandle>, sessions_dir: PathBuf) -> Self {
+        Self {
+            resident_budget: None,
+            diagnostic_budget: None,
+            turn_admission: None,
+            permission,
+            sessions_dir,
+            hooks: Arc::new(FactoryHooks::new()),
+            changes: None,
+            inherited: None,
+            delivery: FactoryDelivery::Native,
+            sampling_access: None,
+            disabled_providers: None,
+            task_log_limit_bytes: None,
+            session_log_limit_bytes: None,
+        }
+    }
+
     pub(crate) fn with_diagnostic_budget(
         mut self,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -175,27 +312,6 @@ impl ChildSessionFactory {
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
         self.resident_budget = budget;
         self
-    }
-
-    pub fn new(
-        permission: Arc<dyn PermissionHandle>,
-        file_op_lock: FileOpLock,
-        sessions_dir: PathBuf,
-    ) -> Self {
-        Self {
-            resident_budget: None,
-            diagnostic_budget: None,
-            turn_admission: None,
-            permission,
-            file_op_lock,
-            sessions_dir,
-            hooks: Arc::new(FactoryHooks::new()),
-            changes: None,
-            inherited: None,
-            delivery: FactoryDelivery::Native,
-            sampling_access: None,
-            disabled_providers: None,
-        }
     }
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
@@ -218,6 +334,16 @@ impl ChildSessionFactory {
 
     pub fn with_delivery(mut self, delivery: crate::EventDeliveryPolicy) -> Self {
         self.delivery = FactoryDelivery::from_policy(delivery);
+        self
+    }
+
+    pub fn with_task_log_limits(
+        mut self,
+        task_log_limit_bytes: Option<u64>,
+        session_log_limit_bytes: Option<u64>,
+    ) -> Self {
+        self.task_log_limit_bytes = task_log_limit_bytes;
+        self.session_log_limit_bytes = session_log_limit_bytes;
         self
     }
 
@@ -282,7 +408,7 @@ impl ChildSessionFactory {
             .store(enabled, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
+    pub fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .hooks
             .return_gate
@@ -290,61 +416,189 @@ impl ChildSessionFactory {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
     }
 
-    pub async fn create(&self, config: ChildSessionConfig) -> Result<SessionHandle, HostError> {
+    #[allow(dead_code)]
+    pub async fn create(
+        &self,
+        req: SpawnRequest,
+    ) -> Result<(SessionHandle, SpawnedChild), SubagentError> {
         let slot = Arc::new(Mutex::new(None));
-        self.create_tracked(config, Arc::clone(&slot)).await?;
+        let spawned = self.create_tracked(req, Arc::clone(&slot), None).await?;
         let handle = slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        handle.ok_or_else(|| HostError::Resume("child session handle missing".into()))
+            .take()
+            .ok_or_else(|| SubagentError::Runtime("child session handle missing".into()))?;
+        Ok((handle, spawned))
     }
 
-    /// Leaves the child handle in `slot` until the caller takes it.
-    ///
-    /// The handle is stored before the first await that follows actor startup, so dropping
-    /// this future cannot lose an actor that the supervisor has not yet observed.
+    /// Spawn path:
+    /// 1. Allocate `(child_session_id, child_session_path)` first and guard `.jsonl` + `.jsonl.images/`.
+    /// 2. Build `initial_items` with real `child_session_id`, copy images via `copy_nofollow`, and run deterministic preflight.
+    /// 3. Pass `&mut ChildSessionConfig` (with `initial_items = Some(...)`) to `start` -> `load_child_chat`.
+    #[allow(dead_code)]
     pub(crate) async fn create_tracked(
         &self,
-        config: ChildSessionConfig,
+        req: SpawnRequest,
         slot: Arc<Mutex<Option<SessionHandle>>>,
-    ) -> Result<(), HostError> {
-        self.create_tracked_with_id(config, slot, None).await
-    }
-
-    pub(crate) async fn create_tracked_with_id(
-        &self,
-        config: ChildSessionConfig,
-        slot: Arc<Mutex<Option<SessionHandle>>>,
-        agent_id: Option<String>,
-    ) -> Result<(), HostError> {
-        self.create_tracked_with_handoff(config, slot, agent_id, None, None)
-            .await
-    }
-
-    pub(crate) async fn create_tracked_with_handoff(
-        &self,
-        config: ChildSessionConfig,
-        slot: Arc<Mutex<Option<SessionHandle>>>,
-        agent_id: Option<String>,
-        bootstrap_started: Option<Arc<AtomicBool>>,
-        handed_off: Option<oneshot::Sender<()>>,
-    ) -> Result<(), HostError> {
+        staged_slot: Option<Arc<Mutex<Option<StagedChildArtifacts>>>>,
+    ) -> Result<SpawnedChild, SubagentError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
-            return Err(HostError::Resume("injected child create failure".into()));
+            return Err(SubagentError::Runtime("injected child create failure".into()));
         }
-        chat::ensure_private_session_dir(&self.sessions_dir)?;
-        let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
+
+        let role = resolve_role(&req.role_catalog, req.agent_type.as_deref())?;
+        let (route, thinking_level, route_from_catalog) = resolve_child_route_and_effort_with_source(
+            &req.parent_config.route,
+            req.parent_config.thinking_level,
+            &req.parent_config.routes,
+            &role,
+            req.fork_turns,
+            req.model.as_deref(),
+            req.reasoning_effort.as_deref(),
+            req.default_thinking_level,
+        )?;
+
+        chat::ensure_private_session_dir(&self.sessions_dir)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        let (child_session_id, child_session_path) = chat::create_session_file(&self.sessions_dir)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        let child_images_dir = chat::image_dir_for(&child_session_path);
+        let mut files_guard =
+            StagedSpawnFilesGuard::new(child_session_path.clone(), child_images_dir.clone());
+        let artifacts = StagedChildArtifacts {
+            session_id: child_session_id.clone(),
+            session_path: child_session_path.clone(),
+            images_dir: child_images_dir.clone(),
+        };
+        if let Some(ref staged) = staged_slot {
+            *staged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(artifacts.clone());
+        }
+
+        let mut config = build_child_config_for_spawn_with_source(
+            &req.parent_config,
+            &req.parent_origins,
+            role.clone(),
+            req.fork_turns,
+            route.clone(),
+            thinking_level,
+            req.live_root_policy.as_ref(),
+            route_from_catalog,
+        );
+        prepare_child_discovery(&mut config, self.inherited.as_ref())
+            .await
+            .map_err(|err| match err {
+                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                other => SubagentError::Runtime(other.to_string()),
+            })?;
+        let overrides = build_child_bridge_overrides(&config, self.inherited.as_ref())
+            .await
+            .map_err(|err| match err {
+                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                other => SubagentError::Runtime(other.to_string()),
+            })?;
+        let (child_system_prompt, child_env_context, tool_defs) = preview_child_agent_surface_with(
+            &config,
+            &req.agent_path,
+            &req.role_catalog,
+            req.child_control_slot.clone(),
+            overrides.clone(),
+        );
+        let mut initial_items = build_child_initial_items(
+            child_system_prompt,
+            child_env_context,
+            &req.agent_path,
+            &child_session_id,
+            &role.name,
+            &req.initial_task,
+            req.fork_turns,
+            &req.parent_items,
+            req.parent_is_mid_turn,
+        )?;
+        if items_have_path_images(&initial_items) {
+            let parent_session_path = req.parent_session_path.clone();
+            let child_images_dir_for_copy = child_images_dir.clone();
+            let mut allowed_roots = Vec::new();
+            if let Some(parent_dir) = parent_session_path.parent() {
+                if !parent_dir.as_os_str().is_empty() {
+                    allowed_roots.push(parent_dir.to_path_buf());
+                }
+            }
+            allowed_roots.push(self.sessions_dir.clone());
+            allowed_roots.push(config.cwd.clone());
+            if req.parent_config.cwd != config.cwd {
+                allowed_roots.push(req.parent_config.cwd.clone());
+            }
+            allowed_roots.extend(config.policy.writable_roots.iter().cloned());
+            let (updated_items, returned_guard) = tokio::task::spawn_blocking(move || {
+                copy_inherited_images_nofollow_with_roots(
+                    &mut initial_items,
+                    &parent_session_path,
+                    &allowed_roots,
+                    &child_images_dir_for_copy,
+                )?;
+                Ok::<_, SubagentError>((initial_items, files_guard))
+            })
+            .await
+            .map_err(|err| {
+                SubagentError::Runtime(format!("inherited image copy task failed: {err}"))
+            })??;
+            initial_items = updated_items;
+            files_guard = returned_guard;
+        }
+        let preflight = preflight_child_request(
+            &initial_items,
+            req.fork_turns,
+            &route,
+            thinking_level,
+            &tool_defs,
+            &req.agent_path,
+            &child_session_id,
+            &req.parent_session_id,
+            &req.parent_path,
+            &req.initial_task,
+        )?;
+
+        let persisted_config = config.clone();
+        config.initial_items = Some(initial_items);
+
+        let caller_taint = req
+            .caller_taint
+            .or_else(|| Some(Arc::new(CallerTaintSession::new(child_session_id.clone()))));
         let handle = self
-            .start_with_bootstrap(config, path, false, agent_id, bootstrap_started)
-            .await?;
+            .start(
+                &mut config,
+                child_session_path,
+                false,
+                child_session_id,
+                req.agent_path,
+                req.root_session_id,
+                req.parent_session_id,
+                req.parent_origins,
+                &req.role_catalog,
+                req.live_root_policy,
+                caller_taint,
+                req.inbox_drainer,
+                req.waiting_counter,
+                req.child_control_slot,
+                Some(overrides),
+            )
+            .await
+            .map_err(|err| match err {
+                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                other => SubagentError::Runtime(other.to_string()),
+            })?;
         {
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
         }
-        if let Some(handed_off) = handed_off {
-            let _ = handed_off.send(());
-        }
+        // Handle is now stored in `slot` (or owned by caller's PendingSpawnGuard if `staged_slot` is set).
+        files_guard.disarm();
+
         self.pause_before_return().await;
         if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
             let handle = slot
@@ -356,51 +610,57 @@ impl ChildSessionFactory {
                 handle,
             };
             if let Some(handle) = parked.handle.as_ref() {
-                handle.shutdown().await.map_err(HostError::Resume)?;
+                handle
+                    .shutdown()
+                    .await
+                    .map_err(SubagentError::Runtime)?;
             }
             drop(parked);
         }
-        Ok(())
+
+        Ok(SpawnedChild {
+            config: persisted_config,
+            artifacts,
+            preflight,
+        })
     }
 
-    pub async fn reload(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-    ) -> Result<SessionHandle, HostError> {
-        self.start(config, session_path, true, None).await
-    }
-
-    pub async fn reload_with_id(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-        agent_id: Option<String>,
-    ) -> Result<SessionHandle, HostError> {
-        self.start(config, session_path, true, agent_id).await
-    }
-
-    pub(crate) async fn reload_tracked_with_handoff(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-        slot: Arc<Mutex<Option<SessionHandle>>>,
-        agent_id: Option<String>,
-        bootstrap_started: Arc<AtomicBool>,
-        handed_off: oneshot::Sender<()>,
-    ) -> Result<(), HostError> {
-        let handle = self
-            .start_with_bootstrap(
-                config,
-                session_path,
-                true,
-                agent_id,
-                Some(bootstrap_started),
-            )
-            .await?;
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        let _ = handed_off.send(());
-        Ok(())
+    #[allow(dead_code)]
+    pub async fn reload(&self, mut req: ReloadRequest) -> Result<SessionHandle, SubagentError> {
+        if let Some(ref live_root) = req.live_root_policy {
+            let tightened = tighten_session_policy(
+                &req.config.policy,
+                &live_root.read().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            req.config.policy = tightened.clone();
+            req.config.reload_spec.policy = PersistedSessionPolicy::from_policy(&tightened);
+        }
+        let caller_taint = req
+            .caller_taint
+            .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
+        self.start(
+            &mut req.config,
+            req.session_path,
+            true,
+            req.session_id,
+            req.agent_path,
+            req.root_session_id,
+            req.parent_session_id,
+            req.origins,
+            &req.role_catalog,
+            req.live_root_policy,
+            caller_taint,
+            req.inbox_drainer,
+            req.waiting_counter,
+            req.child_control_slot,
+            None,
+        )
+        .await
+        .map_err(|err| match err {
+            HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+            HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+            other => SubagentError::Runtime(other.to_string()),
+        })
     }
 
     fn take_injected_failure(&self) -> bool {
@@ -438,33 +698,29 @@ impl ChildSessionFactory {
         gate.release.notified().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
-        config: ChildSessionConfig,
+        config: &mut ChildSessionConfig,
         session_path: PathBuf,
         reload: bool,
-        agent_id: Option<String>,
-    ) -> Result<SessionHandle, HostError> {
-        self.start_with_bootstrap(config, session_path, reload, agent_id, None)
-            .await
-    }
-
-    async fn start_with_bootstrap(
-        &self,
-        mut config: ChildSessionConfig,
-        session_path: PathBuf,
-        reload: bool,
-        agent_id: Option<String>,
-        bootstrap_started: Option<Arc<AtomicBool>>,
+        child_session_id: String,
+        agent_path: String,
+        root_session_id: String,
+        parent_session_id: String,
+        origins: SubagentOrigins,
+        role_catalog: &RoleCatalog,
+        live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+        caller_taint: Option<Arc<CallerTaintSession>>,
+        inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+        waiting_counter: Option<Arc<AtomicUsize>>,
+        child_control_slot: Option<Arc<dyn AgentControl>>,
+        precomputed_overrides: Option<Option<ChildBridgeOverrides>>,
     ) -> Result<SessionHandle, HostError> {
         let remote = self.inherited.as_ref().is_some_and(|inherited| {
             !matches!(inherited.workspace.namespace(), "native" | "local")
         });
-        config.policy.policy = config
-            .policy
-            .policy
-            .clone()
-            .with_workspace_path_mode(remote);
+        config.policy.policy = config.policy.policy.clone().with_workspace_path_mode(remote);
         let resident = self
             .resident_budget
             .as_ref()
@@ -478,7 +734,7 @@ impl ChildSessionFactory {
             config.route.model_id.clone(),
             &endpoint.base_url,
         )
-        .map_err(|e| HostError::Resume(e.to_string()))?;
+        .map_err(|err| HostError::Resume(err.to_string()))?;
         if let Some(check) = &self.turn_admission {
             let mut admission_scope = provider_scope.clone();
             if !config.route.route_name.is_empty() {
@@ -486,9 +742,17 @@ impl ChildSessionFactory {
             }
             check(&admission_scope).map_err(HostError::Resume)?;
         }
+        let base_correlation = AgentEventCorrelation {
+            root_session_id: root_session_id.clone(),
+            parent_session_id: Some(parent_session_id.clone()),
+            session_id: child_session_id.clone(),
+            agent_path: agent_path.clone(),
+            turn_id: None,
+            tool_call_id: None,
+        };
         let parent_delivery = self.delivery.policy()?;
-        let delivery = match (&parent_delivery, agent_id.as_deref()) {
-            (crate::EventDeliveryPolicy::ReliablePrepared(budget, admission), Some(agent_id)) => {
+        let delivery = match &parent_delivery {
+            crate::EventDeliveryPolicy::ReliablePrepared(budget, admission) => {
                 if self
                     .inherited
                     .as_ref()
@@ -501,85 +765,46 @@ impl ChildSessionFactory {
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| HostError::Resume("invalid child native identity".into()))?;
-                let completion =
-                    crate::ChildCompletionAdmission::new(admission.clone(), agent_id, native)
-                        .map_err(|error| HostError::Resume(error.to_string()))?;
+                let completion = crate::ChildCompletionAdmission::new_with_correlation(
+                    admission.clone(),
+                    &child_session_id,
+                    native,
+                    base_correlation.clone(),
+                )
+                .map_err(|error| HostError::Resume(error.to_string()))?;
                 crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), completion)
             }
-            (crate::EventDeliveryPolicy::ReliableCompletion(budget, parent), Some(agent_id)) => {
+            crate::EventDeliveryPolicy::ReliableCompletion(budget, parent) => {
                 let native = session_path
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| HostError::Resume("invalid child native identity".into()))?;
-                let child =
-                    crate::ChildCompletionAdmission::nested(parent.clone(), agent_id, native)
-                        .map_err(|error| HostError::Resume(error.to_string()))?;
+                let child = crate::ChildCompletionAdmission::nested_with_correlation(
+                    parent.clone(),
+                    &child_session_id,
+                    native,
+                    base_correlation.clone(),
+                )
+                .map_err(|error| HostError::Resume(error.to_string()))?;
                 crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), child)
             }
             _ => parent_delivery.clone(),
         };
-        let actual_budget = self
-            .inherited
-            .as_ref()
-            .and_then(|inherited| inherited.budget.as_ref())
-            .or_else(|| delivery.budget());
-        if self
-            .diagnostic_budget
-            .as_ref()
-            .zip(actual_budget)
-            .is_some_and(|(diagnostic, actual)| !Arc::ptr_eq(diagnostic, actual))
-        {
-            return Err(HostError::Resume(
-                "child diagnostic content budget mismatch".into(),
-            ));
-        }
-        let diagnostic_budget = self.diagnostic_budget.as_ref().or(actual_budget);
-        let diagnostic_id = agent_id.as_deref().unwrap_or_else(|| {
-            session_path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-        });
-        let stop_funding = super::manager::StopFunding::prepare(diagnostic_id, diagnostic_budget)
-            .map_err(|_| {
-            HostError::Resume("child diagnostic content budget exhausted".into())
-        })?;
-        let permission = match agent_id {
-            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
-                Arc::clone(&self.permission),
-                agent_id,
-            )) as Arc<dyn PermissionHandle>,
-            None => Arc::clone(&self.permission),
-        };
-        // A failed explicit catalog aborts before the child writer starts. Disk skills
-        // are not installed while that read is still pending.
+
+        let permission = Arc::new(ChildPermissionHandle::new(
+            Arc::clone(&self.permission),
+            agent_path.clone(),
+            child_session_id.clone(),
+            waiting_counter,
+        )) as Arc<dyn PermissionHandle>;
+
         let explicit_discovery = self.inherited.as_ref().is_some_and(|inherited| {
             crate::discovery_backend::uses_explicit_discovery(
                 inherited.backends.discovery_files.as_ref(),
             )
         });
-        if explicit_discovery {
-            let inherited = self.inherited.as_ref().expect("explicit discovery");
-            let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
-                HostError::Resume("remote discovery requires an authorized workspace".into())
-            })?;
-            if !config.cwd.is_absolute()
-                || !workspace.roots().iter().any(|root| {
-                    protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
-                })
-            {
-                return Err(HostError::Resume(
-                    "child cwd is outside authorized workspace".into(),
-                ));
-            }
-            config.discovery_roots.cwd = config.cwd.clone();
-            config.discovery_roots.git_root = crate::discovery_backend::workspace_git_root(
-                Arc::clone(&inherited.backends.discovery_files),
-                workspace,
-                &config.cwd,
-                CancellationToken::new(),
-            )
-            .await;
+        if precomputed_overrides.is_none() {
+            prepare_child_discovery(config, self.inherited.as_ref()).await?;
         }
         let skill_config = config.skills.clone();
         let skill_roots = config.discovery_roots.clone();
@@ -599,64 +824,40 @@ impl ChildSessionFactory {
         } else {
             None
         };
-        // Validate the fallible sampler configuration before starting history.
-        // The sampler actor itself is created only after the protected real
-        // bootstrap handoff; discovery awaits above remain cancellable.
-        let sampler_factory = self
-            .hooks
-            .sampler_factory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let sampler_config = if sampler_factory.is_none() {
-            let mut built = crate::session::sampler_config_from_route(
-                &config.route,
-                config.auto_compact_threshold_percent,
-            )
-            .map_err(HostError::Resume)?;
-            if !config.route.route_name.is_empty() {
-                built.provider_scope = protocol::ProviderScope::new(
-                    built.api_backend,
-                    config.route.route_name.clone(),
-                    config.route.model_id.clone(),
-                );
-            }
-            Some(built)
-        } else {
-            None
-        };
+
         let loaded = load_child_chat(
-            &config,
+            config,
             session_path,
-            self.file_op_lock.clone(),
+            FileOpLock::new(),
             reload,
+            &agent_path,
+            role_catalog,
+            child_control_slot,
             self.inherited.clone(),
-            bootstrap_started.as_deref(),
+            precomputed_overrides,
         )
         .await?;
-        let sampler = match sampler_factory {
-            Some(factory) => factory(&config),
-            None => {
-                let built = sampler_config.expect("validated sampler configuration");
-                match &self.sampling_access {
-                    Some(access) => SamplerHandle::spawn_with_access(built, access.clone()),
-                    None => SamplerHandle::spawn(built),
-                }
-            }
-        };
+
+        let sampler = self.spawn_child_sampler(config)?;
         let handle = finish_child_session(
-            config,
+            config.clone(),
             loaded,
-            crate::host::ChildSessionRuntime {
-                sampler,
-                permission,
-                provider_scope,
+            sampler,
+            permission,
+            provider_scope,
+            ChildSessionWiring {
+                origins,
+                changes: self.changes.clone(),
+                inbox_drainer,
+                live_root_policy,
+                caller_taint,
+                event_correlation: Some(base_correlation),
+                task_log_limit_bytes: self.task_log_limit_bytes,
+                session_log_limit_bytes: self.session_log_limit_bytes,
+                delivery,
+                inherited: self.inherited.clone(),
             },
-            self.changes.clone(),
-            delivery,
-            self.inherited.clone(),
-        )
-        .with_stop_funding(stop_funding);
+        );
         *handle
             .hub()
             .turn_admission
@@ -676,6 +877,41 @@ impl ChildSessionFactory {
                 handle.extensions().publish_skills(&bridge);
             }
         }
+        self.notify_created(&handle);
+        Ok(handle)
+    }
+
+    fn spawn_child_sampler(&self, config: &ChildSessionConfig) -> Result<SamplerHandle, HostError> {
+        match self
+            .hooks
+            .sampler_factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            Some(factory) => Ok(factory(config)),
+            None => {
+                let mut built = crate::session::sampler_config_from_route(
+                    &config.route,
+                    config.auto_compact_threshold_percent,
+                )
+                .map_err(HostError::Resume)?;
+                if !config.route.route_name.is_empty() {
+                    built.provider_scope = protocol::ProviderScope::new(
+                        built.api_backend,
+                        config.route.route_name.clone(),
+                        config.route.model_id.clone(),
+                    );
+                }
+                match &self.sampling_access {
+                    Some(access) => Ok(SamplerHandle::spawn_with_access(built, access.clone())),
+                    None => Ok(SamplerHandle::spawn(built)),
+                }
+            }
+        }
+    }
+
+    fn notify_created(&self, handle: &SessionHandle) {
         if let Some(hook) = self
             .hooks
             .on_created
@@ -683,8 +919,936 @@ impl ChildSessionFactory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
         {
-            hook(&handle);
+            hook(handle);
         }
-        Ok(handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use agent::{AgentDefinition, RoleCatalog};
+    use async_trait::async_trait;
+    use protocol::{
+        AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme, ConversationItem,
+        ConversationResponse, ImageRef, ThinkingLevel, ToolCall, UserItem,
+    };
+    use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedResponse};
+    use skills::{DiscoveryRoots, SkillsConfig};
+    use tokio::sync::{oneshot, Notify};
+    use tools::{
+        BashEnforcement, ForkTurns, PermissionDecision, PermissionGrant, PermissionHandle,
+        PermissionPolicy, PermissionPreview, PermissionRule, RuleAction, RuleTool, SessionPolicy,
+        SubagentError, ToolScope, WaitBounds, AGENT_COORDINATION_TOOLS,
+    };
+
+    use super::*;
+    use crate::subagents::fork::preview_child_agent_surface;
+    use crate::session::{AgentInboxDrainer, NextAgentTurn, RouteSnapshot, TurnOutcome};
+    use crate::subagents::config::{
+        default_child_role, ConfigRef, ConfigSourceRef, PersistedAgentDefinition,
+        PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+        DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    };
+
+    struct RecordingPermission {
+        last_preview: Mutex<Option<PermissionPreview>>,
+        gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        bypass: AtomicBool,
+    }
+
+    impl RecordingPermission {
+        fn new() -> Self {
+            Self {
+                last_preview: Mutex::new(None),
+                gate: Mutex::new(None),
+                bypass: AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PermissionHandle for RecordingPermission {
+        async fn request(
+            &self,
+            name: &str,
+            summary: &str,
+            grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.request_preview(name, &PermissionPreview::new("", summary), grant)
+                .await
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            *self.last_preview.lock().unwrap() = Some(preview.clone());
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            PermissionDecision::Allow
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.bypass.store(on, Ordering::SeqCst);
+        }
+
+        fn bypass(&self) -> bool {
+            self.bypass.load(Ordering::SeqCst)
+        }
+
+        fn set_accept_edits(&self, _on: bool) {}
+        fn accept_edits(&self) -> bool {
+            false
+        }
+        fn grant(&self, _grant: PermissionGrant) {}
+        fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+            false
+        }
+    }
+
+    struct TestDrainer {
+        drained_turns: Mutex<Vec<String>>,
+        submitted_ids: Mutex<Vec<String>>,
+        finished_tx: Mutex<Option<oneshot::Sender<TurnOutcome>>>,
+    }
+
+    impl TestDrainer {
+        fn new() -> (Self, oneshot::Receiver<TurnOutcome>) {
+            let (tx, rx) = oneshot::channel();
+            (
+                Self {
+                    drained_turns: Mutex::new(Vec::new()),
+                    submitted_ids: Mutex::new(Vec::new()),
+                    finished_tx: Mutex::new(Some(tx)),
+                },
+                rx,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl AgentInboxDrainer for TestDrainer {
+        async fn drain_ready(
+            &self,
+            _for_running_turn: bool,
+            _close_if_empty: bool,
+            turn_id: &str,
+        ) -> Result<usize, String> {
+            self.drained_turns.lock().unwrap().push(turn_id.to_string());
+            Ok(0)
+        }
+
+        fn on_sampling_submitted(&self, message_ids: &[String]) {
+            self.submitted_ids
+                .lock()
+                .unwrap()
+                .extend(message_ids.iter().cloned());
+        }
+
+        fn on_turn_finished_and_claim_next(
+            &self,
+            _finished_turn_id: &str,
+            outcome: &TurnOutcome,
+            _allow_chain: bool,
+        ) -> Option<NextAgentTurn> {
+            if let Some(tx) = self.finished_tx.lock().unwrap().take() {
+                let _ = tx.send(outcome.clone());
+            }
+            None
+        }
+    }
+
+    fn test_route(model_id: &str, context_window: u64) -> RouteSnapshot {
+        RouteSnapshot {
+            route_name: "openai".to_string(),
+            model_id: model_id.to_string(),
+            endpoint: EndpointUpdate {
+                base_url: "https://test.example/v1".to_string(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: model_id.to_string(),
+                context_window,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: false,
+                accepts_images: true,
+            },
+            parallel_tool_calls: None,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        }
+    }
+
+    fn parent_config(cwd: &Path, route: RouteSnapshot) -> ChildSessionConfig {
+        let definition = AgentDefinition::builtin();
+        let policy = SessionPolicy::default();
+        let role = default_child_role();
+        let reload_spec = PersistedChildConfig {
+            version: super::super::store::AGENT_RECORD_VERSION,
+            cwd: cwd.to_path_buf(),
+            definition: PersistedAgentDefinition::from_definition(&definition),
+            policy: PersistedSessionPolicy::from_policy(&policy),
+            skills: SkillsConfig::default(),
+            discovery_roots: DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 100,
+            route: PersistedRouteSettings::from_route(&route, None),
+            provider: ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: route.model_id.clone(),
+                revision: "rev-1".to_string(),
+            },
+            mcp: BTreeMap::new(),
+            credential_refs: Vec::new(),
+            role_name: role.name.clone(),
+            role_instructions: role.instructions.clone(),
+            effective_tool_scope: ToolScope::All,
+            can_delegate: true,
+            can_background_bash: true,
+            fork_turns: ForkTurns::All,
+            wait_bounds: WaitBounds::default(),
+            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+        };
+        ChildSessionConfig {
+            cwd: cwd.to_path_buf(),
+            definition,
+            route: route.clone(),
+            routes: vec![route],
+            thinking_level: None,
+            policy,
+            mcp_servers: BTreeMap::new(),
+            skills: SkillsConfig::default(),
+            discovery_roots: DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 100,
+            role,
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            reload_spec,
+        }
+    }
+
+    #[tokio::test]
+    async fn factory_allocates_session_first_mounts_capabilities_permission_drainer_and_spawn_forked(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("subagents").join("root-1");
+        let parent_jsonl = dir.path().join("root-1.jsonl");
+        let parent_img_dir = chat::image_dir_for(&parent_jsonl);
+        std::fs::create_dir_all(&parent_img_dir).unwrap();
+        let img1 = parent_img_dir.join("img1.png");
+        let tiny_png: [u8; 69] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        std::fs::write(&img1, &tiny_png).unwrap();
+
+        let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Events(vec![
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                    "child-done",
+                    vec![],
+                )]),
+            },
+        ])]);
+        let sampler_slot = Arc::new(Mutex::new(Some(sampler)));
+        let perm = Arc::new(RecordingPermission::new());
+        let (drainer, finished_rx) = TestDrainer::new();
+        let drainer = Arc::new(drainer);
+        let waiting_counter = Arc::new(AtomicUsize::new(0));
+        let live_root_policy = Arc::new(std::sync::RwLock::new(SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                tool: RuleTool::Bash,
+                pattern: Some("rm*".to_string()),
+                action: RuleAction::Deny,
+            }])
+            .unwrap(),
+            writable_roots: vec![dir.path().to_path_buf()],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        }));
+
+        let factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+            .with_sampler_factory(move |_cfg| sampler_slot.lock().unwrap().take().unwrap());
+
+        let parent_items = vec![
+            ConversationItem::system("PARENT-SYS"),
+            ConversationItem::user("<environment_context>parent</environment_context>"),
+            ConversationItem::User(UserItem {
+                content: "check image".to_string(),
+                images: vec![ImageRef::path(img1.to_string_lossy().into_owned())],
+                prompt_index: Some(1),
+                skill_invocation: None,
+                created_at: None,
+                interjection: false,
+                client_message: None,
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c_open".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            ),
+        ];
+
+        // Use built-in `explorer` role (can_delegate = false, can_background_bash = false).
+        let (handle, spawned) = factory
+            .create(SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items,
+                parent_is_mid_turn: true,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/explore".to_string(),
+                initial_task: "scan repository".to_string(),
+                agent_type: Some("explorer".to_string()),
+                fork_turns: ForkTurns::All,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: Some(Arc::clone(&live_root_policy)),
+                caller_taint: None,
+                inbox_drainer: Some(drainer.clone()),
+                waiting_counter: Some(Arc::clone(&waiting_counter)),
+                child_control_slot: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(handle.session_id(), spawned.artifacts.session_id);
+        assert_eq!(handle.session_path(), spawned.artifacts.session_path);
+        assert!(spawned.artifacts.session_path.exists());
+        assert!(spawned.config.initial_items.is_none());
+
+        // ToolBridge & capabilities exclude coordination tools and background bash tools.
+        let tool_names: BTreeSet<String> = handle
+            .tool_definitions()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        for name in AGENT_COORDINATION_TOOLS {
+            assert!(!tool_names.contains(*name));
+        }
+        assert!(!tool_names.contains("bash"));
+        assert!(!tool_names.contains("get_task_output"));
+        assert!(!tool_names.contains("kill_task"));
+        assert!(tool_names.contains("read_file"));
+
+        // ChildPermissionHandle is mounted with agent_path, session_id, and waiting_counter.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *perm.gate.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+        let perm_handle = handle.permission();
+        let perm_task = tokio::spawn(async move {
+            perm_handle
+                .request_preview("read_file", &PermissionPreview::new("c1", "read"), None)
+                .await
+        });
+        entered.notified().await;
+        assert_eq!(waiting_counter.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        assert_eq!(perm_task.await.unwrap(), PermissionDecision::Allow);
+        assert_eq!(waiting_counter.load(Ordering::SeqCst), 0);
+        let preview = perm.last_preview.lock().unwrap().clone().unwrap();
+        assert_eq!(preview.source_agent_path.as_deref(), Some("/root/explore"));
+        assert_eq!(
+            preview.source_session_id.as_deref(),
+            Some(spawned.artifacts.session_id.as_str())
+        );
+
+        // Raw JSONL persisted via spawn_forked does NOT yet contain synthetic "interrupted" tool result.
+        let raw_items = handle.items().await.unwrap();
+        assert!(!raw_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == "c_open"
+        )));
+
+        // Deliver initial Followup and trigger an AgentWake turn via drain_agent_inbox;
+        // verify TurnCtx mounts inbox_drainer and build_request repairs unclosed call.
+        handle
+            .push_item(ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 1,
+                message_id: "msg-init".to_string(),
+                sender_session_id: "root-1".to_string(),
+                sender_path: "/root".to_string(),
+                recipient_session_id: spawned.artifacts.session_id.clone(),
+                recipient_path: "/root/explore".to_string(),
+                kind: AgentMessageKind::Followup,
+                turn_id: Some("turn-1".to_string()),
+                status: None,
+                body: "scan repository".to_string(),
+                truncated: false,
+            }))
+            .await
+            .unwrap();
+
+        let _ = handle
+            .drain_agent_inbox(true, Some("turn-1".to_string()), Some("msg-init".to_string()), None)
+            .await
+            .unwrap();
+        let outcome = finished_rx.await.unwrap();
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "child-done".to_string(),
+            }
+        );
+
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 1);
+        let items = &requests[0].items;
+        // System prompt embeds real role / agent_path.
+        match &items[0] {
+            ConversationItem::System(sys) => {
+                assert!(sys.content.contains("/root/explore"));
+                assert!(sys.content.contains("explorer"));
+            }
+            other => panic!("expected System at [0], got {other:?}"),
+        }
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.contains(&spawned.artifacts.session_id)
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == "c_open" && tr.content == "interrupted"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m) if m.message_id == "msg-init"
+        )));
+        assert!(!drainer.drained_turns.lock().unwrap().is_empty());
+        assert_eq!(
+            drainer.submitted_ids.lock().unwrap().as_slice(),
+            ["msg-init"]
+        );
+
+        // Reload with tightened live_root_policy and verify policy & preserved fork history.
+        let child_path = handle.session_path();
+        let child_id = handle.session_id();
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+
+        let (sampler2, _) = scripted_handle(vec![]);
+        let sampler2_slot = Arc::new(Mutex::new(Some(sampler2)));
+        let reload_factory = ChildSessionFactory::new(perm.clone(), sessions_dir)
+            .with_sampler_factory(move |_| sampler2_slot.lock().unwrap().take().unwrap());
+        let stricter_live = Arc::new(std::sync::RwLock::new(SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                tool: RuleTool::Read,
+                pattern: Some("*secret*".to_string()),
+                action: RuleAction::Deny,
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        }));
+        let reloaded = reload_factory
+            .reload(ReloadRequest {
+                config: spawned.config,
+                origins: SubagentOrigins::default(),
+                session_path: child_path,
+                root_session_id: "root-1".to_string(),
+                parent_session_id: "root-1".to_string(),
+                session_id: child_id.clone(),
+                agent_path: "/root/explore".to_string(),
+                role_catalog: RoleCatalog::builtin(),
+                live_root_policy: Some(stricter_live),
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded.policy().bash_enforcement,
+            BashEnforcement::RequireSandbox
+        );
+        assert!(reloaded.policy().enforce_workspace_boundary);
+        let reloaded_items = reloaded.items().await.unwrap();
+        assert!(reloaded_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.content.contains(&child_id)
+        )));
+        reloaded.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn factory_cleans_up_jsonl_and_images_on_preflight_failure_and_future_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("subagents").join("root-1");
+        let parent_jsonl = dir.path().join("root-1.jsonl");
+        let parent_img_dir = chat::image_dir_for(&parent_jsonl);
+        std::fs::create_dir_all(&parent_img_dir).unwrap();
+        let img1 = parent_img_dir.join("img1.png");
+        std::fs::write(
+            &img1,
+            &[
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99,
+                224, 81, 178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        )
+        .unwrap();
+
+        let perm = Arc::new(RecordingPermission::new());
+        let factory = ChildSessionFactory::new(perm, sessions_dir.clone());
+        let staged_slot = Arc::new(Mutex::new(None));
+        let handle_slot = Arc::new(Mutex::new(None));
+
+        // 1. Preflight failure (tiny context_window) must unlink BOTH <id>.jsonl and <id>.jsonl.images/.
+        let err = factory
+            .create_tracked(
+                SpawnRequest {
+                    parent_config: parent_config(dir.path(), test_route("gpt-5", 10)),
+                    parent_origins: SubagentOrigins::default(),
+                    parent_items: vec![ConversationItem::User(UserItem {
+                        content: "with image".to_string(),
+                        images: vec![ImageRef::path(img1.to_string_lossy().into_owned())],
+                        prompt_index: Some(1),
+                        skill_invocation: None,
+                        created_at: None,
+                        interjection: false,
+                        client_message: None,
+                    })],
+                    parent_is_mid_turn: false,
+                    parent_session_path: parent_jsonl.clone(),
+                    parent_session_id: "root-1".to_string(),
+                    parent_path: "/root".to_string(),
+                    root_session_id: "root-1".to_string(),
+                    agent_path: "/root/tiny".to_string(),
+                    initial_task: "too small".to_string(),
+                    agent_type: None,
+                    fork_turns: ForkTurns::All,
+                    model: None,
+                    reasoning_effort: None,
+                    role_catalog: RoleCatalog::builtin(),
+                    default_thinking_level: ThinkingLevel::Medium,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                },
+                Arc::clone(&handle_slot),
+                Some(Arc::clone(&staged_slot)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SubagentError::InvalidArguments(_)));
+        let staged = staged_slot.lock().unwrap().take().unwrap();
+        assert!(!staged.session_path.exists());
+        assert!(!staged.images_dir.exists());
+
+        // 2. Dropping Future mid-await before completion leaves staged artifacts cleaned or handle tracked.
+        let gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+        factory.set_return_gate(Some(gate.clone()));
+        let (sampler, _) = scripted_handle(vec![]);
+        let sampler_slot = Arc::new(Mutex::new(Some(sampler)));
+        let gated_factory = factory
+            .clone()
+            .with_sampler_factory(move |_| sampler_slot.lock().unwrap().take().unwrap());
+        let handle_slot2 = Arc::new(Mutex::new(None));
+        let staged_slot2 = Arc::new(Mutex::new(None));
+        let fut = gated_factory.create_tracked(
+            SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items: vec![],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/gated".to_string(),
+                initial_task: "wait".to_string(),
+                agent_type: None,
+                fork_turns: ForkTurns::None,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            },
+            Arc::clone(&handle_slot2),
+            Some(Arc::clone(&staged_slot2)),
+        );
+        let mut boxed = Box::pin(fut);
+        tokio::select! {
+            _ = &mut boxed => panic!("should pause at gate"),
+            _ = gate.entered.notified() => {}
+        }
+        // Drop the future at BeforeFactoryReturn: handle was safely parked in handle_slot2!
+        drop(boxed);
+        let handle = handle_slot2.lock().unwrap().take().unwrap();
+        let staged2 = staged_slot2.lock().unwrap().take().unwrap();
+        assert_eq!(handle.session_path(), staged2.session_path);
+        handle.shutdown().await.unwrap();
+    }
+
+    struct DummyFactoryAgentControl;
+
+    #[async_trait]
+    impl tools::AgentControl for DummyFactoryAgentControl {
+        async fn spawn_agent(
+            &self,
+            _task_name: &str,
+            _message: String,
+            _agent_type: Option<&str>,
+            _fork_turns: ForkTurns,
+            _model: Option<&str>,
+            _reasoning_effort: Option<&str>,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentSpawnResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn send_agent_message(
+            &self,
+            _target: &str,
+            _message: String,
+            _mode: tools::AgentMessageMode,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentSendResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn interrupt_agent(
+            &self,
+            _target: &str,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentInterruptResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn list_agents(
+            &self,
+            _path_prefix: Option<&str>,
+        ) -> Result<tools::AgentListResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn wait_agent(
+            &self,
+            _timeout_ms: u64,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentWaitResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn terminate_agent(
+            &self,
+            _target_path: &str,
+        ) -> Result<tools::TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshot>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(
+            &self,
+            _target_path: &str,
+        ) -> Result<Vec<ConversationItem>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+            _offset: u64,
+            _length: usize,
+        ) -> Result<tools::TaskLogPage, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+        ) -> Result<tools::KillOutcome, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn factory_preview_and_live_agent_match_for_both_none_and_some_control_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("subagents").join("root-1");
+        let parent_jsonl = dir.path().join("root-1.jsonl");
+        let perm = Arc::new(RecordingPermission::new());
+
+        let (sampler_none, _) = scripted_handle(vec![]);
+        let s_none = Arc::new(Mutex::new(Some(sampler_none)));
+        let factory_none = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+            .with_sampler_factory(move |_| s_none.lock().unwrap().take().unwrap());
+
+        // 1. Worker role with child_control_slot == None.
+        let (handle_none, spawned_none) = factory_none
+            .create(SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items: vec![],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl.clone(),
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/w_none".to_string(),
+                initial_task: "work".to_string(),
+                agent_type: Some("worker".to_string()),
+                fork_turns: ForkTurns::None,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .unwrap();
+        assert!(spawned_none.config.initial_items.is_none());
+        let defs_none = handle_none.tool_definitions();
+        let items_none = handle_none.items().await.unwrap();
+        let (prev_none_sys, _, prev_none_defs) = preview_child_agent_surface(
+            &spawned_none.config,
+            "/root/w_none",
+            &RoleCatalog::builtin(),
+            None,
+        );
+        assert_eq!(defs_none, prev_none_defs);
+        assert_eq!(items_none[0], ConversationItem::system(prev_none_sys.clone()));
+        for coord in AGENT_COORDINATION_TOOLS {
+            assert!(!defs_none.iter().any(|t| t.name == *coord));
+            assert!(!prev_none_sys.contains(coord));
+        }
+        handle_none.shutdown().await.unwrap();
+
+        // 2. Worker role with child_control_slot == Some(...).
+        let (sampler_some, _) = scripted_handle(vec![]);
+        let s_some = Arc::new(Mutex::new(Some(sampler_some)));
+        let factory_some = ChildSessionFactory::new(perm, sessions_dir)
+            .with_sampler_factory(move |_| s_some.lock().unwrap().take().unwrap());
+        let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyFactoryAgentControl);
+        let (handle_some, spawned_some) = factory_some
+            .create(SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items: vec![],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/w_some".to_string(),
+                initial_task: "work".to_string(),
+                agent_type: Some("worker".to_string()),
+                fork_turns: ForkTurns::None,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: Some(Arc::clone(&slot)),
+            })
+            .await
+            .unwrap();
+        assert!(spawned_some.config.initial_items.is_none());
+        let defs_some = handle_some.tool_definitions();
+        let items_some = handle_some.items().await.unwrap();
+        let (prev_some_sys, _, prev_some_defs) = preview_child_agent_surface(
+            &spawned_some.config,
+            "/root/w_some",
+            &RoleCatalog::builtin(),
+            Some(slot),
+        );
+        assert_eq!(defs_some, prev_some_defs);
+        assert_eq!(items_some[0], ConversationItem::system(prev_some_sys.clone()));
+        for coord in AGENT_COORDINATION_TOOLS {
+            assert!(defs_some.iter().any(|t| t.name == *coord));
+            assert!(prev_some_sys.contains(coord));
+        }
+        handle_some.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn factory_copies_workspace_image_via_spawn_blocking_and_rejects_cwd_symlink_escape() {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let sessions_root = tempfile::Builder::new()
+            .prefix("tandrio-factory-sess-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sessions_dir = sessions_root.path().join("subagents").join("root-1");
+        let parent_jsonl = sessions_root.path().join("root-1.jsonl");
+
+        let tiny_png: [u8; 69] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        let real_ws_dir = cwd_dir.path().join("assets");
+        std::fs::create_dir_all(&real_ws_dir).unwrap();
+        let real_ws_img = real_ws_dir.join("diagram.png");
+        std::fs::write(&real_ws_img, &tiny_png).unwrap();
+
+        let outside_nested = outside_dir.path().join("secret_dir");
+        std::fs::create_dir_all(&outside_nested).unwrap();
+        let outside_img = outside_nested.join("secret.png");
+        std::fs::write(&outside_img, &tiny_png).unwrap();
+
+        let evil_link = cwd_dir.path().join("sub_link");
+        std::os::unix::fs::symlink(outside_dir.path(), &evil_link).unwrap();
+        let escaped_ws_img = evil_link.join("secret_dir").join("secret.png");
+
+        let perm = Arc::new(RecordingPermission::new());
+        let factory = ChildSessionFactory::new(perm, sessions_dir);
+
+        // 1. Symlinked intermediate directory inside `cwd` must be rejected!
+        let err = match factory
+            .create(SpawnRequest {
+                parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items: vec![ConversationItem::User(UserItem {
+                    content: "look at escaped image".to_string(),
+                    images: vec![ImageRef::path(escaped_ws_img.to_string_lossy().into_owned())],
+                    prompt_index: Some(1),
+                    skill_invocation: None,
+                    created_at: None,
+                    interjection: false,
+                    client_message: None,
+                })],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl.clone(),
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/evil".to_string(),
+                initial_task: "inspect".to_string(),
+                agent_type: Some("explorer".to_string()),
+                fork_turns: ForkTurns::All,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+        {
+            Ok((h, _)) => {
+                let _ = h.shutdown().await;
+                panic!("cwd symlink escape must fail create");
+            }
+            Err(err) => err,
+        };
+        assert!(matches!(err, SubagentError::Persistence(_)), "got {err:?}");
+
+        // 2. Real workspace image under `cwd` succeeds across separate roots (`/var` vs `/tmp`).
+        let (handle, spawned) = factory
+            .create(SpawnRequest {
+                parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
+                parent_items: vec![ConversationItem::User(UserItem {
+                    content: "look at workspace image".to_string(),
+                    images: vec![ImageRef::path(real_ws_img.to_string_lossy().into_owned())],
+                    prompt_index: Some(1),
+                    skill_invocation: None,
+                    created_at: None,
+                    interjection: false,
+                    client_message: None,
+                })],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/ok".to_string(),
+                initial_task: "inspect".to_string(),
+                agent_type: Some("explorer".to_string()),
+                fork_turns: ForkTurns::All,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .expect("real workspace image under cwd must copy cleanly");
+        assert!(spawned.artifacts.images_dir.join("diagram.png").is_file());
+        handle.shutdown().await.unwrap();
     }
 }

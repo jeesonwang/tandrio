@@ -7,10 +7,10 @@ license.workspace = true
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 
 [dev-dependencies]
-skills = { path = "../skills" }
 tempfile = { workspace = true }

@@ -16,7 +16,7 @@
 
 ### 非目标
 
-- 不分页、不做内容全文搜索、不展开 Recap 卡。近全屏浮窗（仍用 nanobuild chrome，不是 Codex 无边框 picker）见 fullscreen spec。
+- 不分页、不做内容全文搜索、不展开 Recap 卡。近全屏浮窗（仍用 Tandrio chrome，不是 Codex 无边框 picker）见 fullscreen spec。
 - 不在副标题里显示 cwd / branch / model / token。
 - 不从列表删除当前会话（本来就不在列表里）。
 - 不批量 GC 历史 Untitled（仍只藏不删）。

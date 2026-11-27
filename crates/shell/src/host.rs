@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -6,10 +6,13 @@ use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
-    ChangesLedger, CompactPolicy, EventDeliveryPolicy, ExtensionOps, RewindState, RouteMemoryState,
-    RouteSnapshot, SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    AgentEventCorrelation, AgentInboxDrainer, ChangesLedger, CompactPolicy, EventDeliveryPolicy,
+    ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent, SessionEventSender,
+    SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
-use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
+use agent::{
+    Agent, AgentBuilder, AgentCapabilities, AgentDefinition, PermissionMode, RoleCatalog,
+};
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
@@ -18,14 +21,16 @@ use skills::{DiscoveryRoots, DiscoverySource, SkillsConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    workspace_mutations, FileBackend, FileOpLock, NativeCommandBackend, NativeFileBackend,
-    PermissionHandle, SessionPolicy, SubagentControl, ToolBridge,
+    workspace_mutations, AgentControl, AgentPath, FileBackend, FileOpLock, NativeCommandBackend,
+    NativeFileBackend, PermissionHandle, SessionPolicy, ToolBridge, ToolScope, WaitBounds,
+    AGENT_COORDINATION_TOOLS,
 };
 
 use crate::subagents::{
-    ChildConfigResolver, ChildSamplerFactory, ChildSessionConfig, ChildSessionFactory,
-    ChildSessionObserver, SubagentBoot, SubagentControlSlot, SubagentManager, SubagentOrigins,
-    SubagentParent,
+    fork as subagent_fork, AgentControlSlot, AgentInboxDrainerSlot, AgentTreeManager,
+    AgentTreeManagerConfig, CallerTaintSession, ChildConfigResolver, ChildSamplerFactory,
+    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot,
+    SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +87,14 @@ pub struct SessionWiring {
     pub persist_new_route: bool,
     /// Root sessions start enabled. Child sessions do not use this wiring.
     pub subagents_enabled: bool,
+    pub task_log_limit_bytes: Option<u64>,
+    pub session_log_limit_bytes: Option<u64>,
+    pub background_task_auto_wake: bool,
+    pub max_resident_subagents: usize,
+    pub wait_bounds: WaitBounds,
+    pub role_catalog: RoleCatalog,
+    pub tool_scope: ToolScope,
+    pub can_background_bash: bool,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
@@ -101,6 +114,7 @@ pub struct SessionWiring {
     mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
+    inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
 }
 
 impl SessionWiring {
@@ -128,6 +142,14 @@ impl SessionWiring {
             active_route: None,
             persist_new_route: false,
             subagents_enabled: true,
+            task_log_limit_bytes: None,
+            session_log_limit_bytes: None,
+            background_task_auto_wake: true,
+            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            wait_bounds: WaitBounds::default(),
+            role_catalog: RoleCatalog::builtin(),
+            tool_scope: ToolScope::All,
+            can_background_bash: true,
             file_op_lock: None,
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
@@ -146,6 +168,7 @@ impl SessionWiring {
             mcp_interaction: None,
             sampling_access: None,
             disabled_providers: None,
+            inbox_drainer: None,
         }
     }
 
@@ -200,8 +223,61 @@ impl SessionWiring {
         self
     }
 
+    pub fn with_max_resident_subagents(mut self, max_resident: usize) -> Self {
+        self.max_resident_subagents = max_resident;
+        self
+    }
+
+    pub fn with_wait_bounds(mut self, bounds: WaitBounds) -> Self {
+        self.wait_bounds = bounds;
+        self
+    }
+
+    pub fn with_role_catalog(mut self, catalog: RoleCatalog) -> Self {
+        self.role_catalog = catalog;
+        self
+    }
+
+    pub fn with_tool_scope(mut self, scope: ToolScope) -> Self {
+        self.tool_scope = scope;
+        self
+    }
+
+    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
+        self.can_background_bash = enabled;
+        self
+    }
+
+    pub fn with_prepared_subagent_boot(self, boot: SubagentBoot) -> Self {
+        *self
+            .prepared_subagent_boot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
+        self
+    }
+
+    pub fn with_inbox_drainer(mut self, drainer: Arc<dyn AgentInboxDrainer>) -> Self {
+        self.inbox_drainer = Some(drainer);
+        self
+    }
+
     pub fn with_child_config_resolver(mut self, resolver: Arc<dyn ChildConfigResolver>) -> Self {
         self.child_config_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_background_task_auto_wake(mut self, enabled: bool) -> Self {
+        self.background_task_auto_wake = enabled;
+        self
+    }
+
+    pub fn with_task_log_limits(
+        mut self,
+        task_limit_bytes: Option<u64>,
+        session_limit_bytes: Option<u64>,
+    ) -> Self {
+        self.task_log_limit_bytes = task_limit_bytes;
+        self.session_log_limit_bytes = session_limit_bytes;
         self
     }
 
@@ -253,14 +329,6 @@ impl SessionWiring {
             .sampler_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sampler);
-        self
-    }
-
-    pub fn with_prepared_subagent_boot(self, boot: SubagentBoot) -> Self {
-        *self
-            .prepared_subagent_boot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
         self
     }
 
@@ -350,57 +418,111 @@ struct BuiltTools {
     bridge: Arc<ToolBridge>,
 }
 
-struct AgentBuild<'a> {
-    cwd: PathBuf,
-    definition: AgentDefinition,
-    file_op_lock: Option<FileOpLock>,
-    delegation: DelegationPromptMode,
-    subagent_slot: Option<Arc<SubagentControlSlot>>,
-    backends: Option<&'a ToolBackends>,
+struct SessionHandles {
+    sampler: SamplerHandle,
+    chat: ChatStateHandle,
+    permission: Arc<dyn PermissionHandle>,
+}
+
+struct AgentBuildExtras {
     agents_text: Option<String>,
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     remote_workspace: bool,
 }
 
-fn build_agent_and_bridge(input: AgentBuild<'_>) -> BuiltTools {
-    let AgentBuild {
-        cwd,
-        definition,
-        file_op_lock,
-        delegation,
-        subagent_slot,
-        backends,
-        agents_text,
-        agent_paths,
-        remote_workspace,
-    } = input;
-    let commands = backends
-        .map(|backends| Arc::clone(&backends.commands))
-        .unwrap_or_else(|| Arc::new(NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>);
-    let files = backends.map(|backends| Arc::clone(&backends.files));
-    let lock = file_op_lock.unwrap_or_else(|| {
-        let authority = files
-            .as_ref()
-            .map(|files| files.authority())
-            .unwrap_or_else(|| "native".into());
-        workspace_mutations().lock_for(&authority)
-    });
-    let mut bridge = ToolBridge::mvp_with(files, commands, lock);
-    if let Some(slot) = subagent_slot {
-        bridge.register_subagents(slot as Arc<dyn SubagentControl>);
+fn build_agent_and_bridge(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    wiring: &SessionWiring,
+    agent_slot: Option<Arc<AgentControlSlot>>,
+    extras: Option<AgentBuildExtras>,
+) -> BuiltTools {
+    let effective_can_bg = wiring.can_background_bash && wiring.tool_scope.allows("bash");
+    let effective_scope = subagent_fork::tighten_scope_for_max_resident(
+        subagent_fork::tighten_scope_for_background_bash(
+            wiring.tool_scope.clone(),
+            effective_can_bg,
+        ),
+        wiring.max_resident_subagents,
+    );
+    let backends = wiring.backends.as_ref();
+    let mut bridge = if let Some(backends) = backends {
+        let commands = Arc::clone(&backends.commands);
+        let files = Arc::clone(&backends.files);
+        let lock = wiring
+            .file_op_lock
+            .clone()
+            .unwrap_or_else(|| workspace_mutations().lock_for(&files.authority()));
+        ToolBridge::mvp_with(Some(files), commands, lock)
+    } else {
+        let mut bridge = ToolBridge::mvp();
+        if let Some(lock) = wiring.file_op_lock.clone() {
+            bridge = bridge.with_file_op_lock(lock);
+        }
+        bridge
+    }
+    .with_can_background_bash(effective_can_bg)
+    .with_tool_scope(effective_scope.clone());
+    if let Some(interaction) = wiring.interaction.clone() {
+        bridge.set_interaction(interaction);
+    }
+    if let Some(slot) = agent_slot {
+        if AGENT_COORDINATION_TOOLS
+            .iter()
+            .any(|name| effective_scope.allows(name))
+        {
+            bridge.register_agents(slot as Arc<dyn AgentControl>, wiring.wait_bounds);
+        }
     }
     let bridge = Arc::new(bridge);
+    let registered_tools: BTreeSet<String> = bridge
+        .tool_definitions()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
+    let fallback_route = wiring
+        .active_route
+        .as_ref()
+        .or(wiring.startup_route.as_ref())
+        .or_else(|| wiring.routes.first());
+    let available_models = if can_spawn {
+        match fallback_route {
+            Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let available_roles = if can_spawn {
+        wiring.role_catalog.roles().into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let caps = AgentCapabilities {
+        self_path: AgentPath::ROOT_STR.to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        can_background_bash: effective_can_bg && registered_tools.contains("bash"),
+        max_resident_subagents: wiring.max_resident_subagents,
+        wait_bounds: wiring.wait_bounds,
+        available_roles,
+        available_models,
+        registered_tools,
+    };
     let mut builder = AgentBuilder::new(cwd, definition)
-        .tools(bridge.clone())
-        .delegation_prompt_mode(delegation);
-    if remote_workspace {
-        builder = builder.with_remote_workspace();
-    }
-    if let Some(text) = agents_text {
-        builder = builder.with_agents_text(text);
-    }
-    if let Some((paths, git_root, chain)) = agent_paths {
-        builder = builder.with_agent_paths(paths, git_root, chain);
+        .tools(Arc::clone(&bridge))
+        .with_capabilities(caps);
+    if let Some(extras) = extras {
+        if extras.remote_workspace {
+            builder = builder.with_remote_workspace();
+        }
+        if let Some(text) = extras.agents_text {
+            builder = builder.with_agents_text(text);
+        }
+        if let Some((paths, git_root, chain)) = extras.agent_paths {
+            builder = builder.with_agent_paths(paths, git_root, chain);
+        }
     }
     let agent = builder.build();
     BuiltTools { agent, bridge }
@@ -433,25 +555,41 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
     )
 }
 
-struct SessionRuntime {
-    sampler: SamplerHandle,
-    chat: ChatStateHandle,
-    permission: Arc<dyn PermissionHandle>,
+fn open_task_log_store(
+    chat: &ChatStateHandle,
+    log_config: tools::TaskLogConfig,
+    event_tx: &SessionEventSender,
+) -> Arc<tools::TaskLogStore> {
+    match chat.persistent_path() {
+        Some(session_path) => {
+            match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
+                Ok(store) => Arc::new(store),
+                Err(err) => {
+                    let _ = event_tx.send(SessionEvent::Notice {
+                        text: format!(
+                            "background task storage unavailable, falling back to in-memory: {err}"
+                        ),
+                    });
+                    Arc::new(tools::TaskLogStore::in_memory(log_config))
+                }
+            }
+        }
+        None => Arc::new(tools::TaskLogStore::in_memory(log_config)),
+    }
 }
 
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
-    runtime: SessionRuntime,
+    SessionHandles {
+        sampler,
+        chat,
+        permission,
+    }: SessionHandles,
     wiring: SessionWiring,
     boot: SessionBoot,
     changes: Option<Arc<crate::ChangesLedger>>,
 ) -> crate::session::PreparedSession {
-    let SessionRuntime {
-        sampler,
-        chat,
-        permission,
-    } = runtime;
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
         PermissionMode::AcceptEdits => permission.set_accept_edits(true),
@@ -540,6 +678,21 @@ fn finish_session(
         }
         ops
     };
+    let log_config = tools::TaskLogConfig {
+        task_limit_bytes: wiring.task_log_limit_bytes.unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
+        session_limit_bytes: wiring.session_log_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
+        writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
+    };
+    let store = open_task_log_store(&chat, log_config, &event_tx);
+    built.bridge.tasks.set_log_store(store);
+    built.bridge.bind_owner_session_id(executor_session_id.clone());
+
+    let live_root_policy = Some(Arc::new(std::sync::RwLock::new(wiring.policy.clone())));
+    let caller_taint = Some(Arc::new(CallerTaintSession::new_root(
+        executor_session_id.clone(),
+    )));
+    let root_wait_bounds = wiring.wait_bounds;
+    let root_max_resident = wiring.max_resident_subagents;
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -572,11 +725,25 @@ fn finish_session(
         steer_note: INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
         changes,
-        executor_session_id,
+        executor_session_id: executor_session_id.clone(),
         change_turn: TurnCtx::idle_change_turn(),
+        background_task_auto_wake: wiring.background_task_auto_wake,
+        tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: wiring.inbox_drainer,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy,
+        caller_taint,
+        event_correlation: Some(AgentEventCorrelation {
+            root_session_id: executor_session_id.clone(),
+            parent_session_id: None,
+            session_id: executor_session_id,
+            agent_path: "/root".to_string(),
+            turn_id: None,
+            tool_call_id: None,
+        }),
     };
     let origins = wiring.subagent_origins.clone();
-    session::prepare_session(
+    let mut prepared = session::prepare_session(
         built.agent,
         turn_ctx,
         event_rx,
@@ -584,7 +751,9 @@ fn finish_session(
         None,
         subagents_enabled,
         origins,
-    )
+    );
+    prepared.set_subagent_tree_config(root_wait_bounds, root_max_resident);
+    prepared
 }
 
 pub(crate) struct LoadedChildChat {
@@ -593,66 +762,109 @@ pub(crate) struct LoadedChildChat {
     bridge: Arc<ToolBridge>,
 }
 
-pub(crate) async fn load_child_chat(
+pub(crate) async fn prepare_child_discovery(
+    config: &mut ChildSessionConfig,
+    inherited: Option<&SessionInheritance>,
+) -> Result<(), HostError> {
+    let explicit_discovery = inherited.is_some_and(|inherited| {
+        crate::discovery_backend::uses_explicit_discovery(
+            inherited.backends.discovery_files.as_ref(),
+        )
+    });
+    if explicit_discovery {
+        let inherited = inherited.expect("explicit discovery");
+        let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
+            HostError::Resume("remote discovery requires an authorized workspace".into())
+        })?;
+        if !config.cwd.is_absolute()
+            || !workspace.roots().iter().any(|root| {
+                protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
+            })
+        {
+            return Err(HostError::Resume(
+                "child cwd is outside authorized workspace".into(),
+            ));
+        }
+        config.discovery_roots.cwd = config.cwd.clone();
+        config.discovery_roots.git_root = crate::discovery_backend::workspace_git_root(
+            Arc::clone(&inherited.backends.discovery_files),
+            workspace,
+            &config.cwd,
+            CancellationToken::new(),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn build_child_bridge_overrides(
     config: &ChildSessionConfig,
+    inherited: Option<&SessionInheritance>,
+) -> Result<Option<subagent_fork::ChildBridgeOverrides>, HostError> {
+    let Some(inherited) = inherited else {
+        return Ok(None);
+    };
+    let remote_workspace = !matches!(inherited.workspace.namespace(), "native" | "local");
+    let (agents_text, agent_paths) = if crate::discovery_backend::uses_explicit_discovery(
+        inherited.backends.discovery_files.as_ref(),
+    ) {
+        let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
+            HostError::Resume("remote discovery requires an authorized workspace".into())
+        })?;
+        if !config.cwd.is_absolute()
+            || !workspace.roots().iter().any(|root| {
+                protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
+            })
+        {
+            return Err(HostError::Resume(
+                "child cwd is outside authorized workspace".into(),
+            ));
+        }
+        let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
+            Arc::clone(&inherited.backends.discovery_files),
+            workspace,
+            &config.discovery_roots,
+            CancellationToken::new(),
+        )
+        .await;
+        (Some(text), Some((paths, None, chain)))
+    } else {
+        (None, None)
+    };
+    Ok(Some(subagent_fork::ChildBridgeOverrides {
+        files: Some(Arc::clone(&inherited.backends.files)),
+        commands: Some(Arc::clone(&inherited.backends.commands)),
+        remote_workspace,
+        agents_text,
+        agent_paths,
+        interaction: inherited.interaction.clone(),
+    }))
+}
+
+pub(crate) async fn load_child_chat(
+    config: &mut ChildSessionConfig,
     session_path: PathBuf,
     file_op_lock: FileOpLock,
     reload: bool,
+    agent_path: &str,
+    role_catalog: &RoleCatalog,
+    child_control_slot: Option<Arc<dyn AgentControl>>,
     inherited: Option<SessionInheritance>,
-    bootstrap_started: Option<&std::sync::atomic::AtomicBool>,
+    precomputed_overrides: Option<Option<subagent_fork::ChildBridgeOverrides>>,
 ) -> Result<LoadedChildChat, HostError> {
-    let bridge = match &inherited {
-        Some(inherited) => ToolBridge::mvp_with(
-            Some(Arc::clone(&inherited.backends.files)),
-            Arc::clone(&inherited.backends.commands),
-            file_op_lock,
-        ),
-        None => ToolBridge::mvp().with_file_op_lock(file_op_lock),
+    let overrides = match precomputed_overrides {
+        Some(overrides) => overrides,
+        None => build_child_bridge_overrides(config, inherited.as_ref()).await?,
     };
-    let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
-        .tools(Arc::new(bridge))
-        .delegation_prompt_mode(DelegationPromptMode::Child);
-    if let Some(inherited) = &inherited {
-        if !matches!(inherited.workspace.namespace(), "native" | "local") {
-            builder = builder.with_remote_workspace();
-        }
-        if crate::discovery_backend::uses_explicit_discovery(
-            inherited.backends.discovery_files.as_ref(),
-        ) {
-            let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
-                HostError::Resume("remote discovery requires an authorized workspace".into())
-            })?;
-            if !config.cwd.is_absolute()
-                || !workspace.roots().iter().any(|root| {
-                    protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
-                })
-            {
-                return Err(HostError::Resume(
-                    "child cwd is outside authorized workspace".into(),
-                ));
-            }
-            let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
-                Arc::clone(&inherited.backends.discovery_files),
-                workspace,
-                &config.discovery_roots,
-                CancellationToken::new(),
-            )
-            .await;
-            builder = builder
-                .with_agents_text(text)
-                .with_agent_paths(paths, None, chain);
-        }
-    }
-    let agent = builder.build();
-    let bridge = Arc::clone(&agent.tools);
-    if let Some(interaction) = inherited.as_ref().and_then(|item| item.interaction.clone()) {
-        bridge.set_interaction(interaction);
-    }
-    // No await separates this witness from launching the non-cancellable
-    // history bootstrap below. Discovery awaits above remain cancellable.
-    if let Some(started) = bootstrap_started {
-        started.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
+    let (agent, bridge) = subagent_fork::build_child_tool_bridge_and_agent_with(
+        config,
+        file_op_lock,
+        agent_path,
+        role_catalog,
+        child_control_slot,
+        overrides,
+    );
+    let initial_items = config.initial_items.take();
     let chat = if reload {
         ChatStateHandle::load_with_environment_budget(
             session_path,
@@ -661,6 +873,8 @@ pub(crate) async fn load_child_chat(
             inherited.as_ref().and_then(|value| value.budget.clone()),
         )
         .await?
+    } else if let Some(items) = initial_items {
+        ChatStateHandle::spawn_forked(session_path, items).await?
     } else {
         ChatStateHandle::spawn_with_environment_budget(
             session_path,
@@ -677,25 +891,53 @@ pub(crate) async fn load_child_chat(
     })
 }
 
-pub(crate) struct ChildSessionRuntime {
-    pub sampler: SamplerHandle,
-    pub permission: Arc<dyn PermissionHandle>,
-    pub provider_scope: ProviderScope,
+pub(crate) struct ChildSessionWiring {
+    pub origins: SubagentOrigins,
+    pub changes: Option<Arc<crate::ChangesLedger>>,
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    pub caller_taint: Option<Arc<CallerTaintSession>>,
+    pub event_correlation: Option<AgentEventCorrelation>,
+    pub task_log_limit_bytes: Option<u64>,
+    pub session_log_limit_bytes: Option<u64>,
+    pub delivery: EventDeliveryPolicy,
+    pub inherited: Option<SessionInheritance>,
 }
 
 pub(crate) fn finish_child_session(
-    mut config: ChildSessionConfig,
+    config: ChildSessionConfig,
     loaded: LoadedChildChat,
-    runtime: ChildSessionRuntime,
-    changes: Option<Arc<crate::ChangesLedger>>,
-    delivery: EventDeliveryPolicy,
-    inherited: Option<SessionInheritance>,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    provider_scope: ProviderScope,
+    child_wiring: ChildSessionWiring,
 ) -> SessionHandle {
-    let ChildSessionRuntime {
+    let subagents_enabled = AGENT_COORDINATION_TOOLS
+        .iter()
+        .any(|name| config.effective_tool_scope.allows(name));
+    finish_child_session_inner(
+        config,
+        loaded,
         sampler,
         permission,
         provider_scope,
-    } = runtime;
+        child_wiring,
+        subagents_enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_child_session_inner(
+    mut config: ChildSessionConfig,
+    loaded: LoadedChildChat,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    provider_scope: ProviderScope,
+    child_wiring: ChildSessionWiring,
+    subagents_enabled: bool,
+) -> SessionHandle {
+    let delivery = child_wiring.delivery;
+    let inherited = child_wiring.inherited;
     let LoadedChildChat {
         agent,
         chat,
@@ -764,6 +1006,24 @@ pub(crate) fn finish_child_session(
     }
     let live_route = Arc::new(Mutex::new(config.route.clone()));
     let executor_session_id = session_stem(&chat.path());
+    let log_config = tools::TaskLogConfig {
+        task_limit_bytes: child_wiring
+            .task_log_limit_bytes
+            .unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
+        session_limit_bytes: child_wiring
+            .session_log_limit_bytes
+            .unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
+        writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
+    };
+    let store = open_task_log_store(&chat, log_config, &event_tx);
+    bridge.tasks.set_log_store(store);
+    bridge.bind_owner_session_id(executor_session_id.clone());
+    let routes = if config.routes.is_empty() {
+        vec![config.route.clone()]
+    } else {
+        config.routes.clone()
+    };
+
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -785,7 +1045,7 @@ pub(crate) fn finish_child_session(
         cmd_tx: mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
         accepts_images: config.route.endpoint.accepts_images,
-        routes: vec![config.route.clone()],
+        routes,
         default_thinking_level: config.thinking_level.unwrap_or(ThinkingLevel::Medium),
         route_name: config.route.route_name.clone(),
         reasoning: config.route.reasoning,
@@ -797,34 +1057,47 @@ pub(crate) fn finish_child_session(
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
-        changes,
+        changes: child_wiring.changes,
         executor_session_id,
         change_turn: TurnCtx::idle_change_turn(),
+        background_task_auto_wake: false,
+        tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: child_wiring.inbox_drainer,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy: child_wiring.live_root_policy,
+        caller_taint: child_wiring.caller_taint,
+        event_correlation: child_wiring.event_correlation,
     };
-    let mut handle = session::spawn(
+    let mut prepared = session::prepare_session(
         agent,
         turn_ctx,
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
-        false,
+        subagents_enabled,
+        child_wiring.origins,
     );
     if let Some(inherited) = inherited {
-        handle = handle.with_workspace(inherited.workspace);
-        handle = handle.with_discovery_files(inherited.backends.discovery_files);
+        prepared.handle = prepared.handle.with_workspace(inherited.workspace);
+        prepared.handle = prepared
+            .handle
+            .with_discovery_files(inherited.backends.discovery_files);
         if let Some(budget) = inherited.budget {
-            handle = handle.with_budget(budget);
+            prepared.handle = prepared.handle.with_budget(budget);
         }
         if let Some(source) = inherited.discovery {
-            handle.extensions().set_discovery_source(Some(source));
+            prepared
+                .handle
+                .extensions()
+                .set_discovery_source(Some(source));
         }
     }
     if let Some(budget) = delivery.budget() {
-        if handle.budget_addr().is_none() {
-            handle = handle.with_budget(Arc::clone(budget));
+        if prepared.handle.budget_addr().is_none() {
+            prepared.handle = prepared.handle.with_budget(Arc::clone(budget));
         }
     }
-    handle
+    session::start_prepared(prepared)
 }
 
 struct SessionWorkspaceScopes {
@@ -969,29 +1242,27 @@ impl AgentHost {
         };
         wiring.provider_scope = sampler_config.provider_scope.clone();
         let assemble = wiring.subagents_enabled && wiring.child_config_resolver.is_some();
-        let slot = assemble.then(SubagentControlSlot::new);
-        let delegation = if assemble {
-            DelegationPromptMode::Root
-        } else {
-            DelegationPromptMode::Disabled
-        };
-        let agents = prepare_agents(&wiring, &workspace).await;
-        let built = build_agent_and_bridge(AgentBuild {
-            cwd: cwd.clone(),
-            definition,
-            file_op_lock: wiring.file_op_lock.clone(),
-            delegation,
-            subagent_slot: slot.clone(),
-            backends: wiring.backends.as_ref(),
-            agents_text: agents.as_ref().map(|(text, _, _, _)| text.clone()),
-            agent_paths: agents
-                .as_ref()
-                .map(|(_, paths, chain, _)| (paths.clone(), None, chain.clone())),
-            remote_workspace,
-        });
-        if let Some(interaction) = wiring.interaction.clone() {
-            built.bridge.set_interaction(interaction);
+        let slot = assemble.then(AgentControlSlot::new);
+        let root_drainer_slot = assemble.then(AgentInboxDrainerSlot::new);
+        if let Some(ref drainer) = root_drainer_slot {
+            if wiring.inbox_drainer.is_none() {
+                wiring.inbox_drainer = Some(Arc::clone(drainer) as Arc<dyn AgentInboxDrainer>);
+            }
         }
+        let agents = prepare_agents(&wiring, &workspace).await;
+        let built = build_agent_and_bridge(
+            cwd.clone(),
+            definition,
+            &wiring,
+            slot.clone(),
+            Some(AgentBuildExtras {
+                agents_text: agents.as_ref().map(|(text, _, _, _)| text.clone()),
+                agent_paths: agents
+                    .as_ref()
+                    .map(|(_, paths, chain, _)| (paths.clone(), None, chain.clone())),
+                remote_workspace,
+            }),
+        );
         let resuming = resume_path.is_some();
         let chat = match resume_path {
             Some(path) => ChatStateHandle::load_with_environment_budget(
@@ -1072,12 +1343,13 @@ impl AgentHost {
                 .child_config_resolver
                 .clone()
                 .ok_or_else(|| HostError::Resume("child config resolver missing".into()))?;
-            Some((
-                resolver.clone(),
-                SubagentBoot::load(chat.path(), resolver.as_ref())
+            let boot = match take_prepared_boot(&wiring) {
+                Some(prepared_boot) => prepared_boot,
+                None => SubagentBoot::load(chat.path(), resolver.as_ref())
                     .await
                     .map_err(|err| HostError::Resume(err.to_string()))?,
-            ))
+            };
+            Some((resolver, boot))
         } else {
             None
         };
@@ -1091,7 +1363,7 @@ impl AgentHost {
         let mut prepared = finish_session(
             cwd,
             built,
-            SessionRuntime {
+            SessionHandles {
                 sampler,
                 chat,
                 permission,
@@ -1141,8 +1413,17 @@ impl AgentHost {
         }
         if let Some((resolver, subagent_boot)) = loaded {
             let slot =
-                slot.ok_or_else(|| HostError::Resume("subagent control slot missing".into()))?;
-            bind_subagent_manager(&prepared.handle, &wiring, subagent_boot, resolver, slot)?;
+                slot.ok_or_else(|| HostError::Resume("agent control slot missing".into()))?;
+            let drainer = root_drainer_slot
+                .ok_or_else(|| HostError::Resume("root inbox drainer slot missing".into()))?;
+            bind_agent_tree_manager(
+                &prepared.handle,
+                &wiring,
+                subagent_boot,
+                resolver,
+                slot,
+                drainer,
+            )?;
         }
         install_disabled_providers(&prepared.handle, &wiring);
         Ok(session::start_prepared(prepared))
@@ -1207,33 +1488,50 @@ impl AgentHost {
         let assemble = wiring.subagents_enabled
             && wiring.child_config_resolver.is_some()
             && prepared_boot.is_some();
-        let slot = assemble.then(SubagentControlSlot::new);
-        let delegation = if assemble {
-            DelegationPromptMode::Root
+
+        let remote_workspace = wiring.workspace.as_ref().map_or_else(
+            || wiring.policy.policy.uses_remote_paths(),
+            |workspace| !matches!(workspace.namespace(), "native" | "local"),
+        );
+        let (built, slot, root_drainer_slot) = if assemble {
+            let slot = AgentControlSlot::new();
+            let drainer = AgentInboxDrainerSlot::new();
+            if wiring.inbox_drainer.is_none() {
+                wiring.inbox_drainer = Some(Arc::clone(&drainer) as Arc<dyn AgentInboxDrainer>);
+            }
+            let built = build_agent_and_bridge(
+                cwd.clone(),
+                definition,
+                &wiring,
+                Some(Arc::clone(&slot)),
+                Some(AgentBuildExtras {
+                    agents_text: None,
+                    agent_paths: None,
+                    remote_workspace,
+                }),
+            );
+            (built, Some(slot), Some(drainer))
         } else {
-            DelegationPromptMode::Disabled
+            let built = build_agent_and_bridge(
+                cwd.clone(),
+                definition,
+                &wiring,
+                None,
+                Some(AgentBuildExtras {
+                    agents_text: None,
+                    agent_paths: None,
+                    remote_workspace,
+                }),
+            );
+            (built, None, None)
         };
-        let built = build_agent_and_bridge(AgentBuild {
-            cwd: cwd.clone(),
-            definition,
-            file_op_lock: wiring.file_op_lock.clone(),
-            delegation,
-            subagent_slot: slot.clone(),
-            backends: wiring.backends.as_ref(),
-            agents_text: None,
-            agent_paths: None,
-            remote_workspace: wiring.workspace.as_ref().map_or_else(
-                || wiring.policy.policy.uses_remote_paths(),
-                |workspace| !matches!(workspace.namespace(), "native" | "local"),
-            ),
-        });
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
         let changes = Some(open_changes_blocking(false, &cwd, &session_path));
         let mut prepared = finish_session(
             cwd,
             built,
-            SessionRuntime {
+            SessionHandles {
                 sampler,
                 chat,
                 permission,
@@ -1248,14 +1546,22 @@ impl AgentHost {
                 .with_discovery_files(Arc::clone(&backends.discovery_files));
         }
         if assemble {
-            if let (Some(subagent_boot), Some(resolver), Some(slot)) =
-                (prepared_boot, wiring.child_config_resolver.clone(), slot)
-            {
-                if bind_subagent_manager(&prepared.handle, &wiring, subagent_boot, resolver, slot)
-                    .is_err()
+            if let (Some(subagent_boot), Some(resolver), Some(slot), Some(drainer)) = (
+                prepared_boot,
+                wiring.child_config_resolver.clone(),
+                slot,
+                root_drainer_slot,
+            ) {
+                if bind_agent_tree_manager(
+                    &prepared.handle,
+                    &wiring,
+                    subagent_boot,
+                    resolver,
+                    slot,
+                    drainer,
+                )
+                .is_err()
                 {
-                    // Drop the mailbox with the rest of `prepared`. The returned
-                    // handle's command channel is closed, so a prompt fails now.
                     return prepared.handle;
                 }
             }
@@ -1341,22 +1647,14 @@ fn take_prepared_boot(wiring: &SessionWiring) -> Option<SubagentBoot> {
         .take()
 }
 
-fn bind_subagent_manager(
+fn build_child_factory_from_wiring(
     handle: &SessionHandle,
     wiring: &SessionWiring,
-    boot: SubagentBoot,
-    resolver: Arc<dyn ChildConfigResolver>,
-    slot: Arc<SubagentControlSlot>,
-) -> Result<(), HostError> {
-    if wiring.fail_subagent_bind {
-        return Err(HostError::Resume("subagent bind failed".into()));
-    }
-    let parent = SubagentParent::from_session(handle, resolver)
-        .map_err(|err| HostError::Resume(err.to_string()))?;
-    let sessions_dir = boot.sessions_dir();
-    let lock = handle.file_op_lock().unwrap_or_default();
-    let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir)
+    sessions_dir: PathBuf,
+) -> ChildSessionFactory {
+    let mut factory = ChildSessionFactory::new(handle.permission(), sessions_dir)
         .with_changes_if_absent(handle.changes_ledger())
+        .with_task_log_limits(wiring.task_log_limit_bytes, wiring.session_log_limit_bytes)
         .with_delivery(wiring.delivery_policy.clone())
         .with_resident_budget(wiring.resident_budget.clone());
     if let Some(inherited) = handle.inheritance() {
@@ -1377,8 +1675,38 @@ fn bind_subagent_manager(
     if let Some(observe) = wiring.child_observer.clone() {
         factory = factory.on_created(move |child| observe(child));
     }
-    let manager = SubagentManager::new(parent, factory, boot);
-    slot.bind(Arc::new(manager) as Arc<dyn SubagentControl>)
+    factory
+}
+
+fn bind_agent_tree_manager(
+    handle: &SessionHandle,
+    wiring: &SessionWiring,
+    boot: SubagentBoot,
+    resolver: Arc<dyn ChildConfigResolver>,
+    slot: Arc<AgentControlSlot>,
+    root_drainer_slot: Arc<AgentInboxDrainerSlot>,
+) -> Result<(), HostError> {
+    if wiring.fail_subagent_bind {
+        return Err(HostError::Resume("subagent bind failed".into()));
+    }
+    let sessions_dir = boot.sessions_dir();
+    let factory = build_child_factory_from_wiring(handle, wiring, sessions_dir);
+    let manager = AgentTreeManager::new(
+        handle,
+        factory,
+        boot,
+        resolver,
+        AgentTreeManagerConfig {
+            role_catalog: wiring.role_catalog.clone(),
+            default_thinking_level: wiring.default_thinking_level,
+            max_resident_subagents: wiring.max_resident_subagents,
+            wait_bounds: wiring.wait_bounds,
+            origins: wiring.subagent_origins.clone(),
+        },
+    );
+    root_drainer_slot.bind(manager.drainer_for_session(&handle.session_id()));
+    let control = crate::subagents::root_control(&manager) as Arc<dyn AgentControl>;
+    slot.bind(control)
         .map_err(|err| HostError::Resume(err.to_string()))?;
     Ok(())
 }
@@ -1462,6 +1790,8 @@ mod tests {
             context_window_overridden: true,
             max_completion_tokens: 8_192,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
             auto_compact_threshold_percent: 85,
             model_discovery: false,
             models_url: None,
@@ -1480,17 +1810,19 @@ mod tests {
 
     #[test]
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
-        let built = build_agent_and_bridge(AgentBuild {
-            cwd: std::env::temp_dir(),
-            definition: AgentDefinition::builtin(),
-            file_op_lock: None,
-            delegation: DelegationPromptMode::Disabled,
-            subagent_slot: None,
-            backends: None,
-            agents_text: None,
-            agent_paths: None,
-            remote_workspace: false,
-        });
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+        .with_subagents(false);
+        let built = build_agent_and_bridge(
+            std::env::temp_dir(),
+            AgentDefinition::builtin(),
+            &wiring,
+            None,
+            None,
+        );
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
     }
 
@@ -1531,5 +1863,135 @@ mod tests {
         assert!(handle.policy().enforce_workspace_boundary);
         assert!(handle.policy().bash_verdict().is_none());
         handle.send(SessionCommand::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn disabled_subagents_restricted_scope_aligns_prompt_capabilities_and_tools() {
+        let scope = ToolScope::AllowSet(BTreeSet::from([
+            "read_file".to_string(),
+            "grep".to_string(),
+            "bash".to_string(),
+        ]));
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_subagents(false)
+        .with_tool_scope(scope)
+        .with_can_background_bash(false);
+
+        let built = build_agent_and_bridge(
+            std::env::temp_dir(),
+            AgentDefinition::builtin(),
+            &wiring,
+            None,
+            None,
+        );
+        let registered: BTreeSet<String> = built
+            .bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert_eq!(
+            registered,
+            BTreeSet::from(["read_file".to_string(), "grep".to_string(), "bash".to_string()])
+        );
+        assert!(!built.bridge.can_background_bash());
+        let sys = &built.agent.system_prompt;
+        assert!(sys.contains("## Agent Capabilities"));
+        assert!(sys.contains("foreground-only execution (background execution disabled)"));
+        assert!(!sys.contains("write_file"));
+        assert!(!sys.contains("get_task_output"));
+        assert!(!sys.contains("kill_task"));
+        assert!(!sys.contains("block_until_ms"));
+        assert!(!sys.contains("# Multi-Agent Coordination"));
+        assert!(!sys.contains("spawn_agent"));
+        assert!(!sys.contains("- Available roles:"));
+        assert!(!sys.contains("- Available models:"));
+        assert!(!sys.contains("`worker`:"));
+
+        // Also exercise AgentHost::new_session_with_max_turns with subagents_enabled = false.
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let sampler = unused_sampler(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ));
+        let handle = AgentHost::new_session_with_max_turns(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(resume),
+            None,
+            wiring,
+        )
+        .await
+        .expect("disabled subagents restricted session should spawn");
+        assert!(handle.agent_control().is_none());
+        let snap_tools: BTreeSet<String> = handle
+            .snapshot_for_fork()
+            .await
+            .unwrap()
+            .child_config
+            .effective_tool_scope
+            .allows("write_file")
+            .then(|| "write_file".to_string())
+            .into_iter()
+            .collect();
+        assert!(snap_tools.is_empty());
+        assert!(!handle.snapshot_for_fork().await.unwrap().child_config.can_background_bash);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn max_resident_zero_root_excludes_spawn_agent_and_preserves_remaining_coordination_tools() {
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_max_resident_subagents(0);
+        let slot = AgentControlSlot::new();
+        let built = build_agent_and_bridge(
+            std::env::temp_dir(),
+            AgentDefinition::builtin(),
+            &wiring,
+            Some(slot),
+            None,
+        );
+        let registered: BTreeSet<String> = built
+            .bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert!(
+            !registered.contains("spawn_agent"),
+            "max_resident_subagents=0 must not register spawn_agent: {registered:?}"
+        );
+        for kept in [
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            assert!(
+                registered.contains(kept),
+                "max_resident_subagents=0 must keep {kept} for resumed tree inspection"
+            );
+        }
+        let sys = &built.agent.system_prompt;
+        assert!(!sys.contains("spawn_agent"), "{sys}");
+        assert!(!sys.contains("at most 0 subagents"), "{sys}");
+        assert!(!sys.contains("- Available roles:"), "{sys}");
+        assert!(!sys.contains("- Available models:"), "{sys}");
+        assert!(sys.contains("# Multi-Agent Coordination"), "{sys}");
+        assert!(sys.contains("`send_agent_message`:"), "{sys}");
+        assert!(sys.contains("`list_agents`:"), "{sys}");
     }
 }

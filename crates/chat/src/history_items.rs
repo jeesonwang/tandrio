@@ -513,6 +513,15 @@ impl HistoryItems {
         self.push_prepared(prepared);
         Ok(())
     }
+
+    pub(crate) fn try_push_prepared(&mut self, mut prepared: PreparedItem) -> ChatResult<()> {
+        if let Some(growth) = prepared.growth.take() {
+            self.supply_growth(growth)?;
+        }
+        self.prepare_capacity(1)?;
+        self.push_prepared(prepared);
+        Ok(())
+    }
     pub(crate) fn copy_slice(
         source: &[ConversationItem],
         budget: Option<&Arc<ContentBudget>>,
@@ -887,7 +896,7 @@ impl HistoryItems {
         })
     }
     pub(crate) fn matches_repaired_prefix(&self, prefix: &[ConversationItem]) -> bool {
-        let repairs_vec = missing_tool_repairs(self, &self.owners);
+        let repairs_vec = missing_tool_repairs(self, &self.owners, true);
         let mut repairs = repairs_vec.into_iter().peekable();
         let mut cursor = 0;
         for index in 0..=self.len() {
@@ -917,7 +926,19 @@ impl HistoryItems {
         }
         cursor == prefix.len()
     }
+    pub(crate) fn has_missing_tool_repairs(&self, include_trailing: bool) -> bool {
+        !missing_tool_repairs(&self.items, &self.owners, include_trailing).is_empty()
+    }
+
     pub(crate) fn repair(&mut self, spare: usize) -> ChatResult<usize> {
+        self.repair_inner(spare, true)
+    }
+
+    pub(crate) fn repair_mid_conversation(&mut self, spare: usize) -> ChatResult<usize> {
+        self.repair_inner(spare, false)
+    }
+
+    fn repair_inner(&mut self, spare: usize, include_trailing: bool) -> ChatResult<usize> {
         let mut count = 0usize;
         let mut missing_bytes = 0usize;
         for (idx, item) in self.items.iter().enumerate() {
@@ -952,7 +973,7 @@ impl HistoryItems {
             0,
             missing_bytes.saturating_add(count.saturating_mul(size_of::<(usize, PreparedItem)>())),
         )?;
-        let missing = missing_tool_repairs(&self.items, &self.owners);
+        let missing = missing_tool_repairs(&self.items, &self.owners, include_trailing);
         let mut repairs = Vec::with_capacity(missing.len());
         for (end, id, binding) in missing {
             let item = ConversationItem::tool_result(id, "interrupted");
@@ -999,6 +1020,7 @@ impl HistoryItems {
 fn missing_tool_repairs(
     items: &[ConversationItem],
     owners: &[SlotOwner],
+    include_trailing: bool,
 ) -> Vec<(usize, String, Option<crate::ToolResultBinding>)> {
     let mut covered_by_later_batch = vec![false; items.len()];
     for (idx, owner) in owners.iter().enumerate() {
@@ -1037,7 +1059,8 @@ fn missing_tool_repairs(
                         | ConversationItem::BackendToolCall(_)
                         | ConversationItem::SessionMeta(_)
                         | ConversationItem::Route(_)
-                        | ConversationItem::SubagentNotice(_)
+                        | ConversationItem::BackgroundTaskNotice(_)
+                        | ConversationItem::AgentMessage(_)
                         | ConversationItem::ToolResult(_)
                 )
             }) {
@@ -1077,28 +1100,47 @@ fn missing_tool_repairs(
             index += 1;
             continue;
         }
-        let mut end = index + 1;
-        while items.get(end).is_some_and(|item| {
-            matches!(
-                item,
-                ConversationItem::Reasoning(_)
+        let mut scan = index + 1;
+        let mut last_result_end = index + 1;
+        let mut saw_following_content = false;
+        loop {
+            match items.get(scan) {
+                Some(
+                    ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_)
-                    | ConversationItem::SubagentNotice(_)
-                    | ConversationItem::ToolResult(_)
-            )
-        }) {
-            end += 1;
-        }
-        for call in &assistant.tool_calls {
-            if !items[index + 1..end].iter().any(
-                |item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call.id),
-            ) {
-                repairs.push((end, call.id.clone(), None));
+                    | ConversationItem::Route(_),
+                ) => {
+                    scan += 1;
+                }
+                Some(
+                    ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::AgentMessage(_),
+                ) => {
+                    saw_following_content = true;
+                    scan += 1;
+                }
+                Some(ConversationItem::ToolResult(_)) => {
+                    last_result_end = scan + 1;
+                    scan += 1;
+                }
+                Some(_) => {
+                    saw_following_content = true;
+                    break;
+                }
+                None => break,
             }
         }
-        index = end;
+        if include_trailing || saw_following_content {
+            for call in &assistant.tool_calls {
+                if !items[index + 1..scan].iter().any(
+                    |item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call.id),
+                ) {
+                    repairs.push((last_result_end, call.id.clone(), None));
+                }
+            }
+        }
+        index = scan;
     }
     repairs
 }

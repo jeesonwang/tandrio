@@ -55,6 +55,8 @@ fn source() -> (Arc<MemorySource>, ProviderScope) {
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: scope.clone(),
     };

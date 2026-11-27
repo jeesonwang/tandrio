@@ -27,18 +27,18 @@ fn manifest() -> Value {
 fn legacy_model_requires_server_extension_advertisement() {
     let sent = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":1,"clientCapabilities":{"_meta":{"nanobuild":{
+            "protocolVersion":1,"clientCapabilities":{"_meta":{"tandrio":{
                 "version":1,"legacyModelSelection":{}
             }}}
         }}),
     ];
     let mut response = json!({"jsonrpc":"2.0","id":1,"result":{
-        "protocolVersion":1,"agentCapabilities":{"_meta":{"nanobuild":{
+        "protocolVersion":1,"agentCapabilities":{"_meta":{"tandrio":{
             "version":1,"legacyModelSelection":{}
         }}}
     }});
     assert!(legacy_extension_negotiated(&sent, &[response.clone()]));
-    response["result"]["agentCapabilities"]["_meta"]["nanobuild"] = json!({"version":1});
+    response["result"]["agentCapabilities"]["_meta"]["tandrio"] = json!({"version":1});
     assert!(!legacy_extension_negotiated(&sent, &[response]));
 }
 
@@ -198,9 +198,9 @@ fn sdk_keys() -> BTreeSet<MethodKey> {
     }
     for version in [1, 2] {
         for method in [
-            "_nanobuild/queue",
-            "_nanobuild/steer",
-            "_nanobuild/tasks/kill",
+            "_tandrio/queue",
+            "_tandrio/steer",
+            "_tandrio/tasks/kill",
         ] {
             expected.insert(MethodKey::new(version, "agent", method, "request"));
         }

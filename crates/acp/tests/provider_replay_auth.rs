@@ -53,6 +53,8 @@ fn config(url: &str) -> SamplerConfig {
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: ProviderScope::new(ApiBackend::Responses, "named", "m"),
     }
@@ -62,6 +64,7 @@ fn route(cfg: &SamplerConfig) -> RouteSnapshot {
         route_name: "named".into(),
         model_id: "m".into(),
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
         endpoint: EndpointUpdate {
@@ -81,6 +84,8 @@ fn route(cfg: &SamplerConfig) -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
     }
 }

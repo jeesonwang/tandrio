@@ -169,7 +169,7 @@ async fn text_budget_accepts_exact_boundary() {
 fn live_route(context_window: u64) -> RouteSnapshot {
     RouteSnapshot {
         route_name: "local".into(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -177,7 +177,7 @@ fn live_route(context_window: u64) -> RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window,
             max_completion_tokens: 4_096,
             context_window_overridden: true,
@@ -187,8 +187,11 @@ fn live_route(context_window: u64) -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: std::collections::BTreeMap::new(),
     }

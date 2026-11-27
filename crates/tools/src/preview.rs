@@ -43,6 +43,8 @@ pub async fn permission_preview(
         display,
         source_agent_id: None,
         execution_owner: Some(ctx.execution_owner.clone()),
+        source_agent_path: None,
+        source_session_id: None,
     }
 }
 
@@ -63,6 +65,8 @@ pub async fn permission_preview_for(
             display: Some(display),
             source_agent_id: None,
             execution_owner: Some(ctx.execution_owner.clone()),
+            source_agent_path: None,
+            source_session_id: None,
         };
     }
     permission_preview(ctx, call_id, registered.tool.id(), args).await
@@ -181,6 +185,8 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         display,
         source_agent_id: None,
         execution_owner: Some(ctx.execution_owner.clone()),
+        source_agent_path: None,
+        source_session_id: None,
     })
 }
 
@@ -330,6 +336,9 @@ mod permission_preview_tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         }
     }
 

@@ -3,7 +3,7 @@
 日期：2026-09-21  
 状态：已选定  
 范围：输入框上方轻量队列列表的 **条目前景色**，以及行尾画哪些旁注。布局、抢键、FIFO、lease、`QueuedKind`、preview 文案、Send now / `e` 语义都不动。  
-参考：今日 `crates/nanobuild/src/tui/overlays/queue.rs` `render_list` / `row_detail`（preview 与旁注一律 `DIM`，preview 斜体；`QueuedKind::Skill` 画 `skill`）。`plain_selection_row_with_detail` 在 `tui/card.rs`（label 默认 `BRANCH`，queue 绘制时覆盖）。  
+参考：今日 `crates/tandrio/src/tui/overlays/queue.rs` `render_list` / `row_detail`（preview 与旁注一律 `DIM`，preview 斜体；`QueuedKind::Skill` 画 `skill`）。`plain_selection_row_with_detail` 在 `tui/card.rs`（label 默认 `BRANCH`，queue 绘制时覆盖）。\
 姊妹 spec：`2026-09-20-queue-inline-list-design.md`（列表结构、`↳`、hint、Focused `SLASH_SEL` 底）；`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/Send now）；`2026-09-21-queue-edit-in-place-design.md`（`editing` 盖过其它旁注）；`2026-09-19-follow-up-queue-steer-design.md`（`steer` / `steering`、Skill 请求仍走 `TurnRequest::Skill`）。本文覆盖 **字怎么上色、还画不画 `skill`**。结构与按键仍以姊妹文为准。
 
 不抄：正文整行 `BRANCH` 紫、给 `↳` / 标题 / hint 换色、新 theme 色值、队列行扫光、给 `QueuedKind` 改语义。
@@ -82,7 +82,7 @@ Focused：同一套前景；选中行每个 span 加 `SLASH_SEL` 底；不画 hi
 
 ## 4. 实现
 
-文件：`crates/nanobuild/src/tui/overlays/queue.rs`。
+文件：`crates/tandrio/src/tui/overlays/queue.rs`。
 
 `row_detail` 去掉 `QueuedKind::Skill` 分支，返回 `""`。
 

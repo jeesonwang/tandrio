@@ -146,6 +146,7 @@ fn sampling_is_body(event: &SamplingEvent) -> bool {
         SamplingEvent::TextDelta { .. }
             | SamplingEvent::ReasoningDelta { .. }
             | SamplingEvent::ToolCallDelta { .. }
+            | SamplingEvent::ToolCallReady { .. }
             | SamplingEvent::Completed { .. }
     )
 }
@@ -165,6 +166,9 @@ fn sampling_bytes(event: &SamplingEvent) -> usize {
                 + name.as_ref().map(String::len).unwrap_or(0)
                 + arguments_delta.as_ref().map(String::len).unwrap_or(0)
         }
+        SamplingEvent::ToolCallReady { call, .. } => {
+            call.id.len() + call.name.len() + call.arguments.len()
+        }
         SamplingEvent::Completed { response, .. } => response
             .items
             .iter()
@@ -182,6 +186,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::TextDelta { request_id, .. }
         | SamplingEvent::ReasoningDelta { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
+        | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,

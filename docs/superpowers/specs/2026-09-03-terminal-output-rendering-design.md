@@ -1,17 +1,17 @@
-# nanobuild TUI 工具展示与终端输出渲染设计
+# Tandrio TUI 工具展示与终端输出渲染设计
 
 日期：2026-09-03  
 修订：`todo_write` 不使用本文的工具卡片。清单画在输入框上方，见 `2026-09-23-todo-write-design.md`。
 
 ## 背景
 
-nanobuild 当前对展开工具卡片做了有限的语义着色：Bash 命令只识别路径，普通输出使用次级灰色，Bash 输出中的 `git diff` 由 TUI 根据 `diff --git`、`@@`、`+`、`-` 等文本再次分类。转录层还会删除控制字符并把 `\r` 改成换行，因此 ANSI SGR、擦除、光标移动和原地刷新的进度输出在进入渲染器前已经丢失。
+Tandrio 当前对展开工具卡片做了有限的语义着色：Bash 命令只识别路径，普通输出使用次级灰色，Bash 输出中的 `git diff` 由 TUI 根据 `diff --git`、`@@`、`+`、`-` 等文本再次分类。转录层还会删除控制字符并把 `\r` 改成换行，因此 ANSI SGR、擦除、光标移动和原地刷新的进度输出在进入渲染器前已经丢失。
 
 Grok Build 的目标体验由两类颜色组成：命令行由 TUI 做 Bash 语法高亮；输出正文采用主前景色，并仅解释命令实际输出的 ANSI 终端序列。普通 `git diff` 在管道输出中通常没有 ANSI，因此保持普通前景色；只有 `git diff --color=always` 或等价配置产生的颜色才会显示。
 
-本设计采用这一边界，不再为普通 Bash `git diff` 添加 nanobuild 自己的语义颜色。
+本设计采用这一边界，不再为普通 Bash `git diff` 添加 Tandrio 自己的语义颜色。
 
-但 Bash 只是工具展示体系中的一种。Grok Build 会按工具语义分别展示 Execute、Edit、Read、Search、List 等内容；nanobuild 当前主要依赖工具名、摘要和纯文本预览，由通用渲染分支推断展示方式。这种方式无法可靠表达 Edit hunk、Read 行号范围、Search 文件分组和后台任务状态，也容易让不同工具的展开内容退化为相同的灰色文本块。
+但 Bash 只是工具展示体系中的一种。Grok Build 会按工具语义分别展示 Execute、Edit、Read、Search、List 等内容；Tandrio 当前主要依赖工具名、摘要和纯文本预览，由通用渲染分支推断展示方式。这种方式无法可靠表达 Edit hunk、Read 行号范围、Search 文件分组和后台任务状态，也容易让不同工具的展开内容退化为相同的灰色文本块。
 
 因此本设计把原来的“Bash 输出优化”扩展为“统一工具展示层”：公共卡片负责状态、边框、折叠、间距、滚动和选择，各工具 renderer 只负责自身内容语义。
 
@@ -23,7 +23,7 @@ Grok Build 的目标体验由两类颜色组成：命令行由 TUI 做 Bash 语�
 4. 普通 `git diff` 不进行 TUI 二次着色；显式 ANSI diff 保留 Git 自己的颜色。
 5. 鼠标选择和复制只产生终端最终可见的纯文本，不包含 ANSI 转义序列，也不复制被 `\r` 覆盖掉的旧内容。
 6. 保持当前工具边框、展开/折叠、首尾截断、软换行和滚动缓存行为。
-7. 为 nanobuild 当前 8 个工具提供对应的结构化展开视图，并为未来工具保留安全的 Generic 兜底。
+7. 为 Tandrio 当前 8 个工具提供对应的结构化展开视图，并为未来工具保留安全的 Generic 兜底。
 8. 工具展示使用类型化数据契约，不通过解析自然语言 `summary` 猜测路径、行号、diff 或任务状态。
 
 ## 非目标
@@ -33,7 +33,7 @@ Grok Build 的目标体验由两类颜色组成：命令行由 TUI 做 Bash 语�
 - 不强制命令输出颜色，不设置 `color.ui=always`、`CLICOLOR_FORCE` 或类似环境变量。
 - 不为普通 `git diff`、测试日志或编译输出建立新的文本语义分类器。
 - 不照搬 Grok Build 的完整主题系统，只复用它的行为边界。
-- 不提前实现 nanobuild 尚未注册的 Web、Memory、Hook 等 Grok Build 工具。
+- 不提前实现 Tandrio 尚未注册的 Web、Memory、Hook 等 Grok Build 工具。
 - 不改变工具给模型返回的文本协议；展示数据是面向 TUI 的旁路信息。
 
 ## 用户可见行为
@@ -93,7 +93,7 @@ ToolRenderer 分派
 
 ### 方案 C：完整复制 Grok Build ToolCallBlock 层级
 
-视觉能力最完整，但会同时引入 nanobuild 不存在的工具、状态机和内部抽象，耦合及迁移成本过高。本轮只对齐可见行为和必要数据边界，不复制其完整类层级。
+视觉能力最完整，但会同时引入 Tandrio 不存在的工具、状态机和内部抽象，耦合及迁移成本过高。本轮只对齐可见行为和必要数据边界，不复制其完整类层级。
 
 ## 组件设计
 
@@ -129,7 +129,7 @@ enum ToolDisplayData {
 
 ### 3. 工具映射与专用 renderer
 
-| nanobuild 工具 | renderer | 展开内容 |
+| Tandrio 工具 | renderer | 展开内容 |
 |---|---|---|
 | `bash` | Execute | Bash 命令高亮、终端输出、退出状态、后台任务 ID |
 | `search_replace` | Edit | 文件、变更统计、hunk、双侧行号、语法色、增删背景 |
@@ -185,7 +185,7 @@ enum ToolDisplayData {
 
 新增一个小型命令高亮模块，使用 `syntect` 的 Bash grammar，并用 `OnceLock` 或等价全局缓存复用 syntax set。每次渲染只创建单行高亮状态，不重复加载 grammar。
 
-高亮结果转换为 nanobuild 的通用样式 span，保留文字顺序和原始命令文本。无法找到 grammar 或解析失败时，整条命令回退到主前景色，不能影响工具卡片渲染。
+高亮结果转换为 Tandrio 的通用样式 span，保留文字顺序和原始命令文本。无法找到 grammar 或解析失败时，整条命令回退到主前景色，不能影响工具卡片渲染。
 
 现有 `$ ` 前缀继续使用辅助灰色；后续软换行保持悬挂缩进，并继续支持选择和复制。
 
@@ -260,19 +260,19 @@ diff 样式角色仅由 Edit renderer 使用；普通 Bash 输出不得触发它
 
 ## 预计代码范围
 
-- 根 `Cargo.toml` 与 `crates/nanobuild/Cargo.toml`：加入 `syntect`、`vte` 依赖。
-- `crates/nanobuild-shell/src/session/events.rs` 及工具调用桥接：传递可选 `ToolDisplayData`，保留旧字段兼容。
-- `crates/nanobuild-tools`：为 8 个现有工具产生展示元数据，不改变模型可见结果文本。
-- `crates/nanobuild/src/tui/tool_display.rs`：展示枚举、renderer 分派和 Generic 回退。
-- `crates/nanobuild/src/tui/tool_renderers/`：Execute、Edit、Read、Search、List、Task renderer。
-- `crates/nanobuild/src/tui/command_highlight.rs`：Bash 命令高亮与缓存。
-- `crates/nanobuild/src/tui/terminal_output.rs`：VTE 解析、styled/plain 双输出和安全上限。
-- `crates/nanobuild/src/tui/mod.rs`：注册新模块。
-- `crates/nanobuild/src/tui/markdown.rs`：扩展 span 样式承载终端颜色和修饰。
-- `crates/nanobuild/src/tui/transcript.rs`：按工具类型保存普通文本或原始终端流。
-- `crates/nanobuild/src/tui/render.rs`：接入命令高亮和 VTE，删除 Bash diff 文本分类。
-- `crates/nanobuild/src/tui/app.rs`、`theme.rs`：应用颜色覆盖、主正文色和辅助灰色。
-- `crates/nanobuild/src/tui/wrap.rs`：仅在测试暴露样式或源范围跨换行问题时做必要适配，不做无关重构。
+- 根 `Cargo.toml` 与 `crates/tandrio/Cargo.toml`：加入 `syntect`、`vte` 依赖。
+- `crates/tandrio-shell/src/session/events.rs` 及工具调用桥接：传递可选 `ToolDisplayData`，保留旧字段兼容。
+- `crates/tandrio-tools`：为 8 个现有工具产生展示元数据，不改变模型可见结果文本。
+- `crates/tandrio/src/tui/tool_display.rs`：展示枚举、renderer 分派和 Generic 回退。
+- `crates/tandrio/src/tui/tool_renderers/`：Execute、Edit、Read、Search、List、Task renderer。
+- `crates/tandrio/src/tui/command_highlight.rs`：Bash 命令高亮与缓存。
+- `crates/tandrio/src/tui/terminal_output.rs`：VTE 解析、styled/plain 双输出和安全上限。
+- `crates/tandrio/src/tui/mod.rs`：注册新模块。
+- `crates/tandrio/src/tui/markdown.rs`：扩展 span 样式承载终端颜色和修饰。
+- `crates/tandrio/src/tui/transcript.rs`：按工具类型保存普通文本或原始终端流。
+- `crates/tandrio/src/tui/render.rs`：接入命令高亮和 VTE，删除 Bash diff 文本分类。
+- `crates/tandrio/src/tui/app.rs`、`theme.rs`：应用颜色覆盖、主正文色和辅助灰色。
+- `crates/tandrio/src/tui/wrap.rs`：仅在测试暴露样式或源范围跨换行问题时做必要适配，不做无关重构。
 
 ## 测试策略
 

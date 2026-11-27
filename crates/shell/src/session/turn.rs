@@ -25,12 +25,13 @@ use tools::{
 
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{attach_mentions, emit_attach_skip_notices};
+use super::mentions::{attach_mentions, emit_attach_skip_notices, AttachResult};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
 use super::tool_calls::{
-    execute_tool_calls_with_batch, fail_truncated_tool_calls_with_batch, ToolBatch,
+    execute_tool_calls_with_batch, fail_truncated_tool_calls_with_batch,
+    fail_truncated_tool_calls_with_prepared, StreamToolDispatcher, ToolBatch,
 };
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
@@ -385,7 +386,8 @@ async fn authorize_skill_read(
         return Err(TurnOutcome::Cancelled);
     }
     let accesses = vec![ToolAccess::Read(Some(prepared.path.clone()))];
-    let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
+    let effective_policy = ctx.effective_policy();
+    let evaluated = effective_policy.policy.evaluate_all(&accesses, &ctx.cwd);
     match evaluated.verdict {
         Some(PolicyVerdict::Deny(reason)) => {
             let message = format!("permission denied: {reason}");
@@ -415,7 +417,7 @@ async fn authorize_skill_read(
                 decision = ctx.permission.request("load_skill", &summary, None) => decision,
             };
             match decision {
-                PermissionDecision::Allow => Ok(()),
+                PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
                 PermissionDecision::Deny => {
                     let message = "permission denied".to_string();
                     emit_skill_update(
@@ -590,6 +592,7 @@ async fn load_user_skill(
         content: skill_user_content(&loaded, args),
         images: Vec::new(),
         skill_invocation: Some(display),
+        is_background_wake: false,
     })
 }
 
@@ -620,6 +623,10 @@ pub(crate) fn stamp_reasoning(
     } else {
         request.set_reasoning_effort(effort, ctx.provider_scope.backend == ApiBackend::Messages)
     }
+}
+
+pub(crate) fn stamp_parallel_tool_calls(request: &mut protocol::RequestBuilder, ctx: &TurnCtx) {
+    request.set_parallel_tool_calls(ctx.sampler.parallel_tool_calls());
 }
 
 fn budget_filtered_request(
@@ -658,6 +665,8 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+pub(crate) type ExecEnv = TurnExecution;
+
 pub(crate) struct TurnStart {
     pub request: TurnRequest,
     pub persisted_prompt_index: Option<u64>,
@@ -668,6 +677,7 @@ pub(crate) struct PreparedTurnInput {
     pub(crate) content: String,
     pub(crate) images: Vec<ImageRef>,
     pub(crate) skill_invocation: Option<SkillInvocationDisplay>,
+    pub(crate) is_background_wake: bool,
 }
 
 async fn inject_at_safe_point(
@@ -677,7 +687,46 @@ async fn inject_at_safe_point(
     identical_tool_calls: &mut IdenticalToolCallRun,
     close_if_empty: bool,
 ) -> Result<bool, TurnOutcome> {
-    let injected = super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?;
+    let injected = if let Some(drainer) = &ctx.inbox_drainer {
+        let user_injected = super::steer::inject_pending_steers_with_empty_pause(
+            ctx,
+            target,
+            cancel,
+            false,
+            !close_if_empty,
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(TurnOutcome::Cancelled);
+        }
+        let turn_id = ctx
+            .current_turn_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| target.prompt_id.clone());
+        let agent_injected = drainer
+            .drain_ready(true, close_if_empty && !user_injected, &turn_id)
+            .await
+            .map_err(|message| TurnOutcome::Error { message })?;
+        let mut any_injected = user_injected || agent_injected > 0;
+        if close_if_empty && !any_injected {
+            let late_user = super::steer::inject_pending_steers_with_empty_pause(
+                ctx, target, cancel, true, true,
+            )
+            .await?;
+            if late_user {
+                any_injected = true;
+                let _ = drainer
+                    .drain_ready(true, false, &turn_id)
+                    .await
+                    .map_err(|message| TurnOutcome::Error { message })?;
+            }
+        }
+        any_injected
+    } else {
+        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?
+    };
     if injected {
         identical_tool_calls.reset();
     }
@@ -692,25 +741,54 @@ pub(crate) async fn process_conversation_turn(
     target: TurnKey,
     sampling: Option<SamplingPermit>,
 ) -> TurnOutcome {
-    let prompt_index = match input.persisted_prompt_index {
-        Some(index) => index,
-        None => match ctx.chat.reserve_prompt_index().await {
-            Ok(index) => index,
-            Err(error) => return persistence_outcome(&ctx.events, error),
-        },
-    };
-    if let Ok(mut turn) = ctx.change_turn.lock() {
-        *turn = prompt_index.to_string();
+    if !input.is_background_wake {
+        if let Some(drainer) = ctx.inbox_drainer.as_ref() {
+            if let Err(message) = drainer.drain_ready(false, false, "").await {
+                return TurnOutcome::Error { message };
+            }
+        }
     }
+    let prompt_index = if input.is_background_wake {
+        input.persisted_prompt_index
+    } else {
+        match input.persisted_prompt_index {
+            Some(index) => Some(index),
+            None => match ctx.chat.reserve_prompt_index().await {
+                Ok(index) => Some(index),
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            },
+        }
+    };
+    if let Some(index) = prompt_index {
+        if let Ok(mut turn) = ctx.change_turn.lock() {
+            *turn = index.to_string();
+        }
+        if !input.is_background_wake {
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .set_last_committed_prompt_index(Some(index));
+            ctx.rewind.ensure_prompt_open(index);
+        }
+    } else {
+        if let Ok(mut turn) = ctx.change_turn.lock() {
+            *turn = String::new();
+        }
+    }
+    let turn_owner_index = prompt_index.unwrap_or(0);
     let turn_owner = protocol::ExecutionOwner {
         session_id: ctx.executor_session_id.clone(),
         executor_id: Some(ctx.executor_session_id.clone()),
-        turn_id: Some(prompt_index.to_string()),
+        turn_id: Some(
+            prompt_index
+                .map(|index| index.to_string())
+                .unwrap_or_else(|| target.prompt_id.clone()),
+        ),
     };
-    ctx.permission.bind_turn(&turn_owner, prompt_index, &cancel);
+    ctx.permission.bind_turn(&turn_owner, turn_owner_index, &cancel);
     let interaction = ctx.bridge.interaction();
     if let Some(interaction) = &interaction {
-        interaction.bind_turn(&turn_owner, prompt_index, &cancel);
+        interaction.bind_turn(&turn_owner, turn_owner_index, &cancel);
         interaction.attach_notifier(Arc::new(TurnInteractionEvents {
             events: ctx.events.clone(),
         }));
@@ -719,54 +797,67 @@ pub(crate) async fn process_conversation_turn(
         permission: Arc::clone(&ctx.permission),
         interaction,
         owner: turn_owner,
-        generation: prompt_index,
+        generation: turn_owner_index,
     };
     ctx.events.set_turn(&target.prompt_id);
-    if let Err(error) = ctx
-        .chat
-        .associate_prompt_id(&target.prompt_id, prompt_index)
-        .await
-    {
-        return persistence_outcome(&ctx.events, error);
+    if let Some(index) = prompt_index {
+        if let Err(error) = ctx
+            .chat
+            .associate_prompt_id(&target.prompt_id, index)
+            .await
+        {
+            return persistence_outcome(&ctx.events, error);
+        }
+        if !input.is_background_wake {
+            ctx.rewind.begin_prompt(index);
+        }
     }
-    ctx.rewind.begin_prompt(prompt_index);
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {
             reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
         });
     }
-    ctx.compact.begin_prompt();
-    let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
-    if input.persisted_prompt_index.is_none() {
-        if let Err(error) = ctx
-            .chat
-            .push_item(ConversationItem::User(UserItem {
-                client_message: None,
-                content: input.content,
-                images: input.images,
-                prompt_index: Some(prompt_index),
-                skill_invocation: input.skill_invocation,
-                created_at: None,
-                interjection: false,
-            }))
-            .await
-        {
-            ctx.rewind
-                .mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                    reason: "indexed user persistence failed".into(),
-                });
-            if let Err(rewind_error) = ctx.rewind.finalize().await {
-                return TurnOutcome::Error {
-                    message: rewind_error.to_string(),
-                };
-            }
-            return persistence_outcome(&ctx.events, error);
-        }
+    if !ctx.bridge.tasks.running_snapshots().is_empty() {
+        ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
     }
-    emit_attach_skip_notices(&ctx.events, &attached.skips);
+    ctx.compact.begin_prompt();
+    let attached = if !input.is_background_wake {
+        let effective_policy = ctx.effective_policy();
+        let attached = attach_mentions(&ctx.cwd, &effective_policy, &input.content);
+        if input.persisted_prompt_index.is_none() {
+            if let Err(error) = ctx
+                .chat
+                .push_item(ConversationItem::User(UserItem {
+                    client_message: None,
+                    content: input.content,
+                    images: input.images,
+                    prompt_index,
+                    skill_invocation: input.skill_invocation,
+                    created_at: None,
+                    interjection: false,
+                }))
+                .await
+            {
+                ctx.rewind
+                    .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                        reason: "indexed user persistence failed".into(),
+                    });
+                if let Err(rewind_error) = ctx.rewind.finalize().await {
+                    return TurnOutcome::Error {
+                        message: rewind_error.to_string(),
+                    };
+                }
+                return persistence_outcome(&ctx.events, error);
+            }
+        }
+        emit_attach_skip_notices(&ctx.events, &attached.skips);
+        attached
+    } else {
+        AttachResult::default()
+    };
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
-    let mut tool_turn_count = 1u32;
+    let mut loop_turn_count = 1u32;
     let mut turn = CompactTurnState {
         successful: 0,
         last_before: 0,
@@ -813,11 +904,13 @@ pub(crate) async fn process_conversation_turn(
             Ok(req) => req,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        if req
-            .append_user_attachments(prompt_index, &attached.blocks)
-            .is_err()
-        {
-            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+        if let Some(index) = prompt_index {
+            if req
+                .append_user_attachments(index, &attached.blocks)
+                .is_err()
+            {
+                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            }
         }
         let (token_estimate, images_omitted) =
             match budget_filtered_request(&mut req, ctx.accepts_images) {
@@ -917,11 +1010,20 @@ pub(crate) async fn process_conversation_turn(
         if stamp_reasoning(&mut req, &ctx).is_err() {
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
+        stamp_parallel_tool_calls(&mut req, &ctx);
         if let Some(permit) = sampling.as_ref() {
             if req.set_route(permit.replay_scope()).is_err() {
                 return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
             }
         }
+        let agent_message_ids: Vec<String> = req
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(msg) => Some(msg.message_id.clone()),
+                _ => None,
+            })
+            .collect();
         if let Err(error) = ctx.sampler.submit_for_turn(
             request_id.clone(),
             req.freeze(),
@@ -935,18 +1037,36 @@ pub(crate) async fn process_conversation_turn(
                 message: error.to_string(),
             };
         }
+        if let Some(drainer) = &ctx.inbox_drainer {
+            drainer.on_sampling_submitted(&agent_message_ids);
+        }
+        let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
+        let stream_dispatch = (!ctx.events.is_reliable()).then_some((
+            &ctx,
+            &exec,
+            &mut stream_dispatcher,
+        ));
         let mut response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
             &cancel,
             &request_id,
+            stream_dispatch,
         )
         .await
         {
             SampleOut::Response(response) => response,
-            SampleOut::Outcome(outcome) => return outcome,
+            SampleOut::Outcome(outcome) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
+                }
+                return outcome;
+            }
             SampleOut::Error(error) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
+                }
                 if matches!(error, SamplingError::ProviderRefusal { .. }) {
                     ctx.events
                         .set_stop_cause(super::events::StopCause::ProviderRefusal);
@@ -1019,6 +1139,9 @@ pub(crate) async fn process_conversation_turn(
                 .set_stop_cause(super::events::StopCause::TokenLimit);
         }
         if let Err(error) = validate_provider_state_limits(&response.items) {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             let message = error.to_string();
             let _ = ctx.events.send(SessionEvent::Error {
                 message: message.clone(),
@@ -1029,8 +1152,12 @@ pub(crate) async fn process_conversation_turn(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
+        let mut early_prepared_ids = std::collections::HashMap::new();
         if let Some(input) = reported_overflow_input(&response, window) {
             if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
+                if let Some(d) = stream_dispatcher.take() {
+                    early_prepared_ids = d.abort_discard().await;
+                }
                 match try_hard_compact(
                     &ctx,
                     &cancel,
@@ -1055,10 +1182,19 @@ pub(crate) async fn process_conversation_turn(
         // while a response containing only Reasoning items is Completed.
         // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
+            if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                return TurnOutcome::Empty;
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => continue,
+                Ok(true) => {
+                    loop_turn_count += 1;
+                    continue;
+                }
                 Ok(false) => return TurnOutcome::Empty,
                 Err(outcome) => return outcome,
             }
@@ -1071,9 +1207,17 @@ pub(crate) async fn process_conversation_turn(
         let committed_batch =
             match persist_sample_response(&ctx, sample_anchor, response, batch_mode).await {
                 Ok(batch) => batch,
-                Err(error) => return persistence_outcome(&ctx.events, error),
+                Err(error) => {
+                    if let Some(d) = stream_dispatcher.take() {
+                        d.abort_discard().await;
+                    }
+                    return persistence_outcome(&ctx.events, error);
+                }
             };
         if tool_calls.is_empty() {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             let chat_request = match ctx
                 .chat
                 .build_request_with_extension_context_budget(
@@ -1093,11 +1237,13 @@ pub(crate) async fn process_conversation_turn(
                     return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                 }
             };
-            if req
-                .append_user_attachments(prompt_index, &attached.blocks)
-                .is_err()
-            {
-                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            if let Some(index) = prompt_index {
+                if req
+                    .append_user_attachments(index, &attached.blocks)
+                    .is_err()
+                {
+                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+                }
             }
             let (token_estimate, _images_omitted) =
                 match budget_filtered_request(&mut req, ctx.accepts_images) {
@@ -1135,15 +1281,27 @@ pub(crate) async fn process_conversation_turn(
                 )
                 .await
                 {
-                    HardCompactAction::Continue => continue,
+                    HardCompactAction::Continue => {
+                        if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                            return TurnOutcome::Completed { final_text };
+                        }
+                        loop_turn_count += 1;
+                        continue;
+                    }
                     HardCompactAction::Return(outcome) => return outcome,
                     HardCompactAction::FallThrough => {}
                 }
             }
+            if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                return TurnOutcome::Completed { final_text };
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => continue,
+                Ok(true) => {
+                    loop_turn_count += 1;
+                    continue;
+                }
                 Ok(false) => return TurnOutcome::Completed { final_text },
                 Err(outcome) => return outcome,
             }
@@ -1187,24 +1345,46 @@ pub(crate) async fn process_conversation_turn(
             None
         };
 
-        let batch = if stop_reason == Some(StopReason::MaxTokens) {
-            fail_truncated_tool_calls_with_batch(
+        let batch = if committed_batch.is_some() {
+            if let Some(d) = stream_dispatcher.take() {
+                early_prepared_ids.extend(d.abort_discard().await);
+            }
+            if stop_reason == Some(StopReason::MaxTokens) {
+                fail_truncated_tool_calls_with_batch(
+                    tool_calls,
+                    committed_batch.as_ref(),
+                    &ctx,
+                    &exec.tools,
+                    &cancel,
+                )
+                .await
+            } else {
+                execute_tool_calls_with_batch(
+                    tool_calls,
+                    committed_batch.as_ref(),
+                    &ctx,
+                    &cancel,
+                    &exec.tools,
+                )
+                .await
+            }
+        } else if stop_reason == Some(StopReason::MaxTokens) {
+            if let Some(d) = stream_dispatcher.take() {
+                early_prepared_ids.extend(d.abort_discard().await);
+            }
+            fail_truncated_tool_calls_with_prepared(
                 tool_calls,
-                committed_batch.as_ref(),
                 &ctx,
                 &exec.tools,
                 &cancel,
+                &early_prepared_ids,
             )
             .await
         } else {
-            execute_tool_calls_with_batch(
-                tool_calls,
-                committed_batch.as_ref(),
-                &ctx,
-                &cancel,
-                &exec.tools,
-            )
-            .await
+            let dispatcher = stream_dispatcher
+                .take()
+                .unwrap_or_else(|| StreamToolDispatcher::new(&ctx, &cancel, &exec.tools));
+            dispatcher.finish_batch(tool_calls).await
         };
         match batch {
             ToolBatch::Continue => {
@@ -1226,25 +1406,13 @@ pub(crate) async fn process_conversation_turn(
                         },
                     }
                 }
-                let next_turn = tool_turn_count + 1;
+                let next_turn = loop_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
-                        match inject_at_safe_point(
-                            &ctx,
-                            &target,
-                            &cancel,
-                            &mut identical_tool_calls,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(true) => continue,
-                            Ok(false) => return TurnOutcome::MaxTurnsReached { limit },
-                            Err(outcome) => return outcome,
-                        }
+                        return TurnOutcome::MaxTurnsReached { limit };
                     }
                 }
-                tool_turn_count = next_turn;
+                loop_turn_count = next_turn;
             }
             ToolBatch::Stop(outcome) => {
                 if let Some(outcome) = budget_turn_outcome(&ctx.events) {
@@ -1287,6 +1455,7 @@ pub(crate) async fn drain_sample(
     events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
+    mut stream_dispatch: Option<(&TurnCtx, &TurnExecution, &mut Option<StreamToolDispatcher>)>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
@@ -1312,6 +1481,11 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
+                if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some(d) = dispatcher.take() {
+                        d.abort_discard().await;
+                    }
+                }
                 return SampleOut::Outcome(TurnOutcome::Cancelled);
             }
             event = rx.recv() => match event {
@@ -1381,6 +1555,24 @@ pub(crate) async fn drain_sample(
                     ) {
                         opened_thought = false;
                     }
+                    match &event {
+                        SamplingEvent::ToolCallReady { call, .. } => {
+                            if let Some((ctx, exec, ref mut dispatcher)) = stream_dispatch {
+                                let d = dispatcher.get_or_insert_with(|| {
+                                    StreamToolDispatcher::new(ctx, cancel, &exec.tools)
+                                });
+                                d.push(call.clone());
+                            }
+                        }
+                        SamplingEvent::Retrying { .. } => {
+                            if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                                if let Some(d) = dispatcher.take() {
+                                    d.abort_discard().await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     if let Some(out) =
                         handle_sample_event(event, request_id, events, &sampler, cancel)
                     {
@@ -1391,9 +1583,19 @@ pub(crate) async fn drain_sample(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     sampler.release_lagged(skipped);
+                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                        if let Some(d) = dispatcher.take() {
+                            d.abort_discard().await;
+                        }
+                    }
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
+                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                        if let Some(d) = dispatcher.take() {
+                            d.abort_discard().await;
+                        }
+                    }
                     let message = String::from("sampler event channel closed");
                     let _ = events.send(SessionEvent::Error {
                         message: message.clone(),
@@ -1574,6 +1776,7 @@ fn handle_sample_event(
             SessionEvent::Retrying { attempt },
             Vec::new(),
         ),
+        SamplingEvent::ToolCallReady { .. } => None,
     }
 }
 
@@ -1642,6 +1845,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::TextDelta { request_id, .. }
         | SamplingEvent::ReasoningDelta { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
+        | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,
@@ -1677,6 +1881,63 @@ impl Drop for FinishGuard {
     }
 }
 
+struct CurrentTurnIdGuard {
+    slot: Arc<Mutex<Option<String>>>,
+    caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
+    turn_id: String,
+}
+
+impl CurrentTurnIdGuard {
+    fn enter(ctx: &TurnCtx, turn_id: String, is_user_turn: bool) -> Self {
+        if let Ok(mut guard) = ctx.current_turn_id.lock() {
+            *guard = Some(turn_id.clone());
+        }
+        if let Some(taint) = &ctx.caller_taint {
+            taint.note_turn_started(&turn_id, is_user_turn);
+        }
+        Self {
+            slot: Arc::clone(&ctx.current_turn_id),
+            caller_taint: ctx.caller_taint.clone(),
+            turn_id,
+        }
+    }
+}
+
+impl Drop for CurrentTurnIdGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_deref() == Some(self.turn_id.as_str()) {
+                *guard = None;
+            }
+        }
+        if let Some(taint) = &self.caller_taint {
+            taint.note_turn_finished(&self.turn_id);
+        }
+    }
+}
+
+async fn chat_has_unsampled_tail(ctx: &TurnCtx) -> Result<bool, ChatError> {
+    let items = ctx.chat.items().await?;
+    Ok(items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_) => Some(false),
+            ConversationItem::User(_) if item.is_environment_context() => Some(false),
+            ConversationItem::User(_)
+            | ConversationItem::AgentMessage(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::BackgroundTaskNotice(_) => Some(true),
+            ConversationItem::System(_)
+            | ConversationItem::SystemReminder(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::SessionMeta(_)
+            | ConversationItem::Route(_) => None,
+        })
+        .unwrap_or(false))
+}
+
 pub(crate) fn spawn_turn_supervisor(
     key: TurnKey,
     start_input: TurnStart,
@@ -1696,8 +1957,27 @@ pub(crate) fn spawn_turn_supervisor(
         persisted_prompt_index,
     } = start_input;
     let rewind = ctx.rewind.clone();
+    let tasks = ctx.bridge.tasks.clone();
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
+        let _execution_permit = match &request {
+            TurnRequest::AgentWake {
+                execution_permit, ..
+            } => execution_permit.clone(),
+            _ => None,
+        };
+        let (active_turn_id, is_user_turn) = match &request {
+            TurnRequest::AgentWake { turn_id, .. } => (turn_id.clone(), false),
+            TurnRequest::BackgroundWake => (
+                worker_prompt_id.clone(),
+                ctx.caller_taint.as_ref().is_some_and(|t| t.is_root()),
+            ),
+            TurnRequest::Prompt { .. } | TurnRequest::Skill { .. } => {
+                (worker_prompt_id.clone(), true)
+            }
+        };
+        let _turn_id_guard = CurrentTurnIdGuard::enter(&ctx, active_turn_id, is_user_turn);
+
         if start.await.is_err() || cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
@@ -1721,6 +2001,7 @@ pub(crate) fn spawn_turn_supervisor(
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,
+                is_background_wake: false,
             },
             TurnRequest::Skill {
                 name,
@@ -1734,6 +2015,7 @@ pub(crate) fn spawn_turn_supervisor(
                         content: String::new(),
                         images: super::commands::image_refs_in_span_order(&image_spans),
                         skill_invocation: None,
+                        is_background_wake: false,
                     }
                 } else {
                     match load_user_skill(
@@ -1748,10 +2030,50 @@ pub(crate) fn spawn_turn_supervisor(
                     {
                         Ok(input) => PreparedTurnInput {
                             images: super::commands::image_refs_in_span_order(&image_spans),
+                            is_background_wake: false,
                             ..input
                         },
                         Err(outcome) => return outcome,
                     }
+                }
+            }
+            TurnRequest::BackgroundWake => PreparedTurnInput {
+                persisted_prompt_index,
+                content: String::new(),
+                images: Vec::new(),
+                skill_invocation: None,
+                is_background_wake: true,
+            },
+            TurnRequest::AgentWake { turn_id, .. } => {
+                let Some(drainer) = ctx.inbox_drainer.as_ref() else {
+                    return TurnOutcome::Error {
+                        message: "agent inbox drainer is not configured".into(),
+                    };
+                };
+                let drained = match drainer.drain_ready(false, false, &turn_id).await {
+                    Ok(count) => count,
+                    Err(message) => return TurnOutcome::Error { message },
+                };
+                if drained == 0 {
+                    match chat_has_unsampled_tail(&ctx).await {
+                        Ok(true) => {}
+                        Ok(false) => return TurnOutcome::Empty,
+                        Err(error) => return persistence_outcome(&ctx.events, error),
+                    }
+                }
+                super::actor::flush_pending_task_notices(
+                    &ctx.tasks_coordinator,
+                    &ctx.chat,
+                    &ctx.bridge.tasks,
+                    &ctx.events,
+                )
+                .await;
+                PreparedTurnInput {
+                    persisted_prompt_index: None,
+                    content: String::new(),
+                    images: Vec::new(),
+                    skill_invocation: None,
+                    is_background_wake: true,
                 }
             }
         };
@@ -1790,6 +2112,14 @@ pub(crate) fn spawn_turn_supervisor(
                 message: format!("turn task exited: {error}"),
             },
         };
+        if !tasks.running_snapshots().is_empty() {
+            rewind.mark_taint(CheckpointTaint::BackgroundTask);
+        }
+        if rewind.agents_are_open() {
+            rewind.mark_taint(CheckpointTaint::Subagent {
+                reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+            });
+        }
         let outcome = match rewind.finalize().await {
             Ok(()) => outcome,
             Err(error) => TurnOutcome::Error {
@@ -2770,5 +3100,1693 @@ mod tests {
         }
         assert_eq!(notices, vec!["skipped binary: bin.dat".to_string()]);
         assert!(errors.is_empty(), "skips must not use Error: {errors:?}");
+    }
+
+    mod mock_inbox {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use chat::ChatStateHandle;
+        use protocol::{AgentMessageDraft, AgentMessageKind};
+
+        use crate::session::{AgentInboxDrainer, NextAgentTurn, TurnOutcome};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(super) enum MockTiming {
+            Note,
+            Steer,
+            Queue,
+        }
+
+        pub(super) struct MockEnvelope {
+            pub timing: MockTiming,
+            pub draft: AgentMessageDraft,
+        }
+
+        pub(super) struct DropFlag(pub Arc<AtomicUsize>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        pub(super) struct MockDrainer {
+            pub chat: ChatStateHandle,
+            pub inbox: Mutex<Vec<MockEnvelope>>,
+            pub drain_calls: Mutex<Vec<(bool, bool, String)>>,
+            pub submitted_message_ids: Mutex<Vec<Vec<String>>>,
+            pub finished_calls: Mutex<Vec<(String, TurnOutcome, bool)>>,
+            pub fail_next_drain: AtomicBool,
+            pub pop_one_per_drain: AtomicBool,
+            pub auto_steer_on_submit: AtomicBool,
+            pub auto_steer_seq: AtomicUsize,
+            pub active_permits: Arc<AtomicUsize>,
+            pub chained_next: Mutex<Option<NextAgentTurn>>,
+        }
+
+        impl MockDrainer {
+            pub(super) fn new(chat: ChatStateHandle, active_permits: Arc<AtomicUsize>) -> Self {
+                Self {
+                    chat,
+                    inbox: Mutex::new(Vec::new()),
+                    drain_calls: Mutex::new(Vec::new()),
+                    submitted_message_ids: Mutex::new(Vec::new()),
+                    finished_calls: Mutex::new(Vec::new()),
+                    fail_next_drain: AtomicBool::new(false),
+                    pop_one_per_drain: AtomicBool::new(false),
+                    auto_steer_on_submit: AtomicBool::new(false),
+                    auto_steer_seq: AtomicUsize::new(0),
+                    active_permits,
+                    chained_next: Mutex::new(None),
+                }
+            }
+
+            pub(super) fn mint_permit(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+                self.active_permits.fetch_add(1, Ordering::SeqCst);
+                Arc::new(DropFlag(Arc::clone(&self.active_permits)))
+            }
+
+            pub(super) fn push(&self, timing: MockTiming, message_id: &str, body: &str) {
+                self.inbox.lock().unwrap().push(MockEnvelope {
+                    timing,
+                    draft: AgentMessageDraft {
+                        message_id: message_id.to_string(),
+                        sender_session_id: "sess-parent".into(),
+                        sender_path: "/root".into(),
+                        recipient_session_id: "sess-child".into(),
+                        recipient_path: "/root/child".into(),
+                        kind: match timing {
+                            MockTiming::Note => AgentMessageKind::Message,
+                            MockTiming::Steer | MockTiming::Queue => AgentMessageKind::Followup,
+                        },
+                        turn_id: None,
+                        status: None,
+                        body: body.to_string(),
+                        truncated: false,
+                    },
+                });
+            }
+
+            pub(super) fn remaining_ids(&self) -> Vec<String> {
+                self.inbox
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.draft.message_id.clone())
+                    .collect()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl AgentInboxDrainer for MockDrainer {
+            async fn drain_ready(
+                &self,
+                for_running_turn: bool,
+                close_if_empty: bool,
+                turn_id: &str,
+            ) -> Result<usize, String> {
+                self.drain_calls.lock().unwrap().push((
+                    for_running_turn,
+                    close_if_empty,
+                    turn_id.to_string(),
+                ));
+                if self.fail_next_drain.swap(false, Ordering::SeqCst) {
+                    return Err("injected drain failure".into());
+                }
+                let one_only = self.pop_one_per_drain.load(Ordering::SeqCst);
+                let to_drain: Vec<AgentMessageDraft> = {
+                    let mut inbox = self.inbox.lock().unwrap();
+                    if for_running_turn {
+                        let has_steer = inbox.iter().any(|e| e.timing == MockTiming::Steer);
+                        if close_if_empty && !has_steer {
+                            return Ok(0);
+                        }
+                        let mut drained = Vec::new();
+                        let mut kept = Vec::new();
+                        for env in inbox.drain(..) {
+                            if env.timing == MockTiming::Queue
+                                || (one_only && !drained.is_empty())
+                            {
+                                kept.push(env);
+                            } else {
+                                drained.push(env.draft);
+                            }
+                        }
+                        *inbox = kept;
+                        drained
+                    } else if one_only && !inbox.is_empty() {
+                        vec![inbox.remove(0).draft]
+                    } else {
+                        inbox.drain(..).map(|e| e.draft).collect()
+                    }
+                };
+                let count = to_drain.len();
+                for draft in to_drain {
+                    self.chat
+                        .append_agent_message(draft)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(count)
+            }
+
+            fn on_sampling_submitted(&self, message_ids: &[String]) {
+                self.submitted_message_ids
+                    .lock()
+                    .unwrap()
+                    .push(message_ids.to_vec());
+                if self.auto_steer_on_submit.load(Ordering::SeqCst) {
+                    let seq = self.auto_steer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.push(
+                        MockTiming::Steer,
+                        &format!("auto-steer-{seq}"),
+                        &format!("steer-{seq}"),
+                    );
+                }
+            }
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                outcome: &TurnOutcome,
+                allow_chain: bool,
+            ) -> Option<NextAgentTurn> {
+                self.finished_calls.lock().unwrap().push((
+                    finished_turn_id.to_string(),
+                    outcome.clone(),
+                    allow_chain,
+                ));
+                if allow_chain {
+                    self.chained_next.lock().unwrap().take()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_wake_drains_inbox_with_delivery_timing_user_priority_idle_guard_and_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use protocol::ToolCall;
+        use tokio::sync::Notify;
+        use crate::session::NextAgentTurn;
+
+        // 1. Test direct spawn_turn_supervisor for AgentWake: empty drain, error drain, normal wake + compaction retry + on_sampling_submitted
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("wake.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let active_permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), active_permits.clone()));
+        let (sampler, probe) = scripted_handle_with_limits(
+            vec![
+                completed_compact_summary("compacted-wake"),
+                completed_text("wake-done"),
+            ],
+            4_000,
+            100,
+        );
+        let (events, _rx) = crate::session::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
+        let current_turn_id = Arc::new(Mutex::new(None));
+        let change_turn = crate::session::TurnCtx::idle_change_turn();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd
+                {
+                    let _ = respond_to.send(None);
+                }
+            }
+        });
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge,
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events,
+            max_turns: Some(100),
+            rewind: Arc::clone(&rewind),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-child".into(),
+            change_turn: Arc::clone(&change_turn),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: Arc::clone(&current_turn_id),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+
+        // 1a. Empty drain returns Empty and drops permit
+        let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (start_tx, start_rx) = oneshot::channel();
+        let permit = drainer.mint_permit();
+        assert_eq!(active_permits.load(Ordering::SeqCst), 1);
+        let (sup, _abort) = super::spawn_turn_supervisor(
+            super::TurnKey {
+                prompt_id: "wake-empty".into(),
+                generation: 1,
+            },
+            super::TurnStart {
+                request: super::TurnRequest::AgentWake {
+                    turn_id: "wake-empty".into(),
+                    origin_message_id: None,
+                    execution_permit: Some(permit),
+                },
+                persisted_prompt_index: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+            fin_tx.clone(),
+            ctx.clone(),
+            start_rx,
+            None,
+        );
+        let _ = start_tx.send(());
+        sup.await.unwrap();
+        let fin = fin_rx.recv().await.unwrap();
+        assert_eq!(fin.outcome, TurnOutcome::Empty);
+        assert_eq!(active_permits.load(Ordering::SeqCst), 0);
+        assert!(current_turn_id.lock().unwrap().is_none());
+
+        // 1b. Failed drain returns Error and drops permit
+        drainer.fail_next_drain.store(true, Ordering::SeqCst);
+        let (start_tx, start_rx) = oneshot::channel();
+        let permit = drainer.mint_permit();
+        let (sup, _abort) = super::spawn_turn_supervisor(
+            super::TurnKey {
+                prompt_id: "wake-err".into(),
+                generation: 2,
+            },
+            super::TurnStart {
+                request: super::TurnRequest::AgentWake {
+                    turn_id: "wake-err".into(),
+                    origin_message_id: None,
+                    execution_permit: Some(permit),
+                },
+                persisted_prompt_index: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+            fin_tx.clone(),
+            ctx.clone(),
+            start_rx,
+            None,
+        );
+        let _ = start_tx.send(());
+        sup.await.unwrap();
+        let fin = fin_rx.recv().await.unwrap();
+        assert!(matches!(fin.outcome, TurnOutcome::Error { .. }));
+        assert_eq!(active_permits.load(Ordering::SeqCst), 0);
+
+        // 1c. Abort drops permit
+        let (start_tx, start_rx) = oneshot::channel();
+        let permit = drainer.mint_permit();
+        let (sup, worker_abort) = super::spawn_turn_supervisor(
+            super::TurnKey {
+                prompt_id: "wake-abort".into(),
+                generation: 3,
+            },
+            super::TurnStart {
+                request: super::TurnRequest::AgentWake {
+                    turn_id: "wake-abort".into(),
+                    origin_message_id: None,
+                    execution_permit: Some(permit),
+                },
+                persisted_prompt_index: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+            fin_tx.clone(),
+            ctx.clone(),
+            start_rx,
+            None,
+        );
+        worker_abort.abort();
+        drop(start_tx);
+        sup.await.unwrap();
+        let _ = fin_rx.recv().await.unwrap();
+        assert_eq!(active_permits.load(Ordering::SeqCst), 0);
+
+        // 1d. Normal wake with huge history triggering auto-compact retry:
+        // on_sampling_submitted MUST NOT be called before compaction retry, ONLY once at final submit.
+        // Note: compact needs a prior user/assistant pair + Followup anchor to compact.
+        seed_user_turns(&chat, 5, &"x".repeat(1_200)).await;
+        ctx.sampler.set_auto_compact_threshold_percent(40);
+        drainer.push(MockTiming::Steer, "msg-wake-1", "do wake task");
+        let (start_tx, start_rx) = oneshot::channel();
+        let permit = drainer.mint_permit();
+        let (sup, _) = super::spawn_turn_supervisor(
+            super::TurnKey {
+                prompt_id: "wake-ok".into(),
+                generation: 4,
+            },
+            super::TurnStart {
+                request: super::TurnRequest::AgentWake {
+                    turn_id: "wake-ok".into(),
+                    origin_message_id: Some("msg-wake-1".into()),
+                    execution_permit: Some(permit),
+                },
+                persisted_prompt_index: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+            fin_tx.clone(),
+            ctx.clone(),
+            start_rx,
+            None,
+        );
+        let _ = start_tx.send(());
+        sup.await.unwrap();
+        let fin = fin_rx.recv().await.unwrap();
+        assert_eq!(
+            fin.outcome,
+            TurnOutcome::Completed {
+                final_text: "wake-done".into()
+            }
+        );
+        assert_eq!(active_permits.load(Ordering::SeqCst), 0);
+        assert_eq!(change_turn.lock().unwrap().as_str(), "");
+        assert!(rewind.open_taints().is_none());
+        assert!(probe.submits.load(Ordering::SeqCst) >= 1);
+        let items_after = chat.items().await.unwrap();
+        assert!(
+            !items_after
+                .iter()
+                .any(|item| matches!(item, ConversationItem::User(u) if u.content.is_empty())),
+            "AgentWake must never insert synthetic User"
+        );
+        let submitted = drainer.submitted_message_ids.lock().unwrap().clone();
+        assert_eq!(submitted.len(), 1, "must not call on_sampling_submitted before compaction retry: {submitted:?}");
+        assert_eq!(submitted[0], vec!["msg-wake-1".to_string()]);
+
+        // 2. Test SessionActor integration:
+        // - DrainAgentInbox { wake_if_idle: false } is a strict no-op while turn, compact, rewind, delete hook active
+        // - inject_at_safe_point runs user steers BEFORE inbox_drainer, passes close_if_empty=false first,
+        //   keeps turn open on Agent Steer, closes cleanly when only Note/Queue exist
+        // - Queue chaining atomically hands off permit via on_turn_finished_and_claim_next
+        // - max_turns = 100 strictly enforced even across in-turn steer
+        let dir2 = tempfile::tempdir().unwrap();
+        let jsonl2 = dir2.path().join("actor.jsonl");
+        let chat2 = ChatStateHandle::spawn(jsonl2.clone(), "sys".into())
+            .await
+            .unwrap();
+        let actor_permits = Arc::new(AtomicUsize::new(0));
+        let actor_drainer = Arc::new(MockDrainer::new(chat2.clone(), actor_permits.clone()));
+        let turn1_started = Arc::new(Notify::new());
+        let turn1_release = Arc::new(Notify::new());
+        let (sampler2, _probe2) = scripted_handle(vec![
+            ScriptedResponse::Gated {
+                started: turn1_started.clone(),
+                release: turn1_release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("first-turn-reply", vec![]),
+                }],
+            },
+            completed_text("after-agent-steer"),
+            completed_text("after-chained-queue"),
+        ]);
+        let (ev_tx2, ev_rx2) = crate::session::session_event_channel();
+        let bridge2 = Arc::new(tools::ToolBridge::mvp());
+        let ctx2 = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler2.subscribe())),
+            sampler: sampler2,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat2.clone(),
+            bridge: bridge2,
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir2.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx2,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl2.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-actor".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(actor_drainer.clone()),
+            current_turn_id: Arc::new(Mutex::new(None)),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent2 = agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx2.bridge.clone())
+            .build();
+        let handle2 = crate::session::spawn(
+            agent2,
+            ctx2,
+            ev_rx2,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+        let mut ev2 = handle2.subscribe().unwrap();
+
+        // Start turn 1 via AgentWake
+        actor_drainer.push(MockTiming::Steer, "m-t1", "initial-task");
+        let p1 = actor_drainer.mint_permit();
+        let ack = handle2
+            .drain_agent_inbox(true, Some("turn-1".into()), Some("m-t1".into()), Some(p1))
+            .await
+            .unwrap();
+        assert_eq!(ack, "turn-1");
+        timeout(Duration::from_secs(2), turn1_started.notified())
+            .await
+            .unwrap();
+
+        // While turn 1 is running:
+        // Push Note + Queue + Steer. DrainAgentInbox { wake_if_idle: false } MUST be a strict no-op!
+        actor_drainer.push(MockTiming::Note, "m-note", "note-msg");
+        actor_drainer.push(MockTiming::Queue, "m-queue", "queue-msg");
+        actor_drainer.push(MockTiming::Steer, "m-steer", "steer-msg");
+        let noop_ack = handle2
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(noop_ack, "");
+        assert_eq!(
+            actor_drainer.remaining_ids(),
+            vec!["m-note", "m-queue", "m-steer"],
+            "DrainAgentInbox(wake_if_idle=false) mid-turn must leave items in NodeInbox"
+        );
+
+        // Set up atomic Queue chain when turn-1 ends
+        *actor_drainer.chained_next.lock().unwrap() = Some(NextAgentTurn {
+            turn_id: "turn-2-chained".into(),
+            origin_message_id: Some("m-queue".into()),
+            execution_permit: Some(actor_drainer.mint_permit()),
+        });
+
+        // Release turn 1: at safe point, Note + Steer drain into turn-1 keeping turn-1 open,
+        // Queue stays in inbox until turn-1 ends, then atomic chain runs turn-2-chained!
+        turn1_release.notify_one();
+        let mut ended = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            while ended.len() < 2 {
+                if let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = ev2.recv().await {
+                    ended.push((prompt_id, outcome));
+                }
+            }
+        })
+        .await
+        .expect("both turn-1 and chained turn-2 must end");
+        assert_eq!(ended[0].0, "turn-1");
+        assert_eq!(
+            ended[0].1,
+            TurnOutcome::Completed {
+                final_text: "after-agent-steer".into()
+            }
+        );
+        assert_eq!(ended[1].0, "turn-2-chained");
+        assert_eq!(
+            ended[1].1,
+            TurnOutcome::Completed {
+                final_text: "after-chained-queue".into()
+            }
+        );
+        // Round-trip through the actor after `TurnEnded` so post-event `drop(old_permit)`
+        // in `complete_running_turn` has completed before asserting `actor_permits == 0`.
+        let _ = handle2.snapshot_for_fork().await.unwrap();
+        assert_eq!(actor_permits.load(Ordering::SeqCst), 0);
+        assert!(actor_drainer.remaining_ids().is_empty());
+
+        // 2b. Verify max_turns = 100 is strictly enforced even across an in-turn steer!
+        let mut budget_responses = Vec::new();
+        for i in 0..100 {
+            budget_responses.push(ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: format!("c-{i}"),
+                        name: "list_dir".into(),
+                        arguments: format!(r#"{{"path":"d{i}"}}"#),
+                    }],
+                ),
+            }]));
+        }
+        budget_responses.push(completed_text("should-never-exceed-100"));
+        let dir3 = tempfile::tempdir().unwrap();
+        let jsonl3 = dir3.path().join("budget.jsonl");
+        let chat3 = ChatStateHandle::spawn(jsonl3.clone(), "sys".into())
+            .await
+            .unwrap();
+        let budget_permits = Arc::new(AtomicUsize::new(0));
+        let budget_drainer = Arc::new(MockDrainer::new(chat3.clone(), budget_permits.clone()));
+        let (sampler3, probe3) = scripted_handle(budget_responses);
+        let (ev_tx3, ev_rx3) = crate::session::session_event_channel();
+        let bridge3 = Arc::new(tools::ToolBridge::mvp());
+        let ctx3 = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler3.subscribe())),
+            sampler: sampler3,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat3.clone(),
+            bridge: bridge3,
+            permission: Arc::new(AtomicPermission::allow_all()),
+            cwd: dir3.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx3,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl3.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-budget".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(budget_drainer.clone()),
+            current_turn_id: Arc::new(Mutex::new(None)),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent3 = agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx3.bridge.clone())
+            .build();
+        let handle3 = crate::session::spawn(
+            agent3,
+            ctx3,
+            ev_rx3,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+        let mut ev3 = handle3.subscribe().unwrap();
+        budget_drainer.push(MockTiming::Steer, "m-b1", "start-100");
+        // Also leave an extra Steer in inbox to ensure it cannot bypass max_turns = 100!
+        budget_drainer.push(MockTiming::Steer, "m-b2", "extra-steer");
+        let p3 = budget_drainer.mint_permit();
+        handle3
+            .drain_agent_inbox(true, Some("turn-budget".into()), Some("m-b1".into()), Some(p3))
+            .await
+            .unwrap();
+        let budget_end = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = ev3.recv().await {
+                    if prompt_id == "turn-budget" {
+                        break outcome;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("budget turn must end");
+        assert_eq!(budget_end, TurnOutcome::MaxTurnsReached { limit: 100 });
+        assert_eq!(probe3.submits.load(Ordering::SeqCst), 100);
+        let _ = handle2.shutdown().await;
+        let _ = handle3.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actor_drain_inbox_nested_guards_user_steer_priority_fork_snapshot_and_bash_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Mutex, RwLock};
+        use mock_inbox::{MockDrainer, MockTiming};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("actor_nested.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let t1_started = Arc::new(Notify::new());
+        let t1_release = Arc::new(Notify::new());
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
+        let (sampler, _probe) = scripted_handle(vec![
+            ScriptedResponse::Gated {
+                started: Arc::clone(&t1_started),
+                release: Arc::clone(&t1_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("step-1-done", vec![]),
+                }],
+            },
+            completed_text("after-user-steer-priority"),
+            ScriptedResponse::Gated {
+                started: Arc::clone(&compact_started),
+                release: Arc::clone(&compact_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        &compacted_summary("manual-compact"),
+                        vec![],
+                    ),
+                }],
+            },
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let live_policy = Arc::new(RwLock::new(tools::SessionPolicy::default()));
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-actor-2".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: Some(Arc::clone(&live_policy)),
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+
+        // 1. SnapshotForFork while idle
+        let idle_snap = handle.snapshot_for_fork().await.unwrap();
+        assert!(!idle_snap.is_mid_turn);
+        assert_eq!(idle_snap.child_config.reload_spec.version, crate::AGENT_RECORD_VERSION);
+        assert!(idle_snap.child_config.initial_items.is_none());
+
+        // Track empty_lease pauses to ensure no double pause when closing safe point
+        let empty_lease_hit = Arc::new(Notify::new());
+        let empty_lease_resume = Arc::new(Notify::new());
+        let empty_lease_count = Arc::new(AtomicUsize::new(0));
+        let hit_clone = Arc::clone(&empty_lease_hit);
+        let resume_clone = Arc::clone(&empty_lease_resume);
+        let count_clone = Arc::clone(&empty_lease_count);
+        tokio::spawn(async move {
+            loop {
+                hit_clone.notified().await;
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                resume_clone.notify_one();
+            }
+        });
+        handle.set_inject_test_pause(Some(crate::session::InjectTestPause {
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: Some(Arc::clone(&empty_lease_hit)),
+            after_usage: None,
+            resume: Arc::clone(&empty_lease_resume),
+        }));
+
+        // 2. Start gated turn "p1"
+        let (p1_tx, p1_rx) = oneshot::channel();
+        handle.send(crate::session::SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "first user turn".into(),
+            image_spans: Vec::new(),
+            route: crate::session::FollowUpRoute::Queue,
+            respond_to: p1_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        timeout(Duration::from_secs(2), t1_started.notified())
+            .await
+            .unwrap();
+
+        let mid_snap = handle.snapshot_for_fork().await.unwrap();
+        assert!(mid_snap.is_mid_turn);
+        assert!(mid_snap.child_config.initial_items.is_none());
+
+        // Queue a user steer AND push a Note + Queue into MockDrainer.
+        // User steer must run BEFORE agent Note, leaving run.injection_closed false;
+        // then after step 2 only Queue remains -> empty lease fires ONCE to close cleanly.
+        let (steer_tx, steer_rx) = oneshot::channel();
+        handle.send(crate::session::SessionCommand::Prompt {
+            prompt_id: "steer-1".into(),
+            text: "user steer first".into(),
+            image_spans: Vec::new(),
+            route: crate::session::FollowUpRoute::SteerCurrent {
+                expected_target: crate::session::TurnKey {
+                    prompt_id: "p1".into(),
+                    generation: 1,
+                },
+            },
+            respond_to: steer_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        drainer.push(MockTiming::Note, "m-note-after-user", "note after user");
+        drainer.push(MockTiming::Queue, "m-queue-stay", "stay queued");
+
+        t1_release.notify_one();
+        let outcome = timeout(Duration::from_secs(3), p1_rx).await.unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "after-user-steer-priority".into()
+            }
+        );
+        let steer_outcome = timeout(Duration::from_secs(1), steer_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            steer_outcome,
+            TurnOutcome::Steered {
+                target_prompt_id: "p1".into()
+            }
+        );
+        assert_eq!(
+            empty_lease_count.load(Ordering::SeqCst),
+            3,
+            "after_empty_lease must fire exactly once per empty inject_at_safe_point (step 1 pre-sample, step 2 pre-sample, step 2 closing — never double-paused)"
+        );
+        assert_eq!(drainer.remaining_ids(), vec!["m-queue-stay"]);
+
+        // Check transcript ordering: user steer precedes agent Note
+        let items = chat.items().await.unwrap();
+        let steer_pos = items
+            .iter()
+            .position(|it| matches!(it, ConversationItem::User(u) if u.content == "user steer first"))
+            .expect("user steer persisted");
+        let note_pos = items
+            .iter()
+            .position(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-note-after-user"))
+            .expect("agent note persisted");
+        assert!(steer_pos < note_pos, "user steer must persist before agent Note");
+
+        handle.set_inject_test_pause(None);
+
+        // 3. DrainAgentInbox { wake_if_idle: false } during run_manual_compact -> strict Ok("") no-op
+        drainer.push(MockTiming::Note, "m-nested-hold", "hold during nested");
+        let (cmp_tx, cmp_rx) = oneshot::channel();
+        handle.send(crate::session::SessionCommand::Compact {
+            focus: None,
+            respond_to: cmp_tx,
+        });
+        timeout(Duration::from_secs(2), compact_started.notified())
+            .await
+            .unwrap();
+        let cmp_noop = handle
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cmp_noop, "");
+        assert!(
+            drainer.remaining_ids().contains(&"m-nested-hold".to_string()),
+            "DrainAgentInbox(wake_if_idle=false) during compact must not drain inbox"
+        );
+        compact_release.notify_one();
+        assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+        assert!(
+            !drainer.remaining_ids().contains(&"m-nested-hold".to_string()),
+            "idle inbox must flush upon returning to idle after compact"
+        );
+
+        // 4. DrainAgentInbox { wake_if_idle: false } during poll_rewind -> strict Ok("") no-op, flushed on return to idle
+        let rw_started = Arc::new(Notify::new());
+        let rw_release = Arc::new(Notify::new());
+        handle.set_rewind_test_hold(Some(crate::session::RewindTestHold {
+            started: Arc::clone(&rw_started),
+            release: Arc::clone(&rw_release),
+        }));
+        let (rw_tx, rw_rx) = oneshot::channel();
+        handle.send(crate::session::SessionCommand::Rewind {
+            target: None,
+            respond_to: rw_tx,
+        });
+        timeout(Duration::from_secs(2), rw_started.notified())
+            .await
+            .unwrap();
+        drainer.push(MockTiming::Note, "m-rewind-hold", "hold during rewind");
+        let rw_noop = handle
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(rw_noop, "");
+        assert!(drainer.remaining_ids().contains(&"m-rewind-hold".to_string()));
+        rw_release.notify_one();
+        let _ = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        assert!(
+            !drainer.remaining_ids().contains(&"m-rewind-hold".to_string()),
+            "idle inbox must flush upon returning to idle after rewind"
+        );
+        handle.set_rewind_test_hold(None);
+
+        // 5. BackgroundActiveBash respects live_root_policy tightening
+        handle.update_live_policy(tools::SessionPolicy {
+            policy: tools::PermissionPolicy::compile(&[]).unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: tools::BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        });
+        let bg_err = handle.background_active_bash().await.unwrap_err();
+        assert!(
+            matches!(&bg_err, tools::TransferError::Other(msg) if msg.contains("permission denied")),
+            "expected live policy denial on BackgroundActiveBash, got {bg_err:?}"
+        );
+
+        // 6. DrainAgentInbox { wake_if_idle: false } during drive_delete_hook -> strict Ok("") no-op
+        let del_started = Arc::new(Notify::new());
+        let del_release = Arc::new(Notify::new());
+        {
+            let hub = handle.hub();
+            let s = Arc::clone(&del_started);
+            let r = Arc::clone(&del_release);
+            *hub.before_delete.lock().unwrap() = Some(Arc::new(move || {
+                let s = Arc::clone(&s);
+                let r = Arc::clone(&r);
+                Box::pin(async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(())
+                })
+            }));
+        }
+        let (del_tx, del_rx) = oneshot::channel();
+        handle.send(crate::session::SessionCommand::Delete { respond_to: del_tx });
+        timeout(Duration::from_secs(2), del_started.notified())
+            .await
+            .unwrap();
+        drainer.push(MockTiming::Note, "m-delete-hold", "hold during delete");
+        let del_noop = handle
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(del_noop, "");
+        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
+        del_release.notify_one();
+        timeout(Duration::from_secs(2), del_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn text_and_empty_responses_with_continuous_steers_cannot_exceed_max_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use protocol::ToolCall;
+
+        async fn run_budgeted_wake(
+            max_turns: u32,
+            scripts: Vec<ScriptedResponse>,
+            initial_id: &str,
+        ) -> (TurnOutcome, u32, Vec<String>) {
+            let dir = tempfile::tempdir().unwrap();
+            let jsonl = dir.path().join("budget_steer.jsonl");
+            let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+                .await
+                .unwrap();
+            let permits = Arc::new(AtomicUsize::new(0));
+            let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+            drainer.push(MockTiming::Steer, initial_id, "initial");
+            drainer.auto_steer_on_submit.store(true, Ordering::SeqCst);
+            let (sampler, probe) = scripted_handle(scripts);
+            let (events, _ev_rx) = crate::session::session_event_channel();
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    if let crate::session::SessionCommand::LeasePendingSteers {
+                        respond_to, ..
+                    } = cmd
+                    {
+                        let _ = respond_to.send(None);
+                    }
+                }
+            });
+            let ctx = crate::session::TurnCtx {
+                sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+                sampler,
+                current_request_id: Arc::new(Mutex::new(None)),
+                chat,
+                bridge: Arc::new(tools::ToolBridge::mvp()),
+                permission: Arc::new(AtomicPermission::allow_all()),
+                cwd: dir.path().to_path_buf(),
+                provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+                policy: tools::SessionPolicy::default(),
+                events,
+                max_turns: Some(max_turns),
+                rewind: Arc::new(crate::session::RewindState::new(jsonl)),
+                compact: crate::session::CompactPolicy::new(),
+                extensions: crate::session::ExtensionOps::disabled(),
+                cmd_tx,
+                inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+                accepts_images: true,
+                routes: Vec::new(),
+                default_thinking_level: protocol::ThinkingLevel::Medium,
+                route_name: String::new(),
+                reasoning: false,
+                thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+                thinking_map: std::collections::BTreeMap::new(),
+                sampling_blocked: false,
+                startup_route: None,
+                live_route: None,
+                rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+                steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
+                resume_queue_after_cancel: true,
+                changes: None,
+                executor_session_id: "sess-steer-budget".into(),
+                change_turn: crate::session::TurnCtx::idle_change_turn(),
+                background_task_auto_wake: false,
+                tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+                inbox_drainer: Some(drainer.clone()),
+                current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+                live_root_policy: None,
+                caller_taint: None,
+                event_correlation: None,
+                workspace: None,
+            };
+            let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (start_tx, start_rx) = oneshot::channel();
+            let permit = drainer.mint_permit();
+            let (sup, _) = super::spawn_turn_supervisor(
+                super::TurnKey {
+                    prompt_id: "wake-steer-budget".into(),
+                    generation: 1,
+                },
+                super::TurnStart {
+                    request: super::TurnRequest::AgentWake {
+                        turn_id: "wake-steer-budget".into(),
+                        origin_message_id: None,
+                        execution_permit: Some(permit),
+                    },
+                    persisted_prompt_index: None,
+                },
+                tokio_util::sync::CancellationToken::new(),
+                fin_tx,
+                ctx,
+                start_rx,
+                None,
+            );
+            let _ = start_tx.send(());
+            sup.await.unwrap();
+            let fin = fin_rx.recv().await.unwrap();
+            assert_eq!(permits.load(Ordering::SeqCst), 0);
+            (
+                fin.outcome,
+                probe.submits.load(Ordering::SeqCst),
+                drainer.remaining_ids(),
+            )
+        }
+
+        // 1. Alternating text-only and empty responses + continuous steers cannot exceed max_turns = 3.
+        let empty_response = || {
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![]),
+            }])
+        };
+        let (out1, submits1, remaining1) = run_budgeted_wake(
+            3,
+            vec![
+                completed_text("step-1-text"),
+                empty_response(),
+                completed_text("step-3-text"),
+                completed_text("should-never-run"),
+            ],
+            "s0",
+        )
+        .await;
+        assert_eq!(
+            out1,
+            TurnOutcome::Completed {
+                final_text: "step-3-text".into()
+            }
+        );
+        assert_eq!(submits1, 3);
+        assert_eq!(remaining1, vec!["auto-steer-3"]);
+
+        // 2. Empty response at limit stops without consuming extra steer.
+        let (out2, submits2, remaining2) = run_budgeted_wake(
+            1,
+            vec![empty_response(), completed_text("should-never-run")],
+            "e0",
+        )
+        .await;
+        assert_eq!(out2, TurnOutcome::Empty);
+        assert_eq!(submits2, 1);
+        assert_eq!(remaining2, vec!["auto-steer-1"]);
+
+        // 3. Text-only + steer followed by tool batch counts toward max_turns = 2.
+        let tool_step = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "list_dir".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        }]);
+        let (out3, submits3, remaining3) = run_budgeted_wake(
+            2,
+            vec![
+                completed_text("step-1-text"),
+                tool_step,
+                completed_text("should-never-run"),
+            ],
+            "m0",
+        )
+        .await;
+        assert_eq!(out3, TurnOutcome::MaxTurnsReached { limit: 2 });
+        assert_eq!(submits3, 2);
+        assert_eq!(remaining3, vec!["auto-steer-2"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_agent_wake_isolates_parent_input_and_settles_on_compact_cancel_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i1_wake_queue.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
+        let turn_started = Arc::new(Notify::new());
+        let turn_release = Arc::new(Notify::new());
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("seed-reply"),
+            ScriptedResponse::Gated {
+                started: Arc::clone(&compact_started),
+                release: Arc::clone(&compact_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        &compacted_summary("compact-i1"),
+                        vec![],
+                    ),
+                }],
+            },
+            ScriptedResponse::Gated {
+                started: Arc::clone(&turn_started),
+                release: Arc::clone(&turn_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("turn-reply", vec![]),
+                }],
+            },
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl)),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-i1".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+        let mut ev = handle.subscribe().unwrap();
+
+        // Seed one turn so manual Compact enters sampling gate.
+        let (seed_tx, seed_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "seed-1".into(),
+            text: "seed turn".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: seed_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), seed_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        while ev.try_recv().is_ok() {}
+
+        // Start manual Compact and pause inside compact sampling.
+        let (cmp_tx, cmp_rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: cmp_tx,
+        });
+        timeout(Duration::from_secs(2), compact_started.notified())
+            .await
+            .unwrap();
+
+        // Enqueue AgentWake("t-queued") while manual Compact is running.
+        drainer.push(MockTiming::Steer, "m-q1", "followup while compacting");
+        let permit1 = drainer.mint_permit();
+        let ack = handle
+            .drain_agent_inbox(
+                true,
+                Some("t-queued".into()),
+                Some("m-q1".into()),
+                Some(permit1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack, "t-queued");
+        let _ = handle.snapshot_for_fork().await.unwrap();
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        // Bug B check: AgentWake in queue must NOT mark parent_input pending or appear in PromptQueueState.
+        assert!(
+            !handle.hub().parent_input.is_pending(),
+            "synthetic AgentWake must not flag parent_input pending"
+        );
+        let mut saw_synthetic_in_queue_view = false;
+        while let Ok(event) = ev.try_recv() {
+            if let SessionEvent::PromptQueueState { queued, .. } = event {
+                if queued.iter().any(|row| row.prompt_id == "t-queued" || row.text.is_empty()) {
+                    saw_synthetic_in_queue_view = true;
+                }
+            }
+        }
+        assert!(
+            !saw_synthetic_in_queue_view,
+            "PromptQueueState must not expose synthetic AgentWake as a blank user prompt"
+        );
+
+        // Bug C check: QueueTake on synthetic wake id must return None without dropping it.
+        let (take_tx, take_rx) = oneshot::channel();
+        handle.send(SessionCommand::QueueTake {
+            prompt_id: "t-queued".into(),
+            respond_to: take_tx,
+        });
+        assert_eq!(timeout(Duration::from_secs(1), take_rx).await.unwrap().unwrap(), None);
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        // Also queue a real user prompt alongside AgentWake, then quiet-drop cancel during Compact.
+        let (u_tx, _u_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "u-real".into(),
+            text: "real user followup".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: u_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        let _ = handle.snapshot_for_fork().await.unwrap();
+        assert!(handle.hub().parent_input.is_pending());
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            respond_to: cancel_tx,
+        });
+        let cmp_res = timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap();
+        assert!(cmp_res.is_err(), "cancelled compact must return Err");
+        let restored = timeout(Duration::from_secs(2), cancel_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.len(), 1, "restored items: {restored:?}");
+        assert_eq!(restored[0].prompt_id, "u-real");
+        assert_eq!(restored[0].text, "real user followup");
+
+        // Bug A check: on_turn_finished_and_claim_next("t-queued", Cancelled, false), TurnEnded emitted, permit released!
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+        let finished = drainer.finished_calls.lock().unwrap().clone();
+        assert!(
+            finished
+                .iter()
+                .any(|(tid, out, chain)| tid == "t-queued" && *out == TurnOutcome::Cancelled && !*chain),
+            "expected on_turn_finished_and_claim_next for t-queued, got {finished:?}"
+        );
+        let mut saw_turn_ended = false;
+        while let Ok(event) = ev.try_recv() {
+            if matches!(
+                event,
+                SessionEvent::TurnEnded {
+                    ref prompt_id,
+                    outcome: TurnOutcome::Cancelled,
+                } if prompt_id == "t-queued"
+            ) {
+                saw_turn_ended = true;
+            }
+        }
+        assert!(saw_turn_ended, "TurnEnded must be emitted for dropped AgentWake");
+
+        // Also verify Shutdown while AgentWake("t-shutdown") is queued behind an active turn settles it cleanly.
+        let (run_tx, _run_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "u-active".into(),
+            text: "hold active".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: run_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        timeout(Duration::from_secs(2), turn_started.notified())
+            .await
+            .unwrap();
+        let permit2 = drainer.mint_permit();
+        let ack2 = handle
+            .drain_agent_inbox(
+                true,
+                Some("t-shutdown".into()),
+                None,
+                Some(permit2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack2, "t-shutdown");
+        assert!(!handle.hub().parent_input.is_pending());
+        handle.shutdown().await.unwrap();
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+        let finished_after_shutdown = drainer.finished_calls.lock().unwrap().clone();
+        assert!(
+            finished_after_shutdown
+                .iter()
+                .any(|(tid, out, chain)| tid == "t-shutdown" && *out == TurnOutcome::Cancelled && !*chain),
+            "expected on_turn_finished_and_claim_next for t-shutdown, got {finished_after_shutdown:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_agent_inbox_flushes_after_compact_and_before_new_user_checkpoint_for_rewind() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i5_root_flush.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("reply-1"),
+            ScriptedResponse::Gated {
+                started: Arc::clone(&compact_started),
+                release: Arc::clone(&compact_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        &compacted_summary("compact-i5"),
+                        vec![],
+                    ),
+                }],
+            },
+            completed_text("reply-after-compact"),
+            completed_text("reply-2"),
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "root-i5".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+
+        // Seed Turn 1.
+        let (p1_tx, p1_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "prompt one".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: p1_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), p1_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        // Part 1: During manual `/compact`, DrainAgentInbox(false) is Ok("") no-op, and
+        // once `/compact` completes, the pending AgentMessage is flushed while idle!
+        let (cmp_tx, cmp_rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: cmp_tx,
+        });
+        timeout(Duration::from_secs(2), compact_started.notified())
+            .await
+            .unwrap();
+        drainer.push(MockTiming::Note, "m-during-compact", "child note during compact");
+        let noop = handle
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(noop, "");
+        assert_eq!(drainer.remaining_ids(), vec!["m-during-compact"]);
+
+        compact_release.notify_one();
+        assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+
+        assert!(
+            drainer.remaining_ids().is_empty(),
+            "pending inbox note must be flushed upon returning to idle after compact"
+        );
+        let post_compact_items = chat.items().await.unwrap();
+        assert!(
+            post_compact_items.iter().any(|it| matches!(
+                it,
+                ConversationItem::AgentMessage(m) if m.message_id == "m-during-compact"
+            )),
+            "AgentMessage must be persisted to chat/jsonl while idle after compact"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_agent_inbox_flushes_before_new_user_checkpoint_preserving_note_across_rewind() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i5_pre_checkpoint.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("reply-A"),
+            completed_text("reply-B"),
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "root-i5-b".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+
+        let (pa_tx, pa_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "pA".into(),
+            text: "prompt A".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: pa_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), pa_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        drainer.push(MockTiming::Note, "m-before-pB", "child result before prompt B");
+        let (pb_tx, pb_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "pB".into(),
+            text: "prompt B".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: pb_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), pb_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        let items_before_rewind = chat.items().await.unwrap();
+        let note_idx = items_before_rewind
+            .iter()
+            .position(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-before-pB"))
+            .expect("m-before-pB must be persisted");
+        let user_pb_idx = items_before_rewind
+            .iter()
+            .position(|it| matches!(it, ConversationItem::User(u) if u.content == "prompt B"))
+            .expect("UserItem(prompt B) must be persisted");
+        assert!(
+            note_idx < user_pb_idx,
+            "pending AgentMessage ({note_idx}) must be persisted BEFORE UserItem(prompt B) ({user_pb_idx})"
+        );
+
+        let (rw_tx, rw_rx) = oneshot::channel();
+        handle.send(SessionCommand::Rewind {
+            target: None,
+            respond_to: rw_tx,
+        });
+        let rw_report = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        assert_eq!(rw_report.message, "rewound");
+
+        let items_after_rewind = chat.items().await.unwrap();
+        assert!(
+            !items_after_rewind
+                .iter()
+                .any(|it| matches!(it, ConversationItem::User(u) if u.content == "prompt B")),
+            "UserItem(prompt B) must be removed by rewind"
+        );
+        assert!(
+            items_after_rewind
+                .iter()
+                .any(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-before-pB")),
+            "AgentMessage committed before Prompt B must survive rewinding Prompt B"
+        );
+
+        handle.shutdown().await.unwrap();
     }
 }

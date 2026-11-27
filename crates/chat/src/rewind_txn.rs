@@ -10,8 +10,9 @@ use tools::{
 
 use crate::persist;
 use crate::rewind::{
-    detect_conflicts, rewind_points_path, snapshot_file, write_points_file, CheckpointTaint,
-    Conflict, ConflictKind, FileSnapshot, RewindFilePlan, RewindPoint, SnapshotOutcome,
+    blocking_taints, detect_conflicts, rewind_points_path, snapshot_file, write_points_file,
+    CheckpointTaint, Conflict, ConflictKind, FileSnapshot, RewindFilePlan, RewindPoint,
+    SnapshotOutcome,
 };
 use crate::usage;
 
@@ -147,8 +148,9 @@ pub async fn prepare_rewind_transaction(
     taints: &[CheckpointTaint],
     write_guard: Option<&WritePathGuard>,
 ) -> Result<RewindTransaction, PrepareError> {
-    if !taints.is_empty() {
-        return Err(PrepareError::Taints(taints.to_vec()));
+    let blocking = blocking_taints(taints);
+    if !blocking.is_empty() {
+        return Err(PrepareError::Taints(blocking));
     }
 
     let plan_roots = precheck_plans(plans, write_root, write_guard)?;
@@ -477,11 +479,16 @@ impl RewindTransaction {
             self.journal.file_backups[index].phase = FileOpPhase::Prepared;
             self.persist_journal()?;
         }
-        if self.journal.points_applied || self.journal.points_backup.is_some() {
-            restore_session_artifact(
-                rewind_points_path(&self.journal.session_path),
+        let points_path = rewind_points_path(&self.journal.session_path);
+        if self.journal.points_applied
+            || self.journal.points_backup.is_some()
+            || session_artifact_already_replaced(
+                &points_path,
                 self.journal.points_backup.as_deref(),
-            )?;
+                &self.journal.points_tmp,
+            )
+        {
+            restore_session_artifact(points_path, self.journal.points_backup.as_deref())?;
             #[cfg(test)]
             if txn_fault::take_fail_after_points_restore() {
                 return Err(TxnError::Other(
@@ -894,7 +901,7 @@ pub async fn recover_incomplete_rewind(
 }
 
 #[cfg(test)]
-#[allow(clippy::type_complexity, dead_code)]
+#[allow(clippy::type_complexity)]
 pub(crate) mod txn_fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -939,7 +946,6 @@ pub(crate) mod txn_fault {
         }
     }
 
-    #[allow(dead_code)]
     pub fn fail_points_rename() {
         *FAIL_POINTS.lock().expect("txn fault") = true;
     }

@@ -8,7 +8,7 @@ use protocol::{
     InvocationPhase, SkillInvocationDisplay,
 };
 use tokio::sync::mpsc;
-use tools::{SubagentSnapshot, ToolDisplayData};
+use tools::{AgentSnapshot, LogAvailability, TerminationReason, ToolDisplayData};
 
 use super::event_identity::EventIdentity;
 use super::processing::PresentationSource;
@@ -276,6 +276,16 @@ impl ReservedSendError {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentEventCorrelation {
+    pub root_session_id: String,
+    pub parent_session_id: Option<String>,
+    pub session_id: String,
+    pub agent_path: String,
+    pub turn_id: Option<String>,
+    pub tool_call_id: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOperation {
     Compacting,
@@ -473,7 +483,7 @@ pub enum SessionEvent {
     /// Aggregate child status. Child display events travel as `SubagentTranscript`
     /// and are not parent text. Usage stays off this channel.
     SubagentUpdated {
-        snapshot: SubagentSnapshot,
+        snapshot: AgentSnapshot,
     },
     /// A terminal aggregate patch, paid by the accepted child completion.
     SubagentStatusChanged {
@@ -485,6 +495,7 @@ pub enum SessionEvent {
         source: Option<protocol::DisplaySource>,
         generation: u64,
         agent_id: String,
+        correlation: AgentEventCorrelation,
         event: Box<SessionEvent>,
     },
     /// Identity was persisted before this id became visible.
@@ -525,6 +536,39 @@ pub enum SessionEvent {
     },
     InteractionClosed {
         key: String,
+    },
+    TaskStarted {
+        session_id: String,
+        task_id: String,
+        tool_call_id: Option<String>,
+        command: String,
+        description: Option<String>,
+        cwd: Option<String>,
+        started_at_ms: u64,
+        correlation: Option<AgentEventCorrelation>,
+    },
+    TaskCompleted {
+        session_id: String,
+        task_id: String,
+        tool_call_id: Option<String>,
+        label: String,
+        duration_ms: u64,
+        termination: TerminationReason,
+        output_drain_incomplete: bool,
+        cleanup_unconfirmed: bool,
+        log_availability: LogAvailability,
+        summary: String,
+        correlation: Option<AgentEventCorrelation>,
+    },
+    BackgroundWakeStarted {
+        turn_id: String,
+        task_ids: Vec<String>,
+    },
+    ForegroundBashSpawned {
+        call_id: String,
+    },
+    ForegroundBashCleared {
+        call_id: String,
     },
 }
 
@@ -3781,9 +3825,11 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::ToolPhaseChanged { .. }
         | SessionEvent::InteractionOpened { .. }
         | SessionEvent::InteractionClosed { .. }
-        | SessionEvent::SubagentStatusChanged { .. } => true,
-        // Prompt text, queue bodies, and subagent status carry payload. They
-        // are not exempted by labeling them control events.
+        | SessionEvent::SubagentStatusChanged { .. }
+        | SessionEvent::ForegroundBashSpawned { .. }
+        | SessionEvent::ForegroundBashCleared { .. } => true,
+        // Prompt text, queue bodies, task notifications, and subagent status carry payload.
+        // They are not exempted by labeling them control events.
         SessionEvent::TextDelta { .. }
         | SessionEvent::ReasoningDelta { .. }
         | SessionEvent::ToolCallWriting { .. }
@@ -3799,7 +3845,10 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::PromptSteered { .. }
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::CompactionSummary { .. }
-        | SessionEvent::SubagentUpdated { .. } => false,
+        | SessionEvent::SubagentUpdated { .. }
+        | SessionEvent::TaskStarted { .. }
+        | SessionEvent::TaskCompleted { .. }
+        | SessionEvent::BackgroundWakeStarted { .. } => false,
     }
 }
 
@@ -3994,15 +4043,25 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::InteractionOpened { key } | SessionEvent::InteractionClosed { key } => {
             key.capacity()
         }
-        SessionEvent::SubagentUpdated { snapshot: d } => d.agent_id.capacity().saturating_add(
+        SessionEvent::SubagentUpdated { snapshot: d } => [
+            &d.root_session_id,
+            &d.session_id,
+            &d.parent_session_id,
+            &d.canonical_path,
+            &d.task_name,
+            &d.role_name,
+        ]
+        .into_iter()
+        .fold(0usize, |n, s| n.saturating_add(s.capacity()))
+        .saturating_add(
             [
-                &d.submission_id,
-                &d.session_path,
+                &d.last_turn_id,
                 &d.message,
+                &d.session_path,
+                &d.reload_failure,
                 &d.task_line,
                 &d.activity_name,
                 &d.activity_summary,
-                &d.reload_failure,
                 &d.segment_started_at,
             ]
             .into_iter()
@@ -4016,12 +4075,42 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::SubagentTranscript {
             agent_id,
             source: owner,
+            correlation,
             event,
             ..
         } => agent_id
             .capacity()
+            .saturating_add(correlation.root_session_id.capacity())
+            .saturating_add(optional(&correlation.parent_session_id))
+            .saturating_add(correlation.session_id.capacity())
+            .saturating_add(correlation.agent_path.capacity())
+            .saturating_add(optional(&correlation.turn_id))
+            .saturating_add(optional(&correlation.tool_call_id))
             .saturating_add(owner.as_ref().map_or(0, source))
             .saturating_add(event_payload_bytes(event)),
+        SessionEvent::TaskStarted {
+            session_id,
+            task_id,
+            tool_call_id,
+            command,
+            description,
+            cwd,
+            ..
+        } => strings([session_id, task_id, command])
+            .saturating_add(optional(tool_call_id))
+            .saturating_add(optional(description))
+            .saturating_add(optional(cwd)),
+        SessionEvent::TaskCompleted {
+            session_id,
+            task_id,
+            tool_call_id,
+            label,
+            summary,
+            ..
+        } => strings([session_id, task_id, label, summary]).saturating_add(optional(tool_call_id)),
+        SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => task_ids
+            .iter()
+            .fold(turn_id.capacity(), |n, id| n.saturating_add(id.capacity())),
         // These have no content output; their operation/lifecycle owner already
         // exists. They must remain deliverable under content pressure.
         SessionEvent::ConfigCommitted { .. }
@@ -4037,7 +4126,9 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::OperationStarted { .. }
         | SessionEvent::OperationFinished { .. }
         | SessionEvent::CompactionCompleted { .. }
-        | SessionEvent::ImagesOmitted => return 0,
+        | SessionEvent::ImagesOmitted
+        | SessionEvent::ForegroundBashSpawned { .. }
+        | SessionEvent::ForegroundBashCleared { .. } => return 0,
     };
     std::mem::size_of::<SessionEvent>().saturating_add(heap)
 }
@@ -4189,6 +4280,39 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::SubagentStatusChanged { patch } => patch.allocation_bytes(),
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
         SessionEvent::SubagentTranscript { event, .. } => legacy_event_payload_bytes(event),
+        SessionEvent::TaskStarted {
+            session_id,
+            task_id,
+            tool_call_id,
+            command,
+            description,
+            cwd,
+            ..
+        } => {
+            session_id.len()
+                + task_id.len()
+                + tool_call_id.as_ref().map(String::len).unwrap_or(0)
+                + command.len()
+                + description.as_ref().map(String::len).unwrap_or(0)
+                + cwd.as_ref().map(String::len).unwrap_or(0)
+        }
+        SessionEvent::TaskCompleted {
+            session_id,
+            task_id,
+            tool_call_id,
+            label,
+            summary,
+            ..
+        } => {
+            session_id.len()
+                + task_id.len()
+                + tool_call_id.as_ref().map(String::len).unwrap_or(0)
+                + label.len()
+                + summary.len()
+        }
+        SessionEvent::BackgroundWakeStarted { turn_id, task_ids } => {
+            turn_id.len() + task_ids.iter().map(String::len).sum::<usize>()
+        }
         SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
         | SessionEvent::ToolPhaseChanged { .. }
@@ -4205,7 +4329,9 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::Stopped { .. }
         | SessionEvent::InteractionOpened { .. }
-        | SessionEvent::InteractionClosed { .. } => 0,
+        | SessionEvent::InteractionClosed { .. }
+        | SessionEvent::ForegroundBashSpawned { .. }
+        | SessionEvent::ForegroundBashCleared { .. } => 0,
     }
 }
 
@@ -4216,24 +4342,8 @@ fn skill_display_bytes(display: &SkillInvocationDisplay) -> usize {
         + display.body_preview.len()
 }
 
-fn subagent_snapshot_bytes(snapshot: &SubagentSnapshot) -> usize {
-    snapshot.message.as_ref().map(String::len).unwrap_or(0)
-        + snapshot.task_line.as_ref().map(String::len).unwrap_or(0)
-        + snapshot
-            .activity_name
-            .as_ref()
-            .map(String::len)
-            .unwrap_or(0)
-        + snapshot
-            .activity_summary
-            .as_ref()
-            .map(String::len)
-            .unwrap_or(0)
-        + snapshot
-            .reload_failure
-            .as_ref()
-            .map(String::len)
-            .unwrap_or(0)
+fn subagent_snapshot_bytes(snapshot: &AgentSnapshot) -> usize {
+    snapshot.projection_bytes(false)
 }
 
 fn tool_output_cost(event: &SessionEvent) -> usize {

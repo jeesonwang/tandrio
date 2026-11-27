@@ -19,7 +19,7 @@ pub fn encode_messages_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
-    let normalized = super::normalize_subagent_notices(&req.items)?;
+    let normalized = super::normalize_notices(&req.items)?;
     let items = normalized.as_ref();
     let tool_ids = MessagesToolIdMap::from_items(items);
     let mut system = String::new();
@@ -107,12 +107,28 @@ pub fn encode_messages_with_options(
                 let _ = b;
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
-            ConversationItem::SubagentNotice(notice) => {
+            ConversationItem::BackgroundTaskNotice(notice) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
                 flush_tools(&mut pending_tool_results, &mut messages);
                 messages.push(json!({
                     "role": "user",
-                    "content": super::notice::subagent_notice_fragment(notice),
+                    "content": super::notice::background_task_notice_fragment(notice),
+                }));
+            }
+            ConversationItem::AgentMessage(msg) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::agent_message_fragment(msg),
+                }));
+            }
+            ConversationItem::TurnAborted(aborted) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::turn_aborted_fragment(aborted),
                 }));
             }
         }
@@ -139,6 +155,8 @@ pub fn encode_messages_with_options(
             .collect::<Vec<_>>());
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!({"type": "none"});
+        } else if req.parallel_tool_calls == Some(false) {
+            body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": true});
         }
     }
     match &req.reasoning {

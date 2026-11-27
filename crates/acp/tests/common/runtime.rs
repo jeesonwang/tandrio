@@ -97,7 +97,7 @@ impl AcpTestRig {
             ShellSessionFactory::new(storage)
                 .with_sampler_factory(|| scripted_handle(Vec::new()).0),
         );
-        let history_root = home.path().join(".nanobuild/sessions");
+        let history_root = home.path().join(".tandrio/sessions");
         let mut rig = Self::start_with_factory(version, limits, factory, home).await;
         rig.startup_history_root = Some(history_root);
         rig
@@ -112,7 +112,7 @@ impl AcpTestRig {
         let storage = SessionStorageLayout {
             root: home.path().to_path_buf(),
         };
-        let history_root = home.path().join(".nanobuild/sessions");
+        let history_root = home.path().join(".tandrio/sessions");
         let factory = Arc::new(
             ShellSessionFactory::new(storage)
                 .with_route(route)
@@ -454,12 +454,12 @@ impl AcpTestRig {
         let params = match self.version {
             ProtocolFlavor::V1 => json!({
                 "protocolVersion": 1,
-                "clientInfo": {"name": "nanobuild-client", "version": "0.1.0"},
+                "clientInfo": {"name": "tandrio-client", "version": "0.1.0"},
                 "clientCapabilities": self.capabilities.clone(),
             }),
             ProtocolFlavor::V2 => json!({
                 "protocolVersion": 2,
-                "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                "info": {"name": "tandrio-client", "version": "0.1.0"},
                 "capabilities": self.capabilities.clone(),
             }),
         };

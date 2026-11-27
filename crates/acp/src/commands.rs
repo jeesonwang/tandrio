@@ -220,11 +220,12 @@ impl CommandExecutor {
             SlashCommand::Rename { title, reset } => self.rename(cell, title, reset).await,
             SlashCommand::Queue => Ok(done(queue_text(cell))),
             SlashCommand::Steer => Ok(done(
-                "steer does not change later prompts; call the negotiated _nanobuild/steer method"
+                "steer does not change later prompts; call the negotiated _tandrio/steer method"
                     .into(),
             )),
             SlashCommand::Settings => Ok(done(settings_text(cell).await?)),
             SlashCommand::Agents => Ok(done(agents_text(cell).await)),
+            SlashCommand::Tasks => Ok(done(tasks_text(cell).await)),
             SlashCommand::InvalidUsage { command, usage } => {
                 Ok(done(format!("invalid usage for {command}; usage: {usage}")))
             }
@@ -685,19 +686,48 @@ async fn settings_text(cell: &SessionCell) -> AcpResult<String> {
 }
 
 async fn agents_text(cell: &SessionCell) -> String {
-    match cell.handle().subagents().await {
-        Ok(agents) if agents.is_empty() => "no subagents".into(),
-        Ok(agents) => agents
+    match cell.handle().agent_snapshots().await {
+        Ok(agents) => {
+            let children: Vec<_> = agents
+                .into_iter()
+                .filter(|agent| agent.session_id != agent.root_session_id)
+                .collect();
+            if children.is_empty() {
+                "no subagents".into()
+            } else {
+                children
+                    .into_iter()
+                    .map(|agent| {
+                        format!(
+                            "{} {:?} resident={} resumable={}",
+                            agent.canonical_path, agent.status, agent.resident, agent.resumable
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Err(error) => format!("subagents unavailable: {error}"),
+    }
+}
+
+async fn tasks_text(cell: &SessionCell) -> String {
+    match cell.handle().list_tree_tasks().await {
+        Ok(tasks) if tasks.is_empty() => "no background tasks".into(),
+        Ok(tasks) => tasks
             .into_iter()
-            .map(|agent| {
-                format!(
-                    "{} {:?} resident={} reloadable={}",
-                    agent.agent_id, agent.status, agent.resident, agent.reloadable
-                )
+            .map(|task| {
+                let desc = task.description.as_deref().unwrap_or(&task.command);
+                let owner = task
+                    .owner_agent_path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or("/root");
+                format!("{} [{}]: {} [{:?}]", task.id, owner, desc, task.phase)
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        Err(error) => format!("subagents unavailable: {error}"),
+        Err(error) => format!("background tasks unavailable: {error}"),
     }
 }
 

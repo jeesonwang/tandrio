@@ -1,26 +1,26 @@
 //! End-to-end loop: spawn, send, wait, interrupt, unload, and load again.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use protocol::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ConversationResponse,
-    SubagentNoticeItem, ThinkingLevel, ToolCall,
+    AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme, ConversationItem,
+    ConversationRequest, ConversationResponse, ThinkingLevel, ToolCall,
 };
 use sampler::{scripted_handle, SamplerConfig, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, ChildConfigResolver, ChildSessionConfig, ConfigSourceRef, FollowUpRoute,
-    PersistedChildConfig, ReloadConfigError, SessionCommand, SessionHandle, SessionWiring,
-    TurnOutcome,
+    AgentHost, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef, FollowUpRoute,
+    PersistedChildConfig, ProviderOrigin, ReloadConfigError, SessionCommand, SessionHandle,
+    SessionWiring, SubagentOrigins, TurnOutcome,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AtomicPermission, FileOpLock, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, SubagentControl, SubagentDelivery, SubagentSnapshot, SubagentStatus,
+    AgentControl, AgentMessageMode, AgentSnapshot, AgentStatus, AtomicPermission, FileOpLock,
+    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
 };
 
 const NOTICE_CAP: usize = 8 * 1024;
@@ -77,20 +77,20 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     let (sampler, probe) = scripted_handle(vec![
         tool_call(
             "call-spawn-a",
-            "spawn_subagent",
-            "{\"message\":\"alpha task\"}",
+            "spawn_agent",
+            r#"{"task_name":"alpha","message":"alpha task","fork_turns":"none"}"#,
         ),
         tool_call(
             "call-spawn-b",
-            "spawn_subagent",
-            "{\"message\":\"beta task\"}",
+            "spawn_agent",
+            r#"{"task_name":"beta","message":"beta task","fork_turns":"none"}"#,
         ),
         gated_tool(
             Arc::clone(&parent_hold_started),
             Arc::clone(&parent_hold_release),
             "call-wait",
-            "wait_subagent",
-            "{\"timeout_ms\":0}",
+            "wait_agent",
+            r#"{"timeout_ms":5000}"#,
         ),
         gated_text(
             Arc::clone(&parent_done_started),
@@ -100,6 +100,25 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     ]);
     let permission = Arc::new(ScriptedPermission::new());
     let route = plain_route();
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "startup".to_string(),
+        ProviderOrigin {
+            config_ref: ConfigRef {
+                source: ConfigSourceRef::Builtin {
+                    name: "startup".into(),
+                    version: "1".into(),
+                },
+                selector: "provider:startup".into(),
+                revision: "rev1".into(),
+            },
+            credential_refs: Vec::new(),
+        },
+    );
+    let origins = SubagentOrigins {
+        providers,
+        mcp: BTreeMap::new(),
+    };
     let parent = open_root(
         &cwd,
         SessionWiring::new(protocol::ProviderScope::new(
@@ -111,7 +130,9 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         .with_active_route(route)
         .with_file_op_lock(FileOpLock::new())
         .with_policy(super::marker_policy(cwd.clone()))
+        .with_wait_bounds(super::fast_wait_bounds())
         .with_child_config_resolver(Arc::new(RebuildResolver))
+        .with_subagent_origins(origins)
         .with_child_sampler_factory(move |_config| {
             let scripts = plans
                 .lock()
@@ -124,7 +145,7 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         Arc::clone(&permission) as Arc<dyn PermissionHandle>,
     )
     .await;
-    let control = parent.subagent_control().expect("real manager");
+    let control = parent.agent_control().expect("real manager");
     let prompt = begin_prompt(&parent, "e2e");
 
     timeout(Duration::from_secs(20), parent_hold_started.notified())
@@ -137,24 +158,26 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         .cloned()
         .expect("third parent request");
     assert_tool_pairing(&continued);
-    let ids = spawned_ids(&continued);
+    let paths = spawned_paths(&continued);
     assert_eq!(
-        ids.len(),
+        paths.len(),
         2,
         "parent did not start two children: {continued:?}"
     );
-    let alpha = ids[0].clone();
-    let beta = ids[1].clone();
+    let alpha = paths[0].clone();
+    let beta = paths[1].clone();
+    assert_eq!(alpha, "/root/alpha");
+    assert_eq!(beta, "/root/beta");
     let alpha_running = snap(&control, &alpha).await;
     let beta_running = snap(&control, &beta).await;
     assert_eq!(
         alpha_running.status,
-        SubagentStatus::Running,
+        AgentStatus::Running,
         "{alpha_running:?}"
     );
     assert_eq!(
         beta_running.status,
-        SubagentStatus::Running,
+        AgentStatus::Running,
         "{beta_running:?}"
     );
     assert!(alpha_running.resident && beta_running.resident);
@@ -166,7 +189,8 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     timeout(Duration::from_secs(15), async {
         loop {
             if permission.previews().iter().any(|preview| {
-                preview.source_agent_id.as_deref() == Some(beta.as_str())
+                preview.source_agent_path.as_deref() == Some(beta.as_str())
+                    && preview.source_session_id.as_deref() == Some(beta_running.session_id.as_str())
                     && preview.summary.contains(&beta)
             }) {
                 return;
@@ -175,61 +199,54 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         }
     })
     .await
-    .expect("permission preview with the child id");
+    .expect("permission preview with the child path and session id");
 
     control
-        .send_message(
+        .send_agent_message(
             &alpha,
             "queued-one".into(),
-            SubagentDelivery::Queue,
+            AgentMessageMode::Queue,
+            Some("parent-turn"),
+            "call-q1",
             &CancellationToken::new(),
         )
         .await
         .expect("queue first follow-up");
+    assert!(control.has_open_agents());
+    assert_eq!(
+        snap(&control, &alpha).await.status,
+        AgentStatus::Running,
+        "queue must not cancel the running segment"
+    );
+
+    alpha_seg1_release.notify_one();
+    timeout(Duration::from_secs(15), alpha_seg2_started.notified())
+        .await
+        .expect("queued segment started");
     control
-        .send_message(
+        .send_agent_message(
             &alpha,
             "queued-two".into(),
-            SubagentDelivery::Queue,
+            AgentMessageMode::Queue,
+            Some("parent-turn"),
+            "call-q2",
             &CancellationToken::new(),
         )
         .await
         .expect("queue second follow-up");
     assert_eq!(
         snap(&control, &alpha).await.status,
-        SubagentStatus::Running,
-        "queue must not cancel the running segment"
-    );
-
-    alpha_seg1_release.notify_one();
-    let seg1_notice = timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(notice) = notices(&parent).await.into_iter().find(|notice| {
-                notice.agent_id == alpha && notice.message.starts_with("ALPHA-SEG-1-")
-            }) {
-                return notice;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("first segment notice");
-    assert!(seg1_notice.result_truncated, "{seg1_notice:?}");
-    assert!(seg1_notice.message.len() <= NOTICE_CAP);
-    assert!(seg1_notice.message.len() < seg1.len());
-    assert!(seg1.starts_with(&seg1_notice.message));
-    assert_eq!(
-        snap(&control, &alpha).await.status,
-        SubagentStatus::Running,
+        AgentStatus::Running,
         "a queued segment keeps the aggregate status running"
     );
-    timeout(Duration::from_secs(15), alpha_seg2_started.notified())
-        .await
-        .expect("queued segment started");
+    assert!(
+        agent_messages(&parent).await.is_empty(),
+        "NodeInbox must wait for turn safe point instead of mutating mid-sample"
+    );
     assert_eq!(
         probe.submits.load(Ordering::SeqCst),
         3,
-        "a parent notice must not wake the parent model"
+        "a TurnResult delivered during an active parent turn must not wake a second turn"
     );
 
     parent_hold_release.notify_one();
@@ -246,25 +263,26 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     assert!(!wait_body.contains("ALPHA-SEG"), "{wait_body}");
     assert_ne!(wait_body, "interrupted");
     let waited: serde_json::Value = serde_json::from_str(wait_body).expect("wait json");
-    assert!(waited.get("message").is_none(), "{waited}");
+    assert!(waited.get("message").is_some(), "{waited}");
     assert_eq!(waited["timed_out"], false, "{waited}");
-    assert_eq!(waited["interrupted"], false, "{waited}");
-    let updated = waited["updated"].as_array().expect("updated");
-    assert!(!updated.is_empty(), "{waited}");
-    assert!(
-        updated.iter().any(|row| {
-            row.get("message").is_none()
-                && row["agent_id"] == alpha
-                && row["status"] == "running"
-                && row.as_object().is_some_and(|object| object.len() == 2)
-        }),
-        "{waited}"
-    );
+    let seg1_msg = agent_messages(&parent)
+        .await
+        .into_iter()
+        .find(|msg| {
+            msg.sender_path == alpha
+                && msg.kind == AgentMessageKind::TurnResult
+                && msg.body.starts_with("ALPHA-SEG-1-")
+        })
+        .expect("first segment TurnResult drained at post-tool safe point");
+    assert!(seg1_msg.truncated, "{seg1_msg:?}");
+    assert!(seg1_msg.body.len() <= NOTICE_CAP);
+    assert!(seg1_msg.body.len() < seg1.len());
+    assert!(seg1.starts_with(&seg1_msg.body));
     assert!(
         after_wait.items.iter().any(|item| matches!(
             item,
-            ConversationItem::SubagentNotice(notice)
-                if notice.agent_id == alpha && notice.message == seg1_notice.message
+            ConversationItem::AgentMessage(msg)
+                if msg.sender_path == alpha && msg.body == seg1_msg.body
         )),
         "bounded segment result missing from the next parent request"
     );
@@ -280,105 +298,126 @@ async fn subagent_e2e_spawn_send_wait_unload() {
 
     let second = timeout(
         Duration::from_secs(2),
-        control.wait(0, &CancellationToken::new()),
+        control.wait_agent(1, &CancellationToken::new()),
     )
     .await
-    .expect("timeout 0 blocked instead of returning")
+    .expect("timeout 1 blocked instead of returning")
     .expect("second wait");
     assert!(
-        second.updated.is_empty(),
-        "timeout 0 must claim the backlog once: {second:?}"
+        second.timed_out,
+        "second wait must time out after backlog claimed: {second:?}"
     );
-    assert!(!second.timed_out && !second.interrupted, "{second:?}");
 
     alpha_seg2_release.notify_one();
-    timeout(Duration::from_secs(15), async {
+    let finished = timeout(Duration::from_secs(15), async {
         loop {
-            let rows = notices(&parent).await;
-            let has_two = rows.iter().any(|notice| notice.message == "ALPHA-SEG-2");
-            let has_three = rows.iter().any(|notice| notice.message == "ALPHA-SEG-3");
-            let kept_first = rows
-                .iter()
-                .any(|notice| notice.message == seg1_notice.message);
-            if has_two && has_three && kept_first {
-                return;
+            let row = snap(&control, &alpha).await;
+            if row.status == AgentStatus::Completed
+                && row.message.as_deref() == Some("ALPHA-SEG-3")
+            {
+                return row;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("queued segment results");
-    let finished = wait_status(&control, &alpha, SubagentStatus::Completed).await;
-    assert!(finished.resident && finished.reloadable, "{finished:?}");
+    .expect("queued segments completed");
+    assert!(finished.resident && finished.resumable, "{finished:?}");
 
     timeout(Duration::from_secs(15), beta_held_started.notified())
         .await
         .expect("beta still running");
+    assert!(control.has_open_agents());
     let resident_before = resident_count(&control).await;
-    let interrupted = timeout(Duration::from_secs(15), control.interrupt(&beta))
-        .await
-        .expect("interrupt hung")
-        .expect("interrupt");
-    assert_eq!(interrupted.previous_status, SubagentStatus::Running);
-    assert_eq!(interrupted.status, SubagentStatus::Cancelled);
-    assert_ne!(interrupted.status, SubagentStatus::Interrupted);
+    let interrupted = timeout(
+        Duration::from_secs(15),
+        control.interrupt_agent(&beta, None, "int-beta", &CancellationToken::new()),
+    )
+    .await
+    .expect("interrupt hung")
+    .expect("interrupt");
+    assert_eq!(interrupted.previous_status, AgentStatus::Running);
     let beta_after = snap(&control, &beta).await;
     assert!(
         beta_after.resident,
         "interrupt freed the resident slot: {beta_after:?}"
     );
-    assert_eq!(beta_after.status, SubagentStatus::Cancelled);
+    assert_eq!(beta_after.status, AgentStatus::Interrupted);
     assert_eq!(resident_count(&control).await, resident_before);
-    assert!(control.has_open_agents());
+    assert!(
+        !control.has_open_agents(),
+        "has_open_agents must be false once all children are Completed/Interrupted"
+    );
 
-    for message in ["filler-c", "filler-d"] {
+    for (name, message) in [("filler_c", "filler-c"), ("filler_d", "filler-d")] {
         let spawned = control
-            .spawn(message.into(), &CancellationToken::new())
+            .spawn_agent(
+                name,
+                message.into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                &format!("call-{name}"),
+                &CancellationToken::new(),
+            )
             .await
-            .expect(message);
-        wait_status(&control, &spawned.agent_id, SubagentStatus::Completed).await;
+            .expect(name);
+        wait_status(&control, &spawned.task_name, AgentStatus::Completed).await;
     }
     assert!(snap(&control, &alpha).await.resident, "alpha left early");
     let evictor = control
-        .spawn("filler-e".into(), &CancellationToken::new())
+        .spawn_agent(
+            "filler_e",
+            "filler-e".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-filler_e",
+            &CancellationToken::new(),
+        )
         .await
-        .expect("spawn that unloads the idle child");
-    wait_status(&control, &evictor.agent_id, SubagentStatus::Completed).await;
+        .expect("spawn that unloads the oldest idle child");
+    wait_status(&control, &evictor.task_name, AgentStatus::Completed).await;
     let unloaded = snap(&control, &alpha).await;
     assert!(!unloaded.resident, "{unloaded:?}");
-    assert!(unloaded.reloadable, "{unloaded:?}");
-    assert_eq!(unloaded.status, SubagentStatus::Completed);
+    assert!(unloaded.resumable, "{unloaded:?}");
+    assert_eq!(unloaded.status, AgentStatus::Completed);
 
     let reloaded = control
-        .send_message(
+        .send_agent_message(
             &alpha,
             "load again".into(),
-            SubagentDelivery::Steer,
+            AgentMessageMode::Steer,
+            None,
+            "call-reload-alpha",
             &CancellationToken::new(),
         )
         .await
         .expect("reload");
-    assert!(!reloaded.is_empty());
+    assert!(reloaded.accepted && !reloaded.message_id.is_empty());
     assert!(
         snap(&control, &alpha).await.resident,
         "send did not load the unloaded runtime"
     );
-    timeout(Duration::from_secs(15), async {
+    let restored = timeout(Duration::from_secs(15), async {
         loop {
-            if notices(&parent)
-                .await
-                .iter()
-                .any(|notice| notice.agent_id == alpha && notice.message == "ALPHA-RELOADED")
+            let row = snap(&control, &alpha).await;
+            if row.status == AgentStatus::Completed
+                && row.message.as_deref() == Some("ALPHA-RELOADED")
             {
-                return;
+                return row;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("reloaded result");
-    let restored = wait_status(&control, &alpha, SubagentStatus::Completed).await;
-    assert!(restored.resident && restored.reloadable, "{restored:?}");
+    assert!(restored.resident && restored.resumable, "{restored:?}");
+    assert!(!control.has_open_agents());
 
     parent_done_release.notify_one();
     beta_held_release.notify_one();
@@ -390,12 +429,40 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         matches!(outcome, TurnOutcome::Completed { .. }),
         "{outcome:?}"
     );
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let rows = agent_messages(&parent).await;
+            let kept_first = rows
+                .iter()
+                .any(|msg| msg.sender_path == alpha && msg.body == seg1_msg.body);
+            let has_two = rows
+                .iter()
+                .any(|msg| msg.sender_path == alpha && msg.body == "ALPHA-SEG-2");
+            let has_three = rows
+                .iter()
+                .any(|msg| msg.sender_path == alpha && msg.body == "ALPHA-SEG-3");
+            let has_reloaded = rows
+                .iter()
+                .any(|msg| msg.sender_path == alpha && msg.body == "ALPHA-RELOADED");
+            if kept_first && has_two && has_three && has_reloaded {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued and reloaded TurnResults flushed after parent turn end");
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        4,
+        "idle TurnResult flush must not trigger another parent turn"
+    );
     parent.shutdown_subagents().await.expect("children");
     parent.shutdown().await.expect("parent");
 }
 
-fn spawned_ids(request: &ConversationRequest) -> Vec<String> {
-    let mut ids = Vec::new();
+fn spawned_paths(request: &ConversationRequest) -> Vec<String> {
+    let mut paths = Vec::new();
     for item in &request.items {
         let ConversationItem::ToolResult(result) = item else {
             continue;
@@ -403,11 +470,11 @@ fn spawned_ids(request: &ConversationRequest) -> Vec<String> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&result.content) else {
             continue;
         };
-        if let Some(id) = value.get("agent_id").and_then(|id| id.as_str()) {
-            ids.push(id.to_string());
+        if let Some(path) = value.get("task_name").and_then(|v| v.as_str()) {
+            paths.push(path.to_string());
         }
     }
-    ids
+    paths
 }
 
 fn tool_result<'a>(request: &'a ConversationRequest, id: &str) -> &'a str {
@@ -429,7 +496,7 @@ fn continued_text(request: &ConversationRequest) -> String {
         .iter()
         .map(|item| match item {
             ConversationItem::ToolResult(result) => result.content.clone(),
-            ConversationItem::SubagentNotice(notice) => notice.message.clone(),
+            ConversationItem::AgentMessage(msg) => msg.body.clone(),
             ConversationItem::Assistant(assistant) => assistant.content.clone(),
             _ => String::new(),
         })
@@ -464,51 +531,51 @@ fn assert_tool_pairing(request: &ConversationRequest) {
     assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
 }
 
-async fn notices(handle: &SessionHandle) -> Vec<SubagentNoticeItem> {
+async fn agent_messages(handle: &SessionHandle) -> Vec<AgentMessageItem> {
     handle
         .items()
         .await
         .expect("parent items")
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice.clone()),
+            ConversationItem::AgentMessage(msg) => Some(msg.clone()),
             _ => None,
         })
         .collect()
 }
 
-async fn snap(control: &Arc<dyn SubagentControl>, id: &str) -> SubagentSnapshot {
+async fn snap(control: &Arc<dyn AgentControl>, path: &str) -> AgentSnapshot {
     control
         .snapshots()
         .await
         .expect("snapshots")
         .into_iter()
-        .find(|snap| snap.agent_id == id)
-        .unwrap_or_else(|| panic!("missing {id}"))
+        .find(|snap| snap.canonical_path == path)
+        .unwrap_or_else(|| panic!("missing {path}"))
 }
 
-async fn resident_count(control: &Arc<dyn SubagentControl>) -> usize {
+async fn resident_count(control: &Arc<dyn AgentControl>) -> usize {
     control
         .snapshots()
         .await
         .expect("snapshots")
         .into_iter()
-        .filter(|snap| snap.resident)
+        .filter(|snap| snap.resident && snap.canonical_path != "/root")
         .count()
 }
 
 async fn wait_status(
-    control: &Arc<dyn SubagentControl>,
-    id: &str,
-    status: SubagentStatus,
-) -> SubagentSnapshot {
+    control: &Arc<dyn AgentControl>,
+    path: &str,
+    status: AgentStatus,
+) -> AgentSnapshot {
     let control = Arc::clone(control);
-    let id = id.to_string();
-    let label = id.clone();
+    let path = path.to_string();
+    let label = path.clone();
     timeout(Duration::from_secs(15), async move {
         loop {
             if let Ok(snaps) = control.snapshots().await {
-                if let Some(snap) = snaps.into_iter().find(|snap| snap.agent_id == id) {
+                if let Some(snap) = snaps.into_iter().find(|snap| snap.canonical_path == path) {
                     if snap.status == status {
                         return snap;
                     }
@@ -566,6 +633,8 @@ fn dummy_sampler() -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 1_024,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,
@@ -671,7 +740,8 @@ impl ChildConfigResolver for RebuildResolver {
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition: super::agent_definition(agent::PermissionMode::Default),
-            route,
+            route: route.clone(),
+            routes: vec![route],
             thinking_level: saved.route.thinking_level,
             policy: saved
                 .policy
@@ -682,6 +752,10 @@ impl ChildConfigResolver for RebuildResolver {
             discovery_roots: saved.discovery_roots.clone(),
             auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
             max_turns: saved.max_turns,
+            role: saved.to_role(),
+            effective_tool_scope: saved.effective_tool_scope.clone(),
+            can_background_bash: saved.can_background_bash,
+            initial_items: None,
             reload_spec: saved.clone(),
         })
     }
@@ -717,18 +791,8 @@ impl PermissionHandle for ScriptedPermission {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        self.request_preview(
-            name,
-            &PermissionPreview {
-                call_id: String::new(),
-                summary: summary.to_string(),
-                display: None,
-                source_agent_id: None,
-                execution_owner: None,
-            },
-            grant,
-        )
-        .await
+        self.request_preview(name, &PermissionPreview::new("", summary), grant)
+            .await
     }
 
     async fn request_preview(

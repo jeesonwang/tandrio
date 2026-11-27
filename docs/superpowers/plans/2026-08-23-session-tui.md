@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 把默认 `nanobuild` 会话从 reedline + `print!` 换成全屏轻量 TUI，消掉 prompt 与流式输出抢行，并落地斜杠浮层、单键权限和 resume 回放。
+**Goal:** 把默认 `tandrio` 会话从 reedline + `print!` 换成全屏轻量 TUI，消掉 prompt 与流式输出抢行，并落地斜杠浮层、单键权限和 resume 回放。
 
-**Architecture:** `SessionHandle` 仍是 UI 唯一入口。shell 只加 `SessionEvent::Usage` 与 `SessionCommand::GetItems`（邮箱立刻应答）。`crates/nanobuild/src/tui/` 自绘 transcript；协调循环对 `SessionView` 说话。TTY 走 ratatui；测试注入 `InputEvent` 走 `NullView`。不搬 grok-pager，不加 `/quit`。
+**Architecture:** `SessionHandle` 仍是 UI 唯一入口。shell 只加 `SessionEvent::Usage` 与 `SessionCommand::GetItems`（邮箱立刻应答）。`crates/tandrio/src/tui/` 自绘 transcript；协调循环对 `SessionView` 说话。TTY 走 ratatui；测试注入 `InputEvent` 走 `NullView`。不搬 grok-pager，不加 `/quit`。
 
 **Tech Stack:** Rust 1.85 / tokio / ratatui 0.29 / crossterm（`event-stream`）/ unicode-width / chrono。去掉 `reedline`。
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 独立仓库，不依赖 grok crate；不引入 pulldown-cmark / git2 / tui-textarea
-- 只做 macOS / Linux；交互必须 stdin **和** stdout 都是 TTY，否则退出码 2 并提示 `nanobuild interactive UI requires a TTY; use -p`
+- 只做 macOS / Linux；交互必须 stdin **和** stdout 都是 TTY，否则退出码 2 并提示 `tandrio interactive UI requires a TTY; use -p`
 - `-p` / headless 零变化（忽略 `Usage`）
 - 工具调用仍然串行；`ToolOutputDelta` 不进 transcript
 - 斜杠命令集合不变；**没有 `/quit`**
@@ -31,28 +31,28 @@
 
 ```text
 Cargo.toml                                              # +ratatui/crossterm/unicode-width（按任务加）
-crates/nanobuild-shell/src/session/events.rs            # +Usage
-crates/nanobuild-shell/src/session/commands.rs          # +GetItems
-crates/nanobuild-shell/src/session/handle.rs            # +items()
-crates/nanobuild-shell/src/session/mod.rs               # TurnCtx::emit_usage
-crates/nanobuild-shell/src/session/actor.rs             # GetItems + Usage 发射点
-crates/nanobuild-shell/src/session/compact.rs           # compact 成功后 emit_usage
-crates/nanobuild-shell/src/lib.rs                       # 如需再导出
-crates/nanobuild-shell/tests/session_tui_events.rs      # NEW
-crates/nanobuild/Cargo.toml
-crates/nanobuild/src/lib.rs                             # mod tui
-crates/nanobuild/src/tui/mod.rs                         # NEW SessionView / NullView
-crates/nanobuild/src/tui/wrap.rs                        # NEW
-crates/nanobuild/src/tui/markdown.rs                    # NEW
-crates/nanobuild/src/tui/transcript.rs                  # NEW
-crates/nanobuild/src/tui/slash.rs                       # NEW
-crates/nanobuild/src/tui/input_box.rs                   # NEW
-crates/nanobuild/src/tui/theme.rs                       # NEW
-crates/nanobuild/src/tui/git_header.rs                  # NEW
-crates/nanobuild/src/tui/render.rs                      # NEW 纯文本快照
-crates/nanobuild/src/tui/app.rs                         # NEW ratatui
-crates/nanobuild/src/session_ui.rs                      # 协调循环改走 SessionView
-crates/nanobuild/tests/session_ui.rs                    # 继续注入 InputEvent
+crates/tandrio-shell/src/session/events.rs            # +Usage
+crates/tandrio-shell/src/session/commands.rs          # +GetItems
+crates/tandrio-shell/src/session/handle.rs            # +items()
+crates/tandrio-shell/src/session/mod.rs               # TurnCtx::emit_usage
+crates/tandrio-shell/src/session/actor.rs             # GetItems + Usage 发射点
+crates/tandrio-shell/src/session/compact.rs           # compact 成功后 emit_usage
+crates/tandrio-shell/src/lib.rs                       # 如需再导出
+crates/tandrio-shell/tests/session_tui_events.rs      # NEW
+crates/tandrio/Cargo.toml
+crates/tandrio/src/lib.rs                             # mod tui
+crates/tandrio/src/tui/mod.rs                         # NEW SessionView / NullView
+crates/tandrio/src/tui/wrap.rs                        # NEW
+crates/tandrio/src/tui/markdown.rs                    # NEW
+crates/tandrio/src/tui/transcript.rs                  # NEW
+crates/tandrio/src/tui/slash.rs                       # NEW
+crates/tandrio/src/tui/input_box.rs                   # NEW
+crates/tandrio/src/tui/theme.rs                       # NEW
+crates/tandrio/src/tui/git_header.rs                  # NEW
+crates/tandrio/src/tui/render.rs                      # NEW 纯文本快照
+crates/tandrio/src/tui/app.rs                         # NEW ratatui
+crates/tandrio/src/session_ui.rs                      # 协调循环改走 SessionView
+crates/tandrio/tests/session_ui.rs                    # 继续注入 InputEvent
 README.md  README.zh-CN.md
 docs/superpowers/specs/2026-08-23-session-tui-design.md # 状态 → 已确认
 ```
@@ -64,15 +64,15 @@ docs/superpowers/specs/2026-08-23-session-tui-design.md # 状态 → 已确认
 ### Task 1: shell `Usage` + `GetItems`
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/events.rs`
-- Modify: `crates/nanobuild-shell/src/session/commands.rs`
-- Modify: `crates/nanobuild-shell/src/session/handle.rs`
-- Modify: `crates/nanobuild-shell/src/session/mod.rs`
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`
-- Modify: `crates/nanobuild-shell/src/session/compact.rs`
-- Modify: `crates/nanobuild/src/session_ui.rs`（事件 match 加 `Usage` 空臂，否则 lib 编不过）
-- Modify: `crates/nanobuild/tests/session_ui.rs`（三处假 actor 的 `match cmd` 必须应答 `GetItems`，否则以后 `items().await` 会挂死）
-- Test: `crates/nanobuild-shell/tests/session_tui_events.rs`
+- Modify: `crates/tandrio-shell/src/session/events.rs`
+- Modify: `crates/tandrio-shell/src/session/commands.rs`
+- Modify: `crates/tandrio-shell/src/session/handle.rs`
+- Modify: `crates/tandrio-shell/src/session/mod.rs`
+- Modify: `crates/tandrio-shell/src/session/actor.rs`
+- Modify: `crates/tandrio-shell/src/session/compact.rs`
+- Modify: `crates/tandrio/src/session_ui.rs`（事件 match 加 `Usage` 空臂，否则 lib 编不过）
+- Modify: `crates/tandrio/tests/session_ui.rs`（三处假 actor 的 `match cmd` 必须应答 `GetItems`，否则以后 `items().await` 会挂死）
+- Test: `crates/tandrio-shell/tests/session_tui_events.rs`
 
 **Interfaces:**
 - Consumes: `ChatStateHandle::items` / `usage_snapshot` / `estimate_items_tokens` / `TokenLedger::effective_input_tokens`
@@ -95,21 +95,21 @@ docs/superpowers/specs/2026-08-23-session-tui-design.md # 状态 → 已确认
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `crates/nanobuild-shell/tests/session_tui_events.rs`:
+Create `crates/tandrio-shell/tests/session_tui_events.rs`:
 
 ```rust
 use std::sync::Arc;
 use std::time::Duration;
 
-use nanobuild_agent::AgentDefinition;
-use nanobuild_chat::ChatStateHandle;
-use nanobuild_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
-use nanobuild_shell::{
+use tandrio_agent::AgentDefinition;
+use tandrio_chat::ChatStateHandle;
+use tandrio_sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use tandrio_shell::{
     AgentHost, SamplerConfig, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
     TurnOutcome,
 };
-use nanobuild_tools::AtomicPermission;
-use nanobuild_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
+use tandrio_tools::AtomicPermission;
+use tandrio_types::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -189,7 +189,7 @@ async fn get_items_returns_system_and_user() {
     let items = handle.items().await.expect("items");
     assert!(items
         .iter()
-        .any(|item| matches!(item, nanobuild_types::ConversationItem::User(_))));
+        .any(|item| matches!(item, tandrio_types::ConversationItem::User(_))));
 }
 
 #[tokio::test]
@@ -282,7 +282,7 @@ async fn rewind_success_emits_usage() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild-shell --test session_tui_events --offline`
+Run: `cargo test -p tandrio-shell --test session_tui_events --offline`
 
 Expected: FAIL（`Usage` / `items` 不存在，或编不过）
 
@@ -300,11 +300,11 @@ Expected: FAIL（`Usage` / `items` 不存在，或编不过）
 
 ```rust
     GetItems {
-        respond_to: oneshot::Sender<Result<Vec<nanobuild_types::ConversationItem>, String>>,
+        respond_to: oneshot::Sender<Result<Vec<tandrio_types::ConversationItem>, String>>,
     },
 ```
 
-`handle.rs` 增加 `use nanobuild_types::ConversationItem;` 与：
+`handle.rs` 增加 `use tandrio_types::ConversationItem;` 与：
 
 ```rust
     pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
@@ -325,7 +325,7 @@ impl TurnCtx {
         let Ok(ledger) = self.chat.usage_snapshot().await else {
             return;
         };
-        let used = ledger.effective_input_tokens(nanobuild_chat::estimate_items_tokens(&items));
+        let used = ledger.effective_input_tokens(tandrio_chat::estimate_items_tokens(&items));
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
     }
 }
@@ -363,7 +363,7 @@ Some(SessionEvent::Usage { .. }) => {}
 
 `headless.rs` 已有 `_ => {}`。`events.rs` 的 `tool_output_cost` 已有 `_ => 0`。
 
-`crates/nanobuild/tests/session_ui.rs` 里三处假 actor（`spawn_latched_handle` / `spawn_latched_compact_handle` / `spawn_latched_rewind_handle`）各加：
+`crates/tandrio/tests/session_ui.rs` 里三处假 actor（`spawn_latched_handle` / `spawn_latched_compact_handle` / `spawn_latched_rewind_handle`）各加：
 
 ```rust
 SessionCommand::GetItems { respond_to } => {
@@ -375,14 +375,14 @@ SessionCommand::GetItems { respond_to } => {
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `cargo test -p nanobuild-shell --offline && cargo test -p nanobuild --test session_ui --offline`
+Run: `cargo test -p tandrio-shell --offline && cargo test -p tandrio --test session_ui --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-shell
+git add crates/tandrio-shell
 git commit -m "$(cat <<'EOF'
 feat(shell): emit Usage and serve GetItems without waiting on turns
 
@@ -396,10 +396,10 @@ EOF
 
 **Files:**
 - Modify: `Cargo.toml`（workspace.dependencies 加 `unicode-width = "0.2"`）
-- Modify: `crates/nanobuild/Cargo.toml`（依赖 `unicode-width`）
-- Create: `crates/nanobuild/src/tui/mod.rs`
-- Create: `crates/nanobuild/src/tui/wrap.rs`
-- Modify: `crates/nanobuild/src/lib.rs`（`mod tui;`）
+- Modify: `crates/tandrio/Cargo.toml`（依赖 `unicode-width`）
+- Create: `crates/tandrio/src/tui/mod.rs`
+- Create: `crates/tandrio/src/tui/wrap.rs`
+- Modify: `crates/tandrio/src/lib.rs`（`mod tui;`）
 
 **Interfaces:**
 - Consumes: 无
@@ -412,12 +412,12 @@ EOF
 
 - [ ] **Step 1: Write the failing test**
 
-In `crates/nanobuild/src/tui/wrap.rs` 底部 `#[cfg(test)]`：
+In `crates/tandrio/src/tui/wrap.rs` 底部 `#[cfg(test)]`：
 
 ```rust
 #[test]
 fn cjk_regression_does_not_eat_timestamp() {
-    let text = "我是 **nanobuild**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。";
+    let text = "我是 **tandrio**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。";
     let width = content_width(80);
     let lines = wrap_display(text, width);
     for line in &lines {
@@ -429,8 +429,8 @@ fn cjk_regression_does_not_eat_timestamp() {
 
 #[test]
 fn ascii_breaks_on_spaces() {
-    let lines = wrap_display("hello world from nanobuild", 11);
-    assert_eq!(lines, vec!["hello world", "from", "nanobuild"]);
+    let lines = wrap_display("hello world from tandrio", 11);
+    assert_eq!(lines, vec!["hello world", "from", "tandrio"]);
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn content_width_reserves_timestamp() {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cargo test -p nanobuild --lib tui::wrap --offline`
+Run: `cargo test -p tandrio --lib tui::wrap --offline`
 
 Expected: FAIL（模块不存在）
 
@@ -456,14 +456,14 @@ Expected: FAIL（模块不存在）
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --lib tui::wrap --offline`
+Run: `cargo test -p tandrio --lib tui::wrap --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml crates/nanobuild
+git add Cargo.toml crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat(tui): wrap transcript lines by unicode display width
 
@@ -476,8 +476,8 @@ EOF
 ### Task 3: 浅 markdown
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/markdown.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
+- Create: `crates/tandrio/src/tui/markdown.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
 
 **Interfaces:**
 - Consumes: `wrap_display`
@@ -512,7 +512,7 @@ fn unclosed_fence_does_not_panic() {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cargo test -p nanobuild --lib tui::markdown --offline`
+Run: `cargo test -p tandrio --lib tui::markdown --offline`
 
 Expected: FAIL
 
@@ -529,14 +529,14 @@ Expected: FAIL
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --lib --offline`
+Run: `cargo test -p tandrio --lib --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui
+git add crates/tandrio/src/tui
 git commit -m "$(cat <<'EOF'
 feat(tui): parse a markdown subset without pulldown-cmark
 
@@ -549,9 +549,9 @@ EOF
 ### Task 4: TranscriptModel（事件表 + 回放 + 权限预览）
 
 **Files:**
-- Modify: `crates/nanobuild/Cargo.toml`（`chrono` workspace）
-- Create: `crates/nanobuild/src/tui/transcript.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
+- Modify: `crates/tandrio/Cargo.toml`（`chrono` workspace）
+- Create: `crates/tandrio/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
 
 **Interfaces:**
 - Consumes: `SessionEvent`（含 `Usage`，但 transcript 忽略）、`ConversationItem`
@@ -655,7 +655,7 @@ fn replay_skips_system_and_maps_tools() {
     let items = vec![
         ConversationItem::system("sys"),
         ConversationItem::user("q"),
-        ConversationItem::assistant("ans", vec![nanobuild_types::ToolCall { id: "c1".into(), name: "list_dir".into(), arguments: "{}".into() }]),
+        ConversationItem::assistant("ans", vec![tandrio_types::ToolCall { id: "c1".into(), name: "list_dir".into(), arguments: "{}".into() }]),
         ConversationItem::tool_result("c1", "ok files"),
         ConversationItem::system_reminder("nudge"),
     ];
@@ -672,7 +672,7 @@ fn empty_assistant_still_replays_tools() {
     let items = vec![
         ConversationItem::assistant(
             "",
-            vec![nanobuild_types::ToolCall {
+            vec![tandrio_types::ToolCall {
                 id: "c1".into(),
                 name: "list_dir".into(),
                 arguments: r#"{"path":"."}"#.into(),
@@ -714,7 +714,7 @@ fn queued_user_does_not_reset_worked_clock() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::transcript --offline`
+Run: `cargo test -p tandrio --lib tui::transcript --offline`
 
 Expected: FAIL
 
@@ -733,14 +733,14 @@ Worked 文案：`<60s` → `{n}s`；否则 `{m}m{ss}s`。Thought done：`<1s` �
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --lib --offline`
+Run: `cargo test -p tandrio --lib --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild
+git add crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat(tui): map session events and JSONL replay into transcript entries
 
@@ -753,9 +753,9 @@ EOF
 ### Task 5: 输入盒 + 斜杠浮层
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/slash.rs`
-- Create: `crates/nanobuild/src/tui/input_box.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
+- Create: `crates/tandrio/src/tui/slash.rs`
+- Create: `crates/tandrio/src/tui/input_box.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
 
 **Interfaces:**
 - Consumes: 无
@@ -828,7 +828,7 @@ fn continuation_and_history_skip_permission_keys() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::slash --offline && cargo test -p nanobuild --lib tui::input_box --offline`
+Run: `cargo test -p tandrio --lib tui::slash --offline && cargo test -p tandrio --lib tui::input_box --offline`
 
 Expected: FAIL
 
@@ -842,14 +842,14 @@ Expected: FAIL
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --lib --offline`
+Run: `cargo test -p tandrio --lib --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui
+git add crates/tandrio/src/tui
 git commit -m "$(cat <<'EOF'
 feat(tui): add slash prefix complete and multiline input box
 
@@ -862,10 +862,10 @@ EOF
 ### Task 6: 纯文本渲染快照（header / entries / footer）
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/theme.rs`
-- Create: `crates/nanobuild/src/tui/git_header.rs`
-- Create: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
+- Create: `crates/tandrio/src/tui/theme.rs`
+- Create: `crates/tandrio/src/tui/git_header.rs`
+- Create: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
 
 **Interfaces:**
 - Consumes: `TranscriptModel` / `wrap` / `markdown` / `slash`
@@ -887,8 +887,8 @@ EOF
 fn fmt_tokens_and_header_omits_zero_usage() {
     assert_eq!(fmt_tokens(12), "12");
     assert_eq!(fmt_tokens(12_000), "12K");
-    let h = render_header(Some("nanobuild-mvp"), "~/work/ossp/nanobuild", None, 256_000, 80);
-    assert!(h.contains("nanobuild-mvp"));
+    let h = render_header(Some("tandrio-mvp"), "~/work/ossp/tandrio", None, 256_000, 80);
+    assert!(h.contains("tandrio-mvp"));
     assert!(!h.contains("0 /"));
     let h2 = render_header(None, "~/x", Some(12_000), 256_000, 80);
     assert!(h2.contains("12K / 256K"));
@@ -918,7 +918,7 @@ fn cjk_user_line_keeps_timestamp_in_right_column() {
     let mut t = TranscriptModel::default();
     let ts = chrono::Local::now();
     t.echo_user(
-        "我是 **nanobuild**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。",
+        "我是 **tandrio**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。",
         ts,
     );
     let stamp = ts.format("%-I:%M %p").to_string();
@@ -941,7 +941,7 @@ fn cjk_user_line_keeps_timestamp_in_right_column() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::render --offline`
+Run: `cargo test -p tandrio --lib tui::render --offline`
 
 Expected: FAIL
 
@@ -957,14 +957,14 @@ theme.rs 只放 RGB 常量（spec §7 列表），本任务渲染函数可以不
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --lib --offline`
+Run: `cargo test -p tandrio --lib --offline`
 
 Expected: PASS
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui
+git add crates/tandrio/src/tui
 git commit -m "$(cat <<'EOF'
 feat(tui): render header, footer, and transcript to plain lines
 
@@ -977,9 +977,9 @@ EOF
 ### Task 7: `SessionView` + 协调循环去掉 `print!`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`SessionView` + `NullView`）
-- Modify: `crates/nanobuild/src/session_ui.rs`
-- Modify: `crates/nanobuild/tests/session_ui.rs`（若签名变化；行为断言保持）
+- Modify: `crates/tandrio/src/tui/mod.rs`（`SessionView` + `NullView`）
+- Modify: `crates/tandrio/src/session_ui.rs`
+- Modify: `crates/tandrio/tests/session_ui.rs`（若签名变化；行为断言保持）
 
 **Interfaces:**
 - Consumes: Task 4–6
@@ -1000,13 +1000,13 @@ fn null_view_permission_roundtrip_does_not_panic() {
 }
 ```
 
-再在 `crates/nanobuild/tests/session_ui.rs` 增加：注入 `/help` 然后 `/exit` 的现有路径必须仍退出码 0（已有类似测试则不重复）。若没有「first_prompt 会发 Prompt」测试，保持现有测试即可——本步红灯来自编译：`run_session_loop` 尚未接 `SessionView`。
+再在 `crates/tandrio/tests/session_ui.rs` 增加：注入 `/help` 然后 `/exit` 的现有路径必须仍退出码 0（已有类似测试则不重复）。若没有「first_prompt 会发 Prompt」测试，保持现有测试即可——本步红灯来自编译：`run_session_loop` 尚未接 `SessionView`。
 
 先把 trait 写进 `mod.rs`（测试能编），再改 `session_ui.rs` 让所有 `print!`/`println!`/`eprintln!` 在会话循环里消失。
 
 - [ ] **Step 2: Run existing session_ui tests (they still pass until loop changes)**
 
-本步以「循环改为 view 后 `cargo test -p nanobuild --test session_ui --offline` 必须绿」为完成条件。先加 trait 会绿；替换 print 时用测试守回归。
+本步以「循环改为 view 后 `cargo test -p tandrio --test session_ui --offline` 必须绿」为完成条件。先加 trait 会绿；替换 print 时用测试守回归。
 
 - [ ] **Step 3: Implement wiring**
 
@@ -1068,14 +1068,14 @@ Some(InputEvent::CtrlC) => {
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p nanobuild --offline && cargo test -p nanobuild-shell --offline`
+Run: `cargo test -p tandrio --offline && cargo test -p tandrio-shell --offline`
 
 Expected: PASS。会话循环测试不得进 alt-screen。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild
+git add crates/tandrio
 git commit -m "$(cat <<'EOF'
 refactor(session-ui): drive the session loop through SessionView
 
@@ -1094,11 +1094,11 @@ EOF
   crossterm = { version = "0.28", features = ["event-stream"] }
   ```
   并删掉 `reedline`（确认无其它 crate 引用）
-- Modify: `crates/nanobuild/Cargo.toml`：加 `ratatui`、`crossterm`；删 `reedline`（`chrono` 若 Task 4 已加则不要重复）
-- Create: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
-- Modify: `crates/nanobuild/src/session_ui.rs`（真实输入路径）
-- Modify: `crates/nanobuild/src/lib.rs`（`run()` 可把 TTY 检查放在 `new_session` 前）
+- Modify: `crates/tandrio/Cargo.toml`：加 `ratatui`、`crossterm`；删 `reedline`（`chrono` 若 Task 4 已加则不要重复）
+- Create: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
+- Modify: `crates/tandrio/src/session_ui.rs`（真实输入路径）
+- Modify: `crates/tandrio/src/lib.rs`（`run()` 可把 TTY 检查放在 `new_session` 前）
 - Modify: `README.md`、`README.zh-CN.md`
 - Modify: `docs/superpowers/specs/2026-08-23-session-tui-design.md` 状态 → 已确认
 - Modify: `.gitignore`（已有 `.superpowers/` 则跳过）
@@ -1154,7 +1154,7 @@ fn idle_ctrl_c_clears_draft() {
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cargo test -p nanobuild --lib tui::app --offline`
+Run: `cargo test -p tandrio --lib tui::app --offline`
 
 Expected: FAIL
 
@@ -1162,7 +1162,7 @@ Expected: FAIL
 
 `can_start_interactive_tui` 放 `tui/mod.rs`。
 
-`run()`（`lib.rs`）在 `!plan.print` 分支：**先** `stdin().is_terminal() && stdout().is_terminal()`，失败则 `eprintln!("nanobuild interactive UI requires a TTY; use -p"); return 2;`，**然后**才 `new_session`。测试入口 `run_session_ui_with_input*` 不走该门。
+`run()`（`lib.rs`）在 `!plan.print` 分支：**先** `stdin().is_terminal() && stdout().is_terminal()`，失败则 `eprintln!("tandrio interactive UI requires a TTY; use -p"); return 2;`，**然后**才 `new_session`。测试入口 `run_session_ui_with_input*` 不走该门。
 
 `TuiView::enter`：`enable_raw_mode`、`EnterAlternateScreen`、`EnableMouseCapture`、`EnableBracketedPaste`、panic hook 里做与 `Drop` 相同的还原（含 `DisableBracketedPaste`）。`entered: bool` 为 false 时 `Drop` 什么都不做。
 
@@ -1219,7 +1219,7 @@ Expected: 全部 PASS。`reedline` 不再出现在 `Cargo.lock` 依赖图里（`
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/nanobuild README.md README.zh-CN.md docs/superpowers/specs/2026-08-23-session-tui-design.md
+git add Cargo.toml Cargo.lock crates/tandrio README.md README.zh-CN.md docs/superpowers/specs/2026-08-23-session-tui-design.md
 git commit -m "$(cat <<'EOF'
 feat(tui): run a ratatui session shell and drop reedline
 

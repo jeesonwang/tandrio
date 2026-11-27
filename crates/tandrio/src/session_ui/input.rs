@@ -1,0 +1,609 @@
+use std::time::Duration;
+
+use crate::permission_ui::PermissionAsk;
+use crate::tui::{
+    cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
+};
+use crate::ui::{
+    ComposerDraft, InputEvent, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
+    QueueEditThen, SessionView,
+};
+use shell::SessionCommand;
+
+use super::commands::apply_setting_cycle;
+use super::overlay_build::{
+    ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
+    SkillToggleContext,
+};
+use super::restore::RestoreCapture;
+use super::runtime::{AfterCancel, SessionRuntime};
+use super::session_ops::{
+    cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
+    delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
+    handle_exit_with_warnings,
+    reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
+    session_busy, session_is_empty, settle_idle_permissions, start_rewind, SessionReplacePhase,
+    SessionReplaceRequest,
+};
+use super::UiOperation;
+
+fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<ComposerDraft>) {
+    match stash {
+        Some(draft) => view.set_input_draft(draft),
+        None => view.clear_input(),
+    }
+}
+
+fn abort_queued_edit(
+    handle: &shell::SessionHandle,
+    view: &mut dyn SessionView,
+    aborted: bool,
+    stash: &Option<ComposerDraft>,
+) {
+    if aborted {
+        restore_edit_stash(view, stash);
+        handle.queue_abort_edit(false);
+    }
+}
+
+impl SessionRuntime {
+    pub(crate) async fn dispatch_input(
+        &mut self,
+        input: InputEvent,
+        view: &mut dyn SessionView,
+    ) -> Option<i32> {
+        match input {
+            InputEvent::Line(line) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                self.handle_line(line, view).await
+            }
+            InputEvent::ComposerSubmit(submission) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                self.handle_submission(submission, view, false).await
+            }
+            InputEvent::RewindConfirm { target } => {
+                self.pending_rewind = None;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
+                    view.system(
+                        reject_rewind_message(self.rewind_rx.is_some()),
+                        SystemKind::Error,
+                    );
+                    return None;
+                }
+                start_rewind(&self.handle, Some(target), &mut self.rewind_rx);
+                None
+            }
+            InputEvent::RewindCancel => {
+                self.pending_rewind = None;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+                None
+            }
+            InputEvent::DeleteConfirm => {
+                self.pending_delete = false;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
+                if self.rewind_rx.is_some() {
+                    view.system("cannot delete while rewind is running", SystemKind::Error);
+                    return None;
+                }
+                if self.delete_rx.is_some() {
+                    view.toast(
+                        "delete already in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                if cancellable_busy(&self.queue, &self.compact_rx) {
+                    request_cancel(&self.handle, &mut self.cancel_wait);
+                    self.after_cancel = AfterCancel::Delete;
+                    if self.queue.busy() {
+                        view.set_cancelling();
+                    }
+                } else {
+                    confirm_delete(&self.handle, &mut self.delete_rx, view).await;
+                }
+                None
+            }
+            InputEvent::DeleteCancel => {
+                self.pending_delete = false;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
+                None
+            }
+            InputEvent::DeleteListedSession(path) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                if path == self.handle.session_path() {
+                    view.toast(
+                        "already on this session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
+                match chat::remove_session_artifacts(&path).await {
+                    Ok(()) => {
+                        view.toast("session deleted", Duration::from_secs(2), ToastKind::Info);
+                        match super::overlay_build::resume_picker_entries(
+                            &self.handle.session_path(),
+                        ) {
+                            Ok(entries) if entries.is_empty() => {
+                                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
+                                view.system("no previous session to resume", SystemKind::Info);
+                            }
+                            Ok(entries) => {
+                                let _ =
+                                    view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
+                                        entries,
+                                    }));
+                            }
+                            Err(err) => view.system(&err, SystemKind::Error),
+                        }
+                    }
+                    Err(err) => view.system(&err.to_string(), SystemKind::Error),
+                }
+                None
+            }
+            InputEvent::ResumeSession(path) => {
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                if path == self.handle.session_path() {
+                    view.toast(
+                        "already on this session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
+                let abandon_path = session_is_empty(&self.handle)
+                    .await
+                    .then(|| self.handle.session_path());
+                request_session_replace(
+                    SessionReplaceRequest {
+                        operation: UiOperation::LoadingSession,
+                        resume_path: Some(path),
+                        abandon_path,
+                    },
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.cancel_wait,
+                    &mut self.replace_phase,
+                    &self.factory,
+                    view,
+                );
+                None
+            }
+            InputEvent::McpsReconnect { server } => {
+                start_mcp_reconnect(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.mcp_rx,
+                    view,
+                    server,
+                );
+                None
+            }
+            InputEvent::SkillsReload => {
+                start_skills_reload(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &mut self.skills_rx,
+                    view,
+                );
+                None
+            }
+            InputEvent::SkillsToggle { name } => {
+                toggle_skill_enabled(
+                    SkillToggleContext {
+                        handle: &self.handle,
+                        queue: &self.queue,
+                        compact_rx: &self.compact_rx,
+                        rewind_rx: &self.rewind_rx,
+                        skills_rx: &self.skills_rx,
+                        skill_toggle_rx: &mut self.skill_toggle_rx,
+                        skills_cache: &mut self.skills_cache,
+                        config_path: self.config_path.as_deref(),
+                        user_dir: self.skill_user_dir.as_deref(),
+                        skill_home: self.skill_home.as_deref(),
+                    },
+                    view,
+                    name,
+                );
+                None
+            }
+            InputEvent::QueueRemove(prompt_id) => {
+                self.handle.queue_remove(prompt_id);
+                None
+            }
+            InputEvent::QueueReorder { prompt_id, delta } => {
+                self.handle.queue_reorder(prompt_id, delta);
+                None
+            }
+            InputEvent::QueueTake(prompt_id) => {
+                let had_draft = !view.input_is_empty();
+                if let Ok(Some(text)) = self.handle.queue_take(prompt_id).await {
+                    view.set_input(&text);
+                    if had_draft {
+                        view.toast("replaced draft", Duration::from_secs(2), ToastKind::Info);
+                    }
+                }
+                None
+            }
+            InputEvent::QueueBeginEdit(prompt_id) => {
+                self.handle.queue_begin_edit(prompt_id);
+                None
+            }
+            InputEvent::QueueAbortEdit { drain } => {
+                self.handle.queue_abort_edit(drain);
+                None
+            }
+            InputEvent::QueueEdit {
+                prompt_id,
+                text,
+                image_spans,
+                then,
+            } => {
+                if protocol::validate_image_spans(&text, &image_spans).is_err() {
+                    view.system("image attachment state invalid", SystemKind::Error);
+                    return None;
+                }
+                // Steer can become stale before the actor handles it. In that case
+                // the edited row must still be eligible for normal queue draining.
+                let drain = !matches!(then, QueueEditThen::SendNow);
+                self.handle
+                    .queue_edit(prompt_id.clone(), text, image_spans, drain);
+                match then {
+                    QueueEditThen::None => {}
+                    QueueEditThen::SendNow => self.handle.queue_send_now(prompt_id),
+                    QueueEditThen::Steer => {
+                        if let Some(expected_target) = self.running_key.clone() {
+                            self.handle.send(SessionCommand::QueueSteer {
+                                prompt_id,
+                                expected_target,
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            InputEvent::QueueSendNow(prompt_id) => {
+                self.handle.queue_send_now(prompt_id);
+                None
+            }
+            InputEvent::QueueSteer(prompt_id) => {
+                if let Some(expected_target) = self.running_key.clone() {
+                    self.handle.send(SessionCommand::QueueSteer {
+                        prompt_id,
+                        expected_target,
+                    });
+                }
+                None
+            }
+            InputEvent::SteerSubmit => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                let submission = view.take_input_submission()?;
+                if submission.text.trim().is_empty() {
+                    let turn_running =
+                        self.running_key.is_some() || self.queue.running_prompt_id.is_some();
+                    if turn_running {
+                        if let Some(head) = self.queue.queued.first() {
+                            self.handle.queue_send_now(head.prompt_id.clone());
+                        }
+                    }
+                    return None;
+                }
+                self.handle_submission(submission, view, self.running_key.is_some())
+                    .await
+            }
+            InputEvent::CyclePermission => {
+                let (bypass, accept_edits) =
+                    cycle_permission_mode(self.permission.bypass(), self.permission.accept_edits());
+                self.permission.set_bypass(bypass);
+                self.permission.set_accept_edits(accept_edits);
+                view.set_permission_mode(bypass, accept_edits);
+                ephemeral_info(
+                    view,
+                    permission_cycle_notice(bypass, accept_edits),
+                    permission_cycle_kind(bypass, accept_edits),
+                );
+                None
+            }
+            InputEvent::CycleSetting(id) => {
+                apply_setting_cycle(self, id, view);
+                None
+            }
+            InputEvent::OpenTasks => {
+                match self.handle.list_tree_tasks().await {
+                    Ok(tasks) => {
+                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));
+                    }
+                    Err(err) => view.system(
+                        &format!("failed to list background tasks: {err}"),
+                        SystemKind::Error,
+                    ),
+                }
+                None
+            }
+            InputEvent::TasksSelectPage {
+                owner_session_id,
+                task_id,
+                offset,
+            } => {
+                match self
+                    .handle
+                    .read_tree_task_log_page(
+                        owner_session_id.as_deref(),
+                        &task_id,
+                        offset,
+                        tools::MAX_LOG_PAGE_BYTES,
+                    )
+                    .await
+                {
+                    Ok(page) => {
+                        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+                            owner_session_id,
+                            page,
+                        }));
+                    }
+                    Err(err) => {
+                        view.system(&format!("task log page error: {err}"), SystemKind::Error);
+                    }
+                }
+                None
+            }
+            InputEvent::TasksKill {
+                owner_session_id,
+                task_id,
+            } => {
+                match self
+                    .handle
+                    .kill_tree_task(owner_session_id.as_deref(), &task_id)
+                    .await
+                {
+                    Ok(tools::KillOutcome::Unconfirmed) => {
+                        view.system(
+                            "task stop requested, but cleanup is not yet confirmed",
+                            SystemKind::Error,
+                        );
+                    }
+                    Ok(_outcome) => {
+                        if let Ok(tasks) = self.handle.list_tree_tasks().await {
+                            let _ = view
+                                .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
+                        }
+                    }
+                    Err(err) => {
+                        view.system(&format!("kill task error: {err}"), SystemKind::Error);
+                    }
+                }
+                None
+            }
+            InputEvent::BackgroundActiveBash => {
+                match self.handle.background_active_bash().await {
+                    Ok(task_id) => {
+                        view.toast(
+                            &format!("backgrounded task {task_id}"),
+                            Duration::from_secs(3),
+                            ToastKind::Info,
+                        );
+                    }
+                    Err(err) => {
+                        view.toast(
+                            &format!("failed to background bash: {err}"),
+                            Duration::from_secs(3),
+                            ToastKind::Danger,
+                        );
+                    }
+                }
+                None
+            }
+            InputEvent::CtrlC {
+                queue_edit_aborted,
+                editing_prompt_id,
+                edit_stash,
+            } => {
+                let s0 = view.input_draft();
+                if self.pending_rewind.take().is_some() {
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if self.active_ask.is_some() {
+                    dismiss_delete_overlay(&mut self.pending_delete, view);
+                } else if std::mem::take(&mut self.pending_delete) {
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if matches!(self.after_cancel, AfterCancel::Delete) {
+                    self.after_cancel = AfterCancel::None;
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if self.delete_rx.is_some() {
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if self.rewind_rx.is_some() {
+                    view.toast(
+                        "rewind cannot be stopped",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if matches!(
+                    self.replace_phase,
+                    Some(SessionReplacePhase::Creating { .. })
+                ) {
+                    abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
+                    return None;
+                }
+                if let Some(wait) = self.cancel_wait.as_mut() {
+                    if wait.exit_ack {
+                        wait.restore = None;
+                        return Some(1);
+                    }
+                    return None;
+                }
+                settle_idle_permissions(self, view);
+                let has_root_ask = self.active_ask.as_ref().is_some_and(PermissionAsk::is_root_ask)
+                    || self.queued_asks.iter().any(PermissionAsk::is_root_ask);
+                if self.compact_rx.is_some() {
+                    if queue_edit_aborted {
+                        restore_edit_stash(view, &edit_stash);
+                    }
+                    drop_root_permission_asks(self, view);
+                    if let Some(code) = handle_ctrl_c(
+                        &self.handle,
+                        &mut self.cancel_wait,
+                        true,
+                        true,
+                        false,
+                        None,
+                    ) {
+                        return Some(code);
+                    }
+                    view.set_cancelling();
+                    return None;
+                }
+                let connecting = self.handle.extension_snapshot().in_flight.is_some();
+                let extension_busy =
+                    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
+                let root_outstanding = ctrl_c_work_outstanding(
+                    &self.queue,
+                    &self.compact_rx,
+                    has_root_ask,
+                    extension_busy,
+                );
+                if root_outstanding || !self.queue.queued.is_empty() || self.queue.has_unconfirmed()
+                {
+                    self.queue.clear_unconfirmed();
+                    drop_root_permission_asks(self, view);
+                    let capture = RestoreCapture {
+                        s0,
+                        editing_prompt_id,
+                        edit_stash,
+                    };
+                    if let Some(code) = handle_ctrl_c(
+                        &self.handle,
+                        &mut self.cancel_wait,
+                        root_outstanding,
+                        true,
+                        true,
+                        Some(capture),
+                    ) {
+                        return Some(code);
+                    }
+                    if root_outstanding {
+                        view.set_cancelling();
+                    }
+                    return None;
+                }
+                if self.active_ask.is_some() {
+                    if queue_edit_aborted {
+                        restore_edit_stash(view, &edit_stash);
+                        self.handle.queue_abort_edit(false);
+                    }
+                    cancel_active_permission_ask(self, view);
+                    return None;
+                }
+                if queue_edit_aborted {
+                    restore_edit_stash(view, &edit_stash);
+                    self.handle.queue_abort_edit(false);
+                    return None;
+                }
+                if !view.input_is_empty() {
+                    view.clear_input();
+                }
+                None
+            }
+            InputEvent::Eof => {
+                if self.rewind_rx.is_some() {
+                    remember_exit_after_cancel(&mut self.after_cancel, 0);
+                    return None;
+                }
+                if delete_pending(&self.delete_rx, &self.after_cancel) {
+                    return None;
+                }
+                let warnings = handle_exit_with_warnings(
+                    &self.handle,
+                    cancellable_busy(&self.queue, &self.compact_rx),
+                )
+                .await;
+                view.add_exit_warnings(warnings);
+                Some(0)
+            }
+            InputEvent::Error(message) => {
+                view.system(&message, SystemKind::Error);
+                if self.rewind_rx.is_some() {
+                    remember_exit_after_cancel(&mut self.after_cancel, 1);
+                    return None;
+                }
+                if delete_pending(&self.delete_rx, &self.after_cancel) {
+                    return None;
+                }
+                let warnings = handle_exit_with_warnings(
+                    &self.handle,
+                    cancellable_busy(&self.queue, &self.compact_rx),
+                )
+                .await;
+                view.add_exit_warnings(warnings);
+                Some(1)
+            }
+        }
+    }
+}

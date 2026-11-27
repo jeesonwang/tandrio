@@ -4,9 +4,9 @@
 
 **Goal:** 拆掉 `session_ui` ↔ `tui` 的模块环和 overlay 镜像状态：协议进 `ui/`，循环进 `SessionRuntime`，面板进 `tui/overlays/`。行为不变。
 
-**Architecture:** 三层只在 `crates/nanobuild` 内。`session_ui/` 发 `OverlayCommand`（领域快照）并收现有 `InputEvent`。`TuiView` 是壳，`OverlayHost` 持有 selected/搜索/展开。不抽 crate，不上 Action/Effect。
+**Architecture:** 三层只在 `crates/tandrio` 内。`session_ui/` 发 `OverlayCommand`（领域快照）并收现有 `InputEvent`。`TuiView` 是壳，`OverlayHost` 持有 selected/搜索/展开。不抽 crate，不上 Action/Effect。
 
-**Tech Stack:** 现有 ratatui / crossterm / tokio `select!`。crate 名 `nanobuild`。
+**Tech Stack:** 现有 ratatui / crossterm / tokio `select!`。crate 名 `tandrio`。
 
 **Spec:** [2026-09-16-tui-session-ui-layering-design.md](../specs/2026-09-16-tui-session-ui-layering-design.md)
 
@@ -17,7 +17,7 @@
 - `OverlayHost` 用 `Option` 字段，不是互斥 enum。rewind picker Enter 切 confirm 只改 TUI，不发 `OverlayCommand`。
 - 只有 `Open + Unhosted` 才 dump。`Refresh` / `Close` 未打开是 no-op。
 - `ui/` 不能 `use crate::tui` 或 `crate::session_ui`。`session_ui/mod.rs` 继续再导出 `InputEvent` 等现有 pub 名字。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。验证命令一律一次调用、至多一个 `TESTNAME`：`cargo test -p nanobuild --offline --lib` 或 `cargo test -p nanobuild --offline --lib <one.filter>`。禁止 `cargo test … foo bar`（Cargo 会 `unexpected argument`）。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。验证命令一律一次调用、至多一个 `TESTNAME`：`cargo test -p tandrio --offline --lib` 或 `cargo test -p tandrio --offline --lib <one.filter>`。禁止 `cargo test … foo bar`（Cargo 会 `unexpected argument`）。
 - 每个任务单独提交。不要 `git add .`。
 - 搬家时用 `git mv`。不要重写像素断言。`TuiView::headless_for_test` 保留。
 - 过渡期（T1–T8）`SessionView` 可同时留旧 `set_*_overlay`；T9 删除。
@@ -31,22 +31,22 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/ui/mod.rs` | 再导出 |
-| `crates/nanobuild/src/ui/input_event.rs` | `InputEvent` |
-| `crates/nanobuild/src/ui/snapshots.rs` | 快照类型、`SystemKind`、`SkillSlashEntry`、`PromptQueueView`、`UiOperation` |
-| `crates/nanobuild/src/ui/overlay.rs` | `OverlayCommand` 等（T3 起） |
-| `crates/nanobuild/src/ui/session_view.rs` | `SessionView` trait |
-| `crates/nanobuild/src/session_ui/mod.rs` | 入口、`TerminalEvents`、再导出 |
-| `crates/nanobuild/src/session_ui/loop.rs` | `select!` |
-| `crates/nanobuild/src/session_ui/runtime.rs` | `SessionRuntime` |
-| `crates/nanobuild/src/session_ui/commands.rs` | `handle_line` |
-| `crates/nanobuild/src/session_ui/input.rs` | `dispatch_input` |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | replace / exit / rewind / delete |
-| `crates/nanobuild/src/session_ui/overlay_build.rs` | 领域快照建造 |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | `OverlayHost`、`OverlayCtx`、`OverlayLayout` |
-| `crates/nanobuild/src/tui/overlays/*.rs` | 各面板状态 / 键 / 绘制 / 测试 |
-| `crates/nanobuild/src/tui/app.rs` | 壳：终端、布局、路由、`SessionView` |
-| `crates/nanobuild/src/tui/test_support.rs` | `#[cfg(test)]` 共享 `key()` / headless |
+| `crates/tandrio/src/ui/mod.rs` | 再导出 |
+| `crates/tandrio/src/ui/input_event.rs` | `InputEvent` |
+| `crates/tandrio/src/ui/snapshots.rs` | 快照类型、`SystemKind`、`SkillSlashEntry`、`PromptQueueView`、`UiOperation` |
+| `crates/tandrio/src/ui/overlay.rs` | `OverlayCommand` 等（T3 起） |
+| `crates/tandrio/src/ui/session_view.rs` | `SessionView` trait |
+| `crates/tandrio/src/session_ui/mod.rs` | 入口、`TerminalEvents`、再导出 |
+| `crates/tandrio/src/session_ui/loop.rs` | `select!` |
+| `crates/tandrio/src/session_ui/runtime.rs` | `SessionRuntime` |
+| `crates/tandrio/src/session_ui/commands.rs` | `handle_line` |
+| `crates/tandrio/src/session_ui/input.rs` | `dispatch_input` |
+| `crates/tandrio/src/session_ui/session_ops.rs` | replace / exit / rewind / delete |
+| `crates/tandrio/src/session_ui/overlay_build.rs` | 领域快照建造 |
+| `crates/tandrio/src/tui/overlays/mod.rs` | `OverlayHost`、`OverlayCtx`、`OverlayLayout` |
+| `crates/tandrio/src/tui/overlays/*.rs` | 各面板状态 / 键 / 绘制 / 测试 |
+| `crates/tandrio/src/tui/app.rs` | 壳：终端、布局、路由、`SessionView` |
+| `crates/tandrio/src/tui/test_support.rs` | `#[cfg(test)]` 共享 `key()` / headless |
 
 `transcript.rs` / `render.rs` / `tool_renderers/` / `card.rs` / `modal_window.rs` / `modal_list.rs` 职责不动。
 
@@ -57,17 +57,17 @@
 ### Task 1: 抽出 `ui/`，拆掉模块环
 
 **Files:**
-- Create: `crates/nanobuild/src/ui/mod.rs`
-- Create: `crates/nanobuild/src/ui/input_event.rs`
-- Create: `crates/nanobuild/src/ui/snapshots.rs`
-- Create: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/lib.rs`（`mod ui;`）
-- Modify: `crates/nanobuild/src/session_ui.rs`（类型改 `pub use crate::ui::…`，删结构体定义）
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`SessionView` 改 `pub use crate::ui::SessionView`；`NullView` **留在本文件**，继续持有 `TranscriptModel`）
-- Modify: `crates/nanobuild/src/tui/transcript.rs`（`SystemKind` 改 `pub use crate::ui::SystemKind`）
-- Modify: `crates/nanobuild/src/tui/slash.rs`（`SkillSlashEntry` 改 `pub use crate::ui::SkillSlashEntry`）
-- Modify: `crates/nanobuild/src/tui/app.rs`、`tui/modal_window.rs`、`tui/turn_status.rs`（`use crate::ui::…` 替代 `use crate::session_ui::…`）
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`、`extensions_e2e_tests.rs`（`NullView`/`SessionView` 可继续 `crate::tui::`，因再导出）
+- Create: `crates/tandrio/src/ui/mod.rs`
+- Create: `crates/tandrio/src/ui/input_event.rs`
+- Create: `crates/tandrio/src/ui/snapshots.rs`
+- Create: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/lib.rs`（`mod ui;`）
+- Modify: `crates/tandrio/src/session_ui.rs`（类型改 `pub use crate::ui::…`，删结构体定义）
+- Modify: `crates/tandrio/src/tui/mod.rs`（`SessionView` 改 `pub use crate::ui::SessionView`；`NullView` **留在本文件**，继续持有 `TranscriptModel`）
+- Modify: `crates/tandrio/src/tui/transcript.rs`（`SystemKind` 改 `pub use crate::ui::SystemKind`）
+- Modify: `crates/tandrio/src/tui/slash.rs`（`SkillSlashEntry` 改 `pub use crate::ui::SkillSlashEntry`）
+- Modify: `crates/tandrio/src/tui/app.rs`、`tui/modal_window.rs`、`tui/turn_status.rs`（`use crate::ui::…` 替代 `use crate::session_ui::…`）
+- Modify: `crates/tandrio/src/session_ui_tests.rs`、`extensions_e2e_tests.rs`（`NullView`/`SessionView` 可继续 `crate::tui::`，因再导出）
 
 **Interfaces:**
 - Consumes: 无
@@ -81,11 +81,11 @@
 
 - [ ] **Step 1: 写失败单测**
 
-先在 `crates/nanobuild/src/ui/mod.rs` 建空模块并在 `lib.rs` 加 `mod ui;` **之前**，跑下面命令应失败。`tui/mod.rs` 现有 `null_view_*` 测试不要搬。
+先在 `crates/tandrio/src/ui/mod.rs` 建空模块并在 `lib.rs` 加 `mod ui;` **之前**，跑下面命令应失败。`tui/mod.rs` 现有 `null_view_*` 测试不要搬。
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --offline --lib ui::`
+Run: `cargo test -p tandrio --offline --lib ui::`
 
 Expected: FAIL，`ui` 模块不存在。
 
@@ -141,17 +141,17 @@ pub use crate::ui::{
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。必须包含 `null_view_permission_roundtrip_does_not_panic`。若失败，先修导入环，不要改断言，不要把 `NullView.system` 改成空实现。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui crates/nanobuild/src/lib.rs \
-  crates/nanobuild/src/session_ui.rs crates/nanobuild/src/tui \
-  crates/nanobuild/src/session_ui_tests.rs \
-  crates/nanobuild/src/extensions_e2e_tests.rs
+git add crates/tandrio/src/ui crates/tandrio/src/lib.rs \
+  crates/tandrio/src/session_ui.rs crates/tandrio/src/tui \
+  crates/tandrio/src/session_ui_tests.rs \
+  crates/tandrio/src/extensions_e2e_tests.rs
 git commit -m "$(cat <<'EOF'
 refactor(tui): extract ui protocol module
 
@@ -166,14 +166,14 @@ EOF
 ### Task 2: `session_ui/` 拆文件 + `SessionRuntime`
 
 **Files:**
-- Move: `crates/nanobuild/src/session_ui.rs` → `crates/nanobuild/src/session_ui/mod.rs`（`git mv`）
-- Create: `crates/nanobuild/src/session_ui/loop.rs`
-- Create: `crates/nanobuild/src/session_ui/runtime.rs`
-- Create: `crates/nanobuild/src/session_ui/commands.rs`
-- Create: `crates/nanobuild/src/session_ui/input.rs`
-- Create: `crates/nanobuild/src/session_ui/session_ops.rs`
-- Create: `crates/nanobuild/src/session_ui/overlay_build.rs`
-- Modify: `crates/nanobuild/src/lib.rs`（`mod session_ui;` 已存在，不必改成目录以外的东西）
+- Move: `crates/tandrio/src/session_ui.rs` → `crates/tandrio/src/session_ui/mod.rs`（`git mv`）
+- Create: `crates/tandrio/src/session_ui/loop.rs`
+- Create: `crates/tandrio/src/session_ui/runtime.rs`
+- Create: `crates/tandrio/src/session_ui/commands.rs`
+- Create: `crates/tandrio/src/session_ui/input.rs`
+- Create: `crates/tandrio/src/session_ui/session_ops.rs`
+- Create: `crates/tandrio/src/session_ui/overlay_build.rs`
+- Modify: `crates/tandrio/src/lib.rs`（`mod session_ui;` 已存在，不必改成目录以外的东西）
 
 **Interfaces:**
 - Consumes: T1 的 `crate::ui::*`
@@ -226,9 +226,9 @@ pub(crate) struct SessionRuntime {
 - [ ] **Step 1: `git mv` 再编译一次**
 
 ```bash
-mkdir -p crates/nanobuild/src/session_ui
-git mv crates/nanobuild/src/session_ui.rs crates/nanobuild/src/session_ui/mod.rs
-cargo test -p nanobuild --offline --lib --no-run
+mkdir -p crates/tandrio/src/session_ui
+git mv crates/tandrio/src/session_ui.rs crates/tandrio/src/session_ui/mod.rs
+cargo test -p tandrio --offline --lib --no-run
 ```
 
 Expected: 编译通过（Rust 把 `session_ui.rs` 换成 `session_ui/mod.rs` 对 `mod session_ui` 透明）。
@@ -262,14 +262,14 @@ impl SessionRuntime {
 
 - [ ] **Step 3: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。这是纯搬家，失败就是漏 `pub(crate)` 或漏 `use`。
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui crates/nanobuild/src/lib.rs
+git add crates/tandrio/src/session_ui crates/tandrio/src/lib.rs
 git commit -m "$(cat <<'EOF'
 refactor(session_ui): split modules and SessionRuntime
 
@@ -284,11 +284,11 @@ EOF
 ### Task 3: `OverlayCommand` 协议 + runtime 改调用
 
 **Files:**
-- Create: `crates/nanobuild/src/ui/overlay.rs`
-- Modify: `crates/nanobuild/src/ui/mod.rs`、`ui/session_view.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`（`impl SessionView` 加 `overlay` / `overlay_open` / `hosts_overlays`，内部转调现有 setter）
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs`、`commands.rs`、`input.rs`、`runtime.rs`、`session_ops.rs`、`event_loop.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`（`RecordingView` 实现 `overlay`；Delete 开闭仍可观察）
+- Create: `crates/tandrio/src/ui/overlay.rs`
+- Modify: `crates/tandrio/src/ui/mod.rs`、`ui/session_view.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`（`impl SessionView` 加 `overlay` / `overlay_open` / `hosts_overlays`，内部转调现有 setter）
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs`、`commands.rs`、`input.rs`、`runtime.rs`、`session_ops.rs`、`event_loop.rs`
+- Modify: `crates/tandrio/src/session_ui_tests.rs`（`RecordingView` 实现 `overlay`；Delete 开闭仍可观察）
 - Modify: `session_ui` 内 `ModelProbe`（`set_model_overlay` 改走 `overlay`，或两者都实现）
 
 **Interfaces:**
@@ -388,11 +388,11 @@ fn tui_view_hosts_help_overlay_command() {
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p nanobuild --offline --lib null_view_open_is_unhosted_refresh_is_hosted`
+Run: `cargo test -p tandrio --offline --lib null_view_open_is_unhosted_refresh_is_hosted`
 
 Expected: FAIL，`overlay` 还是默认 `Unhosted` / 方法不存在。
 
-然后再跑：`cargo test -p nanobuild --offline --lib tui_view_hosts_help_overlay_command`
+然后再跑：`cargo test -p tandrio --offline --lib tui_view_hosts_help_overlay_command`
 
 Expected: 同样 FAIL。
 
@@ -474,15 +474,15 @@ runtime / overlay_build 所有 `view.set_*_overlay` 改 `view.overlay(…)`。Un
 
 - [ ] **Step 4: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。重点：`ctrl_c_dismisses_delete_overlay`、`delete_confirmation_sends_delete_and_exits_tui`、rewind `Line("y")`、mcp/skills 刷新。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/session_ui crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/ui crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/session_ui crates/tandrio/src/session_ui_tests.rs
 git commit -m "$(cat <<'EOF'
 refactor(ui): drive overlays through OverlayCommand
 
@@ -497,11 +497,11 @@ EOF
 ### Task 4: `OverlayHost` + 抽出 help
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/mod.rs`
-- Create: `crates/nanobuild/src/tui/overlays/help.rs`
-- Create: `crates/nanobuild/src/tui/test_support.rs`（`#[cfg(test)]`，从 `app.rs` tests 剪 `key` / `key_code` / `headless` 辅助）
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`mod overlays;`）
-- Modify: `crates/nanobuild/src/tui/app.rs`（`help: Option<HelpOverlay>` 改 `overlays: OverlayHost`；`dispatch_key` 先问 host；help 的 handle/render 函数删掉）
+- Create: `crates/tandrio/src/tui/overlays/mod.rs`
+- Create: `crates/tandrio/src/tui/overlays/help.rs`
+- Create: `crates/tandrio/src/tui/test_support.rs`（`#[cfg(test)]`，从 `app.rs` tests 剪 `key` / `key_code` / `headless` 辅助）
+- Modify: `crates/tandrio/src/tui/mod.rs`（`mod overlays;`）
+- Modify: `crates/tandrio/src/tui/app.rs`（`help: Option<HelpOverlay>` 改 `overlays: OverlayHost`；`dispatch_key` 先问 host；help 的 handle/render 函数删掉）
 
 **Interfaces:**
 - Consumes: T3 `OverlayCommand`
@@ -635,15 +635,15 @@ pub(crate) fn handle_key(
 
 - [ ] **Step 3: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/test_support.rs
+git add crates/tandrio/src/tui/overlays crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/test_support.rs
 git commit -m "$(cat <<'EOF'
 refactor(tui): add OverlayHost and extract help overlay
 
@@ -657,10 +657,10 @@ EOF
 ### Task 5: 抽出 resume / mcps / skills
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/resume.rs`
-- Create: `crates/nanobuild/src/tui/overlays/mcps.rs`
-- Create: `crates/nanobuild/src/tui/overlays/skills.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`、`tui/app.rs`
+- Create: `crates/tandrio/src/tui/overlays/resume.rs`
+- Create: `crates/tandrio/src/tui/overlays/mcps.rs`
+- Create: `crates/tandrio/src/tui/overlays/skills.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`、`tui/app.rs`
 
 **Interfaces:**
 - Consumes: T4 `OverlayHost` / `OverlayCtx`
@@ -682,14 +682,14 @@ EOF
 - [ ] **Step 1: 搬家并改测试入口**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 refactor(tui): extract resume, mcps, and skills overlays
 
@@ -704,12 +704,12 @@ EOF
 ### Task 6: 抽出 copy / status / model / rename / queue 底卡
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/copy.rs`
-- Create: `crates/nanobuild/src/tui/overlays/status.rs`
-- Create: `crates/nanobuild/src/tui/overlays/model.rs`
-- Create: `crates/nanobuild/src/tui/overlays/rename.rs`
-- Create: `crates/nanobuild/src/tui/overlays/queue.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`、`tui/app.rs`
+- Create: `crates/tandrio/src/tui/overlays/copy.rs`
+- Create: `crates/tandrio/src/tui/overlays/status.rs`
+- Create: `crates/tandrio/src/tui/overlays/model.rs`
+- Create: `crates/tandrio/src/tui/overlays/rename.rs`
+- Create: `crates/tandrio/src/tui/overlays/queue.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`、`tui/app.rs`
 
 **Interfaces:**
 - Consumes: T4 `OverlayCtx`（queue 用 `ctx.queued`）
@@ -727,14 +727,14 @@ EOF
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays crates/nanobuild/src/tui/app.rs crates/nanobuild/src/ui
+git add crates/tandrio/src/tui/overlays crates/tandrio/src/tui/app.rs crates/tandrio/src/ui
 git commit -m "$(cat <<'EOF'
 refactor(tui): extract copy, status, model, rename, and queue cards
 
@@ -751,9 +751,9 @@ EOF
 ### Task 7: 抽出 rewind / delete 确认卡
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/rewind.rs`
-- Create: `crates/nanobuild/src/tui/overlays/delete.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`、`tui/app.rs`
+- Create: `crates/tandrio/src/tui/overlays/rewind.rs`
+- Create: `crates/tandrio/src/tui/overlays/delete.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`、`tui/app.rs`
 
 **Interfaces:**
 - Consumes: T3 `RewindConfirm` / `DeleteConfirm` `InputEvent`
@@ -770,14 +770,14 @@ EOF
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。包括 `rewind_confirm_accepts_only_yes_or_no`、`delete_confirm_*`、`ctrl_c_dismisses_delete_overlay`、session_ui rewind `Line("y")`。
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 refactor(tui): extract rewind and delete confirm cards
 
@@ -792,8 +792,8 @@ EOF
 ### Task 8: 抽出 permission 卡
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/permission.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`、`tui/overlays/mod.rs`
+- Create: `crates/tandrio/src/tui/overlays/permission.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`、`tui/overlays/mod.rs`
 
 **Interfaces:**
 - Consumes: 现有 `PermissionCardState`（`card.rs`）、`SessionView::set_permission_ask` / `set_permission_preview`（**不**改成 `OverlayCommand`）
@@ -808,15 +808,15 @@ permission 测试读 `v.focus` / transcript / 鼠标命中的全部留在 `app.r
 - [ ] **Step 1: 搬家**
 - [ ] **Step 2: 跑测试**
 
-Run: `cargo test -p nanobuild --offline --lib`
+Run: `cargo test -p tandrio --offline --lib`
 
 Expected: PASS。
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/permission.rs crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/tui/overlays/mod.rs
+git add crates/tandrio/src/tui/overlays/permission.rs crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/tui/overlays/mod.rs
 git commit -m "$(cat <<'EOF'
 refactor(tui): extract permission card handlers
 
@@ -831,9 +831,9 @@ EOF
 ### Task 9: 删除旧 setter，验收
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/session_view.rs`（删 `set_*_overlay`、`set_session_picker`、`set_queue_pane`、`mcps_overlay_is_open`、`skills_overlay_is_open`、`hosts_extension_overlays`）
-- Modify: `crates/nanobuild/src/tui/app.rs`（删转调用的旧 `fn set_help_overlay` 等；`overlay` 直接改 `OverlayHost`）
-- Modify: `crates/nanobuild/src/ui/snapshots.rs`（若 `HelpOverlay`/`QueuePane`/`CopyOverlay` 等只剩 `selected` 包装，删掉只给旧 setter 用的结构体；保留领域快照 `SessionPickerEntry`、`RewindPick`、`McpsOverlayRow`、`SkillsOverlayItem`）
+- Modify: `crates/tandrio/src/ui/session_view.rs`（删 `set_*_overlay`、`set_session_picker`、`set_queue_pane`、`mcps_overlay_is_open`、`skills_overlay_is_open`、`hosts_extension_overlays`）
+- Modify: `crates/tandrio/src/tui/app.rs`（删转调用的旧 `fn set_help_overlay` 等；`overlay` 直接改 `OverlayHost`）
+- Modify: `crates/tandrio/src/ui/snapshots.rs`（若 `HelpOverlay`/`QueuePane`/`CopyOverlay` 等只剩 `selected` 包装，删掉只给旧 setter 用的结构体；保留领域快照 `SessionPickerEntry`、`RewindPick`、`McpsOverlayRow`、`SkillsOverlayItem`）
 - Modify: 所有还在调用旧 setter 的测试（改 `overlay()`）
 - Modify: `session_ui_tests.rs` / `extensions_e2e_tests.rs` 的 `RecordingView` / e2e views
 
@@ -843,31 +843,31 @@ EOF
 
 - [ ] **Step 1: 删旧 API 并修编译**
 
-`rg -n "set_help_overlay|set_mcps_overlay|set_skills_overlay|set_copy_overlay|set_status_overlay|set_model_overlay|set_rename_overlay|set_queue_pane|set_rewind_overlay|set_delete_overlay|set_session_picker|hosts_extension_overlays|mcps_overlay_is_open|skills_overlay_is_open" crates/nanobuild`
+`rg -n "set_help_overlay|set_mcps_overlay|set_skills_overlay|set_copy_overlay|set_status_overlay|set_model_overlay|set_rename_overlay|set_queue_pane|set_rewind_overlay|set_delete_overlay|set_session_picker|hosts_extension_overlays|mcps_overlay_is_open|skills_overlay_is_open" crates/tandrio`
 
 每一处改 `overlay` / `overlay_open` / `hosts_overlays`。`session_ui` 里禁止再出现 `HelpOverlay { selected`、`QueuePane { selected`、`CopyOverlay { selected`。
 
 - [ ] **Step 2: 验收 grep**
 
 ```bash
-rg -n "fn handle_help_key|fn handle_mcps_overlay_key|fn render_help_modal|fn handle_rewind_key" crates/nanobuild/src/tui/app.rs
-rg -n "HelpOverlay \{ selected" crates/nanobuild/src/session_ui
-rg -n "use crate::session_ui::" crates/nanobuild/src/tui
-rg -n "use crate::tui::" crates/nanobuild/src/ui
+rg -n "fn handle_help_key|fn handle_mcps_overlay_key|fn render_help_modal|fn handle_rewind_key" crates/tandrio/src/tui/app.rs
+rg -n "HelpOverlay \{ selected" crates/tandrio/src/session_ui
+rg -n "use crate::session_ui::" crates/tandrio/src/tui
+rg -n "use crate::tui::" crates/tandrio/src/ui
 ```
 
 Expected: 前三条无匹配（`tui` 对 `session_ui` 只允许 `TuiView` 被 session_ui 用，反向 `tui → session_ui` 应为 0）。`ui/` 无 `use crate::tui`。
 
 - [ ] **Step 3: 跑全测试**
 
-Run: `cargo test -p nanobuild --offline`
+Run: `cargo test -p tandrio --offline`
 
-Expected: PASS（含 `--lib` 与 `crates/nanobuild/tests` 的 headless / cli）。
+Expected: PASS（含 `--lib` 与 `crates/tandrio/tests` 的 headless / cli）。
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/nanobuild/src
+git add crates/tandrio/src
 git commit -m "$(cat <<'EOF'
 refactor(tui): drop legacy overlay setters from SessionView
 

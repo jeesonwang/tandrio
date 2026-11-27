@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use protocol::ToolSpec;
@@ -21,8 +21,8 @@ use crate::registry::{
 };
 use crate::shell_state::ShellState;
 use crate::subagents::{
-    InterruptSubagentTool, ListSubagentsTool, SendSubagentMessageTool, SpawnSubagentTool,
-    SubagentControl, SubagentError, WaitSubagentTool,
+    AgentControl, InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool,
+    ToolScope, WaitAgentTool, WaitBounds,
 };
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -32,15 +32,114 @@ struct ForegroundSlot {
     cancel: CancellationToken,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug)]
+pub enum ActiveBashCallState {
+    Idle,
+    Spawned {
+        call_id: String,
+        pgid: i32,
+        transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
+    },
+    Transferring {
+        call_id: String,
+    },
+    Transferred {
+        call_id: String,
+    },
+    Finishing {
+        call_id: String,
+    },
+}
+
+impl Default for ActiveBashCallState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug)]
+pub struct TransferRequest {
+    pub reply_to: tokio::sync::oneshot::Sender<Result<String, TransferError>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransferError {
+    #[error("no active spawned bash process to background")]
+    NoActiveSpawnedBash,
+    #[error("bash process is already finishing")]
+    AlreadyFinishing,
+    #[error("bash process was already transferred")]
+    AlreadyTransferred,
+    #[error("capacity full: {0}")]
+    CapacityFull(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<&str> for TransferError {
+    fn from(s: &str) -> Self {
+        Self::Other(s.to_string())
+    }
+}
+
+impl From<String> for TransferError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+impl From<crate::tasks::CapacityError> for TransferError {
+    fn from(err: crate::tasks::CapacityError) -> Self {
+        Self::CapacityFull(err.to_string())
+    }
+}
+
+pub struct ForegroundBashGuard {
+    registry: Arc<BashRegistry>,
+    call_id: String,
+    transferred: bool,
+}
+
+impl ForegroundBashGuard {
+    pub fn mark_transferred(&mut self) {
+        self.transferred = true;
+    }
+}
+
+impl Drop for ForegroundBashGuard {
+    fn drop(&mut self) {
+        if self.transferred {
+            self.registry.finish_transferred(&self.call_id);
+        } else {
+            self.registry.clear_foreground(&self.call_id);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct BashRegistry {
+    state: Arc<Mutex<ActiveBashCallState>>,
+    event_sink: Arc<Mutex<Option<crate::tasks::TaskEventSink>>>,
+    can_background_bash: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<ForegroundSlot>>>,
     next: Arc<AtomicU64>,
 }
 
+impl Default for BashRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BashRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Arc::new(Mutex::new(ActiveBashCallState::Idle)),
+            event_sink: Arc::new(Mutex::new(None)),
+            can_background_bash: Arc::new(AtomicBool::new(true)),
+            slot: Arc::new(Mutex::new(None)),
+            next: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn arm(&self) -> (u64, CancellationToken) {
@@ -63,7 +162,197 @@ impl BashRegistry {
         }
     }
 
+    pub fn set_can_background_bash(&self, enabled: bool) {
+        self.can_background_bash.store(enabled, Ordering::Release);
+    }
+
+    pub fn can_background_bash(&self) -> bool {
+        self.can_background_bash.load(Ordering::Acquire)
+    }
+
+    pub fn set_event_sink(&self, sink: crate::tasks::TaskEventSink) {
+        *self.event_sink.lock().expect("bash registry") = Some(sink);
+    }
+
+    pub fn emit_spawned(&self, call_id: &str) {
+        if let Some(sink) = self.event_sink.lock().expect("bash registry").as_ref() {
+            sink.emit_foreground_spawned(call_id.to_string());
+        }
+    }
+
+    pub fn emit_cleared(&self, call_id: &str) {
+        if let Some(sink) = self.event_sink.lock().expect("bash registry").as_ref() {
+            sink.emit_foreground_cleared(call_id.to_string());
+        }
+    }
+
+    pub fn register_foreground(
+        self: &Arc<Self>,
+        call_id: String,
+        pgid: i32,
+    ) -> (
+        tokio::sync::oneshot::Receiver<TransferRequest>,
+        ForegroundBashGuard,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.state.lock().expect("bash registry");
+            *state = ActiveBashCallState::Spawned {
+                call_id: call_id.clone(),
+                pgid,
+                transfer_tx: tx,
+            };
+        }
+        self.emit_spawned(&call_id);
+        (
+            rx,
+            ForegroundBashGuard {
+                registry: Arc::clone(self),
+                call_id,
+                transferred: false,
+            },
+        )
+    }
+
+    pub fn mark_finishing(&self, call_id: &str) -> bool {
+        let mut state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Spawned {
+            call_id: ref active_id,
+            ..
+        } = *state
+        {
+            if active_id == call_id {
+                *state = ActiveBashCallState::Finishing {
+                    call_id: call_id.to_string(),
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn rollback_transfer(
+        &self,
+        call_id: &str,
+        pgid: i32,
+        new_transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
+    ) {
+        let mut state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Transferring { call_id: ref id } = *state {
+            if id == call_id {
+                *state = ActiveBashCallState::Spawned {
+                    call_id: call_id.to_string(),
+                    pgid,
+                    transfer_tx: new_transfer_tx,
+                };
+            }
+        }
+    }
+
+    pub fn mark_transferred(&self, call_id: &str) {
+        let should_emit = {
+            let mut state = self.state.lock().expect("bash registry");
+            match &*state {
+                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
+                    *state = ActiveBashCallState::Transferred {
+                        call_id: call_id.to_string(),
+                    };
+                    true
+                }
+                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
+                    *state = ActiveBashCallState::Transferred {
+                        call_id: call_id.to_string(),
+                    };
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_emit {
+            self.emit_cleared(call_id);
+        }
+    }
+
+    pub fn finish_transferred(&self, call_id: &str) {
+        let mut state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Transferred { call_id: ref id } = *state {
+            if id == call_id {
+                *state = ActiveBashCallState::Idle;
+            }
+        }
+    }
+
+    pub fn clear_foreground(&self, call_id: &str) {
+        let cleared = {
+            let mut state = self.state.lock().expect("bash registry");
+            match &*state {
+                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
+                    *state = ActiveBashCallState::Idle;
+                    true
+                }
+                ActiveBashCallState::Finishing { call_id: id } if id == call_id => {
+                    *state = ActiveBashCallState::Idle;
+                    true
+                }
+                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
+                    *state = ActiveBashCallState::Idle;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            self.emit_cleared(call_id);
+        }
+    }
+
+    pub fn register(&self, pgid: i32) {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut state = self.state.lock().expect("bash registry");
+        *state = ActiveBashCallState::Spawned {
+            call_id: String::new(),
+            pgid,
+            transfer_tx: tx,
+        };
+    }
+
+    pub fn clear(&self, pgid: i32) {
+        let cleared_call_id = {
+            let mut state = self.state.lock().expect("bash registry");
+            match &*state {
+                ActiveBashCallState::Spawned {
+                    pgid: current_pgid,
+                    call_id,
+                    ..
+                } if *current_pgid == pgid => {
+                    let id = call_id.clone();
+                    *state = ActiveBashCallState::Idle;
+                    Some(id)
+                }
+                ActiveBashCallState::Finishing { call_id } => {
+                    let id = call_id.clone();
+                    *state = ActiveBashCallState::Idle;
+                    Some(id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(id) = cleared_call_id {
+            if !id.is_empty() {
+                self.emit_cleared(&id);
+            }
+        }
+    }
+
     pub fn kill(&self) {
+        {
+            let state = self.state.lock().expect("bash registry");
+            if let ActiveBashCallState::Spawned { pgid, .. } = &*state {
+                // Keep the state lock through the signal: the owner must acquire it
+                // before it can enter Finishing and reap the process-group leader.
+                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+            }
+        }
         let cancel = self
             .slot
             .lock()
@@ -72,6 +361,71 @@ impl BashRegistry {
             .map(|item| item.cancel.clone());
         if let Some(cancel) = cancel {
             cancel.cancel();
+        }
+    }
+
+    pub fn kill_active_call(&self, target_call_id: &str) {
+        let state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Spawned { call_id, pgid, .. } = &*state {
+            if call_id == target_call_id {
+                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+            }
+        }
+    }
+
+    pub fn active_calls(&self) -> Vec<String> {
+        let state = self.state.lock().expect("bash registry");
+        match &*state {
+            ActiveBashCallState::Spawned { call_id, .. } => vec![call_id.clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    pub async fn transfer(&self) -> Result<String, TransferError> {
+        if !self.can_background_bash() {
+            return Err(TransferError::Other(
+                "background bash is disabled for this role".into(),
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.state.lock().expect("bash registry");
+            match std::mem::replace(&mut *state, ActiveBashCallState::Idle) {
+                ActiveBashCallState::Idle => {
+                    *state = ActiveBashCallState::Idle;
+                    return Err(TransferError::NoActiveSpawnedBash);
+                }
+                ActiveBashCallState::Finishing { call_id } => {
+                    *state = ActiveBashCallState::Finishing { call_id };
+                    return Err(TransferError::AlreadyFinishing);
+                }
+                ActiveBashCallState::Transferring { call_id } => {
+                    *state = ActiveBashCallState::Transferring { call_id };
+                    return Err(TransferError::AlreadyTransferred);
+                }
+                ActiveBashCallState::Transferred { call_id } => {
+                    *state = ActiveBashCallState::Transferred { call_id };
+                    return Err(TransferError::AlreadyTransferred);
+                }
+                ActiveBashCallState::Spawned {
+                    call_id,
+                    pgid: _,
+                    transfer_tx,
+                } => {
+                    *state = ActiveBashCallState::Transferring {
+                        call_id: call_id.clone(),
+                    };
+                    let req = TransferRequest { reply_to: tx };
+                    if transfer_tx.send(req).is_err() {
+                        *state = ActiveBashCallState::Finishing { call_id };
+                        return Err(TransferError::AlreadyFinishing);
+                    }
+                }
+            }
+        }
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(TransferError::AlreadyFinishing),
         }
     }
 }
@@ -86,8 +440,9 @@ pub struct ToolBridge {
     file_op_lock: FileOpLock,
     files: Option<Arc<dyn FileBackend>>,
     commands: Arc<dyn CommandBackend>,
-    subagents: Option<Arc<dyn SubagentControl>>,
     interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
+    agents: Option<Arc<dyn AgentControl>>,
+    can_background_bash: bool,
 }
 
 impl ToolBridge {
@@ -102,8 +457,9 @@ impl ToolBridge {
             file_op_lock: FileOpLock::new(),
             files: None,
             commands: Arc::new(NativeCommandBackend::new()),
-            subagents: None,
             interaction: Arc::new(Mutex::new(None)),
+            agents: None,
+            can_background_bash: true,
         }
     }
 
@@ -137,6 +493,81 @@ impl ToolBridge {
         Arc::as_ptr(&self.shell_state) as *const () as usize
     }
 
+    pub fn with_tool_scope(self, scope: ToolScope) -> Self {
+        {
+            let mut registry = self.registry.write().expect("tool registry");
+            let next_scope = registry.scope().intersect(&scope);
+            *registry = registry.with_scope(next_scope);
+        }
+        self
+    }
+
+    pub fn tool_scope(&self) -> ToolScope {
+        self.registry.read().expect("tool registry").scope().clone()
+    }
+
+    pub fn can_background_bash(&self) -> bool {
+        self.can_background_bash
+    }
+
+    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
+        self.can_background_bash = enabled;
+        self.bash.set_can_background_bash(enabled);
+        {
+            let mut registry = self.registry.write().expect("tool registry");
+            let mut next = registry.clone();
+            if next.has_registered("bash") {
+                let bash = RegisteredTool {
+                    tool: Arc::new(ToolAdapter(crate::implementations::bash::BashTool {
+                        registry: Arc::clone(&self.bash),
+                        state: self.shell_state(),
+                        tasks: Arc::clone(&self.tasks),
+                        backend: Arc::clone(&self.commands),
+                        background_max_runtime:
+                            crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
+                        pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
+                        can_background_bash: enabled,
+                    })),
+                    origin: ToolOrigin::Builtin,
+                    access: RegistrationAccess::Builtin,
+                };
+                next = next.replace_host(bash).expect("replace bash tool");
+            }
+            if !enabled {
+                next = next.remove_host("get_task_output").remove_host("kill_task");
+            } else if next.has_registered("bash") {
+                if !next.has_registered("get_task_output") {
+                    next = next
+                        .insert_host(RegisteredTool {
+                            tool: Arc::new(ToolAdapter(
+                                crate::implementations::task_output::TaskOutputTool {
+                                    tasks: Arc::clone(&self.tasks),
+                                },
+                            )),
+                            origin: ToolOrigin::Builtin,
+                            access: RegistrationAccess::Builtin,
+                        })
+                        .expect("restore get_task_output");
+                }
+                if !next.has_registered("kill_task") {
+                    next = next
+                        .insert_host(RegisteredTool {
+                            tool: Arc::new(ToolAdapter(
+                                crate::implementations::kill_task::KillTaskTool {
+                                    tasks: Arc::clone(&self.tasks),
+                                },
+                            )),
+                            origin: ToolOrigin::Builtin,
+                            access: RegistrationAccess::Builtin,
+                        })
+                        .expect("restore kill_task");
+                }
+            }
+            *registry = next;
+        }
+        self
+    }
+
     pub fn file_op_lock(&self) -> &FileOpLock {
         &self.file_op_lock
     }
@@ -144,6 +575,10 @@ impl ToolBridge {
     pub fn with_file_op_lock(mut self, lock: FileOpLock) -> Self {
         self.file_op_lock = lock;
         self
+    }
+
+    pub fn bind_owner_session_id(&self, session_id: impl Into<String>) {
+        self.tasks.set_owner_session_id(session_id);
     }
 
     pub fn seed_agents_md(
@@ -247,6 +682,9 @@ impl ToolBridge {
             state,
             tasks: tasks.clone(),
             backend: commands,
+            background_max_runtime: crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
+            pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
+            can_background_bash: true,
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),
@@ -261,45 +699,17 @@ impl ToolBridge {
         b
     }
 
-    pub fn register_subagents(&mut self, control: Arc<dyn SubagentControl>) {
-        self.subagents = Some(Arc::clone(&control));
-        self.register(SpawnSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(SendSubagentMessageTool {
-            control: Arc::clone(&control),
-        });
-        self.register(WaitSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(InterruptSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(ListSubagentsTool { control });
+    pub fn register_agents(&mut self, control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) {
+        self.agents = Some(Arc::clone(&control));
+        self.register(SpawnAgentTool::new(Arc::clone(&control)));
+        self.register(SendAgentMessageTool::new(Arc::clone(&control)));
+        self.register(InterruptAgentTool::new(Arc::clone(&control)));
+        self.register(ListAgentsTool::new(Arc::clone(&control)));
+        self.register(WaitAgentTool::new(control, wait_bounds));
     }
 
-    pub async fn close_all_subagents(&self) -> Result<(), SubagentError> {
-        match &self.subagents {
-            Some(control) => control.close_all().await,
-            None => Ok(()),
-        }
-    }
-
-    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
-        match &self.subagents {
-            Some(control) => control.shutdown().await,
-            None => Ok(()),
-        }
-    }
-
-    pub fn has_open_subagents(&self) -> bool {
-        self.subagents
-            .as_ref()
-            .is_some_and(|control| control.has_open_agents())
-    }
-
-    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
-        self.subagents.clone()
+    pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {
+        self.agents.clone()
     }
 
     pub fn register<T: Tool>(&mut self, tool: T) {
@@ -332,7 +742,7 @@ impl ToolBridge {
         let next = match catalog {
             Some(catalog) => {
                 let registered = skill_loader_registration(catalog);
-                if registry.contains("load_skill") {
+                if registry.has_registered("load_skill") {
                     registry.replace_skill_loader(registered)
                 } else {
                     registry.insert_host(registered)
@@ -372,8 +782,13 @@ impl ToolBridge {
         ctx: ToolContext,
         name: &str,
         args_json: serde_json::Value,
-        _call_id: &str,
+        call_id: &str,
     ) -> ToolRunResult {
+        let ctx = if ctx.call_id.is_none() && !call_id.is_empty() {
+            ctx.with_call_id(call_id)
+        } else {
+            ctx
+        };
         self.snapshot().call(ctx, name, args_json).await
     }
 

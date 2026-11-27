@@ -27,8 +27,8 @@
 - The queue card and the jump pill may both show. `can_show_follow_cue` rejects only `card_slot_occupied`. Do not reserve or paint the pill for a permission card, slash menu, mention popup, or other modal. If shrink sets cue height to 0, paint no pill. Never paint `↓ Latest` or `↓ New output`. Esc-to-bottom policy stays. Click target stays the pill. Remove `header_cue_area`. Do not add a footer hit rect.
 - Do not change turn-status text. Its `⇣{tokens}` glyph stays even though the branch can also show `⇣`.
 - Do not change queue-card keys, title, or `queue_palette`. Pending count stays `≡ Queue {n}`.
-- One cargo invocation per step, one filter unless the step says the whole lib. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
-- rustc on PATH is 1.98. Do not point `RUSTC` at 1.85. No let-chains. No `is_multiple_of`. `pub` items used only from tests fail `cargo rustc -p nanobuild --lib -- -D warnings` because `tui` is private. Keep test helpers `pub(crate)` and referenced from non-test code, or `#[cfg(test)]`.
+- One cargo invocation per step, one filter unless the step says the whole lib. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
+- rustc on PATH is 1.98. Do not point `RUSTC` at 1.85. No let-chains. No `is_multiple_of`. `pub` items used only from tests fail `cargo rustc -p tandrio --lib -- -D warnings` because `tui` is private. Keep test helpers `pub(crate)` and referenced from non-test code, or `#[cfg(test)]`.
 - If cargo reports a stale rlib, touch a file already in the task and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer. Do not stage `docs/superpowers/plans/2026-09-26-tui-theme-palette.md`, `docs/superpowers/plans/2026-09-28-providers-and-effort.md`, or this plan.
 - The footer spec is untracked. Code tasks must not stage it. Task 6 updates its status and commits that file alone.
@@ -37,26 +37,26 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/git_header.rs` | `GitProbe`, glyph string, porcelain parser, `probe_git`, `BranchCache` |
-| `crates/nanobuild/src/tui/render.rs` | `compose_status_line`. Delete `render_header` once unused |
-| `crates/nanobuild/src/tui/app/chrome.rs` | Status and action lines. Delete `prepare_header` and the `queued N` append |
-| `crates/nanobuild/src/tui/app/style.rs` | Delete `paint_header`. Action line does not use the old right-aligning `paint_footer` |
-| `crates/nanobuild/src/tui/card.rs` | Replace `with_header_transcript_gap` with the header fold |
-| `crates/nanobuild/src/tui/app/frame.rs` | Paint zero or two footer lines. Stop painting the header and the header cue |
-| `crates/nanobuild/src/tui/app/policy.rs` | Pill visibility ignores the queue card |
-| `crates/nanobuild/src/tui/app/mouse.rs` | Remove the header-cue click |
-| `crates/nanobuild/src/tui/app.rs` | Remove `FrameGeometry.header_cue_area`. Hold `branch_segment` |
-| `crates/nanobuild/src/tui/app/session_view.rs` | `set_header` updates cwd and clears the segment. `TurnEnded` asks for a refresh |
-| `crates/nanobuild/src/session_ui/mod.rs` and `event_loop.rs` | Stop blocking on `git_branch` before the first frame |
-| `crates/nanobuild/src/tui/app/tests*.rs` | Header-row assertions move to the status footer row |
+| `crates/tandrio/src/tui/git_header.rs` | `GitProbe`, glyph string, porcelain parser, `probe_git`, `BranchCache` |
+| `crates/tandrio/src/tui/render.rs` | `compose_status_line`. Delete `render_header` once unused |
+| `crates/tandrio/src/tui/app/chrome.rs` | Status and action lines. Delete `prepare_header` and the `queued N` append |
+| `crates/tandrio/src/tui/app/style.rs` | Delete `paint_header`. Action line does not use the old right-aligning `paint_footer` |
+| `crates/tandrio/src/tui/card.rs` | Replace `with_header_transcript_gap` with the header fold |
+| `crates/tandrio/src/tui/app/frame.rs` | Paint zero or two footer lines. Stop painting the header and the header cue |
+| `crates/tandrio/src/tui/app/policy.rs` | Pill visibility ignores the queue card |
+| `crates/tandrio/src/tui/app/mouse.rs` | Remove the header-cue click |
+| `crates/tandrio/src/tui/app.rs` | Remove `FrameGeometry.header_cue_area`. Hold `branch_segment` |
+| `crates/tandrio/src/tui/app/session_view.rs` | `set_header` updates cwd and clears the segment. `TurnEnded` asks for a refresh |
+| `crates/tandrio/src/session_ui/mod.rs` and `event_loop.rs` | Stop blocking on `git_branch` before the first frame |
+| `crates/tandrio/src/tui/app/tests*.rs` | Header-row assertions move to the status footer row |
 
 ---
 
 ### Task 1: Branch glyphs
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/git_header.rs`
-- Test: `crates/nanobuild/src/tui/git_header.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/git_header.rs`
+- Test: `crates/tandrio/src/tui/git_header.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: nothing from later tasks
@@ -115,7 +115,7 @@ fn branch_glyphs_ignore_zero_counts_and_missing_upstream() {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- branch_glyphs`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- branch_glyphs`
 
 Expected: FAIL compiling, `GitProbe` and `branch_glyphs` not found.
 
@@ -187,14 +187,14 @@ pub(crate) fn branch_text(name: &str, glyphs: &str) -> String {
 
 - [ ] **Step 4: Run the test to verify it passes**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- branch_glyphs`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- branch_glyphs`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/git_header.rs
+git add crates/tandrio/src/tui/git_header.rs
 git commit -m "feat: encode footer branch glyphs"
 ```
 
@@ -203,7 +203,7 @@ git commit -m "feat: encode footer branch glyphs"
 ### Task 2: Parse git status and cache it without blocking
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/git_header.rs`
+- Modify: `crates/tandrio/src/tui/git_header.rs`
 - Test: same module
 
 **Interfaces:**
@@ -265,7 +265,7 @@ The `1` / `u` lines above are only required to carry an XY code in the first thr
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- parse_status_v2`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- parse_status_v2`
 
 Expected: FAIL, `parse_status_v2` not found.
 
@@ -403,14 +403,14 @@ Do not hard-code `main` if `git init` on this machine uses `master`. Read the br
 
 - [ ] **Step 7: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- branch_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- branch_`
 
 Expected: PASS, including Task 1.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/git_header.rs
+git add crates/tandrio/src/tui/git_header.rs
 git commit -m "feat: probe branch status off the paint path"
 ```
 
@@ -419,8 +419,8 @@ git commit -m "feat: probe branch status off the paint path"
 ### Task 3: Status line composer
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Test: `crates/nanobuild/src/tui/render.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Test: `crates/tandrio/src/tui/render.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `BranchSegment`, `footer_model_segment`, `fmt_tokens`, `token_usage_style`, `truncate_middle`, `truncate_ellipsis` (re-export or call the one in `extensions_ui`), `DIM`, `FG`, `ACCENT_PRIMARY`, `display_cols`
@@ -458,7 +458,7 @@ fn sample(width: usize) -> String {
             used: Some(12_000),
             window: 256_000,
             threshold: 85,
-            cwd: "~/work/ossp/nanobuild",
+            cwd: "~/work/ossp/tandrio",
             branch: Some(&branch),
         },
         width,
@@ -472,7 +472,7 @@ fn status_line_orders_segments_and_skips_empty_ones() {
     let text = sample(120);
     assert_eq!(
         text,
-        "(xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/nanobuild · ⎇ main*"
+        "(xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/tandrio · ⎇ main*"
     );
     let branch = BranchSegment { name: "main".into(), glyphs: "*".into() };
     let line = compose_status_line(
@@ -543,7 +543,7 @@ Effort is dropped before the model is end-ellipsized. Do not keep `· high` by s
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- status_line_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- status_line_`
 
 Expected: FAIL, `compose_status_line` not found.
 
@@ -566,14 +566,14 @@ Token text is `format!("{} / {}", fmt_tokens(used), fmt_tokens(window))` only wh
 
 - [ ] **Step 4: Run the test to verify it passes**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- status_line_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- status_line_`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/render.rs
+git add crates/tandrio/src/tui/render.rs
 git commit -m "feat: compose the footer status line"
 ```
 
@@ -582,15 +582,15 @@ git commit -m "feat: compose the footer status line"
 ### Task 4: Two footer rows, no header, queue does not hide the pill
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/card.rs`
-- Modify: `crates/nanobuild/src/tui/app/chrome.rs`
-- Modify: `crates/nanobuild/src/tui/app/style.rs`
-- Modify: `crates/nanobuild/src/tui/app/frame.rs`
-- Modify: `crates/nanobuild/src/tui/app/policy.rs`
-- Modify: `crates/nanobuild/src/tui/app/mouse.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/app/session_view.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs` (delete `render_header` and its tests)
+- Modify: `crates/tandrio/src/tui/card.rs`
+- Modify: `crates/tandrio/src/tui/app/chrome.rs`
+- Modify: `crates/tandrio/src/tui/app/style.rs`
+- Modify: `crates/tandrio/src/tui/app/frame.rs`
+- Modify: `crates/tandrio/src/tui/app/policy.rs`
+- Modify: `crates/tandrio/src/tui/app/mouse.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app/session_view.rs`
+- Modify: `crates/tandrio/src/tui/render.rs` (delete `render_header` and its tests)
 - Modify the tests named in Step 4
 - Test: `card.rs` layout tests, `app/tests/permission.rs`, `app/tests/navigation.rs`, `app/tests/ux.rs`, `app/tests/queue.rs`, `app/tests/session.rs`
 
@@ -658,7 +658,7 @@ Keep `overlay_fallback_tiny_drops_vertical_pad_and_keeps_composer` asserting `fi
 
 - [ ] **Step 2: Run the layout test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- allocate_screen_folds_the_header`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- allocate_screen_folds_the_header`
 
 Expected: FAIL. Today's tall screen has `header.height == 1` and `footer.height == 1`.
 
@@ -736,7 +736,7 @@ Remove `FrameGeometry.header_cue_area` and the mouse branch that calls `return_t
 | `session.rs` `reset_usage_clears_header_tokens` | status footer row has no `12K` and no `0 /` |
 | `session.rs` `header_token_span_warns_at_threshold_not_cwd` | token span on the status row is `WRITING`; cwd span on that row is `FG` |
 | `session.rs` `header_token_span_uses_session_auto_compact_threshold` | same row, threshold 80 warns and 85 stays `FG` |
-| `session.rs` `set_header_draws_branch_name` | after `set_header`, the branch is absent; `set_branch_segment(BranchSegment { name: "nanobuild-mvp", glyphs: "" })` paints `⎇ nanobuild-mvp` in `ACCENT_PRIMARY` on the status row. `/tmp` stays `FG` |
+| `session.rs` `set_header_draws_branch_name` | after `set_header`, the branch is absent; `set_branch_segment(BranchSegment { name: "tandrio-mvp", glyphs: "" })` paints `⎇ tandrio-mvp` in `ACCENT_PRIMARY` on the status row. `/tmp` stays `FG` |
 | `rendering.rs` `compacting_status_keeps_context_and_stop_hint` | `12K / 256K` is on the status footer row. The turn-status row above the input still contains `Compacting…`, `Ctrl+C stop`, and `⇣12K` |
 | `activity.rs` `running_tool_animation_keeps_header_context_visible` | each frame's status footer row contains `12K / 256K` |
 | `composer.rs` `wide_layout_leaves_gutter_and_rounded_input` | gutter and rounded input stay. Branch text is on the status row, not at `header_y` |
@@ -756,35 +756,35 @@ Search the lib tests for `↓ Latest`, `↓ New output`, `header_cue_area`, and 
 
 - [ ] **Step 6: Run the suite**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline`
 
 Expected: PASS. This invocation has no test-name filter because the layout change crosses modules.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p nanobuild --lib --offline -- -D warnings`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tandrio --lib --offline -- -D warnings`
 
 Expected: exit 0.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/card.rs \
-  crates/nanobuild/src/tui/render.rs \
-  crates/nanobuild/src/tui/app/chrome.rs \
-  crates/nanobuild/src/tui/app/style.rs \
-  crates/nanobuild/src/tui/app/frame.rs \
-  crates/nanobuild/src/tui/app/policy.rs \
-  crates/nanobuild/src/tui/app/mouse.rs \
-  crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/tui/app/session_view.rs \
-  crates/nanobuild/src/tui/app/tests.rs \
-  crates/nanobuild/src/tui/app/tests/permission.rs \
-  crates/nanobuild/src/tui/app/tests/navigation.rs \
-  crates/nanobuild/src/tui/app/tests/ux.rs \
-  crates/nanobuild/src/tui/app/tests/queue.rs \
-  crates/nanobuild/src/tui/app/tests/session.rs \
-  crates/nanobuild/src/tui/app/tests/rendering.rs \
-  crates/nanobuild/src/tui/app/tests/activity.rs \
-  crates/nanobuild/src/tui/app/tests/composer.rs
+git add crates/tandrio/src/tui/card.rs \
+  crates/tandrio/src/tui/render.rs \
+  crates/tandrio/src/tui/app/chrome.rs \
+  crates/tandrio/src/tui/app/style.rs \
+  crates/tandrio/src/tui/app/frame.rs \
+  crates/tandrio/src/tui/app/policy.rs \
+  crates/tandrio/src/tui/app/mouse.rs \
+  crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/tui/app/session_view.rs \
+  crates/tandrio/src/tui/app/tests.rs \
+  crates/tandrio/src/tui/app/tests/permission.rs \
+  crates/tandrio/src/tui/app/tests/navigation.rs \
+  crates/tandrio/src/tui/app/tests/ux.rs \
+  crates/tandrio/src/tui/app/tests/queue.rs \
+  crates/tandrio/src/tui/app/tests/session.rs \
+  crates/tandrio/src/tui/app/tests/rendering.rs \
+  crates/tandrio/src/tui/app/tests/activity.rs \
+  crates/tandrio/src/tui/app/tests/composer.rs
 git commit -m "feat: move the header into a two-row footer"
 ```
 
@@ -795,12 +795,12 @@ Add any other test file the build showed still mentioning the header cue. Do not
 ### Task 5: Refresh the branch from the session without blocking a frame
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` (hold `BranchCache` next to `branch_segment`)
-- Modify: `crates/nanobuild/src/tui/app/session_view.rs`
-- Modify: `crates/nanobuild/src/tui/app/frame.rs` or `tick`, whichever already runs every frame
-- Modify: `crates/nanobuild/src/session_ui/mod.rs`
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs`
-- Modify: `crates/nanobuild/src/tui/git_header.rs` only if Task 2's cache API needs a cwd argument on first start
+- Modify: `crates/tandrio/src/tui/app.rs` (hold `BranchCache` next to `branch_segment`)
+- Modify: `crates/tandrio/src/tui/app/session_view.rs`
+- Modify: `crates/tandrio/src/tui/app/frame.rs` or `tick`, whichever already runs every frame
+- Modify: `crates/tandrio/src/session_ui/mod.rs`
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs`
+- Modify: `crates/tandrio/src/tui/git_header.rs` only if Task 2's cache API needs a cwd argument on first start
 - Test: a headless test in `app/tests/session.rs`
 
 **Interfaces:**
@@ -831,7 +831,7 @@ The test must not wait on git and must not require `/tmp` to be a repository. Th
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- turn_end_requests_a_branch_refresh`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- turn_end_requests_a_branch_refresh`
 
 Expected: FAIL.
 
@@ -847,28 +847,28 @@ Do not call `probe_git` from `prepare_status_line`.
 
 - [ ] **Step 4: Run the tests and the warnings gate**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- turn_end_requests_a_branch_refresh`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- turn_end_requests_a_branch_refresh`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p nanobuild --lib --offline -- -D warnings`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tandrio --lib --offline -- -D warnings`
 
 Expected: exit 0.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/tui/app/session_view.rs \
-  crates/nanobuild/src/tui/app/frame.rs \
-  crates/nanobuild/src/tui/git_header.rs \
-  crates/nanobuild/src/session_ui/mod.rs \
-  crates/nanobuild/src/session_ui/event_loop.rs \
-  crates/nanobuild/src/tui/app/tests/session.rs
+git add crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/tui/app/session_view.rs \
+  crates/tandrio/src/tui/app/frame.rs \
+  crates/tandrio/src/tui/git_header.rs \
+  crates/tandrio/src/session_ui/mod.rs \
+  crates/tandrio/src/session_ui/event_loop.rs \
+  crates/tandrio/src/tui/app/tests/session.rs
 git commit -m "feat: refresh footer branch status in the background"
 ```
 

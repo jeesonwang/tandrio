@@ -152,6 +152,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let result = WriteFileTool
             .run(

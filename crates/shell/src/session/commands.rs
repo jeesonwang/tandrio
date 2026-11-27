@@ -2,13 +2,51 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use chat::rewind::{CheckpointTaint, Conflict};
-use protocol::{ImageRef, ImageSpan, ThinkingLevel};
+use protocol::{ConversationItem, ImageRef, ImageSpan, ThinkingLevel};
 use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
-use crate::subagents::{ProviderOrigin, SubagentOrigins};
+use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
+
+#[derive(Clone, Debug)]
+pub struct NextAgentTurn {
+    pub turn_id: String,
+    pub origin_message_id: Option<String>,
+    pub execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+#[async_trait]
+pub trait AgentInboxDrainer: Send + Sync {
+    async fn drain_ready(
+        &self,
+        for_running_turn: bool,
+        close_if_empty: bool,
+        turn_id: &str,
+    ) -> Result<usize, String>;
+    fn on_sampling_submitted(&self, message_ids: &[String]);
+    fn on_messages_compacted(&self, _message_ids: &[String]) {}
+    fn wake_prompt_text(&self, _origin_message_id: Option<&str>) -> Option<String> {
+        None
+    }
+    fn on_turn_finished_and_claim_next(
+        &self,
+        finished_turn_id: &str,
+        outcome: &TurnOutcome,
+        allow_chain: bool,
+    ) -> Option<NextAgentTurn>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ForkSnapshot {
+    pub items: Vec<ConversationItem>,
+    pub is_mid_turn: bool,
+    pub session_path: PathBuf,
+    pub child_config: ChildSessionConfig,
+    pub origins: SubagentOrigins,
+}
 
 pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {
     let mut images = Vec::with_capacity(spans.len());
@@ -42,6 +80,12 @@ pub enum TurnRequest {
         args: String,
         original_input: String,
         image_spans: Vec<ImageSpan>,
+    },
+    BackgroundWake,
+    AgentWake {
+        turn_id: String,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     },
 }
 
@@ -179,13 +223,14 @@ pub fn merge_pending_transition(
     }
 }
 
-/// One configured model the session can switch to. Nanobuild fills this from
-/// the provider catalog. Shell does not import `nanobuild`.
+/// One configured model the session can switch to. Tandrio fills this from
+/// the provider catalog. Shell does not import `tandrio`.
 #[derive(Clone, Debug)]
 pub struct RouteSnapshot {
     pub route_name: String,
     pub model_id: String,
     pub endpoint: EndpointUpdate,
+    pub parallel_tool_calls: Option<bool>,
     pub reasoning: bool,
     pub startup_thinking: Option<ThinkingLevel>,
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
@@ -404,8 +449,15 @@ pub enum SessionCommand {
     MarkSubagentTaint {
         reason: String,
         rollback: bool,
+        target_checkpoint: Option<u64>,
         preserve: Option<u64>,
+        max_epoch: Option<u64>,
+        epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
         respond_to: oneshot::Sender<Result<u64, String>>,
+    },
+    PersistAcceptedBackgroundWakeTaint {
+        checkpoint_id: u64,
+        respond_to: oneshot::Sender<Result<(), String>>,
     },
     SubmitSubagentPrompt {
         prompt_id: String,
@@ -415,18 +467,38 @@ pub enum SessionCommand {
         accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
-    /// Persists one parent notice. The same `(agent_id, submission_id)` returns the
-    /// existing receipt and does not append a second item.
-    ///
-    /// `before_announce` runs after the notice is durable and before waiters wake.
-    AppendSubagentNotice {
-        notice: protocol::SubagentNoticePayload,
-        before_announce: Option<NoticeCallback>,
-        respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
-    },
     /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.
     ConfirmShutdown {
         respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    ConfirmShutdownWithReport {
+        respond_to: oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>,
+    },
+    ListTasks {
+        respond_to: oneshot::Sender<Result<Vec<tools::TaskRecordSnapshot>, String>>,
+    },
+    ReadTaskLogPage {
+        task_id: String,
+        offset: u64,
+        length: usize,
+        respond_to: oneshot::Sender<Result<tools::TaskLogPage, String>>,
+    },
+    KillSessionTask {
+        task_id: String,
+        respond_to: oneshot::Sender<Result<tools::KillOutcome, String>>,
+    },
+    BackgroundActiveBash {
+        respond_to: oneshot::Sender<Result<String, tools::TransferError>>,
+    },
+    DrainAgentInbox {
+        wake_if_idle: bool,
+        turn_id: Option<String>,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        accept: oneshot::Sender<Result<String, String>>,
+    },
+    SnapshotForFork {
+        respond_to: oneshot::Sender<Result<ForkSnapshot, String>>,
     },
     Shutdown,
     /// Reliable sessions hold the next queued turn until the adapter finishes its barrier.
@@ -525,35 +597,4 @@ pub enum TurnOutcome {
         code: i32,
         message: String,
     },
-}
-
-/// Exact callback allocation owner; the Box is freed before its claim.
-pub struct NoticeCallback {
-    callback: Box<dyn FnOnce() + Send + Sync>,
-    _allocation: Option<protocol::ContentReservation>,
-}
-impl NoticeCallback {
-    pub(crate) fn prepare<F>(
-        callback: F,
-        workspace: Option<&std::sync::Arc<protocol::ContentWorkspace>>,
-    ) -> Result<Self, protocol::BudgetExceeded>
-    where
-        F: FnOnce() + Send + Sync + 'static,
-    {
-        let allocation = workspace
-            .map(|space| space.take(0, std::mem::size_of::<F>()))
-            .transpose()?;
-        Ok(Self {
-            callback: Box::new(callback),
-            _allocation: allocation,
-        })
-    }
-    pub(crate) fn run(self) {
-        let Self {
-            callback,
-            _allocation,
-        } = self;
-        callback();
-        drop(_allocation);
-    }
 }

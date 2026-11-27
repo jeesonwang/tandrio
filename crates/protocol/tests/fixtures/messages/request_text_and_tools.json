@@ -5,7 +5,7 @@
   "system": [
     {
       "type": "text",
-      "text": "you are nanobuild",
+      "text": "you are tandrio",
       "cache_control": { "type": "ephemeral" }
     }
   ],

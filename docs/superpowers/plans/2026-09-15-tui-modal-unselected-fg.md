@@ -17,9 +17,9 @@
 - 不改 `InputEvent`。不改点窗外 / `[X]` / Esc / 搜索栏行为。
 - 不新增主题常量。搜索栏、底栏、边框、空态 `No matches`、MCP 工具行仍 `DIM`。
 - 选中叶子仍是 `›` + `BRANCH` + `SELECT_BG`；选中组头仍是开合符 `DIM`、标题 `FG` + bold、整行 `SELECT_BG`。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 - 每个任务单独提交；不要 `git add .`。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 
 ---
 
@@ -27,7 +27,7 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/modal_window.rs` | `modal_list_row_line` 未选中标题色；本任务只改这一处产品代码 |
+| `crates/tandrio/src/tui/modal_window.rs` | `modal_list_row_line` 未选中标题色；本任务只改这一处产品代码 |
 
 `app.rs` 的 `paint_modal_header` / `paint_modal_leaf` 原样转发，不要动。MCP 工具行 `dim_overlay_line` 不要动。
 
@@ -38,7 +38,7 @@
 ### Task 1: 未选中标题 `FG`，开合符与右侧栏仍 `DIM`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`（`modal_list_row_line` 的 `glyph_style` / `label_style`；同文件 tests）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`（`modal_list_row_line` 的 `glyph_style` / `label_style`；同文件 tests）
 
 **Interfaces:**
 - Consumes: 现有 `modal_list_row_line(label, right, width, selected, kind) -> Line`
@@ -133,7 +133,7 @@
 - [ ] **Step 2: 跑测确认失败**
 
 ```bash
-cargo test -p nanobuild --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond header_uses_chevron_down_when_expanded_and_chevron_when_collapsed expandable_leaf_uses_chevron_when_collapsed -- --nocapture
+cargo test -p tandrio --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond header_uses_chevron_down_when_expanded_and_chevron_when_collapsed expandable_leaf_uses_chevron_when_collapsed -- --nocapture
 ```
 
 Expected: 至少 `unselected_plain_leaf_reserves_caret_column_without_diamond` 失败，实际 `Some(Rgb(106, 106, 106))`（`DIM`），期望 `Some(Rgb(230, 230, 230))`（`FG`）。组头 / MCP 未选中标题同样仍是 `DIM`，新断言也会红。
@@ -187,7 +187,7 @@ Expected: 至少 `unselected_plain_leaf_reserves_caret_column_without_diamond` �
 - [ ] **Step 4: 跑测确认通过**
 
 ```bash
-cargo test -p nanobuild --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond header_uses_chevron_down_when_expanded_and_chevron_when_collapsed expandable_leaf_uses_chevron_when_collapsed selected_plain_leaf_uses_chevron_and_branch_purple selected_expandable_leaf_keeps_fold_glyph_in_branch_purple selected_header_keeps_fold_glyph --quiet
+cargo test -p tandrio --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond header_uses_chevron_down_when_expanded_and_chevron_when_collapsed expandable_leaf_uses_chevron_when_collapsed selected_plain_leaf_uses_chevron_and_branch_purple selected_expandable_leaf_keeps_fold_glyph_in_branch_purple selected_header_keeps_fold_glyph --quiet
 ```
 
 Expected: 全绿。
@@ -195,15 +195,15 @@ Expected: 全绿。
 再跑：
 
 ```bash
-cargo test -p nanobuild --lib --offline --quiet
+cargo test -p tandrio --lib --offline --quiet
 ```
 
-Expected: 全绿。`cargo build -p nanobuild --lib --offline` 无 `dead_code` / unused import。
+Expected: 全绿。`cargo build -p tandrio --lib --offline` 无 `dead_code` / unused import。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs
+git add crates/tandrio/src/tui/modal_window.rs
 git commit -m "$(cat <<'EOF'
 fix(tui): brighten unselected modal titles to FG
 

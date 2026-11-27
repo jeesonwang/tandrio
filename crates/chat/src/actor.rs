@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    ClientMessageMeta, ConversationItem, RouteItem, SubagentNoticeItem, SubagentNoticeReceipt,
-    TokenUsage, UserItem,
+    AgentMessageItem, AgentMessageReceipt, BackgroundTaskNoticeDraft, BackgroundTaskNoticeItem,
+    BackgroundTaskNoticeReceipt, ClientMessageMeta, ConversationItem, RouteItem, TokenUsage,
+    UserItem,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
@@ -17,8 +18,9 @@ use crate::history_items::HistoryItems;
 use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{
-    estimate_items_tokens, estimate_items_tokens_with_extension_context, is_provider_output_item,
-    meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
+    agent_message_dedup_key, bg_task_notice_key, estimate_items_tokens,
+    estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
+    read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
 use crate::{
     retained_compaction_summary, ChatError, ChatResult, CommittedCompaction, CompactCommitBudget,
@@ -260,7 +262,9 @@ pub(crate) async fn spawn_supervised(
         ChatPersistence::File { writer, .. } => writer
             .history_budget()
             .expect("supervised direct history writer"),
-        ChatPersistence::Injected(_) => unreachable!("validated file writer"),
+        ChatPersistence::Injected(_) | ChatPersistence::Poisoned { .. } => {
+            unreachable!("validated file writer")
+        }
     };
     let thread_finished = WriterFinished {
         reaper: Arc::clone(&reaper),
@@ -302,6 +306,9 @@ pub(crate) enum ChatPersistence {
         /// Newline-terminated lines `read_jsonl` could not parse. Not items.
         skipped_raw_lines: Vec<Vec<u8>>,
     },
+    Poisoned {
+        path: PathBuf,
+    },
     Injected(Box<dyn AsyncWrite + Unpin + Send>),
 }
 
@@ -328,21 +335,21 @@ impl ChatPersistence {
                     || *format == persist::PersistenceFormat::SchemaV4
                     || watermark.is_some()
             }
-            Self::Injected(_) => false,
+            Self::Injected(_) | Self::Poisoned { .. } => false,
         }
     }
 
     fn version_floor(&self) -> u32 {
         match self {
             Self::File { version_floor, .. } => *version_floor,
-            Self::Injected(_) => 0,
+            Self::Injected(_) | Self::Poisoned { .. } => 0,
         }
     }
 
     fn watermark(&self) -> Option<&crate::IdentityWatermark> {
         match self {
             Self::File { watermark, .. } => watermark.as_ref(),
-            Self::Injected(_) => None,
+            Self::Injected(_) | Self::Poisoned { .. } => None,
         }
     }
 
@@ -399,7 +406,7 @@ impl ChatPersistence {
                 writer.sync_data().await?;
                 Ok(())
             }
-            Self::Injected(_) => Ok(()),
+            Self::Poisoned { .. } | Self::Injected(_) => Ok(()),
         }
     }
 
@@ -441,6 +448,11 @@ impl ChatPersistence {
             Self::Injected(writer) => {
                 writer.write_all(&encoded.line).await?;
                 writer.flush().await?;
+            }
+            Self::Poisoned { .. } => {
+                return Err(ChatError::PersistenceFailed(
+                    "session persistence writer is closed".into(),
+                ));
             }
         }
         Ok(())
@@ -501,6 +513,9 @@ impl ChatPersistence {
                 )
                 .await
             }
+            Self::Poisoned { .. } => Err(ChatError::PersistenceFailed(
+                "session persistence writer is closed".into(),
+            )),
         }
     }
 
@@ -590,6 +605,9 @@ impl ChatPersistence {
                     Err(err) => Err(BatchRewriteError::Committed(err, rewritten_tail)),
                 }
             }
+            Self::Poisoned { .. } => Err(BatchRewriteError::Uncommitted(
+                ChatError::PersistenceFailed("session persistence writer is closed".into()),
+            )),
             Self::Injected(_) => Err(BatchRewriteError::Uncommitted(
                 ChatError::AtomicBatchUnsupported,
             )),
@@ -610,6 +628,9 @@ impl ChatPersistence {
                 *writer = persist::open_private_append_with_tail(path, tail).await?;
                 Ok(())
             }
+            Self::Poisoned { .. } => Err(ChatError::PersistenceFailed(
+                "session persistence writer is closed".into(),
+            )),
             Self::Injected(_) => Err(ChatError::PersistenceFailed(
                 "cannot reopen an injected append-only writer".into(),
             )),
@@ -618,7 +639,7 @@ impl ChatPersistence {
 
     fn session_path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::File { path, .. } => Some(path),
+            Self::File { path, .. } | Self::Poisoned { path } => Some(path),
             Self::Injected(_) => None,
         }
     }
@@ -828,6 +849,9 @@ pub(crate) async fn run(
                             }
                         }
                         ChatPersistence::Injected(_) => Ok(prepared),
+                        ChatPersistence::Poisoned { .. } => {
+                            Err(prepared.static_error("session persistence writer is closed"))
+                        }
                     }
                 };
                 let stop = result.is_ok();
@@ -925,7 +949,9 @@ pub(crate) async fn run(
                                 }),
                             }
                         }
-                        ChatPersistence::Injected(_) => Err(crate::NativeAppendError::Unavailable),
+                        ChatPersistence::Injected(_) | ChatPersistence::Poisoned { .. } => {
+                            Err(crate::NativeAppendError::Unavailable)
+                        }
                     };
                     match result {
                         Ok(receipt) => {
@@ -1521,9 +1547,9 @@ pub(crate) async fn run(
                     .await,
                 );
             }
-            ChatCommand::AppendSubagentNotice { notice, reply } => {
+            ChatCommand::AppendBackgroundTaskNotice { notice, reply } => {
                 let _ = reply.send(
-                    append_subagent_notice(
+                    append_background_task_notice(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
@@ -1538,15 +1564,36 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::AppendAgentMessage { message, reply } => {
+                let _ = reply.send(
+                    append_agent_message(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut notices,
+                        next_prompt_index,
+                        history_epoch,
+                        message,
+                    )
+                    .await,
+                );
+            }
             ChatCommand::SnapshotForCompact { reply } => {
-                let _ = reply.send(snapshot_for_compact(
-                    &items,
-                    &failed,
-                    &rewind_pause,
-                    history_epoch,
-                    notices.high_water,
-                    &mut compact_revision,
-                ));
+                let _ = reply.send(
+                    snapshot_for_compact(
+                        &mut persistence,
+                        &mut items,
+                        &mut failed,
+                        &rewind_pause,
+                        history_epoch,
+                        notices.high_water,
+                        &mut compact_revision,
+                    )
+                    .await,
+                );
             }
             ChatCommand::CommitCompact {
                 snapshot,
@@ -1731,7 +1778,11 @@ async fn recover_committed_rewrite(
                 .is_err()
             {
                 *failed = Some(err.to_string());
-                *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
+                if let Some(path) = persistence.session_path().map(PathBuf::from) {
+                    *persistence = ChatPersistence::Poisoned { path };
+                } else {
+                    *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
+                }
             }
             Ok(true)
         }
@@ -1768,7 +1819,10 @@ async fn push_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    if matches!(persistence, ChatPersistence::Injected(_)) {
+    if matches!(
+        persistence,
+        ChatPersistence::Injected(_) | ChatPersistence::Poisoned { .. }
+    ) {
         return Err(ChatError::AtomicBatchUnsupported);
     }
     let batch = HistoryItems::adopt_stamped(batch, items.budget())?;
@@ -1786,6 +1840,9 @@ async fn push_batch(
         }
         *items = next;
     }
+    if let Some(message) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(message.clone()));
+    }
     Ok(())
 }
 
@@ -1799,7 +1856,19 @@ fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
             format,
             persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2
         ),
-        ChatPersistence::Injected(_) => false,
+        ChatPersistence::Poisoned { .. } | ChatPersistence::Injected(_) => false,
+    }
+}
+
+fn v4_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
+    match persistence {
+        ChatPersistence::File { format, .. } => matches!(
+            format,
+            persist::PersistenceFormat::LegacyV1
+                | persist::PersistenceFormat::SchemaV2
+                | persist::PersistenceFormat::SchemaV3
+        ),
+        ChatPersistence::Poisoned { .. } | ChatPersistence::Injected(_) => false,
     }
 }
 
@@ -1827,6 +1896,9 @@ async fn append_route(
         let rewrite = persistence.rewrite(&next).await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             *items = next;
+        }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
         }
         return Ok(());
     }
@@ -2024,20 +2096,19 @@ async fn push(
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    let prepared_item = items.prepare_item(item, true)?;
-    if starts_prompt_user(prepared_item.item()) {
-        let repaired = items.repair(1)?;
-        if repaired > 0 {
-            let rewrite = persistence.rewrite(items).await;
-            if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
-                *failed = Some(err.to_string());
-                return Err(err);
+    if starts_prompt_user(&item) && items.has_missing_tool_repairs(true) {
+        let mut next = items.try_clone()?;
+        if next.repair(1)? > 0 {
+            let rewrite = persistence.rewrite(&next).await;
+            if recover_committed_rewrite(persistence, rewrite, failed).await? {
+                *items = next;
             }
             if let Some(msg) = failed.as_ref() {
                 return Err(ChatError::PersistenceFailed(msg.clone()));
             }
         }
     }
+    let prepared_item = items.prepare_item(item, true)?;
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
 }
 
@@ -2135,6 +2206,29 @@ async fn append_prepared_item(
     prepared_item: crate::history_items::PreparedItem,
     workspace: Option<&Arc<protocol::ContentWorkspace>>,
 ) -> ChatResult<()> {
+    if matches!(
+        prepared_item.item(),
+        ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+    ) && v4_file_needs_upgrade(persistence)
+    {
+        persist::validate_jsonl_items(std::slice::from_ref(prepared_item.item()))?;
+        let is_provider_output = is_provider_output_item(prepared_item.item());
+        let estimated_tokens = estimate_items_tokens(std::slice::from_ref(prepared_item.item()));
+        let mut next = items.try_clone()?;
+        next.try_push_prepared(prepared_item)?;
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            if !is_provider_output {
+                ledger.estimated_since_model =
+                    ledger.estimated_since_model.saturating_add(estimated_tokens);
+            }
+            *items = next;
+        }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
+        }
+        return Ok(());
+    }
     let result = match workspace {
         Some(workspace) => {
             persistence
@@ -2214,6 +2308,9 @@ async fn replace(
                 *history_epoch,
                 notices,
             );
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
             Ok(())
         }
         Ok(false) => Ok(()),
@@ -2298,10 +2395,17 @@ async fn repair_and_build(
         let bindings = items.tool_result_bindings_vec();
         crate::identity_batch::validate_history_identities(items, &batches, &bindings)?;
     }
-    let repaired = items.repair(0)?;
-    if repaired > 0 {
-        let rewrite = persistence.rewrite(items).await;
-        recover_committed_rewrite(persistence, rewrite, failed).await?;
+    if items.has_missing_tool_repairs(true) {
+        let mut next = items.try_clone()?;
+        if next.repair(0)? > 0 {
+            let rewrite = persistence.rewrite(&next).await;
+            if recover_committed_rewrite(persistence, rewrite, failed).await? {
+                *items = next;
+            }
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
+        }
     }
     let request = protocol::RequestBuilder::copy_model_context(
         items,
@@ -2924,7 +3028,8 @@ fn max_notice_seq(items: &[ConversationItem]) -> u64 {
     items
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+            ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
             _ => None,
         })
         .max()
@@ -2934,10 +3039,12 @@ fn max_notice_seq(items: &[ConversationItem]) -> u64 {
 fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 {
     let mut total = 0u64;
     for item in items {
-        let ConversationItem::SubagentNotice(notice) = item else {
-            continue;
+        let notice_seq = match item {
+            ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
+            ConversationItem::AgentMessage(msg) => msg.notice_seq,
+            _ => continue,
         };
-        if notice.notice_seq > covered_seq {
+        if notice_seq > covered_seq {
             total = total.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
         }
     }
@@ -3040,7 +3147,8 @@ fn anchor_matches(items: &HistoryItems, anchor: &RequestAnchor, history_epoch: u
         items.proves(history_epoch, count + offset, item)
             || matches!(
                 item,
-                ConversationItem::SubagentNotice(_)
+                ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::AgentMessage(_)
                     | ConversationItem::Route(_)
                     | ConversationItem::SessionMeta(_)
             )
@@ -3057,7 +3165,8 @@ fn live_matches_snapshot(snapshot: &[ConversationItem], live: &[ConversationItem
     live[snapshot.len()..].iter().all(|item| {
         matches!(
             item,
-            ConversationItem::SubagentNotice(_)
+            ConversationItem::BackgroundTaskNotice(_)
+                | ConversationItem::AgentMessage(_)
                 | ConversationItem::Route(_)
                 | ConversationItem::SessionMeta(_)
         )
@@ -3095,15 +3204,29 @@ fn merge_compact_candidate(
     }
     let mut seen_seq = std::collections::BTreeSet::new();
     for item in &candidate {
-        if let ConversationItem::SubagentNotice(notice) = item {
-            seen_seq.insert(notice.notice_seq);
+        match item {
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                seen_seq.insert(notice.notice_seq);
+            }
+            ConversationItem::AgentMessage(msg) => {
+                seen_seq.insert(msg.notice_seq);
+            }
+            _ => {}
         }
     }
     for item in suffix {
-        if let ConversationItem::SubagentNotice(notice) = item {
-            if seen_seq.insert(notice.notice_seq) {
-                candidate.push(item.clone());
+        match item {
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                if seen_seq.insert(notice.notice_seq) {
+                    candidate.push(item.clone());
+                }
             }
+            ConversationItem::AgentMessage(msg) => {
+                if seen_seq.insert(msg.notice_seq) {
+                    candidate.push(item.clone());
+                }
+            }
+            _ => {}
         }
     }
     let route = suffix
@@ -3126,9 +3249,10 @@ fn merge_compact_candidate(
     candidate
 }
 
-fn snapshot_for_compact(
-    items: &HistoryItems,
-    failed: &Option<String>,
+async fn snapshot_for_compact(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notice_seq: u64,
@@ -3136,6 +3260,18 @@ fn snapshot_for_compact(
 ) -> ChatResult<CompactSnapshot> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    if items.has_missing_tool_repairs(false) {
+        let mut next = items.try_clone()?;
+        if next.repair_mid_conversation(0)? > 0 {
+            let rewrite = persistence.rewrite(&next).await;
+            if recover_committed_rewrite(persistence, rewrite, failed).await? {
+                *items = next;
+            }
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
+        }
+    }
     let snapshot_items = items.snapshot()?;
     *compact_revision = compact_revision.saturating_add(1);
     Ok(CompactSnapshot {
@@ -3147,7 +3283,7 @@ fn snapshot_for_compact(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn append_subagent_notice(
+async fn append_background_task_notice(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
@@ -3157,28 +3293,79 @@ async fn append_subagent_notice(
     notices: &mut NoticeBook,
     next_prompt_index: u64,
     history_epoch: u64,
-    payload: protocol::SubagentNoticePayload,
-) -> ChatResult<SubagentNoticeReceipt> {
-    let protocol::SubagentNoticePayload {
+    draft: BackgroundTaskNoticeDraft,
+) -> ChatResult<BackgroundTaskNoticeReceipt> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let key = bg_task_notice_key(&draft.delivery_id);
+    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
+        return Ok(BackgroundTaskNoticeReceipt { notice_seq });
+    }
+    let notice_seq = notices.high_water.saturating_add(1);
+    let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq,
+        delivery_id: draft.delivery_id,
+        entries: draft.entries,
+        remaining_pending: draft.remaining_pending,
+        summary: draft.summary,
+    });
+    push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    notices.high_water = notice_seq;
+    notices.receipts.insert(key, notice_seq);
+    persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    )?;
+    Ok(BackgroundTaskNoticeReceipt { notice_seq })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_agent_message(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    notices: &mut NoticeBook,
+    next_prompt_index: u64,
+    history_epoch: u64,
+    payload: protocol::AgentMessagePayload,
+) -> ChatResult<AgentMessageReceipt> {
+    let protocol::AgentMessagePayload {
         draft,
         content,
         workspace,
     } = payload;
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let key = notice_key(&draft.agent_id, &draft.submission_id);
+    let key = agent_message_dedup_key(
+        draft.kind,
+        &draft.message_id,
+        &draft.sender_session_id,
+        draft.turn_id.as_deref(),
+    );
     if let Some(notice_seq) = notices.receipts.get(&key).copied() {
-        return Ok(SubagentNoticeReceipt { notice_seq });
+        return Ok(AgentMessageReceipt { notice_seq });
     }
     let notice_seq = notices.high_water.saturating_add(1);
-    let submission_id = draft.submission_id;
-    let item = ConversationItem::SubagentNotice(SubagentNoticeItem {
+    let item = ConversationItem::AgentMessage(AgentMessageItem {
         notice_seq,
-        agent_id: draft.agent_id,
+        message_id: draft.message_id,
+        sender_session_id: draft.sender_session_id,
+        sender_path: draft.sender_path,
+        recipient_session_id: draft.recipient_session_id,
+        recipient_path: draft.recipient_path,
+        kind: draft.kind,
+        turn_id: draft.turn_id,
         status: draft.status,
-        submission_id,
-        message: draft.message,
-        result_truncated: draft.result_truncated,
+        body: draft.body,
+        truncated: draft.truncated,
     });
     if let Some(content) = content {
         let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
@@ -3206,7 +3393,7 @@ async fn append_subagent_notice(
         history_epoch,
         notices,
     )?;
-    Ok(SubagentNoticeReceipt { notice_seq })
+    Ok(AgentMessageReceipt { notice_seq })
 }
 
 fn commit_persistence_error(error: ChatError) -> ChatError {
@@ -3321,10 +3508,6 @@ async fn commit_sample(
                 if let Some(wm) = candidate_watermark {
                     persistence.advance_watermark(wm);
                 }
-                if let Some(msg) = failed.as_ref() {
-                    *items = next;
-                    return Err(ChatError::PersistenceFailed(msg.clone()));
-                }
                 for item in &batch {
                     if !is_provider_output_item(item) {
                         ledger.estimated_since_model = ledger
@@ -3337,9 +3520,6 @@ async fn commit_sample(
             Ok(false) => {
                 if let Some(wm) = candidate_watermark {
                     persistence.advance_watermark(wm);
-                }
-                if let Some(msg) = failed.as_ref() {
-                    return Err(ChatError::PersistenceFailed(msg.clone()));
                 }
             }
             Err(error) => {
@@ -3398,6 +3578,9 @@ async fn commit_sample(
             }
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
+    }
+    if let Some(message) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(message.clone()));
     }
     Ok(crate::CommittedSample {
         next_assistant_ordinal: next_ordinal,
@@ -3561,6 +3744,9 @@ async fn commit_compact(
                 *history_epoch,
                 notices,
             );
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
             Ok(committed_receipt)
         }
         Ok(false) => Ok(unchanged_receipt),

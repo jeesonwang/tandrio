@@ -22,12 +22,15 @@ fn snapshot() -> CommittedConfig {
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
     };
     let route = RouteSnapshot {
         route_name: "provider/a".into(),
         model_id: "same/model".into(),
         endpoint,
         reasoning: true,
+        parallel_tool_calls: None,
         startup_thinking: Some(ThinkingLevel::High),
         thinking_map: BTreeMap::from([
             (ThinkingLevel::Low, "low".into()),
@@ -140,10 +143,10 @@ fn legacy_requires_explicit_versioned_negotiation() {
     use serde_json::json;
     assert!(!acp::legacy_model_selection(&json!({})));
     assert!(!acp::legacy_model_selection(
-        &json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":true}}})
+        &json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":true}}})
     ));
     assert!(acp::legacy_model_selection(
-        &json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}})
+        &json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}})
     ));
 }
 
@@ -376,12 +379,12 @@ async fn wire_negotiated_legacy_model_has_independent_state_and_real_commit() {
     let mut rig = config_rig_with_caps(
         ProtocolFlavor::V1,
         vec![],
-        json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}}}),
+        json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}}}),
     )
     .await;
     let opened = open_response(&mut rig).await;
     let session = opened["result"]["sessionId"].as_str().unwrap();
-    let state = &opened["result"]["_meta"]["nanobuild"]["models"];
+    let state = &opened["result"]["_meta"]["tandrio"]["models"];
     let id = state["currentModelId"]
         .as_str()
         .expect("negotiated legacy model state");

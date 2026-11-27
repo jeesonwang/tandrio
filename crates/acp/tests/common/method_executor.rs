@@ -82,9 +82,9 @@ impl LockedMethodSet {
         // These are deliberately local declarations, outside official registries.
         for version in [1, 2] {
             for method in [
-                "_nanobuild/queue",
-                "_nanobuild/steer",
-                "_nanobuild/tasks/kill",
+                "_tandrio/queue",
+                "_tandrio/steer",
+                "_tandrio/tasks/kill",
             ] {
                 keys.insert(MethodKey::new(version, "agent", method, "request"));
             }
@@ -1034,14 +1034,14 @@ pub fn legacy_extension_negotiated(sent: &[Value], received: &[Value]) -> bool {
     if negotiated_protocol(sent, received) != Some(1) {
         return false;
     }
-    let client = &sent[0]["params"]["clientCapabilities"]["_meta"]["nanobuild"];
+    let client = &sent[0]["params"]["clientCapabilities"]["_meta"]["tandrio"];
     let Some(response) = received
         .iter()
         .find(|frame| frame.get("id") == sent[0].get("id") && frame.get("result").is_some())
     else {
         return false;
     };
-    let agent = &response["result"]["agentCapabilities"]["_meta"]["nanobuild"];
+    let agent = &response["result"]["agentCapabilities"]["_meta"]["tandrio"];
     client["version"] == 1
         && client["legacyModelSelection"].is_object()
         && agent["version"] == 1
@@ -1788,7 +1788,7 @@ impl PromptRig {
             let workspace = home.path().join("workspace");
             std::fs::create_dir_all(workspace.join(".git")).unwrap();
         }
-        let history_root = home.path().join(".nanobuild/sessions");
+        let history_root = home.path().join(".tandrio/sessions");
         let pending = Arc::new(Mutex::new(Some(script)));
         let probes = Arc::new(Mutex::new(Vec::new()));
         let observed = probes.clone();
@@ -3760,7 +3760,7 @@ impl Observed {
             serde_json::from_slice(&bytes).map_err(|_| EvidenceError::WrongOutcome)?;
         let open_key = MethodKey::new(1, "agent", "session/new", "request");
         let (open_request, open_response) = ledger.selected_exchange(&open_key, &case.open_id)?;
-        let metadata = &open_response["result"]["_meta"]["nanobuild"];
+        let metadata = &open_response["result"]["_meta"]["tandrio"];
         let models = &metadata["models"];
         let sent = rig
             .captured_sent_frames()
@@ -4012,13 +4012,13 @@ impl Observed {
             .iter()
             .find(|f| f.get("id") == sent[0].get("id") && f.get("result").is_some())
             .ok_or_else(bad)?;
-        let agent = &init_response["result"]["agentCapabilities"]["_meta"]["nanobuild"];
+        let agent = &init_response["result"]["agentCapabilities"]["_meta"]["tandrio"];
         if agent["version"] != 1 || !agent["legacyModelSelection"].is_object() {
             return Err(bad());
         }
-        let extension = &capabilities["_meta"]["nanobuild"];
+        let extension = &capabilities["_meta"]["tandrio"];
         let cap_ok = match case.kind {
-            LegacyRejectKind::Missing => capabilities["_meta"]["nanobuild"].is_null(),
+            LegacyRejectKind::Missing => capabilities["_meta"]["tandrio"].is_null(),
             LegacyRejectKind::WrongVersion => {
                 extension["version"] == 2 && extension["legacyModelSelection"].is_object()
             }
@@ -5043,7 +5043,7 @@ pub fn extension_negotiated(
         _ => return false,
     };
     [client, agent].iter().all(|side| {
-        let extension = &side["_meta"]["nanobuild"];
+        let extension = &side["_meta"]["tandrio"];
         extension["version"] == 1 && extension[capability].is_object()
     })
 }
@@ -5095,9 +5095,9 @@ impl NotApplicable {
             return Err(EvidenceError::InvalidDimension);
         }
         let capability = match key.method.as_str() {
-            "_nanobuild/queue" => "queue",
-            "_nanobuild/steer" => "steer",
-            "_nanobuild/tasks/kill" => "taskKill",
+            "_tandrio/queue" => "queue",
+            "_tandrio/steer" => "steer",
+            "_tandrio/tasks/kill" => "taskKill",
             _ => return Err(EvidenceError::UndeclaredMethod),
         };
         if key.side != "agent" || key.message != "request" {

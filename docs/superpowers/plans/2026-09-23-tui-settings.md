@@ -23,10 +23,10 @@
 - `run_edit_cards` is `expanded` (default) or `collapsed`. It applies only to new and replayed `bash` and `search_replace`, including running, failed, and cancelled cards. Do not walk existing entries.
 - `theme` is `oscura` (default) or `terminal`. Unknown strings load as the default and do not fail config load.
 - Write failure toast is Danger: `config.toml: {error}`. The in-memory value stays put. Permission and follow-up keep their existing success toasts. The other four rows have no success toast.
-- Startup load order stays CLI > `NANOBUILD_*` > file > built-in default. A cycle updates the file and this process. The next process still lets the CLI win.
+- Startup load order stays CLI > `TANDRIO_*` > file > built-in default. A cycle updates the file and this process. The next process still lets the CLI win.
 - `terminal` sets the frame background to `Color::Reset` and assistant `LineStyle::Plain` / `LineStyle::Heading` foreground to `Color::Reset`. User-bar text stays `FG` `#E6E6E6` on `USER_BG` `#2A2F38`. Failed / writing / running / permission / syntax colors stay on the Oscura constants. `StreamingTail` foreground keeps today's blend, including the mix with `BACKGROUND` `#030304`, in both themes.
-- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
-- If cargo reports a stale `shell` rlib, touch the shell or nanobuild file you are already editing and rerun the same command. Do not commit a whitespace-only touch.
+- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
+- If cargo reports a stale `shell` rlib, touch the shell or Tandrio file you are already editing and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - rustc 1.85: name closure types when inference fails, and name lifetimes on returned spans.
 
@@ -34,25 +34,25 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/config.rs` | `ThemePreference`, `RunEditCards`, load fallback, top-level writes, startup-model read |
-| `crates/nanobuild/src/settings_menu.rs` | Row order, labels, cycle functions, snapshot |
-| `crates/nanobuild/src/input.rs` | `SlashCommand::Settings` |
-| `crates/nanobuild/src/tui/slash.rs` | Slash palette entry |
+| `crates/tandrio/src/config.rs` | `ThemePreference`, `RunEditCards`, load fallback, top-level writes, startup-model read |
+| `crates/tandrio/src/settings_menu.rs` | Row order, labels, cycle functions, snapshot |
+| `crates/tandrio/src/input.rs` | `SlashCommand::Settings` |
+| `crates/tandrio/src/tui/slash.rs` | Slash palette entry |
 | `crates/sampler/src/handle.rs` | `set_auto_compact_threshold_percent` on the shared runtime mutex |
 | `crates/shell/src/session/commands.rs` | `SessionCommand::SetAutoCompactThreshold` |
 | `crates/shell/src/session/actor.rs` | Apply that command on `turn_ctx.sampler` only |
 | `crates/shell/src/session/handle.rs` | `SessionHandle::set_auto_compact_threshold` |
-| `crates/nanobuild/src/ui/input_event.rs` | `InputEvent::CycleSetting` |
-| `crates/nanobuild/src/ui/overlay.rs` | `OverlayKind::Settings`, open and refresh payloads |
-| `crates/nanobuild/src/session_ui/runtime.rs` | Hold startup model, theme, run/edit, and the live compact percent |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | Factory copies the live compact percent into each new session |
-| `crates/nanobuild/src/session_ui/commands.rs` | Open the modal, apply a cycle, refresh |
-| `crates/nanobuild/src/tui/overlays/settings.rs` | Modal keys and paint |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | Host the modal next to Help |
-| `crates/nanobuild/src/tui/app.rs` | Open/close/draw, `modal_is_open`, theme-aware paint |
-| `crates/nanobuild/src/tui/turn_status.rs` | Sweep trough uses the active theme |
-| `crates/nanobuild/src/tui/transcript.rs` | Create/replay fold bit |
-| `crates/nanobuild/src/lib.rs` | Pass loaded prefs into `SessionUiOptions`; re-export new types |
+| `crates/tandrio/src/ui/input_event.rs` | `InputEvent::CycleSetting` |
+| `crates/tandrio/src/ui/overlay.rs` | `OverlayKind::Settings`, open and refresh payloads |
+| `crates/tandrio/src/session_ui/runtime.rs` | Hold startup model, theme, run/edit, and the live compact percent |
+| `crates/tandrio/src/session_ui/session_ops.rs` | Factory copies the live compact percent into each new session |
+| `crates/tandrio/src/session_ui/commands.rs` | Open the modal, apply a cycle, refresh |
+| `crates/tandrio/src/tui/overlays/settings.rs` | Modal keys and paint |
+| `crates/tandrio/src/tui/overlays/mod.rs` | Host the modal next to Help |
+| `crates/tandrio/src/tui/app.rs` | Open/close/draw, `modal_is_open`, theme-aware paint |
+| `crates/tandrio/src/tui/turn_status.rs` | Sweep trough uses the active theme |
+| `crates/tandrio/src/tui/transcript.rs` | Create/replay fold bit |
+| `crates/tandrio/src/lib.rs` | Pass loaded prefs into `SessionUiOptions`; re-export new types |
 | `README.md` | Slash list and config keys |
 
 Do not add a permission key, a syntax-theme switch, or a second palette.
@@ -62,9 +62,9 @@ Do not add a permission key, a syntax-theme switch, or a second palette.
 ### Task 1: Load and write `theme` and `run_edit_cards`
 
 **Files:**
-- Modify: `crates/nanobuild/src/config.rs` (`AppConfig`, `FileConfig`, `load_config_with_dir`, new writers next to `write_follow_up_behavior`)
-- Modify: `crates/nanobuild/src/lib.rs` (re-export the two enums and the writers)
-- Test: `crates/nanobuild/src/config.rs` `mod tests`
+- Modify: `crates/tandrio/src/config.rs` (`AppConfig`, `FileConfig`, `load_config_with_dir`, new writers next to `write_follow_up_behavior`)
+- Modify: `crates/tandrio/src/lib.rs` (re-export the two enums and the writers)
+- Test: `crates/tandrio/src/config.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `write_config_atomic`, `ConfigWriteError`, `DEFAULT_MODEL` (`"grok-4"`)
@@ -82,7 +82,7 @@ Add these next to the existing `follow_up_behavior` tests:
 
 ```rust
 fn settings_cli() -> crate::cli::Cli {
-    crate::cli::Cli::try_parse_from(["nanobuild"]).unwrap()
+    crate::cli::Cli::try_parse_from(["tandrio"]).unwrap()
 }
 
 fn settings_env() -> EnvSnapshot {
@@ -159,7 +159,7 @@ fn settings_read_startup_model_defaults_and_rejects_bad_toml() {
 
 - [ ] **Step 2: Run the tests and confirm they fail to compile**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_`
 
 Expected: FAIL to compile because `ThemePreference`, `write_top_level_string`, and `read_startup_model` are missing.
 
@@ -191,14 +191,14 @@ Re-export `ThemePreference`, `RunEditCards`, `write_top_level_string`, `write_to
 
 - [ ] **Step 4: Re-run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/config.rs crates/nanobuild/src/lib.rs
+git add crates/tandrio/src/config.rs crates/tandrio/src/lib.rs
 git commit -m "feat(config): load and write theme and run-edit cards"
 ```
 
@@ -207,9 +207,9 @@ git commit -m "feat(config): load and write theme and run-edit cards"
 ### Task 2: Pure settings rows and cycles
 
 **Files:**
-- Create: `crates/nanobuild/src/settings_menu.rs`
-- Modify: `crates/nanobuild/src/lib.rs` (`mod settings_menu;`)
-- Test: `crates/nanobuild/src/settings_menu.rs` `mod tests`
+- Create: `crates/tandrio/src/settings_menu.rs`
+- Modify: `crates/tandrio/src/lib.rs` (`mod settings_menu;`)
+- Test: `crates/tandrio/src/settings_menu.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `FollowUpBehavior`, `ThemePreference`, `RunEditCards`, `cycle_permission_mode`
@@ -296,7 +296,7 @@ fn settings_startup_choices_keep_unknown_file_model_first() {
 
 - [ ] **Step 2: Run the tests and confirm they fail to compile**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_modal_lists_six_rows_in_group_order`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_modal_lists_six_rows_in_group_order`
 
 Expected: FAIL to compile because `settings_menu` does not exist.
 
@@ -308,14 +308,14 @@ Declare `mod settings_menu;` in `lib.rs`.
 
 - [ ] **Step 4: Re-run the four tests under one prefix**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_`
 
 Expected: PASS, including Task 1's tests.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/settings_menu.rs crates/nanobuild/src/lib.rs
+git add crates/tandrio/src/settings_menu.rs crates/tandrio/src/lib.rs
 git commit -m "feat(settings): cycle the six preference rows"
 ```
 
@@ -324,9 +324,9 @@ git commit -m "feat(settings): cycle the six preference rows"
 ### Task 3: `/settings` slash command
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs` (`SlashCommand`, `parse_input`, `BUILTIN_SLASH_NAMES`)
-- Modify: `crates/nanobuild/src/tui/slash.rs` (`COMMANDS`)
-- Test: `crates/nanobuild/src/input.rs` and `crates/nanobuild/src/tui/slash.rs`
+- Modify: `crates/tandrio/src/input.rs` (`SlashCommand`, `parse_input`, `BUILTIN_SLASH_NAMES`)
+- Modify: `crates/tandrio/src/tui/slash.rs` (`COMMANDS`)
+- Test: `crates/tandrio/src/input.rs` and `crates/tandrio/src/tui/slash.rs`
 
 **Interfaces:**
 - Consumes: `SlashCommand::InvalidUsage`
@@ -372,7 +372,7 @@ Add `"settings"` to `BUILTIN_SLASH_NAMES` or the builtin-coverage test will fail
 
 - [ ] **Step 2: Run the parser test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_parses_bare_command_and_rejects_args`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_parses_bare_command_and_rejects_args`
 
 Expected: FAIL to compile (`SlashCommand::Settings` missing).
 
@@ -390,16 +390,16 @@ ParsedInput::Slash(SlashCommand::Settings) => {
 
 - [ ] **Step 4: Run both new tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_parses_bare_command`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_parses_bare_command`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_slash_entry_help_and_tab`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_slash_entry_help_and_tab`
 
 Expected: both PASS. Then run `builtin_slash_names_cover_parse_aliases` as its own invocation if the `settings_parses` filter did not already run it. Do not pass two test names to one `cargo test`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/input.rs crates/nanobuild/src/tui/slash.rs crates/nanobuild/src/session_ui/commands.rs
+git add crates/tandrio/src/input.rs crates/tandrio/src/tui/slash.rs crates/tandrio/src/session_ui/commands.rs
 git commit -m "feat(tui): accept the /settings command"
 ```
 
@@ -444,7 +444,7 @@ fn set_auto_compact_threshold_updates_runtime() {
 
 - [ ] **Step 2: Run it**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --lib --offline -- set_auto_compact_threshold_updates_runtime`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --lib --offline -- set_auto_compact_threshold_updates_runtime`
 
 Expected: FAIL to compile because the setter is missing.
 
@@ -472,11 +472,11 @@ Use `Some(SessionCommand::SetAutoCompactThreshold { percent })` in the `mailbox.
 
 - [ ] **Step 4: Re-run the sampler test and check the shell crate**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --lib --offline -- set_auto_compact_threshold_updates_runtime`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --lib --offline -- set_auto_compact_threshold_updates_runtime`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo check -p shell --offline`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo check -p shell --offline`
 
 Expected: success. Fix every non-exhaustive match the compiler names. Do not run `cargo test -p shell` in this step.
 
@@ -492,18 +492,18 @@ git commit -m "feat(sampler): update the auto-compact threshold in process"
 ### Task 5: Apply a cycle and open the modal from the session
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/ui/overlay.rs`
-- Modify: `crates/nanobuild/src/session_ui/mod.rs` (`SessionUiOptions`)
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs` (`SessionRuntime` fields)
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` (initial `view.set_theme` / `view.set_run_edit_cards`, factory `Arc`)
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`host_session_factory` reads the live percent inside the closure)
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/ui/overlay.rs`
+- Modify: `crates/tandrio/src/session_ui/mod.rs` (`SessionUiOptions`)
+- Modify: `crates/tandrio/src/session_ui/runtime.rs` (`SessionRuntime` fields)
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs` (initial `view.set_theme` / `view.set_run_edit_cards`, factory `Arc`)
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs` (`host_session_factory` reads the live percent inside the closure)
 - Modify: `crates/shell/src/session/commands.rs`, `handle.rs`, `actor.rs` (`ReadAutoCompactThreshold`)
-- Modify: `crates/nanobuild/src/ui/session_view.rs` (two new setters with no-op defaults)
-- Modify: `crates/nanobuild/src/lib.rs` (fill the new `SessionUiOptions` fields from `AppConfig`)
-- Modify: `crates/nanobuild/src/tui/app.rs` and `crates/nanobuild/src/tui/mod.rs` (`NullView`) only enough to store the prefs and compile `OverlayOpen::Settings`. Full paint is Task 6 and Task 8.
-- Test: `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs` (two new setters with no-op defaults)
+- Modify: `crates/tandrio/src/lib.rs` (fill the new `SessionUiOptions` fields from `AppConfig`)
+- Modify: `crates/tandrio/src/tui/app.rs` and `crates/tandrio/src/tui/mod.rs` (`NullView`) only enough to store the prefs and compile `OverlayOpen::Settings`. Full paint is Task 6 and Task 8.
+- Test: `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: `SettingsSnapshot`, `SettingId`, `cycle`, `read_startup_model`, `load_model_catalog`, `write_top_level_string`, `write_top_level_u8`, `write_follow_up_behavior`, `SessionHandle::set_auto_compact_threshold`, `cycle_permission_mode`
@@ -670,7 +670,7 @@ Do not start a sampler and do not call `compact_chat`. Task 4 already proved the
 
 - [ ] **Step 2: Run the null-view test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_null_view_does_not_write`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_null_view_does_not_write`
 
 Expected: FAIL to compile because `show_settings` is missing.
 
@@ -773,14 +773,14 @@ For `OverlayOpen::Settings` and `OverlayKind::Settings`, add match arms that com
 
 - [ ] **Step 4: Run the session tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/overlay.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/mod.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/event_loop.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/lib.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/overlays/mod.rs crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs
+git add crates/tandrio/src/ui/input_event.rs crates/tandrio/src/ui/overlay.rs crates/tandrio/src/ui/session_view.rs crates/tandrio/src/session_ui/mod.rs crates/tandrio/src/session_ui/runtime.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/session_ui/event_loop.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui_tests.rs crates/tandrio/src/lib.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/overlays/mod.rs crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs
 git commit -m "feat(session): apply /settings cycles to the live session"
 ```
 
@@ -789,10 +789,10 @@ git commit -m "feat(session): apply /settings cycles to the live session"
 ### Task 6: Settings modal
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/overlays/settings.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (`modal_is_open`, `close_modal`, draw branch, `OverlayCommand` match)
-- Test: `crates/nanobuild/src/tui/overlays/settings.rs`
+- Create: `crates/tandrio/src/tui/overlays/settings.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (`modal_is_open`, `close_modal`, draw branch, `OverlayCommand` match)
+- Test: `crates/tandrio/src/tui/overlays/settings.rs`
 
 **Interfaces:**
 - Consumes: `SettingsSnapshot`, `SettingId`, `rows`, `group_of`, `permission_label` / the menu's label helper, `paint_modal_leaf`, `ModalListRightAlign::Trailing`, `ModalSizing::Large`, Help's search and fold key pattern
@@ -843,7 +843,7 @@ fn settings_render_shows_group_and_value() {
 
 - [ ] **Step 2: Run the key test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_enter_and_space_cycle_without_closing`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_enter_and_space_cycle_without_closing`
 
 Expected: FAIL to compile because `overlays/settings.rs` does not exist.
 
@@ -968,22 +968,22 @@ fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
 
 - [ ] **Step 4: Re-run the modal tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_enter_and_space_cycle_without_closing`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_enter_and_space_cycle_without_closing`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_search_space_does_not_cycle`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_search_space_does_not_cycle`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_render_shows_group_and_value`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_render_shows_group_and_value`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_tui_enter_cycles_and_does_not_submit`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_tui_enter_cycles_and_does_not_submit`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_tui_search_space_paste_and_wheel_stay_in_the_modal`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_tui_search_space_paste_and_wheel_stay_in_the_modal`
 
 Expected: PASS. Each command is its own invocation.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/settings.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/settings.rs crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): open /settings in the help-style modal"
 ```
 
@@ -992,9 +992,9 @@ git commit -m "feat(tui): open /settings in the help-style modal"
 ### Task 7: Run and Edit default fold
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs` (`TranscriptModel`, `default_collapsed`, four call sites)
-- Modify: `crates/nanobuild/src/tui/app.rs` (`set_run_edit_cards` forwards to the transcript)
-- Test: `crates/nanobuild/src/tui/transcript.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/transcript.rs` (`TranscriptModel`, `default_collapsed`, four call sites)
+- Modify: `crates/tandrio/src/tui/app.rs` (`set_run_edit_cards` forwards to the transcript)
+- Test: `crates/tandrio/src/tui/transcript.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `RunEditCards`
@@ -1043,7 +1043,7 @@ fn settings_run_edit_collapsed_applies_to_new_and_replay_only() {
 
 - [ ] **Step 2: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_run_edit_collapsed_applies_to_new_and_replay_only`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_run_edit_collapsed_applies_to_new_and_replay_only`
 
 Expected: FAIL to compile because `set_run_edit_cards` is missing.
 
@@ -1053,18 +1053,18 @@ Add `run_edit_cards: RunEditCards` to `TranscriptModel`, default `Expanded`. Pas
 
 - [ ] **Step 4: Re-run the fold test and the old default-expanded test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_run_edit_collapsed_applies_to_new_and_replay_only`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_run_edit_collapsed_applies_to_new_and_replay_only`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- bash_running_and_replay_tools_default_expanded`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- bash_running_and_replay_tools_default_expanded`
 
 Expected: PASS. That test covers the built-in `expanded` default.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): fold new Run and Edit cards from settings"
 ```
 
@@ -1073,9 +1073,9 @@ git commit -m "feat(tui): fold new Run and Edit cards from settings"
 ### Task 8: `terminal` theme paint
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` (`reset_bg` call in `draw`, `compose_body_style`, `cursor_pulse_bg`, `dim_accent`)
-- Modify: `crates/nanobuild/src/tui/turn_status.rs` (`sweep_spans`)
-- Test: `crates/nanobuild/src/tui/app.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/app.rs` (`reset_bg` call in `draw`, `compose_body_style`, `cursor_pulse_bg`, `dim_accent`)
+- Modify: `crates/tandrio/src/tui/turn_status.rs` (`sweep_spans`)
+- Test: `crates/tandrio/src/tui/app.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `TuiView.theme: ThemePreference` from Task 5, `Color::Reset`, `BACKGROUND`, `FG`, `USER_BG`, `FAILED`, `RUNNING`
@@ -1125,7 +1125,7 @@ fn settings_terminal_theme_resets_bg_and_body_fg() {
 
 - [ ] **Step 2: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
 
 Expected: FAIL because assistant text is still `rgb(FG)` and the blank cell is still `rgb(BACKGROUND)`.
 
@@ -1135,18 +1135,18 @@ Capture `let theme = self.theme;` before the `terminal.draw` closure and use it 
 
 - [ ] **Step 4: Re-run the theme test and one oscura regression**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- paint_footer_always_approve_uses_failed`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- paint_footer_always_approve_uses_failed`
 
 Expected: PASS. That locks the permission word color on the default theme.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/turn_status.rs
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/turn_status.rs
 git commit -m "feat(tui): paint the terminal theme without retinting status colors"
 ```
 
@@ -1174,7 +1174,7 @@ In the config sample, add:
 # run_edit_cards = "expanded"      # or "collapsed"; bash and search_replace only
 ```
 
-Under the priority paragraph, add: `/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, and `run_edit_cards`. CLI flags and `NANOBUILD_*` still win on the next launch.
+Under the priority paragraph, add: `/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, and `run_edit_cards`. CLI flags and `TANDRIO_*` still win on the next launch.
 
 - [ ] **Step 2: Commit**
 

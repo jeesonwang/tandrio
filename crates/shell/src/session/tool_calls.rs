@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use protocol::{
@@ -13,9 +12,10 @@ use tools::{
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
     parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for,
     resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
-    truncate_head_tail, ApprovedAccessSet, ExecutionOwner, LoadSkillTool, McpResultPreview,
-    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
-    ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess, ToolContext,
+    truncate_head_tail, within_write_boundary, ApprovedAccessSet, ExecutionOwner,
+    FileOpLockReleaser, LoadSkillTool, McpResultPreview, PendingFileOpLock, PermissionDecision,
+    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
+    RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry, ToolAccess, ToolContext,
     ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
     MCP_STATUS_RUNNING,
 };
@@ -316,10 +316,22 @@ pub enum ToolBatch {
     Stop(TurnOutcome),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum MutationLockKey {
     None,
-    Path(String),
+    SharedPath(String),
+    WritePath(String),
     Exclusive,
+}
+
+impl MutationLockKey {
+    fn is_mutating(&self) -> bool {
+        matches!(self, Self::WritePath(_) | Self::Exclusive)
+    }
+}
+
+fn is_mutating_slot(tool_name: &str, lock_key: &MutationLockKey) -> bool {
+    tool_name == "todo_write" || lock_key.is_mutating()
 }
 
 struct PreparedCall {
@@ -338,11 +350,12 @@ struct ExecutedCall {
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
+    content_truncated: bool,
     summary: String,
     preview: String,
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
-    discovered: Vec<std::path::PathBuf>,
+    discovery_targets: Vec<std::path::PathBuf>,
     todo_list: Option<tools::TodoListSnapshot>,
     images: Vec<ImageRef>,
     control: Option<tools::ToolControl>,
@@ -358,10 +371,11 @@ impl ExecutedCall {
             outcome,
             summary: content.clone(),
             content,
+            content_truncated: false,
             preview,
             preview_truncated,
             display: None,
-            discovered: Vec::new(),
+            discovery_targets: Vec::new(),
             todo_list: None,
             images: Vec::new(),
             control: None,
@@ -412,11 +426,12 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
+            content_truncated: name != "todo_write" && result.prompt_text.len() > MAX_DISPLAY_BYTES,
             summary: result.summary,
             preview,
             preview_truncated,
             display: result.display,
-            discovered: Vec::new(),
+            discovery_targets: Vec::new(),
             todo_list: result.todo_list,
             images: result.images,
             control: result.control,
@@ -451,6 +466,7 @@ struct Slot {
     args: serde_json::Value,
     outcome: Option<ExecutedCall>,
     handle: Option<JoinHandle<()>>,
+    lock_releaser: Option<FileOpLockReleaser>,
     mutating: bool,
     finished: bool,
 }
@@ -477,6 +493,7 @@ impl Slot {
             args: serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({})),
             outcome: None,
             handle: None,
+            lock_releaser: None,
             mutating: false,
             finished: false,
         }
@@ -497,12 +514,12 @@ enum TaskOutcome {
 }
 
 struct Completion {
-    index: usize,
+    call_id: String,
     result: TaskOutcome,
 }
 
 struct PanicNotify {
-    index: usize,
+    call_id: String,
     done_tx: mpsc::UnboundedSender<Completion>,
     disarmed: bool,
 }
@@ -511,7 +528,7 @@ impl Drop for PanicNotify {
     fn drop(&mut self) {
         if !self.disarmed && std::thread::panicking() {
             let _ = self.done_tx.send(Completion {
-                index: self.index,
+                call_id: self.call_id.clone(),
                 result: TaskOutcome::Panic,
             });
         }
@@ -519,20 +536,22 @@ impl Drop for PanicNotify {
 }
 
 struct UnattachedPump {
-    handle: Option<JoinHandle<()>>,
+    slot: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Drop for UnattachedPump {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
+        if let Ok(mut lock) = self.slot.lock() {
+            if let Some(handle) = lock.take() {
+                handle.abort();
+            }
         }
     }
 }
 
 impl UnattachedPump {
-    fn disarm(&mut self) -> JoinHandle<()> {
-        self.handle.take().expect("pump already disarmed")
+    fn take(&mut self) -> Option<JoinHandle<()>> {
+        self.slot.lock().ok().and_then(|mut lock| lock.take())
     }
 }
 
@@ -540,6 +559,9 @@ impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
+        }
+        if let Some(releaser) = self.lock_releaser.take() {
+            releaser.release_if_active();
         }
     }
 }
@@ -553,15 +575,38 @@ fn mutation_lock_key(
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
-            "bash" | "kill_task" => MutationLockKey::Exclusive,
-            "write_file" => lock_path_key(cwd, args, &["path"], remote),
-            "search_replace" => lock_path_key(cwd, args, &["file_path", "path"], remote),
-            _ => MutationLockKey::None,
+            "read_file" => lock_shared_path_key(cwd, args, &["target_file"], remote),
+            "list_dir" => lock_shared_path_key(cwd, args, &["target_directory"], remote),
+            "grep" => {
+                let path = match args.get("path").and_then(serde_json::Value::as_str) {
+                    Some(raw) if !raw.is_empty() => resolve_path(cwd, raw),
+                    _ => cwd.to_path_buf(),
+                };
+                let normalized = if remote {
+                    protocol::workspace::normalize_lexically(&path)
+                } else {
+                    normalize_path(path)
+                };
+                MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned())
+            }
+            "write_file" => lock_write_path_key(cwd, args, &["path"], remote),
+            "search_replace" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
+            "todo_write"
+            | "load_skill"
+            | "get_task_output"
+            | "kill_task"
+            | "ask_user"
+            | "spawn_agent"
+            | "send_agent_message"
+            | "wait_agent"
+            | "interrupt_agent"
+            | "list_agents" => MutationLockKey::None,
+            "bash" | _ => MutationLockKey::Exclusive,
         },
     }
 }
 
-fn lock_path_key(
+fn lock_shared_path_key(
     cwd: &std::path::Path,
     args: &serde_json::Value,
     keys: &[&str],
@@ -569,16 +614,52 @@ fn lock_path_key(
 ) -> MutationLockKey {
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
-            let path = resolve_path(cwd, raw);
-            let path = if remote {
-                protocol::workspace::normalize_lexically(&path)
-            } else {
-                normalize_path(path)
-            };
-            return MutationLockKey::Path(path.to_string_lossy().into_owned());
+            if !raw.is_empty() {
+                let path = resolve_path(cwd, raw);
+                let normalized = if remote {
+                    protocol::workspace::normalize_lexically(&path)
+                } else {
+                    normalize_path(path)
+                };
+                return MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned());
+            }
+        }
+    }
+    MutationLockKey::None
+}
+
+fn lock_write_path_key(
+    cwd: &std::path::Path,
+    args: &serde_json::Value,
+    keys: &[&str],
+    remote: bool,
+) -> MutationLockKey {
+    for key in keys {
+        if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
+            if !raw.is_empty() {
+                let path = resolve_path(cwd, raw);
+                let normalized = if remote {
+                    protocol::workspace::normalize_lexically(&path)
+                } else {
+                    normalize_path(path)
+                };
+                return MutationLockKey::WritePath(normalized.to_string_lossy().into_owned());
+            }
         }
     }
     MutationLockKey::Exclusive
+}
+
+fn reserve_mutation_lock(
+    lock: &tools::FileOpLock,
+    key: &MutationLockKey,
+) -> Option<PendingFileOpLock> {
+    match key {
+        MutationLockKey::None => None,
+        MutationLockKey::SharedPath(path) => Some(lock.reserve_shared_path(path)),
+        MutationLockKey::WritePath(path) => Some(lock.reserve_write_path(path)),
+        MutationLockKey::Exclusive => Some(lock.reserve_exclusive()),
+    }
 }
 
 pub async fn fail_truncated_tool_calls(
@@ -588,6 +669,73 @@ pub async fn fail_truncated_tool_calls(
     cancel: &CancellationToken,
 ) -> ToolBatch {
     fail_truncated_tool_calls_with_batch(calls, None, ctx, tools, cancel).await
+}
+
+pub async fn fail_truncated_tool_calls_with_prepared(
+    calls: Vec<ToolCall>,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+    cancel: &CancellationToken,
+    already_prepared: &std::collections::HashMap<String, String>,
+) -> ToolBatch {
+    for call in &calls {
+        let display_id = if let Some(existing) = already_prepared.get(&call.id) {
+            existing.clone()
+        } else {
+            let Ok(id) = ctx.events.alloc_tool_display_id(&call.id) else {
+                return ToolBatch::Stop(TurnOutcome::Error {
+                    message: "tool display identity allocation failed".into(),
+                });
+            };
+            if !emit_prepared(ctx, call, tools, &id) {
+                fail_content_budget(ctx, cancel);
+                return ToolBatch::Stop(TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                });
+            }
+            id
+        };
+        let content = format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            call.name
+        );
+        let executed = ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, content);
+        if matches!(
+            ctx.events.send(SessionEvent::tool_finished(
+                display_id,
+                call.name.clone(),
+                executed.outcome,
+                executed.summary.clone(),
+                executed.preview.clone(),
+                executed.preview_truncated,
+                executed.display.clone(),
+            )),
+            Err(SessionSendError::Budget(_))
+        ) {
+            fail_content_budget(ctx, cancel);
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            });
+        }
+        if let Err(error) = push_tool_result(
+            ctx,
+            &call.id,
+            executed.content,
+            Vec::new(),
+            executed.display.as_ref(),
+            ToolResultStatus {
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+            },
+            None,
+            None,
+        )
+        .await
+        {
+            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        }
+    }
+    ToolBatch::Continue
 }
 
 pub async fn fail_truncated_tool_calls_with_batch(
@@ -698,6 +846,518 @@ pub async fn fail_truncated_tool_calls_with_batch(
     ToolBatch::Continue
 }
 
+enum EarlyState {
+    Ready(ExecutedCall),
+    Running {
+        handle: JoinHandle<()>,
+        lock_releaser: Option<FileOpLockReleaser>,
+    },
+    Rejected { tool_name: String },
+    Cancelled,
+    NotPreflighted,
+}
+
+struct EarlyDispatched {
+    call: ToolCall,
+    state: EarlyState,
+}
+
+fn is_early_eligible(name: &str, tools: &tools::ToolSnapshot) -> bool {
+    match tools.get(name) {
+        Some(registered) => {
+            registered.origin == ToolOrigin::Builtin
+                && matches!(name, "read_file" | "grep" | "list_dir")
+        }
+        None => false,
+    }
+}
+
+fn spawn_prepared_call(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+    done_tx: &mpsc::UnboundedSender<Completion>,
+    running_handles: &Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Option<FileOpLockReleaser>)>>>,
+    prepared: Box<PreparedCall>,
+) -> (JoinHandle<()>, Option<FileOpLockReleaser>, bool) {
+    let mutating = is_mutating_slot(&prepared.call.name, &prepared.lock_key);
+    let pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+    let lock_releaser = (!mutating)
+        .then(|| pending_lock.as_ref().map(PendingFileOpLock::releaser))
+        .flatten();
+
+    let ctx_task = ctx.clone();
+    let cancel_task = cancel.clone();
+    let done_tx = done_tx.clone();
+    let tools = tools.clone();
+    let call_id = prepared.call.id.clone();
+    let handle = tokio::spawn(async move {
+        let mut panic_notify = PanicNotify {
+            call_id: call_id.clone(),
+            done_tx: done_tx.clone(),
+            disarmed: false,
+        };
+        let executed =
+            execute_prepared(ctx_task, *prepared, pending_lock, cancel_task, tools).await;
+        panic_notify.disarmed = true;
+        let _ = done_tx.send(Completion {
+            call_id,
+            result: TaskOutcome::Finished(Box::new(executed)),
+        });
+    });
+    if let Ok(mut handles) = running_handles.lock() {
+        handles.push((handle.abort_handle(), lock_releaser.clone()));
+    }
+    (handle, lock_releaser, mutating)
+}
+
+pub struct StreamToolDispatcher {
+    ctx: TurnCtx,
+    parent_cancel: CancellationToken,
+    batch_cancel: CancellationToken,
+    tools: tools::ToolSnapshot,
+    hold_remaining: bool,
+    pushed_ids: std::collections::HashSet<String>,
+    prepared_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    early_tx: Option<mpsc::UnboundedSender<ToolCall>>,
+    worker_handle: Option<JoinHandle<Vec<EarlyDispatched>>>,
+    done_tx: mpsc::UnboundedSender<Completion>,
+    done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
+    running_handles: Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Option<FileOpLockReleaser>)>>>,
+}
+
+impl StreamToolDispatcher {
+    pub fn new(
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+        tools: &tools::ToolSnapshot,
+    ) -> Self {
+        let batch_cancel = cancel.child_token();
+        let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
+        let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
+        let prepared_ids = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let worker_ctx = ctx.clone();
+        let worker_cancel = batch_cancel.clone();
+        let worker_tools = tools.clone();
+        let worker_done_tx = done_tx.clone();
+        let worker_prepared = Arc::clone(&prepared_ids);
+        let worker_handles = Arc::clone(&running_handles);
+
+        let worker_handle = tokio::spawn(async move {
+            let mut dispatched = Vec::new();
+            let mut halted = false;
+
+            while let Some(call) = early_rx.recv().await {
+                if halted || worker_cancel.is_cancelled() {
+                    dispatched.push(EarlyDispatched {
+                        call,
+                        state: EarlyState::NotPreflighted,
+                    });
+                    continue;
+                }
+
+                let display_id = match ensure_prepared(
+                    &worker_ctx,
+                    &call,
+                    &worker_tools,
+                    &worker_prepared,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        if worker_ctx.events.budget_failed() || worker_cancel.is_cancelled() {
+                            halted = true;
+                            dispatched.push(EarlyDispatched {
+                                call,
+                                state: EarlyState::Cancelled,
+                            });
+                        } else {
+                            dispatched.push(EarlyDispatched {
+                                call,
+                                state: EarlyState::NotPreflighted,
+                            });
+                        }
+                        continue;
+                    }
+                };
+
+                let outcome = {
+                    let preflight = preflight_one(
+                        &call,
+                        &display_id,
+                        &worker_ctx,
+                        &worker_cancel,
+                        &worker_tools,
+                    );
+                    tokio::pin!(preflight);
+                    tokio::select! {
+                        biased;
+                        result = &mut preflight => result,
+                        _ = worker_cancel.cancelled() => Preflight::Cancelled,
+                    }
+                };
+
+                match outcome {
+                    Preflight::Ready(executed) => {
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Ready(executed),
+                        });
+                    }
+                    Preflight::Cancelled => {
+                        halted = true;
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Cancelled,
+                        });
+                    }
+                    Preflight::Rejected { tool_name } => {
+                        halted = true;
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Rejected { tool_name },
+                        });
+                    }
+                    Preflight::Run(prepared) => {
+                        let (handle, lock_releaser, _mutating) = spawn_prepared_call(
+                            &worker_ctx,
+                            &worker_cancel,
+                            &worker_tools,
+                            &worker_done_tx,
+                            &worker_handles,
+                            prepared,
+                        );
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Running {
+                                handle,
+                                lock_releaser,
+                            },
+                        });
+                    }
+                }
+            }
+            dispatched
+        });
+
+        Self {
+            ctx: ctx.clone(),
+            parent_cancel: cancel.clone(),
+            batch_cancel,
+            tools: tools.clone(),
+            hold_remaining: false,
+            pushed_ids: std::collections::HashSet::new(),
+            prepared_ids,
+            early_tx: Some(early_tx),
+            worker_handle: Some(worker_handle),
+            done_tx,
+            done_rx: Some(done_rx),
+            running_handles,
+        }
+    }
+
+    pub fn push(&mut self, call: ToolCall) {
+        let repaired = repaired_tool_arguments(&call.arguments)
+            .unwrap_or_else(|| call.arguments.clone());
+        let call = ToolCall {
+            id: call.id,
+            name: call.name,
+            arguments: repaired,
+        };
+        if !self.pushed_ids.insert(call.id.clone()) {
+            return;
+        }
+        if !self.hold_remaining && is_early_eligible(&call.name, &self.tools) {
+            if let Some(tx) = &self.early_tx {
+                if tx.send(call.clone()).is_ok() {
+                    return;
+                }
+            }
+        }
+        self.hold_remaining = true;
+    }
+
+    pub fn was_prepared(&self, call_id: &str) -> bool {
+        self.prepared_ids
+            .lock()
+            .map(|map| map.contains_key(call_id))
+            .unwrap_or(false)
+    }
+
+    pub fn prepared_call_ids(&self) -> std::collections::HashMap<String, String> {
+        self.prepared_ids
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn abort_discard(mut self) -> std::collections::HashMap<String, String> {
+        self.batch_cancel.cancel();
+        drop(self.early_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Ok(mut handles) = self.running_handles.lock() {
+            for (abort_handle, releaser) in handles.drain(..) {
+                abort_handle.abort();
+                if let Some(r) = releaser {
+                    r.release_if_active();
+                }
+            }
+        }
+        self.prepared_call_ids()
+    }
+
+    pub async fn finish_batch(mut self, final_calls: Vec<ToolCall>) -> ToolBatch {
+        drop(self.early_tx.take());
+        let early_slots = if let Some(handle) = self.worker_handle.take() {
+            handle.await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        restore_agents_md_history(&self.ctx).await;
+
+        let mut early_map: std::collections::HashMap<String, EarlyDispatched> =
+            std::collections::HashMap::new();
+        for slot in early_slots {
+            early_map.insert(slot.call.id.clone(), slot);
+        }
+
+        let final_ids: std::collections::HashSet<&str> =
+            final_calls.iter().map(|c| c.id.as_str()).collect();
+        for (id, slot) in &mut early_map {
+            if !final_ids.contains(id.as_str()) {
+                if let EarlyState::Running { handle, ref mut lock_releaser } = &mut slot.state {
+                    handle.abort();
+                    if let Some(releaser) = lock_releaser.take() {
+                        releaser.release_if_active();
+                    }
+                }
+            }
+        }
+
+        struct ReconciledItem {
+            call: ToolCall,
+            early_state: Option<EarlyState>,
+        }
+
+        let mut reconciled = Vec::with_capacity(final_calls.len());
+        for call in final_calls {
+            if let Some(early) = early_map.remove(&call.id) {
+                let final_args = repaired_tool_arguments(&call.arguments)
+                    .unwrap_or_else(|| call.arguments.clone());
+                if final_args != early.call.arguments {
+                    let _ = self.ctx.events.send(SessionEvent::Notice {
+                        text: format!(
+                            "Tool call \"{}\" (id: {}) argument mismatch between stream and final response; keeping streamed version",
+                            call.name, call.id
+                        ),
+                    });
+                }
+                reconciled.push(ReconciledItem {
+                    call: early.call,
+                    early_state: Some(early.state),
+                });
+            } else {
+                let repaired = repaired_tool_arguments(&call.arguments)
+                    .unwrap_or_else(|| call.arguments.clone());
+                reconciled.push(ReconciledItem {
+                    call: ToolCall {
+                        id: call.id,
+                        name: call.name,
+                        arguments: repaired,
+                    },
+                    early_state: None,
+                });
+            }
+        }
+
+        let mut slots = Vec::with_capacity(reconciled.len());
+        for item in &reconciled {
+            let display_id = match ensure_prepared(
+                &self.ctx,
+                &item.call,
+                &self.tools,
+                &self.prepared_ids,
+            ) {
+                Ok(id) => id,
+                Err(message) => {
+                    if message == "content budget exceeded" {
+                        fail_content_budget(&self.ctx, &self.batch_cancel);
+                    }
+                    return ToolBatch::Stop(TurnOutcome::Error {
+                        message: message.into(),
+                    });
+                }
+            };
+            slots.push(Slot::pending(&item.call, &self.tools, display_id));
+        }
+
+        let calls_len = reconciled.len();
+        let reconciled_names: Vec<String> =
+            reconciled.iter().map(|item| item.call.name.clone()).collect();
+        let done_rx = self
+            .done_rx
+            .take()
+            .expect("done_rx must be present on finish_batch");
+        let mut coord = Coordinator {
+            slots,
+            ctx: &self.ctx,
+            cancel: &self.batch_cancel,
+            done_rx,
+        };
+
+        let mut force_cancel = false;
+        let mut stop = false;
+
+        for (index, mut item) in reconciled.into_iter().enumerate() {
+            match item.early_state.take() {
+                Some(EarlyState::Ready(executed)) => {
+                    coord.finish_once(index, executed).await;
+                }
+                Some(EarlyState::Running { handle, lock_releaser }) => {
+                    coord.slots[index].mutating = false;
+                    coord.slots[index].lock_releaser = lock_releaser;
+                    coord.slots[index].handle = Some(handle);
+                }
+                Some(EarlyState::Rejected { tool_name }) => {
+                    stop = true;
+                    let denied = coord.slots[index]
+                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                    coord.finish_once(index, denied).await;
+                    for rest in index + 1..calls_len {
+                        let skipped = coord.slots[rest].mcp_terminal(
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&reconciled_names[rest]),
+                        );
+                        coord.finish_once(rest, skipped).await;
+                    }
+                    break;
+                }
+                Some(EarlyState::Cancelled) => {
+                    force_cancel = true;
+                    let executed =
+                        coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                    coord.finish_once(index, executed).await;
+                    finish_unstarted(
+                        &mut coord,
+                        index + 1,
+                        InvocationOutcome::Cancelled,
+                        "cancelled",
+                    )
+                    .await;
+                    break;
+                }
+                None | Some(EarlyState::NotPreflighted) => {
+                    if self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled() {
+                        force_cancel = true;
+                        finish_unstarted(
+                            &mut coord,
+                            index,
+                            InvocationOutcome::Cancelled,
+                            "cancelled",
+                        )
+                        .await;
+                        break;
+                    }
+                    let display_id = coord.slots[index].display_id.clone();
+                    let preflight = preflight_one(
+                        &item.call,
+                        &display_id,
+                        &self.ctx,
+                        &self.batch_cancel,
+                        &self.tools,
+                    );
+                    tokio::pin!(preflight);
+                    let outcome = loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut preflight => break result,
+                            Some(completion) = coord.done_rx.recv() => {
+                                coord.apply_completion(completion).await;
+                            }
+                        }
+                    };
+
+                    match outcome {
+                        Preflight::Ready(executed) => coord.finish_once(index, executed).await,
+                        Preflight::Cancelled => {
+                            force_cancel = true;
+                            let executed = coord.slots[index]
+                                .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                            coord.finish_once(index, executed).await;
+                            finish_unstarted(
+                                &mut coord,
+                                index + 1,
+                                InvocationOutcome::Cancelled,
+                                "cancelled",
+                            )
+                            .await;
+                            break;
+                        }
+                        Preflight::Rejected { tool_name } => {
+                            stop = true;
+                            let denied = coord.slots[index]
+                                .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                            coord.finish_once(index, denied).await;
+                            for rest in index + 1..calls_len {
+                                let skipped = coord.slots[rest].mcp_terminal(
+                                    InvocationOutcome::Skipped,
+                                    skipped_after_rejection_message(&reconciled_names[rest]),
+                                );
+                                coord.finish_once(rest, skipped).await;
+                            }
+                            break;
+                        }
+                        Preflight::Run(prepared) => {
+                            let ordered_todo = prepared.call.name == "todo_write";
+                            let ask_user = prepared.call.name == "ask_user";
+                            let (handle, lock_releaser, mutating) = spawn_prepared_call(
+                                &self.ctx,
+                                &self.batch_cancel,
+                                &self.tools,
+                                &self.done_tx,
+                                &self.running_handles,
+                                prepared,
+                            );
+                            coord.slots[index].mutating = mutating;
+                            coord.slots[index].lock_releaser = lock_releaser;
+                            coord.slots[index].handle = Some(handle);
+                            if ordered_todo || ask_user {
+                                coord.wait_for_slot(index).await;
+                            }
+                            if ask_user && slot_pauses(&coord.slots[index]) {
+                                finish_unstarted(
+                                    &mut coord,
+                                    index + 1,
+                                    InvocationOutcome::Skipped,
+                                    "skipped until the user answers",
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(self.done_tx);
+        coord.wait_remaining(&self.batch_cancel, force_cancel).await;
+        persist_slots(
+            coord.slots,
+            &self.ctx,
+            &self.parent_cancel,
+            force_cancel || self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled(),
+            stop,
+        )
+        .await
+    }
+}
+
 pub async fn execute_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,
@@ -714,203 +1374,208 @@ pub async fn execute_tool_calls_with_batch(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
-    let (calls, slots) = if let Some(batch) = batch {
-        if batch.entries.len() != calls.len()
-            || batch
-                .entries
-                .iter()
-                .zip(calls.iter())
-                .any(|(entry, call)| entry.provider_call_id != call.id)
-        {
-            return ToolBatch::Stop(TurnOutcome::Error {
-                message: "tool batch metadata mismatch".into(),
-            });
-        }
-        let mut selected_calls = Vec::new();
-        let mut slots = Vec::new();
-        for (call, entry) in calls.into_iter().zip(batch.entries.iter()) {
-            if !entry.selected {
-                continue;
-            }
-            let Some(reserved) = entry.display_id.as_deref() else {
+    if let Some(batch) = batch {
+        let (calls, slots) = if true {
+            if batch.entries.len() != calls.len()
+                || batch
+                    .entries
+                    .iter()
+                    .zip(calls.iter())
+                    .any(|(entry, call)| entry.provider_call_id != call.id)
+            {
                 return ToolBatch::Stop(TurnOutcome::Error {
-                    message: "tool display identity allocation failed".into(),
+                    message: "tool batch metadata mismatch".into(),
                 });
-            };
-            let display_id = match ctx.events.finalize_reserved_tool_display_id(
-                reserved,
-                &call.id,
-                &batch.batch_id,
-                entry.raw_index,
-            ) {
-                Ok(id) => id,
-                Err(_) => {
+            }
+            let mut selected_calls = Vec::new();
+            let mut slots = Vec::new();
+            for (call, entry) in calls.into_iter().zip(batch.entries.iter()) {
+                if !entry.selected {
+                    continue;
+                }
+                let Some(reserved) = entry.display_id.as_deref() else {
                     return ToolBatch::Stop(TurnOutcome::Error {
                         message: "tool display identity allocation failed".into(),
                     });
-                }
-            };
-            let binding = chat::ToolResultBinding {
-                version: chat::TOOL_RESULT_BINDING_VERSION,
-                batch_id: batch.batch_id.clone(),
-                assistant_offset: entry.assistant_offset,
-                raw_index: entry.raw_index,
-                display_id: display_id.clone(),
-                provider_call_id: call.id.clone(),
-                source: chat::ToolResultSource::Observed,
-            };
-            slots.push(Slot::pending_with_binding(
-                &call,
-                tools,
-                display_id,
-                Some(binding),
-            ));
-            selected_calls.push(call);
-        }
-        restore_agents_md_history(ctx).await;
-        (selected_calls, slots)
-    } else {
-        let mut seen_ids = HashSet::new();
-        let calls: Vec<ToolCall> = calls
-            .into_iter()
-            .filter(|call| call.id.is_empty() || seen_ids.insert(call.id.clone()))
-            .collect();
-        restore_agents_md_history(ctx).await;
-        let slots = calls
-            .iter()
-            .map(|call| {
-                ctx.events
-                    .alloc_tool_display_id(&call.id)
-                    .map(|display_id| Slot::pending(call, tools, display_id))
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let slots = match slots {
-            Ok(slots) => slots,
-            Err(_) => {
+                };
+                let display_id = match ctx.events.finalize_reserved_tool_display_id(
+                    reserved,
+                    &call.id,
+                    &batch.batch_id,
+                    entry.raw_index,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        return ToolBatch::Stop(TurnOutcome::Error {
+                            message: "tool display identity allocation failed".into(),
+                        });
+                    }
+                };
+                let binding = chat::ToolResultBinding {
+                    version: chat::TOOL_RESULT_BINDING_VERSION,
+                    batch_id: batch.batch_id.clone(),
+                    assistant_offset: entry.assistant_offset,
+                    raw_index: entry.raw_index,
+                    display_id: display_id.clone(),
+                    provider_call_id: call.id.clone(),
+                    source: chat::ToolResultSource::Observed,
+                };
+                slots.push(Slot::pending_with_binding(
+                    &call,
+                    tools,
+                    display_id,
+                    Some(binding),
+                ));
+                selected_calls.push(call);
+            }
+            restore_agents_md_history(ctx).await;
+            (selected_calls, slots)
+        } else {
+            unreachable!()
+        };
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut coord = Coordinator {
+            slots,
+            ctx,
+            cancel,
+            done_rx,
+        };
+        for (index, call) in calls.iter().enumerate() {
+            if !emit_prepared(ctx, call, tools, &coord.slots[index].display_id) {
+                fail_content_budget(ctx, cancel);
                 return ToolBatch::Stop(TurnOutcome::Error {
-                    message: "tool display identity allocation failed".into(),
+                    message: "content budget exceeded".into(),
                 });
             }
-        };
-        (calls, slots)
-    };
-    let (done_tx, done_rx) = mpsc::unbounded_channel();
-    let mut coord = Coordinator {
-        slots,
-        ctx,
-        cancel,
-        done_rx,
-    };
-    for (index, call) in calls.iter().enumerate() {
-        if !emit_prepared(ctx, call, tools, &coord.slots[index].display_id) {
-            fail_content_budget(ctx, cancel);
-            return ToolBatch::Stop(TurnOutcome::Error {
-                message: "content budget exceeded".into(),
-            });
-        }
-    }
-
-    let mut force_cancel = false;
-    let mut stop = false;
-    for (index, call) in calls.iter().enumerate() {
-        if cancel.is_cancelled() {
-            force_cancel = true;
-            finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled").await;
-            break;
         }
 
-        let display_id = coord.slots[index].display_id.clone();
-        let preflight = preflight_one(call, &display_id, ctx, cancel, tools);
-        tokio::pin!(preflight);
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                result = &mut preflight => break result,
-                Some(completion) = coord.done_rx.recv() => {
-                    coord.apply_completion(completion).await;
-                }
-            }
-        };
-
-        match outcome {
-            Preflight::Ready(executed) => coord.finish_once(index, executed).await,
-            Preflight::Cancelled => {
+        let mut force_cancel = false;
+        let mut stop = false;
+        for (index, call) in calls.iter().enumerate() {
+            if cancel.is_cancelled() {
                 force_cancel = true;
-                let executed =
-                    coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                coord.finish_once(index, executed).await;
-                finish_unstarted(
-                    &mut coord,
-                    index + 1,
-                    InvocationOutcome::Cancelled,
-                    "cancelled",
-                )
-                .await;
+                finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled").await;
                 break;
             }
-            Preflight::Rejected { tool_name } => {
-                stop = true;
-                let denied = coord.slots[index]
-                    .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
-                coord.finish_once(index, denied).await;
-                #[allow(clippy::needless_range_loop)]
-                for rest in index + 1..calls.len() {
-                    let skipped = coord.slots[rest].mcp_terminal(
-                        InvocationOutcome::Skipped,
-                        skipped_after_rejection_message(&calls[rest].name),
-                    );
-                    coord.finish_once(rest, skipped).await;
+
+            let display_id = coord.slots[index].display_id.clone();
+            let preflight = preflight_one(call, &display_id, ctx, cancel, tools);
+            tokio::pin!(preflight);
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut preflight => break result,
+                    Some(completion) = coord.done_rx.recv() => {
+                        coord.apply_completion(completion).await;
+                    }
                 }
-                break;
-            }
-            Preflight::Run(prepared) => {
-                let ordered_todo = prepared.call.name == "todo_write";
-                let ask_user = prepared.call.name == "ask_user";
-                // A todo write changes shared session state even though it does
-                // not need the file mutation lock. Once started, cancellation
-                // must retain its actual result instead of aborting the task.
-                let mutating = ordered_todo || !matches!(prepared.lock_key, MutationLockKey::None);
-                coord.slots[index].mutating = mutating;
-                let ctx_task = ctx.clone();
-                let cancel_task = cancel.clone();
-                let done_tx = done_tx.clone();
-                let tools = tools.clone();
-                coord.slots[index].handle = Some(tokio::spawn(async move {
-                    let mut panic_notify = PanicNotify {
-                        index,
-                        done_tx: done_tx.clone(),
-                        disarmed: false,
-                    };
-                    let executed = execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
-                    panic_notify.disarmed = true;
-                    let _ = done_tx.send(Completion {
-                        index,
-                        result: TaskOutcome::Finished(Box::new(executed)),
-                    });
-                }));
-                if ordered_todo || ask_user {
-                    // The model sees tool results in slot order. Finish each
-                    // todo write before starting a later call in this batch so
-                    // result order matches shared-list update order. A question
-                    // is a barrier: later calls must not start until it settles.
-                    coord.wait_for_slot(index).await;
-                }
-                if ask_user && slot_pauses(&coord.slots[index]) {
+            };
+
+            match outcome {
+                Preflight::Ready(executed) => coord.finish_once(index, executed).await,
+                Preflight::Cancelled => {
+                    force_cancel = true;
+                    let executed =
+                        coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                    coord.finish_once(index, executed).await;
                     finish_unstarted(
                         &mut coord,
                         index + 1,
-                        InvocationOutcome::Skipped,
-                        "skipped until the user answers",
+                        InvocationOutcome::Cancelled,
+                        "cancelled",
                     )
                     .await;
                     break;
                 }
+                Preflight::Rejected { tool_name } => {
+                    stop = true;
+                    let denied = coord.slots[index]
+                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                    coord.finish_once(index, denied).await;
+                    #[allow(clippy::needless_range_loop)]
+                    for rest in index + 1..calls.len() {
+                        let skipped = coord.slots[rest].mcp_terminal(
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&calls[rest].name),
+                        );
+                        coord.finish_once(rest, skipped).await;
+                    }
+                    break;
+                }
+                Preflight::Run(prepared) => {
+                    let ordered_todo = prepared.call.name == "todo_write";
+                    let ask_user = prepared.call.name == "ask_user";
+                    let (handle, lock_releaser, mutating) = spawn_prepared_call(
+                        ctx,
+                        cancel,
+                        tools,
+                        &done_tx,
+                        &running_handles,
+                        prepared,
+                    );
+                    coord.slots[index].mutating = mutating;
+                    coord.slots[index].lock_releaser = lock_releaser;
+                    coord.slots[index].handle = Some(handle);
+                    if ordered_todo || ask_user {
+                        coord.wait_for_slot(index).await;
+                    }
+                    if ask_user && slot_pauses(&coord.slots[index]) {
+                        finish_unstarted(
+                            &mut coord,
+                            index + 1,
+                            InvocationOutcome::Skipped,
+                            "skipped until the user answers",
+                        )
+                        .await;
+                        break;
+                    }
+                }
             }
         }
+        drop(done_tx);
+        coord.wait_remaining(cancel, force_cancel).await;
+        return persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await;
     }
-    drop(done_tx);
-    coord.wait_remaining(cancel, force_cancel).await;
-    persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await
+
+    let mut dispatcher = StreamToolDispatcher::new(ctx, cancel, tools);
+    for call in &calls {
+        dispatcher.push(call.clone());
+    }
+    dispatcher.finish_batch(calls).await
+}
+
+fn ensure_prepared(
+    ctx: &TurnCtx,
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    prepared_ids: &std::sync::Mutex<std::collections::HashMap<String, String>>,
+) -> Result<String, &'static str> {
+    let existing = prepared_ids
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&call.id).cloned());
+    if let Some(display_id) = existing {
+        return Ok(display_id);
+    }
+    let Ok(display_id) = ctx.events.alloc_tool_display_id(&call.id) else {
+        return Err("tool display identity allocation failed");
+    };
+    let inserted = prepared_ids
+        .lock()
+        .map(|mut map| {
+            if let Some(prev) = map.get(&call.id) {
+                (false, prev.clone())
+            } else {
+                map.insert(call.id.clone(), display_id.clone());
+                (true, display_id.clone())
+            }
+        })
+        .unwrap_or_else(|_| (true, display_id.clone()));
+    if inserted.0 && !emit_prepared(ctx, call, tools, &inserted.1) {
+        return Err("content budget exceeded");
+    }
+    Ok(inserted.1)
 }
 
 fn emit_prepared(
@@ -1056,12 +1721,15 @@ impl Coordinator<'_> {
     }
 
     async fn apply_completion(&mut self, completion: Completion) {
+        let Some(index) = self.slots.iter().position(|s| s.id == completion.call_id) else {
+            return;
+        };
         match completion.result {
-            TaskOutcome::Finished(executed) => self.finish_once(completion.index, *executed).await,
+            TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
             TaskOutcome::Panic => {
-                let executed = self.slots[completion.index]
+                let executed = self.slots[index]
                     .mcp_terminal(InvocationOutcome::Failed, "tool task panicked");
-                self.finish_once(completion.index, executed).await;
+                self.finish_once(index, executed).await;
             }
         }
     }
@@ -1142,6 +1810,9 @@ impl Coordinator<'_> {
                         .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
                     self.finish_once(index, executed).await;
                 }
+                if let Some(r) = self.slots[index].lock_releaser.take() {
+                    r.release_if_active();
+                }
             }
         }
     }
@@ -1162,7 +1833,7 @@ impl Coordinator<'_> {
             Err(error) => {
                 if error.is_panic() {
                     self.apply_completion(Completion {
-                        index,
+                        call_id: self.slots[index].id.clone(),
                         result: TaskOutcome::Panic,
                     })
                     .await;
@@ -1193,6 +1864,34 @@ fn parse_tool_arguments(arguments: &str) -> Result<serde_json::Value, String> {
         Ok(args) => Ok(args),
         Err(error) => Err(format!("invalid tool arguments: {error}")),
     }
+}
+
+pub(crate) fn evaluate_effective_policy(
+    policy: &SessionPolicy,
+    tool_name: &str,
+    accesses: &[ToolAccess],
+    cwd: &std::path::Path,
+) -> (PolicyEvaluation, Option<String>) {
+    let enforceability = (tool_name == "bash")
+        .then(|| policy.bash_verdict())
+        .flatten();
+    let evaluated = policy.policy.evaluate_all(accesses, cwd);
+    let verdict = enforceability.or(evaluated.verdict.clone());
+    let outside_boundary = is_edit_tool(tool_name)
+        && policy.enforce_workspace_boundary
+        && accesses.iter().any(|a| {
+            matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, cwd, &policy.writable_roots))
+        });
+    if let Some(PolicyVerdict::Deny(reason)) = &verdict {
+        return (evaluated, Some(format!("permission denied: {reason}")));
+    }
+    if outside_boundary {
+        return (
+            evaluated,
+            Some("permission denied: path is outside configured writable roots".into()),
+        );
+    }
+    (evaluated, None)
 }
 
 async fn preflight_one(
@@ -1243,40 +1942,27 @@ async fn preflight_one(
         PreparedInvocation::Skill(_) => args,
     };
     let accesses = prepared.accesses;
-    let enforceability = (call.name == "bash")
-        .then(|| ctx.policy.bash_verdict())
-        .flatten();
-    let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
-    let verdict = enforceability.or(evaluated.verdict.clone());
-    let outside_boundary = is_edit_tool(&call.name)
-        && ctx.policy.enforce_workspace_boundary
-        && accesses.iter().any(|a| {
-            matches!(a, ToolAccess::Edit(p) if !ctx.policy.policy.contains_write_path(p, &ctx.cwd, &ctx.policy.writable_roots))
-        });
-    if let Some(PolicyVerdict::Deny(reason)) = &verdict {
+    let effective_policy = ctx.effective_policy();
+    let (evaluated, denied) =
+        evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
+    if let Some(reason) = denied {
         return Preflight::Ready(
-            ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Denied,
-                format!("permission denied: {reason}"),
-            )
-            .with_mcp_identity(&registered.origin, &args, false),
+            ExecutedCall::terminal(&call.name, InvocationOutcome::Denied, reason)
+                .with_mcp_identity(&registered.origin, &args, false),
         );
     }
-    if outside_boundary {
-        return Preflight::Ready(
-            ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Denied,
-                "permission denied: path is outside configured writable roots",
-            )
-            .with_mcp_identity(&registered.origin, &args, false),
-        );
-    }
+    let verdict = evaluated.verdict.clone();
 
     let standalone_read =
         call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
-    let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview, standalone_read);
+    let tool_ctx = guarded_context(
+        ctx,
+        &effective_policy,
+        cancel,
+        None,
+        ReadGuardPhase::Preview,
+        standalone_read,
+    );
     let preview = permission_preview_for(&tool_ctx, display_id, &registered, &args).await;
     let summary = preview.summary.clone();
     let grant = grant_for_registered_mode(
@@ -1356,6 +2042,27 @@ async fn preflight_one(
             origin: registered.origin.clone(),
             invocation,
         })),
+        PermissionDecision::AllowSession => {
+            if let Some(g) = grant {
+                ctx.permission.grant(g);
+            }
+            Preflight::Run(Box::new(PreparedCall {
+                display_id: display_id.to_string(),
+                lock_key: mutation_lock_key(
+                    &registered,
+                    &ctx.cwd,
+                    &args,
+                    ctx.policy.policy.uses_remote_paths(),
+                ),
+                call: call.clone(),
+                args,
+                accesses,
+                summary,
+                evaluated,
+                origin: registered.origin.clone(),
+                invocation,
+            }))
+        }
         PermissionDecision::Deny => Preflight::Rejected {
             tool_name: call.name.clone(),
         },
@@ -1371,6 +2078,7 @@ fn cancelled_execution(name: &str, origin: &ToolOrigin, args: &serde_json::Value
 async fn execute_prepared(
     ctx: TurnCtx,
     prepared: PreparedCall,
+    pending_lock: Option<PendingFileOpLock>,
     cancel: CancellationToken,
     tools: tools::ToolSnapshot,
 ) -> ExecutedCall {
@@ -1380,23 +2088,23 @@ async fn execute_prepared(
         call_id: call_id.clone(),
         phase: InvocationPhase::WaitingForExecution,
     });
-    let _lock = match &prepared.lock_key {
-        MutationLockKey::Path(path) => {
-            tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
-                guard = ctx.bridge.file_op_lock().wait_for_path(path) => Some(guard),
-            }
-        }
-        MutationLockKey::Exclusive => {
-            tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
-                guard = ctx.bridge.file_op_lock().wait_for_exclusive() => Some(guard),
-            }
-        }
-        MutationLockKey::None => None,
+    let _lock = match pending_lock {
+        Some(pending) => tokio::select! {
+            _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
+            guard = pending.wait() => Some(guard),
+        },
+        None => None,
     };
     if cancel.is_cancelled() {
         return cancelled_execution(&name, &prepared.origin, &prepared.args);
+    }
+
+    let effective_policy = ctx.effective_policy();
+    let (_, denied) =
+        evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
+    if let Some(reason) = denied {
+        return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+            .with_mcp_identity(&prepared.origin, &prepared.args, false);
     }
 
     let approved = ApprovedAccessSet::for_call(
@@ -1431,44 +2139,88 @@ async fn execute_prepared(
     let pump_cancel = cancel.clone();
     let pump_call_id = call_id.clone();
     let pump_name = name.clone();
-    let mut pump = UnattachedPump {
-        handle: Some(tokio::spawn(async move {
-            while let Some(delta) = out_rx.recv().await {
-                let event = match delta.bytes {
-                    Some(bytes) => SessionEvent::ToolOutputBytes {
-                        call_id: pump_call_id.clone(),
-                        name: pump_name.clone(),
-                        text: delta.text,
-                        bytes,
-                    },
-                    None => SessionEvent::ToolOutputDelta {
-                        call_id: pump_call_id.clone(),
-                        name: pump_name.clone(),
-                        text: delta.text,
-                    },
-                };
-                if let Err(SessionSendError::Budget(_)) = events.send(event) {
-                    fail_content_budget(&pump_ctx, &pump_cancel);
-                    break;
-                }
+    let pump_handle = tokio::spawn(async move {
+        while let Some(delta) = out_rx.recv().await {
+            let event = match delta.bytes {
+                Some(bytes) => SessionEvent::ToolOutputBytes {
+                    call_id: pump_call_id.clone(),
+                    name: pump_name.clone(),
+                    text: delta.text,
+                    bytes,
+                },
+                None => SessionEvent::ToolOutputDelta {
+                    call_id: pump_call_id.clone(),
+                    name: pump_name.clone(),
+                    text: delta.text,
+                },
+            };
+            if let Err(SessionSendError::Budget(_)) = events.send(event) {
+                fail_content_budget(&pump_ctx, &pump_cancel);
+                break;
             }
-        })),
+        }
+    });
+    let pump_slot = Arc::new(std::sync::Mutex::new(Some(pump_handle)));
+    let mut pump = UnattachedPump {
+        slot: pump_slot.clone(),
     };
-    let turn_id = ctx
+    let change_turn_id = ctx
         .change_turn
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    let current_turn_id = ctx
+        .current_turn_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| (!change_turn_id.is_empty()).then(|| change_turn_id.clone()));
+    struct CallOriginGuard {
+        taint: Arc<crate::subagents::CallerTaintSession>,
+        turn_id: Option<String>,
+        call_id: String,
+    }
+    impl Drop for CallOriginGuard {
+        fn drop(&mut self) {
+            let _ = self
+                .taint
+                .take_call_origin(self.turn_id.as_deref(), &self.call_id);
+        }
+    }
+    let is_agent_coord_call = matches!(
+        prepared.call.name.as_str(),
+        "spawn_agent" | "send_agent_message" | "interrupt_agent"
+    );
+    let _call_origin_guard = if is_agent_coord_call {
+        ctx.caller_taint.as_ref().map(|taint| {
+            let _ = taint.bind_dispatch_origin(
+                current_turn_id.as_deref(),
+                &call_id,
+                !change_turn_id.is_empty(),
+            );
+            CallOriginGuard {
+                taint: Arc::clone(taint),
+                turn_id: current_turn_id.clone(),
+                call_id: call_id.clone(),
+            }
+        })
+    } else {
+        None
+    };
     let tool_ctx = guarded_context(
         &ctx,
+        &effective_policy,
         &cancel,
-        Some(out_tx.clone()),
+        Some(out_tx),
         ReadGuardPhase::Execute(approved),
         prepared.call.name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin),
     )
+    .with_call_id(call_id.clone())
+    .with_turn_id(current_turn_id)
+    .with_output_pump_slot(Some(pump_slot.clone()))
     .with_change_call(tools::FileChangeCall {
         executor_session_id: ctx.executor_session_id.clone(),
-        turn_id,
+        turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
     let tool_ctx = if ctx.events.is_reliable() && name == "bash" {
@@ -1543,21 +2295,20 @@ async fn execute_prepared(
             result
         }
     };
-    drop(out_tx);
-    match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
-        Some(id) => {
-            ctx.bridge.tasks.attach_pump(&id, pump.disarm());
+    let took_background_pump = match pump.take() {
+        Some(handle) => {
+            let _ = handle.await;
+            false
         }
-        None => {
-            let _ = pump.disarm().await;
-        }
+        None => true,
+    };
+    if (prepared.call.name == "bash" && took_background_pump)
+        || pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks).is_some()
+    {
+        ctx.rewind.mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
-    for path in discovery_targets(&ctx, &name, &prepared.accesses) {
-        executed
-            .discovered
-            .extend(ctx.bridge.discover_agents_md(&path));
-    }
+    executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
     executed
 }
 
@@ -1574,7 +2325,9 @@ async fn persist_slots(
             let _ = handle.await;
         }
         if let Some(outcome) = &mut slot.outcome {
-            discovered.append(&mut outcome.discovered);
+            for target in &outcome.discovery_targets {
+                discovered.extend(ctx.bridge.discover_agents_md(target));
+            }
         }
     }
     for slot in &slots {
@@ -1624,6 +2377,23 @@ async fn persist_slots(
                 return ToolBatch::Stop(TurnOutcome::Error { message });
             }
             return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        }
+        let terminal_ids = terminal_task_ids_from_slot(slot);
+        if !terminal_ids.is_empty() {
+            let prompt_index = ctx
+                .change_turn
+                .lock()
+                .ok()
+                .and_then(|t| t.parse::<u64>().ok());
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .on_terminal_tool_result_persisted(
+                    &terminal_ids,
+                    &slot.id,
+                    prompt_index,
+                    &ctx.bridge.tasks,
+                );
         }
     }
     if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
@@ -1692,6 +2462,7 @@ fn slot_pauses(slot: &Slot) -> bool {
 
 fn guarded_context(
     ctx: &TurnCtx,
+    effective_policy: &tools::SessionPolicy,
     cancel: &CancellationToken,
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
@@ -1710,8 +2481,8 @@ fn guarded_context(
             ctx.policy.bash_enforcement,
         ))
         .with_guards(
-            Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
-            Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
+            Some(ReadPathGuard::from_policy(effective_policy, ctx.cwd.clone())),
+            Some(WritePathGuard::from_policy(effective_policy, ctx.cwd.clone())),
         );
     if let Some(workspace) = &ctx.workspace {
         context = context.with_workspace(workspace.clone());
@@ -1865,6 +2636,32 @@ async fn push_tool_result(
     } else {
         ctx.chat.push_tool_result(item).await
     }
+}
+
+fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
+    let mut terminal_ids = Vec::new();
+    if slot.name == "get_task_output" || slot.name == "kill_task" {
+        if let Some(executed) = slot.outcome.as_ref() {
+            if executed.ok {
+                if let Some(tools::ToolDisplayData::Task(display)) = &executed.display {
+                    if executed.content_truncated && display.tasks.len() > 1 {
+                        // No proof that every displayed task survived the model
+                        // text truncation; leave all of them pending.
+                        return terminal_ids;
+                    }
+                    for item in &display.tasks {
+                        if !matches!(
+                            item.status,
+                            tools::ToolDisplayStatus::Running | tools::ToolDisplayStatus::NotFound
+                        ) {
+                            terminal_ids.push(item.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    terminal_ids
 }
 
 #[cfg(test)]
@@ -2811,7 +3608,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                index: 0,
+                call_id: "c1".into(),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -2875,7 +3672,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                index: 0,
+                call_id: "c2".into(),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -2968,7 +3765,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                index: 0,
+                call_id: "c-cancel".into(),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -3020,7 +3817,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                index: 0,
+                call_id: "c-sync".into(),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -3074,8 +3871,13 @@ mod tests {
         MAX_DISPLAY_BYTES,
     };
 
-    use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
-    use crate::session::{session_event_channel, TurnCtx, TurnOutcome};
+    use super::{
+        execute_tool_calls, tool_result_preview, StreamToolDispatcher, ToolBatch,
+        TOOL_RESULT_PREVIEW_BYTES,
+    };
+    use crate::session::{
+        session_event_channel, SessionEvent, SessionEventReceiver, TurnCtx, TurnOutcome,
+    };
 
     async fn run_tool_calls(
         calls: Vec<ToolCall>,
@@ -3279,16 +4081,16 @@ mod tests {
             .open(path);
     }
 
-    async fn turn_ctx(
+    async fn turn_ctx_with_events(
         cwd: PathBuf,
         permission: Arc<dyn PermissionHandle>,
         policy: SessionPolicy,
-    ) -> (TurnCtx, ChatStateHandle) {
+    ) -> (TurnCtx, ChatStateHandle, SessionEventReceiver) {
         let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
             .await
             .unwrap();
         let (sampler, _) = scripted_handle(vec![]);
-        let (events, _rx) = session_event_channel();
+        let (events, rx) = session_event_channel();
         let bridge = Arc::new(ToolBridge::mvp());
         *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
         let ctx = TurnCtx {
@@ -3327,7 +4129,23 @@ mod tests {
             changes: None,
             executor_session_id: String::new(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
         };
+        (ctx, chat, rx)
+    }
+
+    async fn turn_ctx(
+        cwd: PathBuf,
+        permission: Arc<dyn PermissionHandle>,
+        policy: SessionPolicy,
+    ) -> (TurnCtx, ChatStateHandle) {
+        let (ctx, chat, _rx) = turn_ctx_with_events(cwd, permission, policy).await;
         (ctx, chat)
     }
 
@@ -3890,5 +4708,879 @@ mod tests {
         assert_eq!(encoded["display"]["type"], "read");
         assert_eq!(encoded["display"]["data"]["path"], "sample.rs");
         assert_eq!(encoded["display"]["data"]["content"], "fn main() {}");
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_executes_early_and_held_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c2 = tool_call("c2", "write_file", r#"{"path":"out.txt","content":"written"}"#);
+
+        dispatcher.push(c1.clone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(dispatcher.was_prepared("c1"));
+
+        dispatcher.push(c2.clone());
+        // c2 was mutating, so it was held
+        assert!(!dispatcher.was_prepared("c2"));
+
+        let batch = dispatcher.finish_batch(vec![c1, c2]).await;
+        assert!(matches!(batch, ToolBatch::Continue), "batch was {batch:?}");
+        assert!(dir.path().join("out.txt").exists());
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("world"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_duplicate_push_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+
+        dispatcher.push(c1.clone());
+        dispatcher.push(c1.clone());
+
+        let batch = dispatcher.finish_batch(vec![c1]).await;
+        assert!(matches!(batch, ToolBatch::Continue));
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("world"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_abort_discard_persists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        dispatcher.push(c1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let prepared_ids = dispatcher.abort_discard().await;
+        assert!(prepared_ids.contains_key("c1"));
+
+        let items = chat.items().await.unwrap();
+        assert!(tool_results(&items).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_argument_mismatch_keeps_streamed_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content_a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "content_b").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1_streamed = tool_call("c1", "read_file", r#"{"target_file":"a.txt"}"#);
+        dispatcher.push(c1_streamed);
+
+        let c1_final = tool_call("c1", "read_file", r#"{"target_file":"b.txt"}"#);
+        let batch = dispatcher.finish_batch(vec![c1_final]).await;
+        assert!(matches!(batch, ToolBatch::Continue));
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("content_a"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_holds_subsequent_reads_after_mutating_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "write_file", r#"{"path":"out.txt","content":"val"}"#);
+        let c2 = tool_call("c2", "read_file", r#"{"target_file":"hello.txt"}"#);
+
+        dispatcher.push(c1);
+        dispatcher.push(c2);
+
+        assert!(!dispatcher.was_prepared("c1"));
+        assert!(!dispatcher.was_prepared("c2"));
+    }
+
+    struct DummyTool(&'static str);
+    #[async_trait::async_trait]
+    impl tools::ErasedTool for DummyTool {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn definition(&self) -> protocol::ToolSpec {
+            protocol::ToolSpec {
+                name: self.0.to_string(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        async fn call(&self, _: tools::ToolContext, _: serde_json::Value) -> ToolRunResult {
+            ToolRunResult::new(true, "", "")
+        }
+    }
+
+    #[test]
+    fn mutation_lock_key_maps_all_tools_accurately() {
+        let cwd = std::path::Path::new("/workspace");
+        let norm_ws = tools::normalize_path(cwd.to_path_buf()).to_string_lossy().into_owned();
+        let norm = |p: &str| {
+            tools::normalize_path(tools::resolve_path(cwd, p))
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let mut bridge = ToolBridge::mvp();
+        bridge.register_agents(
+            crate::subagents::AgentControlSlot::new(),
+            tools::WaitBounds::DEFAULT,
+        );
+        bridge.replace_skill_loader(Arc::new(skills::SkillCatalog::default()));
+        let snapshot = bridge.snapshot();
+
+        let read_file = snapshot.get("read_file").unwrap();
+        let list_dir = snapshot.get("list_dir").unwrap();
+        let grep = snapshot.get("grep").unwrap();
+        let write_file = snapshot.get("write_file").unwrap();
+        let search_replace = snapshot.get("search_replace").unwrap();
+        let bash = snapshot.get("bash").unwrap();
+        let kill_task = snapshot.get("kill_task").unwrap();
+        let get_task_output = snapshot.get("get_task_output").unwrap();
+        let todo_write = snapshot.get("todo_write").unwrap();
+
+        // 1. read_file
+        let key = super::mutation_lock_key(&read_file, cwd, &serde_json::json!({"target_file":"src/a.rs"}), false);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm("src/a.rs")));
+        assert!(!super::is_mutating_slot("read_file", &key));
+
+        let key = super::mutation_lock_key(&read_file, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("read_file", &key));
+
+        let key = super::mutation_lock_key(&read_file, cwd, &serde_json::json!({"target_file":""}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("read_file", &key));
+
+        // 2. list_dir
+        let key = super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({"target_directory":"src"}), false);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm("src")));
+        assert!(!super::is_mutating_slot("list_dir", &key));
+
+        let key = super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("list_dir", &key));
+
+        let key = super::mutation_lock_key(&list_dir, cwd, &serde_json::json!({"target_directory":""}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("list_dir", &key));
+
+        // 3. grep
+        let key = super::mutation_lock_key(&grep, cwd, &serde_json::json!({"pattern":"x","path":"src"}), false);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm("src")));
+        assert!(!super::is_mutating_slot("grep", &key));
+
+        let key = super::mutation_lock_key(&grep, cwd, &serde_json::json!({"pattern":"x"}), false);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
+        assert!(!super::is_mutating_slot("grep", &key));
+
+        let key = super::mutation_lock_key(&grep, cwd, &serde_json::json!({"pattern":"x","path":""}), false);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
+        assert!(!super::is_mutating_slot("grep", &key));
+
+        // 4. write_file & search_replace
+        let key = super::mutation_lock_key(&write_file, cwd, &serde_json::json!({"path":"a.txt"}), false);
+        assert_eq!(key, super::MutationLockKey::WritePath(norm("a.txt")));
+        assert!(super::is_mutating_slot("write_file", &key));
+
+        let key = super::mutation_lock_key(&write_file, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("write_file", &key));
+
+        let key = super::mutation_lock_key(&search_replace, cwd, &serde_json::json!({"file_path":"b.txt"}), false);
+        assert_eq!(key, super::MutationLockKey::WritePath(norm("b.txt")));
+        assert!(super::is_mutating_slot("search_replace", &key));
+
+        let key = super::mutation_lock_key(&search_replace, cwd, &serde_json::json!({"path":"c.txt"}), false);
+        assert_eq!(key, super::MutationLockKey::WritePath(norm("c.txt")));
+        assert!(super::is_mutating_slot("search_replace", &key));
+
+        let key = super::mutation_lock_key(&search_replace, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("search_replace", &key));
+
+        // 5. bash, kill_task, MCP, unknown builtin
+        let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({"command":"ls"}), false);
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("bash", &key));
+
+        let key = super::mutation_lock_key(&kill_task, cwd, &serde_json::json!({"task_id":"1"}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("kill_task", &key));
+
+        let mcp_tool = tools::RegisteredTool {
+            tool: Arc::new(DummyTool("custom_mcp")),
+            origin: ToolOrigin::Mcp {
+                server: "srv".into(),
+                tool: "custom_mcp".into(),
+                config_fingerprint: "fp".into(),
+            },
+            access: tools::RegistrationAccess::Mcp,
+        };
+        let key = super::mutation_lock_key(&mcp_tool, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("custom_mcp", &key));
+
+        let unknown_builtin = tools::RegisteredTool {
+            tool: Arc::new(DummyTool("mystery_tool")),
+            origin: ToolOrigin::Builtin,
+            access: tools::RegistrationAccess::Builtin,
+        };
+        let key = super::mutation_lock_key(&unknown_builtin, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("mystery_tool", &key));
+
+        // 6. todo_write
+        let key = super::mutation_lock_key(&todo_write, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(super::is_mutating_slot("todo_write", &key));
+
+        let key = super::mutation_lock_key(&get_task_output, cwd, &serde_json::json!({}), false);
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("get_task_output", &key));
+
+        // 7. load_skill, get_task_output, V2 agent coordination tools
+        let outside_tools = [
+            "load_skill",
+            "get_task_output",
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ];
+        for name in outside_tools {
+            let tool = snapshot.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            let key = super::mutation_lock_key(&tool, cwd, &serde_json::json!({}), false);
+            assert_eq!(key, super::MutationLockKey::None, "tool {name} should be None");
+            assert!(!super::is_mutating_slot(name, &key), "tool {name} should not be mutating");
+        }
+
+        // Iterate ToolBridge::mvp().tool_definitions() PLUS explicit companion list
+        // asserting all hit explicit expected classifications rather than _ => Exclusive
+        let mvp_defs = ToolBridge::mvp().tool_definitions();
+        assert_eq!(mvp_defs.len(), 10);
+        for def in &mvp_defs {
+            let tool = snapshot.get(&def.name).unwrap();
+            let key = super::mutation_lock_key(&tool, cwd, &serde_json::json!({}), false);
+            match def.name.as_str() {
+                "read_file" | "list_dir" | "todo_write" | "get_task_output" | "kill_task" | "ask_user" => {
+                    assert_eq!(key, super::MutationLockKey::None);
+                }
+                "grep" => {
+                    assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
+                }
+                "write_file" | "search_replace" | "bash" => {
+                    assert_eq!(key, super::MutationLockKey::Exclusive);
+                }
+                other => panic!("unexpected mvp tool: {other}"),
+            }
+        }
+        let companion_list = [
+            "load_skill",
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ];
+        for name in companion_list {
+            let tool = snapshot.get(name).unwrap();
+            let key = super::mutation_lock_key(&tool, cwd, &serde_json::json!({}), false);
+            assert_eq!(key, super::MutationLockKey::None, "{name} must classify as None");
+        }
+    }
+
+    #[tokio::test]
+    async fn same_path_write_then_read_serializes_in_slot_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let permission = Arc::new(AtomicPermission::allow_all());
+
+        for i in 0..5 {
+            std::fs::write(&path, "OLD").unwrap();
+            let (ctx, chat) =
+                turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+            let batch = run_tool_calls(
+                vec![
+                    tool_call(&format!("w_{i}"), "write_file", r#"{"path":"a.txt","content":"NEW"}"#),
+                    tool_call(&format!("r_{i}"), "read_file", r#"{"target_file":"a.txt"}"#),
+                ],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(batch, ToolBatch::Continue));
+            let results = tool_results(&chat.items().await.unwrap());
+            assert_eq!(results.len(), 2);
+            assert!(
+                results[1].contains("NEW"),
+                "read_file must observe NEW on iteration {i}, got: {}",
+                results[1]
+            );
+            assert!(
+                !results[1].contains("OLD"),
+                "read_file must not observe OLD on iteration {i}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_write_read_same_path_observes_sequential_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "V1").unwrap();
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let batch = run_tool_calls(
+            vec![
+                tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
+                tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
+                tool_call("r2", "read_file", r#"{"target_file":"a.txt"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(batch, ToolBatch::Continue));
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 3);
+        assert!(results[0].contains("V1"), "slot 0 must observe V1, got: {}", results[0]);
+        assert!(results[2].contains("V2"), "slot 2 must observe V2, got: {}", results[2]);
+    }
+
+    #[tokio::test]
+    async fn disjoint_write_and_read_run_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.txt");
+        let b_path = dir.path().join("b.txt");
+        std::fs::write(&b_path, "B_CONTENT").unwrap();
+        let norm_a = tools::normalize_path(a_path).to_string_lossy().into_owned();
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, _chat, mut event_rx) =
+            turn_ctx_with_events(dir.path().to_path_buf(), permission, empty_policy()).await;
+
+        let _guard = ctx.bridge.file_op_lock().wait_for_path(&norm_a).await;
+
+        let batch_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                run_tool_calls(
+                    vec![
+                        tool_call("c1", "write_file", r#"{"path":"a.txt","content":"A"}"#),
+                        tool_call("c2", "read_file", r#"{"target_file":"b.txt"}"#),
+                    ],
+                    &ctx,
+                    &CancellationToken::new(),
+                )
+                .await
+            }
+        });
+
+        let mut c2_finished = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            match timeout(Duration::from_millis(500), event_rx.recv()).await {
+                Ok(Some(SessionEvent::ToolFinished { call_id, .. })) if call_id == "c2" => {
+                    c2_finished = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            c2_finished,
+            "SessionEvent::ToolFinished with call_id == c2 must arrive before _guard is dropped"
+        );
+        drop(_guard);
+        let batch = timeout(Duration::from_millis(500), batch_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(batch, ToolBatch::Continue));
+    }
+
+    #[tokio::test]
+    async fn bash_serializes_subsequent_read_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.txt");
+        std::fs::write(&a_path, "INIT").unwrap();
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let batch = run_tool_calls(
+            vec![
+                tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"sleep 0.08 && printf AFTER_BASH > a.txt"}"#,
+                ),
+                tool_call("c2", "read_file", r#"{"target_file":"a.txt"}"#),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(batch, ToolBatch::Continue));
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(
+            results[1].contains("AFTER_BASH"),
+            "read_file must observe AFTER_BASH, got: {}",
+            results[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_read_file_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.txt");
+        std::fs::write(&a_path, "HELLO").unwrap();
+        let norm_a = tools::normalize_path(a_path).to_string_lossy().into_owned();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat) =
+            turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+
+        let guard = ctx.bridge.file_op_lock().wait_for_path(&norm_a).await;
+
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let batch_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                run_tool_calls(
+                    vec![tool_call("c1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                    &ctx,
+                    &cancel_task,
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+
+        let batch = timeout(Duration::from_millis(500), batch_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
+
+        drop(guard);
+        let reacquired = timeout(
+            Duration::from_millis(100),
+            ctx.bridge.file_op_lock().wait_for_path(&norm_a),
+        )
+        .await;
+        assert!(
+            reacquired.is_ok(),
+            "wait_for_path must re-acquire within 100ms without leaked reader lock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_inflight_read_file_aborts_promptly_and_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("test.fifo");
+        mkfifo(&fifo_path);
+        let norm_fifo = tools::normalize_path(fifo_path.clone()).to_string_lossy().into_owned();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat, mut event_rx) =
+            turn_ctx_with_events(dir.path().to_path_buf(), permission, empty_policy()).await;
+
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let fifo_str = fifo_path.to_str().unwrap();
+        let batch_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            let fifo_arg = format!(r#"{{"target_file":"{fifo_str}"}}"#);
+            async move {
+                run_tool_calls(
+                    vec![tool_call("c1", "read_file", &fifo_arg)],
+                    &ctx,
+                    &cancel_task,
+                )
+                .await
+            }
+        });
+
+        let mut started = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            match timeout(Duration::from_millis(500), event_rx.recv()).await {
+                Ok(Some(SessionEvent::ToolStarted { call_id, .. })) if call_id == "c1" => {
+                    started = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(started, "ToolStarted must arrive proving read_file is blocked in sync open");
+
+        cancel.cancel();
+
+        let batch = timeout(Duration::from_millis(500), batch_handle)
+            .await
+            .expect("batch must finish promptly")
+            .unwrap();
+        assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
+
+        // BEFORE calling unblock_fifo, assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_fifo)) succeeds
+        let reacquired = timeout(
+            Duration::from_millis(200),
+            ctx.bridge.file_op_lock().wait_for_path(&norm_fifo),
+        )
+        .await;
+        assert!(
+            reacquired.is_ok(),
+            "external FileOpLockReleaser must release lock before unblock_fifo is called"
+        );
+
+        unblock_fifo(&fifo_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stream_dispatcher_abort_discard_releases_inflight_read_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("test.fifo");
+        mkfifo(&fifo_path);
+        let norm_fifo = tools::normalize_path(fifo_path.clone()).to_string_lossy().into_owned();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat, mut event_rx) =
+            turn_ctx_with_events(dir.path().to_path_buf(), permission, empty_policy()).await;
+
+        let cancel = CancellationToken::new();
+        let tools = ctx.bridge.snapshot();
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+
+        let fifo_str = fifo_path.to_str().unwrap();
+        dispatcher.push(tool_call(
+            "c1",
+            "read_file",
+            &format!(r#"{{"target_file":"{fifo_str}"}}"#),
+        ));
+
+        let mut started = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            match timeout(Duration::from_millis(500), event_rx.recv()).await {
+                Ok(Some(SessionEvent::ToolStarted { call_id, .. })) if call_id == "c1" => {
+                    started = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(started, "ToolStarted must arrive in early dispatcher");
+
+        let discarded = dispatcher.abort_discard().await;
+        assert!(discarded.contains_key("c1"));
+
+        // BEFORE calling unblock_fifo, assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_fifo)) succeeds
+        let reacquired = timeout(
+            Duration::from_millis(200),
+            ctx.bridge.file_op_lock().wait_for_path(&norm_fifo),
+        )
+        .await;
+        assert!(
+            reacquired.is_ok(),
+            "abort_discard must release lock before unblock_fifo is called"
+        );
+
+        unblock_fifo(&fifo_path);
+    }
+
+    #[tokio::test]
+    async fn live_root_policy_tightening_and_allow_session_and_turn_id() {
+        use std::sync::RwLock;
+        use tools::ToolContext;
+
+        struct TurnProbeTool {
+            seen_turn_ids: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct TurnProbeArgs {}
+
+        #[async_trait]
+        impl tools::Tool for TurnProbeTool {
+            type Args = TurnProbeArgs;
+            type Output = ToolRunResult;
+
+            fn id(&self) -> &'static str {
+                "turn_probe"
+            }
+
+            fn description(&self) -> &'static str {
+                "records ToolContext::turn_id"
+            }
+
+            async fn run(&self, ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+                self.seen_turn_ids
+                    .lock()
+                    .unwrap()
+                    .push(ctx.turn_id.clone());
+                ToolRunResult::new(true, "probed", "probed")
+            }
+        }
+
+        struct NamedCoordTool(&'static str);
+
+        #[async_trait]
+        impl tools::Tool for NamedCoordTool {
+            type Args = TurnProbeArgs;
+            type Output = ToolRunResult;
+
+            fn id(&self) -> &'static str {
+                self.0
+            }
+
+            fn description(&self) -> &'static str {
+                "coord stub"
+            }
+
+            async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+                ToolRunResult::new(true, "ok", "ok")
+            }
+        }
+
+        struct TightenDuringWaitPermission {
+            live_policy: Arc<RwLock<SessionPolicy>>,
+            tightened: SessionPolicy,
+        }
+
+        #[async_trait]
+        impl PermissionHandle for TightenDuringWaitPermission {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                *self.live_policy.write().unwrap() = self.tightened.clone();
+                PermissionDecision::Allow
+            }
+
+            fn set_bypass(&self, _on: bool) {}
+            fn bypass(&self) -> bool {
+                false
+            }
+            fn set_accept_edits(&self, _on: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn grant(&self, _grant: PermissionGrant) {}
+            fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+                false
+            }
+        }
+
+        // 1. V2 coordination tools use MutationLockKey::None
+        for name in [
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            let mut b = ToolBridge::new();
+            b.register(NamedCoordTool(name));
+            let snap = b.snapshot();
+            let reg = snap.get(name).unwrap();
+            let empty = serde_json::json!({});
+            assert_eq!(
+                super::mutation_lock_key(&reg, std::path::Path::new("."), &empty, false),
+                super::MutationLockKey::None,
+                "{name} must use MutationLockKey::None"
+            );
+        }
+
+        // 2. AllowSession grants locally, live_root_policy Deny overrides local grant & bypass, and ToolContext.turn_id is set
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(docs.join("gated.txt"), "mid-wait-secret").unwrap();
+
+        let permission = Arc::new(ScriptedPermission::new([
+            PermissionDecision::AllowSession,
+            PermissionDecision::Allow,
+        ]));
+        let (mut ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+        let seen_turns = Arc::new(Mutex::new(Vec::new()));
+        let mut bridge = ToolBridge::mvp();
+        bridge.register(TurnProbeTool {
+            seen_turn_ids: Arc::clone(&seen_turns),
+        });
+        *bridge.shell_state().lock().expect("shell cwd") =
+            tools::ShellState::new(dir.path().to_path_buf());
+        ctx.bridge = Arc::new(bridge);
+        let live_policy = Arc::new(RwLock::new(empty_policy()));
+        ctx.live_root_policy = Some(Arc::clone(&live_policy));
+        *ctx.current_turn_id.lock().unwrap() = Some("agent-turn-42".into());
+
+        // First write_file gets AllowSession -> grants locally & succeeds; second uses grant without prompting; turn_probe reads turn_id.
+        run_tool_calls(
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"docs/secret.txt","content":"updated-1"}"#,
+            )],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        run_tool_calls(
+            vec![
+                tool_call(
+                    "c2",
+                    "write_file",
+                    r#"{"path":"docs/secret.txt","content":"updated-2"}"#,
+                ),
+                tool_call("c3", "turn_probe", "{}"),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            permission.seen.lock().unwrap().len(),
+            2,
+            "write_file c2 must reuse AllowSession grant without re-prompting (only c1 and turn_probe c3 prompt)"
+        );
+        assert_eq!(
+            seen_turns.lock().unwrap().as_slice(),
+            &[Some("agent-turn-42".to_string())]
+        );
+        let r1 = tool_results(&chat.items().await.unwrap());
+        assert_eq!(std::fs::read_to_string(docs.join("secret.txt")).unwrap(), "updated-2");
+        assert_eq!(r1[2], "probed");
+
+        // Tighten live_root_policy with Deny for secret.txt and turn ON bypass -> still denied!
+        permission.set_bypass(true);
+        let denied_policy = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/secret.txt".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: tools::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        *live_policy.write().unwrap() = denied_policy;
+
+        run_tool_calls(
+            vec![tool_call("c4", "read_file", r#"{"target_file":"docs/secret.txt"}"#)],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        let r2 = tool_results(&chat.items().await.unwrap());
+        assert!(
+            r2[3].contains("permission denied"),
+            "live_root_policy Deny must override local grant and bypass: {}",
+            r2[3]
+        );
+
+        // 3. Tighten live_root_policy DURING permission approval wait -> execute_prepared must reject both bash (RequireSandbox) and read (Deny)
+        let mid_wait_live = Arc::new(RwLock::new(empty_policy()));
+        let tightened = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/gated.txt".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: tools::BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+        let wait_perm = Arc::new(TightenDuringWaitPermission {
+            live_policy: Arc::clone(&mid_wait_live),
+            tightened,
+        });
+        chat.shutdown_history().await.unwrap();
+        let (mut ctx_wait, chat_wait) = turn_ctx(
+            dir.path().to_path_buf(),
+            wait_perm,
+            SessionPolicy {
+                policy: PermissionPolicy::compile(&[
+                    PermissionRule {
+                        action: RuleAction::Ask,
+                        tool: RuleTool::Read,
+                        pattern: Some("**/gated.txt".into()),
+                    },
+                    PermissionRule {
+                        action: RuleAction::Ask,
+                        tool: RuleTool::Bash,
+                        pattern: None,
+                    },
+                ])
+                .unwrap(),
+                writable_roots: vec![],
+                enforce_workspace_boundary: true,
+                bash_enforcement: tools::BashEnforcement::Unrestricted,
+                sandbox_available: false,
+            },
+        )
+        .await;
+        ctx_wait.live_root_policy = Some(Arc::clone(&mid_wait_live));
+        run_tool_calls(
+            vec![
+                tool_call("w1", "read_file", r#"{"target_file":"docs/gated.txt"}"#),
+                tool_call("w2", "bash", r#"{"command":"echo should-not-run"}"#),
+            ],
+            &ctx_wait,
+            &CancellationToken::new(),
+        )
+        .await;
+        let r_wait = tool_results(&chat_wait.items().await.unwrap());
+        assert!(r_wait[0].contains("permission denied"), "w1: {}", r_wait[0]);
+        assert!(r_wait[1].contains("permission denied"), "w2: {}", r_wait[1]);
     }
 }

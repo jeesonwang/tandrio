@@ -141,13 +141,13 @@ async fn rewrite_reopen_retries_once_then_fences_the_writer() {
         for _ in 0..failures {
             chat::persist_fault::fail_reopen_after_rewrite_for(path.clone());
         }
-        writer
+        let replaced = writer
             .replace_items(vec![
                 ConversationItem::system("system"),
                 ConversationItem::user("committed"),
             ])
-            .await
-            .unwrap();
+            .await;
+        assert_eq!(replaced.is_ok(), failures == 1);
         let later = writer.push_user_message("after retry".into()).await;
         assert_eq!(later.is_ok(), failures == 1);
         writer.shutdown_history().await.unwrap();

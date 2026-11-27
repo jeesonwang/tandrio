@@ -8,7 +8,7 @@ pub(crate) struct ForkHandle {
     pub cmd: mpsc::UnboundedSender<SessionCommand>,
     pub path: std::path::PathBuf,
     pub chat: chat::ChatStateHandle,
-    pub children: Option<Arc<dyn tools::SubagentControl>>,
+    pub children: Option<Arc<dyn tools::AgentControl>>,
 }
 impl ForkHandle {
     pub(crate) async fn freeze_actor(&self) -> Result<oneshot::Sender<()>, String> {

@@ -85,6 +85,8 @@ pub struct SamplerConfig {
     pub context_window_overridden: bool,
     pub max_completion_tokens: u32,
     pub max_completion_tokens_overridden: bool,
+    pub parallel_tool_calls: Option<bool>,
+    pub parallel_tool_calls_overridden: bool,
     pub auto_compact_threshold_percent: u8,
     pub model_discovery: bool,
     pub models_url: Option<String>,
@@ -107,6 +109,12 @@ impl std::fmt::Debug for SamplerConfig {
 }
 
 impl SamplerConfig {
+    pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
+        self.parallel_tool_calls = parallel;
+        self.parallel_tool_calls_overridden = parallel.is_some();
+        self
+    }
+
     pub fn validate_provider_scope(&self) -> Result<(), ProviderScopeError> {
         if self.provider_scope.backend != self.api_backend
             || self.provider_scope.model != self.model
@@ -281,6 +289,8 @@ mod tests {
             context_window_overridden: false,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: false,
             models_url: None,

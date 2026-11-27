@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 把 nanobuild 的 `/compact`、85% 自动压缩和 overflow compact-once 改成 grok-build 式 full-replace：丢掉 assistant/tool 原文，骨架为 `[System, last User, SystemReminder]`。
+**Goal:** 把 Tandrio 的 `/compact`、85% 自动压缩和 overflow compact-once 改成 grok-build 式 full-replace：丢掉 assistant/tool 原文，骨架为 `[System, last User, SystemReminder]`。
 
-**Architecture:** 判定和组装是 `nanobuild-chat` 纯函数。LLM 摘要、清洗、输入阶梯、失败不写 stub 仍只在 `nanobuild-shell/src/session/compact.rs`。三条入口共用 `compact_chat(ctx, cancel, focus)`。turn loop 增加本 Prompt 的 auto-compact suppress。斜杠把可选焦点送进 summarizer 的 system prompt。
+**Architecture:** 判定和组装是 `tandrio-chat` 纯函数。LLM 摘要、清洗、输入阶梯、失败不写 stub 仍只在 `tandrio-shell/src/session/compact.rs`。三条入口共用 `compact_chat(ctx, cancel, focus)`。turn loop 增加本 Prompt 的 auto-compact suppress。斜杠把可选焦点送进 summarizer 的 system prompt。
 
 **Tech Stack:** 现有 workspace（Rust edition 2021 / tokio / cargo test）。不新增 crate，不引入远端 compact。
 
@@ -25,42 +25,42 @@
 - 真模型 E2E 不是合并门槛
 - 测试里 compact 重试 delay：`cfg!(test)` 为 0，否则 3s。**注意 `cargo test --test foo` 编译 shell crate 时没有 `cfg(test)`**，集成测试禁止走「瞬时失败 × 3 次 sleep」或耗尽 scripted 脚本（空脚本 = `HangUntilCancel`，会把 5–8s timeout 测挂掉）
 - 所有 **成功** compact 的 scripted summarizer 响应，清洗后必须 ≥ `MIN_SUMMARY_SEED_CHARS`（500）。禁止再用 `"sum"` / `"summary"` 当成功摘要。各测试文件放同名 helper `compacted_summary(marker)`
-- 三次退化摘要（规格第 9 条）做成 `nanobuild-shell --lib` 单测（有 `cfg!(test)`）。集成失败用例用 **阶梯 overflow**（overflow 不 sleep、不占 attempt）：三阶各一次 overflow → `Failed`
+- 三次退化摘要（规格第 9 条）做成 `tandrio-shell --lib` 单测（有 `cfg!(test)`）。集成失败用例用 **阶梯 overflow**（overflow 不 sleep、不占 attempt）：三阶各一次 overflow → `Failed`
 
 ---
 
 ## File Structure
 
 ```text
-crates/nanobuild-chat/src/compact.rs      # 替换 split_for_compact → is_compactable / assemble
-crates/nanobuild-chat/src/lib.rs          # 导出新符号
-crates/nanobuild-shell/src/session/compact.rs   # full-replace 编排、清洗、阶梯、prompt
-crates/nanobuild-shell/src/session/commands.rs  # Compact { focus, respond_to }
-crates/nanobuild-shell/src/session/actor.rs     # 传入 focus；Failed → Err(message)
-crates/nanobuild-shell/src/session/turn.rs      # compact_chat(..., None)；auto suppress
-crates/nanobuild-shell/tests/{turn_loop,session_tui_events,parity_matrix}.rs
-crates/nanobuild/src/input.rs
-crates/nanobuild/src/session_ui.rs
-crates/nanobuild/src/session_ui_tests.rs
-crates/nanobuild/src/tui/slash.rs
+crates/tandrio-chat/src/compact.rs      # 替换 split_for_compact → is_compactable / assemble
+crates/tandrio-chat/src/lib.rs          # 导出新符号
+crates/tandrio-shell/src/session/compact.rs   # full-replace 编排、清洗、阶梯、prompt
+crates/tandrio-shell/src/session/commands.rs  # Compact { focus, respond_to }
+crates/tandrio-shell/src/session/actor.rs     # 传入 focus；Failed → Err(message)
+crates/tandrio-shell/src/session/turn.rs      # compact_chat(..., None)；auto suppress
+crates/tandrio-shell/tests/{turn_loop,session_tui_events,parity_matrix}.rs
+crates/tandrio/src/input.rs
+crates/tandrio/src/session_ui.rs
+crates/tandrio/src/session_ui_tests.rs
+crates/tandrio/src/tui/slash.rs
 README.md  README.zh-CN.md
 docs/superpowers/specs/2026-09-09-compaction-full-replace-design.md  # Task 5 把状态改为已实现
 ```
 
 不要改：远端协议、rewind 事务格式、`should_auto_compact` 公式、`CompactionCompleted` 事件形状。
 
-`crates/nanobuild/src/session_ui_tests.rs` 是 `lib.rs` 里的 `#[cfg(test)] mod`，**不是** `tests/` 集成测试。验证命令用 `--lib session_ui_tests`，不要 `--test session_ui_tests`。
+`crates/tandrio/src/session_ui_tests.rs` 是 `lib.rs` 里的 `#[cfg(test)] mod`，**不是** `tests/` 集成测试。验证命令用 `--lib session_ui_tests`，不要 `--test session_ui_tests`。
 
 ---
 
 ### Task 1: chat 纯函数（判定 + 组装）
 
 **Files:**
-- Modify: `crates/nanobuild-chat/src/compact.rs`（**追加**新 API 和新测试；本 task **保留** `split_for_compact` / `CompactSplit` 给 shell 旧路径，Task 3 再删）
-- Modify: `crates/nanobuild-chat/src/lib.rs`（追加导出，不删旧导出）
+- Modify: `crates/tandrio-chat/src/compact.rs`（**追加**新 API 和新测试；本 task **保留** `split_for_compact` / `CompactSplit` 给 shell 旧路径，Task 3 再删）
+- Modify: `crates/tandrio-chat/src/lib.rs`（追加导出，不删旧导出）
 
 **Interfaces:**
-- Consumes: `nanobuild_types::ConversationItem`（`system` / `user` / `indexed_user` / `assistant` / `tool_result` / `system_reminder` / `Reasoning`）
+- Consumes: `tandrio_types::ConversationItem`（`system` / `user` / `indexed_user` / `assistant` / `tool_result` / `system_reminder` / `Reasoning`）
 - Produces:（旧 `split_for_compact` / `CompactSplit` 仍导出，直到 Task 3）
   ```rust
   pub const CONTINUATION_PREFIX: &str =
@@ -193,9 +193,9 @@ docs/superpowers/specs/2026-09-09-compaction-full-replace-design.md  # Task 5 �
 
     #[test]
     fn reasoning_is_droppable_and_does_not_enter_skeleton() {
-        let reasoning = ConversationItem::Reasoning(nanobuild_types::ReasoningItem {
-            scope: nanobuild_types::ProviderScope::new(
-                nanobuild_types::ApiBackend::Messages,
+        let reasoning = ConversationItem::Reasoning(tandrio_types::ReasoningItem {
+            scope: tandrio_types::ProviderScope::new(
+                tandrio_types::ApiBackend::Messages,
                 "anthropic",
                 "claude-test",
             ),
@@ -222,14 +222,14 @@ docs/superpowers/specs/2026-09-09-compaction-full-replace-design.md  # Task 5 �
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-cargo test -p nanobuild-chat --offline --lib compact -- --nocapture
+cargo test -p tandrio-chat --offline --lib compact -- --nocapture
 ```
 
 Expected: FAIL（`is_compactable` / `assemble_compacted_history` 未定义，或仍是旧的 `split_for_compact`）。
 
 - [ ] **Step 3: 实现纯函数（保留文件顶部现有 `split_for_compact`）**
 
-文件顶部已有 `use nanobuild_types::ConversationItem;`，追加代码时不要再写一遍。在 `CompactSplit` / `split_for_compact` **之后**追加：
+文件顶部已有 `use tandrio_types::ConversationItem;`，追加代码时不要再写一遍。在 `CompactSplit` / `split_for_compact` **之后**追加：
 
 ```rust
 pub const CONTINUATION_PREFIX: &str =
@@ -278,7 +278,7 @@ pub fn assemble_compacted_history(
 }
 ```
 
-`crates/nanobuild-chat/src/lib.rs` 把导出扩成：
+`crates/tandrio-chat/src/lib.rs` 把导出扩成：
 
 ```rust
 pub use compact::{
@@ -292,7 +292,7 @@ pub use compact::{
 - [ ] **Step 4: 跑 chat 测试确认通过**
 
 ```bash
-cargo test -p nanobuild-chat --offline --lib compact
+cargo test -p tandrio-chat --offline --lib compact
 ```
 
 Expected: PASS。
@@ -300,7 +300,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-chat/src/compact.rs crates/nanobuild-chat/src/lib.rs
+git add crates/tandrio-chat/src/compact.rs crates/tandrio-chat/src/lib.rs
 git commit -m "$(cat <<'EOF'
 feat(chat): add compactable check and full-replace assemble
 
@@ -314,7 +314,7 @@ EOF
 ### Task 2: 摘要清洗、prompt、输入阶梯（纯函数，先不接线）
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/compact.rs`
+- Modify: `crates/tandrio-shell/src/session/compact.rs`
 
 **Interfaces:**
 - Consumes: Task 1 的 `CONTINUATION_PREFIX`（本 task 的清洗函数 **不** 加 continuation；组装时再加）
@@ -333,7 +333,7 @@ EOF
 
 - [ ] **Step 1: 追加清洗 / prompt / 阶梯测试**
 
-在 `crates/nanobuild-shell/src/session/compact.rs` 的 `#[cfg(test)] mod tests` **追加**（不要删现有 `format_prefix` 测试）：
+在 `crates/tandrio-shell/src/session/compact.rs` 的 `#[cfg(test)] mod tests` **追加**（不要删现有 `format_prefix` 测试）：
 
 ```rust
     #[test]
@@ -371,7 +371,7 @@ EOF
             ConversationItem::user("u"),
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![tandrio_types::ToolCall {
                     id: "old".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -380,7 +380,7 @@ EOF
             ConversationItem::tool_result("old", "Y".repeat(200)),
             ConversationItem::assistant(
                 "",
-                vec![nanobuild_types::ToolCall {
+                vec![tandrio_types::ToolCall {
                     id: "new".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -404,7 +404,7 @@ EOF
             ConversationItem::user("keep me"),
             ConversationItem::assistant(
                 "said",
-                vec![nanobuild_types::ToolCall {
+                vec![tandrio_types::ToolCall {
                     id: "c".into(),
                     name: "bash".into(),
                     arguments: "{\"cmd\":\"secret\"}".into(),
@@ -429,7 +429,7 @@ EOF
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-cargo test -p nanobuild-shell --offline --lib compact -- --nocapture
+cargo test -p tandrio-shell --offline --lib compact -- --nocapture
 ```
 
 Expected: FAIL（新函数未定义）。`compact_chat` 仍走旧 split，crate 必须能编译。
@@ -450,7 +450,7 @@ Expected: FAIL（新函数未定义）。`compact_chat` 仍走旧 split，crate 
 - [ ] **Step 4: 跑 compact 模块测试**
 
 ```bash
-cargo test -p nanobuild-shell --offline --lib compact
+cargo test -p tandrio-shell --offline --lib compact
 ```
 
 Expected: PASS（含旧 `format_prefix` 测试和新 helpers 测试）。旧 `compact_chat` 行为不变。
@@ -458,7 +458,7 @@ Expected: PASS（含旧 `format_prefix` 测试和新 helpers 测试）。旧 `co
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-shell/src/session/compact.rs
+git add crates/tandrio-shell/src/session/compact.rs
 git commit -m "$(cat <<'EOF'
 feat(shell): add compact summary clean, prompt, and input-ladder helpers
 EOF
@@ -470,13 +470,13 @@ EOF
 ### Task 3: 重写 `compact_chat`（full-replace + 失败不写 stub）
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/compact.rs`
-- Modify: `crates/nanobuild-shell/src/session/turn.rs`（`compact_chat(..., None)`；auto suppress；文件末尾 `#[cfg(test)]` 里 `Compact` 调用与 `"sum"`/`"summary"` fixture）
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`（`Failed` → `Err(message)`；`compact_chat(..., None)`）
-- Modify: `crates/nanobuild-chat/src/compact.rs` 与 `lib.rs`（本 task 才删 `split_for_compact`）
-- Modify: `crates/nanobuild-shell/tests/turn_loop.rs`
-- Modify: `crates/nanobuild-shell/tests/session_tui_events.rs`
-- Modify: `crates/nanobuild-shell/tests/parity_matrix.rs`（本 task 必须改 skeleton / 摘要 fixture，否则 `cargo test -p nanobuild-shell` 会 HangUntilCancel）
+- Modify: `crates/tandrio-shell/src/session/compact.rs`
+- Modify: `crates/tandrio-shell/src/session/turn.rs`（`compact_chat(..., None)`；auto suppress；文件末尾 `#[cfg(test)]` 里 `Compact` 调用与 `"sum"`/`"summary"` fixture）
+- Modify: `crates/tandrio-shell/src/session/actor.rs`（`Failed` → `Err(message)`；`compact_chat(..., None)`）
+- Modify: `crates/tandrio-chat/src/compact.rs` 与 `lib.rs`（本 task 才删 `split_for_compact`）
+- Modify: `crates/tandrio-shell/tests/turn_loop.rs`
+- Modify: `crates/tandrio-shell/tests/session_tui_events.rs`
+- Modify: `crates/tandrio-shell/tests/parity_matrix.rs`（本 task 必须改 skeleton / 摘要 fixture，否则 `cargo test -p tandrio-shell` 会 HangUntilCancel）
 
 **Interfaces:**
 - Consumes: Task 1 组装函数；Task 2 helpers
@@ -526,7 +526,7 @@ Grep 必须替换的成功摘要 fixture（漏一条就会 HangUntilCancel）：
 
 API 变更无法「只改测试再 cargo test」：旧 `compact_chat(&ctx, &cancel)` 与新三参对不上。本步把生产签名、调用点和测试断言一起改，然后编译/测试红。
 
-`crates/nanobuild-shell/tests/turn_loop.rs`：
+`crates/tandrio-shell/tests/turn_loop.rs`：
 
 1. `compact_sample_failure_uses_stub_without_session_error` **改名**为 `compact_sample_failure_leaves_history_and_fails_overflow`。脚本改为：
    - 第 1 条：prompt 采样 overflow
@@ -553,7 +553,7 @@ API 变更无法「只改测试再 cargo test」：旧 `compact_chat(&ctx, &canc
 - [ ] **Step 2: 跑这些测试确认失败**
 
 ```bash
-cargo test -p nanobuild-shell --offline --test turn_loop compact -- --nocapture
+cargo test -p tandrio-shell --offline --test turn_loop compact -- --nocapture
 ```
 
 Expected: 编译失败或行为断言 FAIL（旧 split / stub / 双 User tail）。不要在这一步留下可编译的旧 `compact_chat` 双参签名。
@@ -685,12 +685,12 @@ overflow 分支：`Failed` 与 `NothingToCompact` 一样退回 `sample_error` �
 - [ ] **Step 4: 跑 shell compact 相关测试**
 
 ```bash
-cargo test -p nanobuild-chat --offline --lib compact
-cargo test -p nanobuild-shell --offline --lib compact
-cargo test -p nanobuild-shell --offline --lib turn
-cargo test -p nanobuild-shell --offline --test turn_loop
-cargo test -p nanobuild-shell --offline --test session_tui_events
-cargo test -p nanobuild-shell --offline --test parity_matrix
+cargo test -p tandrio-chat --offline --lib compact
+cargo test -p tandrio-shell --offline --lib compact
+cargo test -p tandrio-shell --offline --lib turn
+cargo test -p tandrio-shell --offline --test turn_loop
+cargo test -p tandrio-shell --offline --test session_tui_events
+cargo test -p tandrio-shell --offline --test parity_matrix
 ```
 
 Expected: PASS。`rg 'split_for_compact|CompactSplit|COMPACT_STUB|COMPACT_KEEP_USER_TURNS|COMPACT_SUMMARIZER' --glob '*.rs'` 无命中。
@@ -698,14 +698,14 @@ Expected: PASS。`rg 'split_for_compact|CompactSplit|COMPACT_STUB|COMPACT_KEEP_U
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-chat/src/compact.rs \
-        crates/nanobuild-chat/src/lib.rs \
-        crates/nanobuild-shell/src/session/compact.rs \
-        crates/nanobuild-shell/src/session/turn.rs \
-        crates/nanobuild-shell/src/session/actor.rs \
-        crates/nanobuild-shell/tests/turn_loop.rs \
-        crates/nanobuild-shell/tests/session_tui_events.rs \
-        crates/nanobuild-shell/tests/parity_matrix.rs
+git add crates/tandrio-chat/src/compact.rs \
+        crates/tandrio-chat/src/lib.rs \
+        crates/tandrio-shell/src/session/compact.rs \
+        crates/tandrio-shell/src/session/turn.rs \
+        crates/tandrio-shell/src/session/actor.rs \
+        crates/tandrio-shell/tests/turn_loop.rs \
+        crates/tandrio-shell/tests/session_tui_events.rs \
+        crates/tandrio-shell/tests/parity_matrix.rs
 git commit -m "$(cat <<'EOF'
 feat(shell): full-replace compact and fail closed on empty summaries
 
@@ -720,20 +720,20 @@ EOF
 ### Task 4: `/compact [焦点]` 命令管道
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs`
-- Modify: `crates/nanobuild/src/session_ui.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`
-- Modify: `crates/nanobuild/src/tui/slash.rs`
-- Modify: `crates/nanobuild-shell/src/session/commands.rs`
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`
+- Modify: `crates/tandrio/src/input.rs`
+- Modify: `crates/tandrio/src/session_ui.rs`
+- Modify: `crates/tandrio/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/tui/slash.rs`
+- Modify: `crates/tandrio-shell/src/session/commands.rs`
+- Modify: `crates/tandrio-shell/src/session/actor.rs`
 - Modify: 所有 `SessionCommand::Compact { respond_to }` 构造点。现码至少这些（漏一处编译失败）：
-  - `crates/nanobuild/src/session_ui.rs`（生产发送）
-  - `crates/nanobuild/src/session_ui_tests.rs`（约 9 处 mock 匹配臂）
-  - `crates/nanobuild-shell/src/session/actor.rs`（两处：busy 二次 Compact、idle 入口）
-  - `crates/nanobuild-shell/src/session/turn.rs`（`#[cfg(test)]` 一处）
-  - `crates/nanobuild-shell/tests/turn_loop.rs`（3 处）
-  - `crates/nanobuild-shell/tests/session_tui_events.rs`（5 处）
-  - `crates/nanobuild-shell/tests/parity_matrix.rs`（`compact_and_wait`）
+  - `crates/tandrio/src/session_ui.rs`（生产发送）
+  - `crates/tandrio/src/session_ui_tests.rs`（约 9 处 mock 匹配臂）
+  - `crates/tandrio-shell/src/session/actor.rs`（两处：busy 二次 Compact、idle 入口）
+  - `crates/tandrio-shell/src/session/turn.rs`（`#[cfg(test)]` 一处）
+  - `crates/tandrio-shell/tests/turn_loop.rs`（3 处）
+  - `crates/tandrio-shell/tests/session_tui_events.rs`（5 处）
+  - `crates/tandrio-shell/tests/parity_matrix.rs`（`compact_and_wait`）
 
 **Interfaces:**
 - Consumes: Task 3 `compact_chat(..., focus)`
@@ -747,7 +747,7 @@ EOF
 
 - [ ] **Step 1: 写解析测试**
 
-`crates/nanobuild/src/input.rs` 的 tests 追加：
+`crates/tandrio/src/input.rs` 的 tests 追加：
 
 ```rust
     #[test]
@@ -772,8 +772,8 @@ EOF
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-cargo test -p nanobuild --offline --lib input::tests::parse_compact_optional_focus
-cargo test -p nanobuild --offline --lib tui::slash
+cargo test -p tandrio --offline --lib input::tests::parse_compact_optional_focus
+cargo test -p tandrio --offline --lib tui::slash
 ```
 
 Expected: FAIL。
@@ -834,10 +834,10 @@ h.send(SessionCommand::Compact {
 - [ ] **Step 5: 跑测试**
 
 ```bash
-cargo test -p nanobuild --offline --lib input
-cargo test -p nanobuild --offline --lib tui::slash
-cargo test -p nanobuild --offline --lib session_ui_tests
-cargo test -p nanobuild-shell --offline --test turn_loop
+cargo test -p tandrio --offline --lib input
+cargo test -p tandrio --offline --lib tui::slash
+cargo test -p tandrio --offline --lib session_ui_tests
+cargo test -p tandrio-shell --offline --test turn_loop
 ```
 
 Expected: PASS。
@@ -845,13 +845,13 @@ Expected: PASS。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/input.rs \
-        crates/nanobuild/src/session_ui.rs \
-        crates/nanobuild/src/session_ui_tests.rs \
-        crates/nanobuild/src/tui/slash.rs \
-        crates/nanobuild-shell/src/session/commands.rs \
-        crates/nanobuild-shell/src/session/actor.rs \
-        crates/nanobuild-shell/tests
+git add crates/tandrio/src/input.rs \
+        crates/tandrio/src/session_ui.rs \
+        crates/tandrio/src/session_ui_tests.rs \
+        crates/tandrio/src/tui/slash.rs \
+        crates/tandrio-shell/src/session/commands.rs \
+        crates/tandrio-shell/src/session/actor.rs \
+        crates/tandrio-shell/tests
 git commit -m "$(cat <<'EOF'
 feat(tui): pass optional /compact focus into the summarizer prompt
 EOF
@@ -866,8 +866,8 @@ EOF
 - Modify: `README.md`
 - Modify: `README.zh-CN.md`
 - Modify: `docs/superpowers/specs/2026-09-09-compaction-full-replace-design.md`（状态行）
-- Modify: `crates/nanobuild/src/tui/slash.rs` 若 help 文案 Task 4 已改则跳过
-- Verify only: `crates/nanobuild-shell/tests/parity_matrix.rs`（rewind 断言已在 Task 3 改完）
+- Modify: `crates/tandrio/src/tui/slash.rs` 若 help 文案 Task 4 已改则跳过
+- Verify only: `crates/tandrio-shell/tests/parity_matrix.rs`（rewind 断言已在 Task 3 改完）
 
 **Interfaces:**
 - Consumes: Task 3 骨架（compact 后只剩最后一个 `prompt_index`）
@@ -876,7 +876,7 @@ EOF
 - [ ] **Step 1: 确认 rewind 测试已绿**
 
 ```bash
-cargo test -p nanobuild-shell --offline --test parity_matrix rewind_target_uses_prompt_index -- --nocapture
+cargo test -p tandrio-shell --offline --test parity_matrix rewind_target_uses_prompt_index -- --nocapture
 ```
 
 Expected: PASS（`user_indices == [3]`，rewind `2` 拒绝，rewind `3` 后只剩 System）。若 Task 3 漏改，本步补上再继续，不要只改 README。
@@ -908,15 +908,15 @@ Expected: PASS（`user_indices == [3]`，rewind `2` 拒绝，rewind `3` 后只�
 - [ ] **Step 3: 全量 compact 相关测试**
 
 ```bash
-cargo test -p nanobuild-chat --offline --lib compact
-cargo test -p nanobuild-shell --offline --lib compact
-cargo test -p nanobuild-shell --offline --lib turn
-cargo test -p nanobuild-shell --offline --test turn_loop
-cargo test -p nanobuild-shell --offline --test session_tui_events
-cargo test -p nanobuild-shell --offline --test parity_matrix
-cargo test -p nanobuild --offline --lib input
-cargo test -p nanobuild --offline --lib tui::slash
-cargo test -p nanobuild --offline --lib session_ui_tests
+cargo test -p tandrio-chat --offline --lib compact
+cargo test -p tandrio-shell --offline --lib compact
+cargo test -p tandrio-shell --offline --lib turn
+cargo test -p tandrio-shell --offline --test turn_loop
+cargo test -p tandrio-shell --offline --test session_tui_events
+cargo test -p tandrio-shell --offline --test parity_matrix
+cargo test -p tandrio --offline --lib input
+cargo test -p tandrio --offline --lib tui::slash
+cargo test -p tandrio --offline --lib session_ui_tests
 ```
 
 Expected: PASS。

@@ -2,7 +2,7 @@
 
 ## 目标
 
-让 Nanobuild 展开的工具调用拥有连续的视觉边界、清晰的命令/输出层级，以及 Bash、Diff、Search、Read/List 的专用呈现；保留现有折叠、鼠标、滚动锚点和复制语义。
+让 Tandrio 展开的工具调用拥有连续的视觉边界、清晰的命令/输出层级，以及 Bash、Diff、Search、Read/List 的专用呈现；保留现有折叠、鼠标、滚动锚点和复制语义。
 
 ## 范围
 
@@ -22,7 +22,7 @@
 
 ```text
 │ ◆ Bash  查看 card.rs 的更改
-│   $ git diff crates/nanobuild/src/tui/card.rs | head -80
+│   $ git diff crates/tandrio/src/tui/card.rs | head -80
 │
 │   diff --git a/... b/...
 │   --- a/...

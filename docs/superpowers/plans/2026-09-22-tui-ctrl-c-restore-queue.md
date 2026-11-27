@@ -6,7 +6,7 @@
 
 **Architecture:** `SessionCommand::Cancel` grows `quiet_drop`. After steer-lease settlement, a quiet drop returns `Vec<RestoredQueueItem>` on the existing oneshot (loud drops return an empty vec and still call `fail_queue`). The UI does not read `PromptQueueState` to build that text. It freezes the composer (`S0`), the editing prompt id, and the stash, then applies `plan_restore` when that oneshot completes. Manual compact still loud-drops and, if an edit is in progress, puts the stash back first.
 
-**Tech Stack:** Rust `shell` session actor + `nanobuild` session_ui / TUI. No new crates.
+**Tech Stack:** Rust `shell` session actor + `tandrio` session_ui / TUI. No new crates.
 
 **Spec:** [2026-09-22-tui-ctrl-c-restore-queue-design.md](../specs/2026-09-22-tui-ctrl-c-restore-queue-design.md). Read the copy in this commit before coding. This plan replaces the idle/running Ctrl+C behavior in `2026-09-21-tui-ctrl-c-keep-queue.md`. Do not edit that older plan.
 
@@ -25,7 +25,7 @@
 - A `drop_queue` cancel on a running turn is one episode from accept until its oneshots are sent. Cutoff and the restore batch belong to that episode and are cleared together on that completion path. The first drain must not clear the cutoff. A second `Cancel` in the same episode does not open another one. Prompt/Skill that arrive during the episode are not enqueued. On a quiet episode their full text is appended to the batch (so Enter during the wait is not cancelled with the text dropped); their own oneshot is `Cancelled`. Manual compact does not arm this episode.
 - Running Ctrl+C stores that oneshot as the exit ack (second Ctrl+C returns 1 and must not `set_input`). Idle Ctrl+C waits for the same kind of oneshot but does not arm the exit ack, does not `set_cancelling`, and a second Ctrl+C during the wait does not exit and does not send another Cancel.
 - Do not set `queue_prev_len` to 0 in the Ctrl+C key handler. The list disappears on the next empty `PromptQueueState`.
-- One cargo invocation per step, at most one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`. Never `cargo test -p nanobuild --test session_ui_tests` (`session_ui_tests` is a `#[cfg(test)]` module of the lib).
+- One cargo invocation per step, at most one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`. Never `cargo test -p tandrio --test session_ui_tests` (`session_ui_tests` is a `#[cfg(test)]` module of the lib).
 - If cargo reports a stale `shell` rlib, touch `crates/shell/src/session/actor.rs` and rerun the same command with `CARGO_INCREMENTAL=0`. Do not commit that touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer. Do not stage this plan in an implementation commit.
 
@@ -39,19 +39,19 @@
 | `crates/shell/src/session/actor.rs` | quiet drain after lease settlement; one cancel episode holds cutoff and the restore batch until the acks are sent |
 | `crates/shell/tests/turn_loop.rs` | quiet-drop behavior tests; update `PendingTurnTransition::Cancel` literals in `pending_transition_merge_is_monotonic` |
 | Every other `SessionCommand::Cancel {` literal | add `quiet_drop: false` (list in Task 1) |
-| `crates/nanobuild/src/session_ui/restore.rs` | pure `plan_restore` / `apply_planned_restore` |
-| `crates/nanobuild/src/ui/snapshots.rs` | `PromptQueueView.unconfirmed` |
-| `crates/nanobuild/src/ui/input_event.rs` | `CtrlC` gains `editing_prompt_id` and `edit_stash` |
-| `crates/nanobuild/src/ui/session_view.rs` | `input_text` |
-| `crates/nanobuild/src/session_ui/runtime.rs` | `CancelWait` replaces a bare `Receiver<()>` |
-| `crates/nanobuild/src/session_ui/input.rs` | Ctrl+C order from spec §4.1 |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | loud vs quiet cancel helpers |
-| `crates/nanobuild/src/session_ui/event_loop.rs` | apply the batch when the oneshot completes; do not drop it on `TurnEnded` |
-| `crates/nanobuild/src/session_ui/commands.rs` | note unconfirmed prompt ids |
-| `crates/nanobuild/src/session_ui/overlay_build.rs` | note unconfirmed skill ids |
-| `crates/nanobuild/src/tui/app.rs` | Ctrl+C records the edit and does not restore the stash first |
-| `crates/nanobuild/src/headless.rs` | `quiet_drop: false`; oneshot payload only, no splice |
-| `crates/nanobuild/src/session_ui_tests.rs` | fake actors send `Vec::new()`; Ctrl+C tests from spec §5 |
+| `crates/tandrio/src/session_ui/restore.rs` | pure `plan_restore` / `apply_planned_restore` |
+| `crates/tandrio/src/ui/snapshots.rs` | `PromptQueueView.unconfirmed` |
+| `crates/tandrio/src/ui/input_event.rs` | `CtrlC` gains `editing_prompt_id` and `edit_stash` |
+| `crates/tandrio/src/ui/session_view.rs` | `input_text` |
+| `crates/tandrio/src/session_ui/runtime.rs` | `CancelWait` replaces a bare `Receiver<()>` |
+| `crates/tandrio/src/session_ui/input.rs` | Ctrl+C order from spec §4.1 |
+| `crates/tandrio/src/session_ui/session_ops.rs` | loud vs quiet cancel helpers |
+| `crates/tandrio/src/session_ui/event_loop.rs` | apply the batch when the oneshot completes; do not drop it on `TurnEnded` |
+| `crates/tandrio/src/session_ui/commands.rs` | note unconfirmed prompt ids |
+| `crates/tandrio/src/session_ui/overlay_build.rs` | note unconfirmed skill ids |
+| `crates/tandrio/src/tui/app.rs` | Ctrl+C records the edit and does not restore the stash first |
+| `crates/tandrio/src/headless.rs` | `quiet_drop: false`; oneshot payload only, no splice |
+| `crates/tandrio/src/session_ui_tests.rs` | fake actors send `Vec::new()`; Ctrl+C tests from spec §5 |
 
 ---
 
@@ -64,7 +64,7 @@
 - Modify: `crates/shell/src/session/actor.rs`
 - Modify: `crates/shell/tests/turn_loop.rs`
 - Modify every `SessionCommand::Cancel` literal listed below
-- Modify: `crates/nanobuild/src/headless.rs`, `crates/nanobuild/src/session_ui/session_ops.rs`, `crates/nanobuild/src/session_ui/runtime.rs`, `crates/nanobuild/src/session_ui_tests.rs` only enough to compile (`quiet_drop: false`, `Vec<RestoredQueueItem>`). Do not change Ctrl+C product behavior in this task.
+- Modify: `crates/tandrio/src/headless.rs`, `crates/tandrio/src/session_ui/session_ops.rs`, `crates/tandrio/src/session_ui/runtime.rs`, `crates/tandrio/src/session_ui_tests.rs` only enough to compile (`quiet_drop: false`, `Vec<RestoredQueueItem>`). Do not change Ctrl+C product behavior in this task.
 
 **Interfaces:**
 - Consumes: `queued_text`, `fail_queue`, `complete_queued`, `resolve_steer_lease`, `close_admission`, `has_active_lease_for_running`
@@ -118,8 +118,8 @@ Add `quiet_drop: false` to every existing `SessionCommand::Cancel { ... }` liter
 - `crates/shell/tests/agents_md_discovery.rs`
 - `crates/shell/tests/session_tui_events.rs`
 - `crates/shell/tests/subscribe.rs`
-- `crates/nanobuild/src/headless.rs`
-- `crates/nanobuild/src/session_ui/session_ops.rs` (`handle_ctrl_c`, `wait_cancel_ack`, `request_cancel`)
+- `crates/tandrio/src/headless.rs`
+- `crates/tandrio/src/session_ui/session_ops.rs` (`handle_ctrl_c`, `wait_cancel_ack`, `request_cancel`)
 
 Update destructuring:
 
@@ -138,7 +138,7 @@ In `session_ui_tests.rs`, every `respond_to.send(())` that sits in a `SessionCom
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo check -p shell --tests --offline
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo check -p shell --tests --offline
 ```
 
 Expected: exit 0.
@@ -146,7 +146,7 @@ Expected: exit 0.
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo check -p nanobuild --offline --lib
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo check -p tandrio --offline --lib
 ```
 
 Expected: exit 0. `ctrl_c_keep_queue_*` behavior is unchanged.
@@ -579,7 +579,7 @@ Also extend `pending_transition_merge_is_monotonic` with:
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop -- quiet_drop_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop -- quiet_drop_
 ```
 
 Expected: FAIL. `quiet_drop_returns_mailbox_prompt_not_yet_observed` gets an empty vec, or `quiet_drop_submit_while_worker_still_running_restores_text` leaves `L` out of the batch / fails to start `N`. Do not fix production code in this step.
@@ -696,7 +696,7 @@ A prompt already in the mailbox ahead of `Cancel` is processed first, queued, an
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop -- quiet_drop_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop -- quiet_drop_
 ```
 
 Expected: PASS (6 tests: mailbox prompt, skill quiet drop, steered row plus later prompt, loud skill event, submit while the worker is paused, second Cancel).
@@ -704,7 +704,7 @@ Expected: PASS (6 tests: mailbox prompt, skill quiet drop, steered row plus late
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop -- cancel_drop_queue_true_cancels_running_and_queued
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop -- cancel_drop_queue_true_cancels_running_and_queued
 ```
 
 Expected: PASS. Loud `drop_queue: true` still cancels running and queued rows.
@@ -712,7 +712,7 @@ Expected: PASS. Loud `drop_queue: true` still cancels running and queued rows.
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/shell/src/session/commands.rs crates/shell/src/session/mod.rs crates/shell/src/lib.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/shell/tests/cancel.rs crates/shell/tests/extension_ops.rs crates/shell/tests/extensions_e2e.rs crates/shell/tests/mcp_lifecycle.rs crates/shell/tests/agents_md_discovery.rs crates/shell/tests/session_tui_events.rs crates/shell/tests/subscribe.rs crates/nanobuild/src/headless.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/shell/src/session/commands.rs crates/shell/src/session/mod.rs crates/shell/src/lib.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/shell/tests/cancel.rs crates/shell/tests/extension_ops.rs crates/shell/tests/extensions_e2e.rs crates/shell/tests/mcp_lifecycle.rs crates/shell/tests/agents_md_discovery.rs crates/shell/tests/session_tui_events.rs crates/shell/tests/subscribe.rs crates/tandrio/src/headless.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/runtime.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat(shell): return the queue rows a quiet cancel drops"
 ```
 
@@ -721,8 +721,8 @@ git commit -m "feat(shell): return the queue rows a quiet cancel drops"
 ### Task 2: Pure splice plan
 
 **Files:**
-- Create: `crates/nanobuild/src/session_ui/restore.rs`
-- Modify: `crates/nanobuild/src/session_ui/mod.rs` (`mod restore;`)
+- Create: `crates/tandrio/src/session_ui/restore.rs`
+- Modify: `crates/tandrio/src/session_ui/mod.rs` (`mod restore;`)
 
 **Interfaces:**
 - Consumes: `shell::RestoredQueueItem`
@@ -859,7 +859,7 @@ mod tests {
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- session_ui::restore::tests
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- session_ui::restore::tests
 ```
 
 Expected: FAIL. `plan_restore_joins_queue_then_draft` expects `Replace(...)` and gets `Keep`.
@@ -987,7 +987,7 @@ pub(crate) fn plan_restore(
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- session_ui::restore::tests
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- session_ui::restore::tests
 ```
 
 Expected: PASS (11 tests).
@@ -995,7 +995,7 @@ Expected: PASS (11 tests).
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui/restore.rs crates/nanobuild/src/session_ui/mod.rs
+git add crates/tandrio/src/session_ui/restore.rs crates/tandrio/src/session_ui/mod.rs
 git commit -m "feat(tui): plan how a dropped queue splices into the composer"
 ```
 
@@ -1004,18 +1004,18 @@ git commit -m "feat(tui): plan how a dropped queue splices into the composer"
 ### Task 3: Ctrl+C waits for that batch, then splices
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/ui/snapshots.rs`
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs`
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs`
-- Modify: `crates/nanobuild/src/session_ui/input.rs`
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs`
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs` (`NullView`, only if it does not inherit the default)
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/ui/snapshots.rs`
+- Modify: `crates/tandrio/src/session_ui/runtime.rs`
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs`
+- Modify: `crates/tandrio/src/session_ui/input.rs`
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs` (`NullView`, only if it does not inherit the default)
+- Modify: `crates/tandrio/src/session_ui_tests.rs`
 - Modify: every `InputEvent::CtrlC` literal (list below)
 - Modify: every `PromptQueueView { running_prompt_id, queued }` literal so it sets `unconfirmed: Vec::new()`
 
@@ -1461,7 +1461,7 @@ Update `ctrl_c_keep_queue_rewind_intercept_aborts_edit`: start from input `"A2"`
 
 Update every other `InputEvent::CtrlC { queue_edit_aborted }` / `InputEvent::CtrlC { queue_edit_aborted: false }` in `session_ui_tests.rs` and `tui/app.rs` to pass `editing_prompt_id: None, edit_stash: None` unless the test is one of the edit cases above. `matches!(..., InputEvent::CtrlC { .. })` can stay.
 
-Add `unconfirmed: Vec::new()` to every `PromptQueueView { ... }` literal in `crates/nanobuild/src/tui/app.rs` and `crates/nanobuild/src/session_ui/mod.rs`.
+Add `unconfirmed: Vec::new()` to every `PromptQueueView { ... }` literal in `crates/tandrio/src/tui/app.rs` and `crates/tandrio/src/session_ui/mod.rs`.
 
 `ctrl_c_keep_queue_second_before_ack_exits` currently assigns `rt.cancel_ack = Some(rx)`. Point that assignment at `cancel_wait` with `exit_ack: true` and `restore: None`, and keep a live sender so the receiver is not closed. Expect `Some(1)`.
 
@@ -1470,7 +1470,7 @@ Add `unconfirmed: Vec::new()` to every `PromptQueueView { ... }` literal in `cra
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_restores_queue_text_without_submit
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- ctrl_c_restores_queue_text_without_submit
 ```
 
 Expected: FAIL compiling (`ctrl_c` helper or `cancel_wait` missing) or FAIL the quiet-cancel assertion (`drop_queue: false` / no cancel on the idle path).
@@ -1598,7 +1598,7 @@ On `SessionEvent::TurnEnded`: if `cancel_wait.restore` is `Some`, `try_recv` the
 Run:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- ctrl_c_
 ```
 
 Expected: PASS. This prefix covers `ctrl_c_restores_queue_text_without_submit`, `ctrl_c_restore_keeps_unsaved_edit_then_stash`, `ctrl_c_restore_includes_row_not_yet_in_ui`, `ctrl_c_restore_omits_row_steered_before_drop`, `ctrl_c_restore_typing_while_waiting_does_not_overwrite`, `ctrl_c_keeps_queue_list_unfocused`, the two updated edit-key tests, and `ctrl_c_keep_queue_rewind_intercept_aborts_edit`.
@@ -1606,7 +1606,7 @@ Expected: PASS. This prefix covers `ctrl_c_restores_queue_text_without_submit`, 
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- idle_ctrl_c_restores_queue_without_ack
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- idle_ctrl_c_restores_queue_without_ack
 ```
 
 Expected: PASS.
@@ -1614,7 +1614,7 @@ Expected: PASS.
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- manual_compact_ctrl_c_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- manual_compact_ctrl_c_
 ```
 
 Expected: PASS (both compact tests).
@@ -1622,7 +1622,7 @@ Expected: PASS (both compact tests).
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- queue_send_now_still_starts_selected
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- queue_send_now_still_starts_selected
 ```
 
 Expected: PASS.
@@ -1630,7 +1630,7 @@ Expected: PASS.
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- second_ctrl_c_before_ack_exits
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- second_ctrl_c_before_ack_exits
 ```
 
 Expected: PASS.
@@ -1638,7 +1638,7 @@ Expected: PASS.
 Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_restore_turn_ended_before_ack_splices_once
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p Tandrio --lib --offline -- ctrl_c_restore_turn_ended_before_ack_splices_once
 ```
 
 Expected: PASS. `TurnEnded` leaves the composer at `D`; the later oneshot sets it to `a\nb\nD` once.
@@ -1646,11 +1646,11 @@ Expected: PASS. `TurnEnded` leaves the composer at `D`; the later oneshot sets i
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/ui/snapshots.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui/event_loop.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/overlay_build.rs crates/nanobuild/src/session_ui/restore.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/headless.rs
+git add crates/tandrio/src/ui/input_event.rs crates/tandrio/src/ui/session_view.rs crates/tandrio/src/ui/snapshots.rs crates/tandrio/src/session_ui/runtime.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui/event_loop.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/session_ui/overlay_build.rs crates/tandrio/src/session_ui/restore.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/session_ui_tests.rs crates/tandrio/src/headless.rs
 git commit -m "feat(tui): splice a quiet-cancelled queue back into the composer"
 ```
 
-Add `crates/nanobuild/src/session_ui/mod.rs` if `CancelWait` or `apply_restore_rows` is re-exported from there. Do not stage this plan.
+Add `crates/tandrio/src/session_ui/mod.rs` if `CancelWait` or `apply_restore_rows` is re-exported from there. Do not stage this plan.
 
 ---
 

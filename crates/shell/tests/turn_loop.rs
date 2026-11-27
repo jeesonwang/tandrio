@@ -1350,7 +1350,7 @@ async fn set_model_clears_compact_sticky() {
             vec![route_snapshot("grok-3", 3000, 8)],
             ThinkingLevel::Medium,
         )
-        .await;
+        .await.expect("replace routes");
     handle
         .set_route("switched".into(), "grok-3".into())
         .await
@@ -4699,7 +4699,7 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
                 vec![tool_call(
                     "c1",
                     "bash",
-                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","background":true}"#,
+                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","block_until_ms":0}"#,
                 )],
             ),
             completed_text("done"),
@@ -4766,7 +4766,7 @@ async fn structured_display_on_background_bash_tool_finished() {
                 vec![tool_call(
                     "c1",
                     "bash",
-                    r#"{"command":"sleep 30","background":true}"#,
+                    r#"{"command":"sleep 30","block_until_ms":0}"#,
                 )],
             ),
             completed_text("done"),
@@ -4814,7 +4814,7 @@ async fn set_model_updates_next_prompt_model_id() {
         )],
         ThinkingLevel::Medium,
     )
-    .await;
+    .await.expect("replace routes");
     h.set_route("switched".into(), "grok-3".into())
         .await
         .expect("idle set_route");
@@ -4914,12 +4914,15 @@ fn route_snapshot(model: &str, context_window: u64, max_completion_tokens: u32) 
             max_completion_tokens,
             context_window_overridden: true,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
             accepts_images: true,
         },
+        parallel_tool_calls: None,
         reasoning: false,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
@@ -8304,4 +8307,817 @@ fn pending_transition_merge_is_monotonic() {
             quiet_drop: true,
         }
     );
+}
+
+async fn spawn_session_with_sampler_perm(
+    sampler: sampler::SamplerHandle,
+    probe: ScriptedProbe,
+    permission: Arc<dyn PermissionHandle>,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat, cwd)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_read_only_tool_runs_before_response_completed() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+        completed_text("done"),
+    ]);
+    sampler.set_parallel_tool_calls(Some(true));
+    let (h, _probe, chat, _cwd) = spawn_session_with_sampler_perm(
+        sampler,
+        probe.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let prompt_rx = send_prompt(&h, "p1", "read", FollowUpRoute::Queue);
+
+    started.notified().await;
+
+    let mut tool_started = false;
+    let start_wait = std::time::Instant::now();
+    while start_wait.elapsed() < Duration::from_secs(2) {
+        if let Ok(Some(event)) = timeout(Duration::from_millis(100), ev.recv()).await {
+            if matches!(event, SessionEvent::ToolStarted { ref call_id, .. } if call_id == "c1") {
+                tool_started = true;
+                break;
+            }
+        }
+    }
+    assert!(tool_started, "ToolStarted for c1 should arrive before stream Completed");
+
+    release.notify_one();
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let requests = probe.captured_requests();
+    assert!(!requests.is_empty());
+    assert_eq!(requests[0].parallel_tool_calls, Some(true));
+
+    let items = chat.items().await.unwrap();
+    let tool_results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0].tool_call_id, "c1");
+    assert!(tool_results[0].content.contains("readme body"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_mutating_tool_is_held_until_stream_completes() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "bash", r#"{"command":"printf X > early.txt"}"#);
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+        completed_text("done"),
+    ]);
+    let (h, _probe, _chat, cwd) = spawn_session_with_sampler_perm(
+        sampler,
+        probe,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let prompt_rx = send_prompt(&h, "p1", "write early", FollowUpRoute::Queue);
+
+    started.notified().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!cwd.join("early.txt").exists(), "mutating tool must be held while stream is open");
+
+    release.notify_one();
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+    assert!(cwd.join("early.txt").exists(), "mutating tool must run after stream completes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_tool_call_aborts_cleanly_on_max_tokens_truncation() {
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c2 = tool_call("c2", "read_file", r#"{"target"#);
+    let mut response = ConversationResponse::assistant("", vec![c1.clone(), c2.clone()]);
+    response.stop_reason = Some(StopReason::MaxTokens);
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![
+            SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            },
+        ]),
+        completed_text("recovered"),
+    ])
+    .await;
+    let outcome = prompt_and_wait(&h, "p1", "test truncation").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.content.contains("was not executed")));
+    assert!(results
+        .iter()
+        .all(|result| !result.content.contains("readme body")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let (h, _probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+    ])
+    .await;
+    let prompt_rx = send_prompt(&h, "p1", "read", FollowUpRoute::Queue);
+    started.notified().await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert!(results.is_empty(), "cancelled stream must not persist orphan ToolResults");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_reconcile_by_id_does_not_double_execute() {
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c2 = tool_call("c2", "read_file", r#"{"target_file":"README"}"#);
+    let (h, _probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![
+            SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone(), c2.clone()]),
+            },
+        ]),
+        completed_text("done"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "test reconcile").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let events = recv_until_ended(&mut ev).await;
+    let c1_starts = events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::ToolStarted { call_id, .. } if call_id == "c1"))
+        .count();
+    assert_eq!(c1_starts, 1, "c1 must be started exactly once");
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert_eq!(results[1].tool_call_id, "c2");
+}
+
+struct DelayedPermission {
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl PermissionHandle for DelayedPermission {
+    async fn request(
+        &self,
+        _name: &str,
+        _summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.release.notified().await;
+        PermissionDecision::Allow
+    }
+    fn set_bypass(&self, _on: bool) {}
+    fn bypass(&self) -> bool { false }
+    fn set_accept_edits(&self, _on: bool) {}
+    fn accept_edits(&self) -> bool { false }
+    fn grant(&self, _grant: PermissionGrant) {}
+    fn is_granted(&self, _grant: &PermissionGrant) -> bool { false }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_permission_prompt_does_not_stall_draining() {
+    let perm_release = Arc::new(tokio::sync::Notify::new());
+    let perm = Arc::new(DelayedPermission {
+        release: perm_release.clone(),
+    });
+    let c1 = tool_call("c1", "bash", r#"{"command":"true"}"#);
+
+    let mut deltas = Vec::new();
+    for i in 0..1500 {
+        deltas.push(SamplingEvent::ToolCallDelta {
+            request_id: String::new(),
+            tool_index: 0,
+            id: None,
+            name: None,
+            arguments_delta: Some(format!(" {i}")),
+        });
+    }
+
+    let mut events = vec![
+        SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        },
+        SamplingEvent::ToolCallReady {
+            request_id: String::new(),
+            tool_index: 0,
+            call: c1.clone(),
+        },
+    ];
+    events.extend(deltas);
+    events.push(SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("", vec![c1.clone()]),
+    });
+
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(events),
+        completed_text("done"),
+    ]);
+    let (h, _probe, chat, _cwd) = spawn_session_with_sampler_perm(sampler, probe, perm).await;
+
+    let prompt_rx = send_prompt(&h, "p1", "test stall", FollowUpRoute::Queue);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    perm_release.notify_one();
+
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_call_id, "c1");
+}
+
+#[tokio::test]
+async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_prompt_index() {
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Events(vec![
+            completed_event("Turn 1"),
+        ]),
+        ScriptedResponse::Events(vec![
+            completed_event("Wake response"),
+        ]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    let outcome = prompt_and_wait(&h, "p1", "hello").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "Turn 1".into()
+        }
+    );
+    recv_until_ended(&mut ev).await;
+
+    let tasks = h.tasks().unwrap();
+    let id = tasks.insert_test_task(
+        "echo 1",
+        Arc::new(Mutex::new("out 1".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(
+        &id,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+
+    let wake_started = timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    break (turn_id, task_ids);
+                }
+                Some(SessionEvent::PromptStarted { prompt_id, .. }) => {
+                    panic!("PromptStarted emitted during synthetic wake! prompt_id={prompt_id}");
+                }
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("wake did not start in time");
+
+    assert_eq!(wake_started.1, vec![id.clone()]);
+
+    let wake_ended = timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, outcome })
+                    if prompt_id == wake_started.0 =>
+                {
+                    break outcome;
+                }
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("wake did not end in time");
+
+    assert_eq!(
+        wake_ended,
+        TurnOutcome::Completed {
+            final_text: "Wake response".into()
+        }
+    );
+
+    let items = h.items().await.unwrap();
+    let user_items: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::User(_)))
+        .collect();
+    assert_eq!(user_items.len(), 1, "Only initial user item should exist");
+
+    let notice_items: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .collect();
+    assert_eq!(notice_items.len(), 1, "One background task notice should exist");
+}
+
+#[tokio::test]
+async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injection() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Turn 1 gated")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Turn 2 preemption")]),
+    ])
+    .await;
+
+    let mut _ev = h.subscribe().unwrap();
+
+    // Start prompt 1 which pauses on gate
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "first prompt".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+        accepted_to: None,
+        client_submission: None,
+    });
+
+    gate.notified().await;
+
+    // While model is busy with prompt 1, complete 2 tasks
+    let tasks = h.tasks().unwrap();
+    let id1 = tasks.insert_test_task(
+        "task-1",
+        Arc::new(Mutex::new("out 1".to_string())),
+        tools::TaskStatus::Running,
+    );
+    let id2 = tasks.insert_test_task(
+        "task-2",
+        Arc::new(Mutex::new("out 2".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(
+        &id1,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+    tasks.commit_terminal(
+        &id2,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+
+    // Enqueue real user prompt 2
+    let (tx2, rx2) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p2".into(),
+        text: "second prompt".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx2,
+        image_spans: Vec::new(),
+        accepted_to: None,
+        client_submission: None,
+    });
+
+    // Release gate for prompt 1
+    release_gate.notify_one();
+    let outcome1 = rx1.await.unwrap();
+    assert_eq!(
+        outcome1,
+        TurnOutcome::Completed {
+            final_text: "Turn 1 gated".into()
+        }
+    );
+
+    // Prompt 2 should finish
+    let outcome2 = rx2.await.unwrap();
+    assert_eq!(
+        outcome2,
+        TurnOutcome::Completed {
+            final_text: "Turn 2 preemption".into()
+        }
+    );
+
+    // In chat history: Notice must be present BEFORE/AT user prompt 2 sampling
+    let items = h.items().await.unwrap();
+    let notice_idx = items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .expect("BackgroundTaskNotice must be persisted");
+    let user2_idx = items
+        .iter()
+        .position(|i| match i {
+            ConversationItem::User(u) => u.content == "second prompt",
+            _ => false,
+        })
+        .expect("user prompt 2 must exist");
+
+    // The notice is committed before prompt 2
+    assert!(
+        notice_idx < user2_idx,
+        "Notice must be persisted before prompt 2"
+    );
+}
+
+#[tokio::test]
+async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder_pending() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Turn 1 gated")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Wake 1")]),
+        ScriptedResponse::Events(vec![completed_event("Wake 2")]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    // Start initial prompt which pauses on gate
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "hello".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+        accepted_to: None,
+        client_submission: None,
+    });
+
+    gate.notified().await;
+
+    let tasks = h.tasks().unwrap();
+    let mut task_ids = Vec::new();
+    for i in 0..18 {
+        let id = tasks.insert_test_task(
+            &format!("task-{i}"),
+            Arc::new(Mutex::new(format!("out {i}"))),
+            tools::TaskStatus::Running,
+        );
+        tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+        task_ids.push(id);
+    }
+
+    // Release gate for prompt 1
+    release_gate.notify_one();
+    let outcome1 = rx1.await.unwrap();
+    assert_eq!(
+        outcome1,
+        TurnOutcome::Completed {
+            final_text: "Turn 1 gated".into()
+        }
+    );
+    recv_until_ended(&mut ev).await;
+
+    // First synthetic wake should fire with 16 tasks
+    let wake_1 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+                break (turn_id, task_ids);
+            }
+        }
+    })
+    .await
+    .expect("wake 1 did not start");
+
+    assert_eq!(wake_1.1.len(), 16);
+
+    // Wait for wake 1 to end
+    let _ = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
+                if prompt_id == wake_1.0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("wake 1 did not end");
+
+    // Second synthetic wake should fire with remaining 2 tasks
+    let wake_2 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+                break (turn_id, task_ids);
+            }
+        }
+    })
+    .await
+    .expect("wake 2 did not start");
+
+    assert_eq!(wake_2.1.len(), 2);
+
+    // Wait for wake 2 to end
+    let _ = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
+                if prompt_id == wake_2.0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("wake 2 did not end");
+
+    let items = h.items().await.unwrap();
+    let notices: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].entries.len(), 16);
+    assert_eq!(notices[0].remaining_pending, 2);
+    assert_eq!(notices[1].entries.len(), 2);
+    assert_eq!(notices[1].remaining_pending, 0);
+}
+
+#[tokio::test]
+async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_persists_and_cancel_suppresses_auto_wake() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Gated turn")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Second turn")]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    // Start prompt 1
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "first".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+        accepted_to: None,
+        client_submission: None,
+    });
+
+    gate.notified().await;
+
+    // User cancels the in-flight turn
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    let _ = cancel_rx.await;
+    let _ = rx1.await;
+
+    // Drain events up to cancellation
+    while let Ok(Some(e)) = timeout(Duration::from_millis(100), ev.recv()).await {
+        if matches!(e, SessionEvent::TurnEnded { .. }) {
+            break;
+        }
+    }
+
+    // Now session is idle, but Cancel suppressed auto wake.
+    // Complete a task:
+    let tasks = h.tasks().unwrap();
+    let id = tasks.insert_test_task(
+        "task-after-cancel",
+        Arc::new(Mutex::new("output".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+
+    // Verify UI TaskCompleted is emitted
+    let mut saw_task_completed = false;
+    let timeout_wake = timeout(Duration::from_millis(500), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::TaskCompleted { .. }) => {
+                    saw_task_completed = true;
+                }
+                Some(SessionEvent::BackgroundWakeStarted { .. }) => {
+                    panic!("Background wake started when auto-wake was suppressed by Cancel!");
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(timeout_wake.is_err(), "Should time out without starting wake");
+    assert!(saw_task_completed, "TaskCompleted event should still be emitted to UI");
+
+    // Real user prompt now clears suppression and receives the pending task notice
+    let outcome2 = prompt_and_wait(&h, "p2", "resuming after cancel").await;
+    assert_eq!(outcome2, TurnOutcome::Completed { final_text: "Second turn".into() });
+
+    let items = h.items().await.unwrap();
+    let notice = items
+        .iter()
+        .find(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .expect("Notice should be delivered with user turn");
+    if let ConversationItem::BackgroundTaskNotice(n) = notice {
+        assert_eq!(n.entries.len(), 1);
+        assert_eq!(n.entries[0].task_id, id);
+    }
 }

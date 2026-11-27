@@ -28,7 +28,7 @@ fn encode_chat_completions_inner(
     max_completion_tokens: Option<u32>,
     include_usage: bool,
 ) -> Result<Value, ProviderStateError> {
-    let normalized = super::normalize_subagent_notices(&req.items)?;
+    let normalized = super::normalize_notices(&req.items)?;
     let mut body = json!({
         "model": req.model,
         "stream": true,
@@ -49,6 +49,8 @@ fn encode_chat_completions_inner(
             .collect::<Vec<_>>());
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!("none");
+        } else if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
         }
     }
     if let Some(limit) = max_completion_tokens {
@@ -193,14 +195,20 @@ fn take_reasoning(pending: &mut Vec<&str>) -> Option<String> {
 }
 
 fn encodes_chat_message(item: &ConversationItem) -> bool {
-    !matches!(
-        item,
+    match item {
+        ConversationItem::System(_)
+        | ConversationItem::User(_)
+        | ConversationItem::SystemReminder(_)
+        | ConversationItem::Assistant(_)
+        | ConversationItem::BackgroundTaskNotice(_)
+        | ConversationItem::AgentMessage(_)
+        | ConversationItem::TurnAborted(_) => true,
         ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::SessionMeta(_)
-            | ConversationItem::Route(_)
-    )
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_)
+        | ConversationItem::SessionMeta(_)
+        | ConversationItem::Route(_) => false,
+    }
 }
 
 fn push_non_tool(
@@ -251,10 +259,22 @@ fn push_non_tool(
             }
             messages.push(msg);
         }
-        ConversationItem::SubagentNotice(notice) => {
+        ConversationItem::BackgroundTaskNotice(notice) => {
             messages.push(json!({
                 "role": "user",
-                "content": super::notice::subagent_notice_fragment(notice),
+                "content": super::notice::background_task_notice_fragment(notice),
+            }));
+        }
+        ConversationItem::AgentMessage(msg) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::agent_message_fragment(msg),
+            }));
+        }
+        ConversationItem::TurnAborted(aborted) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::turn_aborted_fragment(aborted),
             }));
         }
         ConversationItem::ToolResult(_)

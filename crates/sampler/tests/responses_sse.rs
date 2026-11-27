@@ -26,6 +26,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,
@@ -898,7 +900,7 @@ fn function_call_keeps_an_fc_item_id_with_the_call_id() {
 
 #[test]
 fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
-    for call_id in ["a|fc_one", "a|fc_two"] {
+    for (call_id, messages_wire_id) in [("a|fc_one", "a_fc_one"), ("a|fc_two", "a_fc_two")] {
         for item_id in [Some("fc_actual"), None, Some("msg_1")] {
             for terminal_output in [true, false] {
                 let mut acc = ResponsesAccumulator::new(responses_scope());
@@ -970,12 +972,13 @@ fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
                             assert_eq!(body["messages"][1]["tool_call_id"], call_id);
                         }
                         ApiBackend::Messages => {
-                            // Messages requires [a-zA-Z0-9_-] ids; the stored
-                            // Responses id above must remain unchanged while the
-                            // call and result share the same valid wire id.
-                            let wire_id = call_id.replace('|', "_");
-                            assert_eq!(body["messages"][0]["content"][0]["id"], wire_id);
-                            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], wire_id);
+                            // Messages uses a request-local, normalized id for
+                            // both sides; the stored Responses id stays intact.
+                            assert_eq!(body["messages"][0]["content"][0]["id"], messages_wire_id);
+                            assert_eq!(
+                                body["messages"][1]["content"][0]["tool_use_id"],
+                                messages_wire_id
+                            );
                         }
                     }
                 }
@@ -983,3 +986,24 @@ fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
         }
     }
 }
+
+#[test]
+fn emits_tool_call_ready_on_output_item_done_before_response_completed() {
+    let mut acc = sampler::ResponsesAccumulator::new(
+        ProviderScope::new(ApiBackend::Responses, "openai", "gpt-5"),
+    );
+    let done_raw = r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"target_file\":\"a.rs\"}"}}"#;
+    let done_val: serde_json::Value = serde_json::from_str(done_raw).unwrap();
+    let deltas = acc.apply("response.output_item.done", &done_val, done_raw).unwrap();
+    assert_eq!(deltas.len(), 1);
+    match &deltas[0] {
+        sampler::Delta::ToolDone { index, call } => {
+            assert_eq!(*index, 0);
+            assert_eq!(call.name, "read_file");
+            assert_eq!(call.arguments, r#"{"target_file":"a.rs"}"#);
+        }
+        other => panic!("expected ToolDone, got {:?}", other),
+    }
+    assert!(!acc.completed, "stream must still be open when ToolDone fires");
+}
+

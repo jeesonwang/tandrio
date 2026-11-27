@@ -4,8 +4,9 @@ use chat::{
 };
 use protocol::conversation::messages::encode_messages;
 use protocol::{
-    ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ProviderScope, ReasoningItem,
-    SessionMetaItem, ToolCall, ToolResultItem, ToolSpec, ENVIRONMENT_CONTEXT_CLOSE_TAG,
+    AgentMessageDraft, AgentMessageItem, AgentMessageKind, ApiBackend, AssistantItem,
+    ConversationItem, ConversationRequest, ProviderScope, ReasoningItem, SessionMetaItem, ToolCall,
+    ToolResultItem, ToolSpec, TurnAbortedItem, ENVIRONMENT_CONTEXT_CLOSE_TAG,
     ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 use sha2::{Digest, Sha256};
@@ -814,4 +815,113 @@ async fn delete_subagents_directory_symlink_does_not_follow_target() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[tokio::test]
+async fn spawn_forked_preserves_unclosed_tools_until_first_build_request_fills_interrupted_before_turn_aborted(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    // Inherited prefix already contains notice_seq = 5 (e.g. an earlier parent AgentMessage);
+    // spawn_forked does NOT hardcode notice_seq = 1 for the child's initial task.
+    let forked = vec![
+        ConversationItem::system("child sys"),
+        ConversationItem::user("<environment_context>...</environment_context>"),
+        ConversationItem::system_reminder("<fork_context>FORK_BOUNDARY</fork_context>"),
+        ConversationItem::user("parent prompt"),
+        ConversationItem::AgentMessage(AgentMessageItem {
+            notice_seq: 5,
+            message_id: "prior-parent-msg".into(),
+            sender_session_id: "sess-peer".into(),
+            sender_path: "/root/peer".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::Message,
+            turn_id: None,
+            status: None,
+            body: "inherited msg".into(),
+            truncated: false,
+        }),
+        ConversationItem::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "c_read".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "c_spawn".into(),
+                    name: "spawn_agent".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        ),
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }),
+    ];
+    let handle = ChatStateHandle::spawn_forked(path.clone(), forked)
+        .await
+        .unwrap();
+    // Initial task is appended post-spawn via ChatActor, continuing strictly at high_water + 1 (seq = 6).
+    let receipt = handle
+        .append_agent_message(AgentMessageDraft {
+            message_id: "init-1".into(),
+            sender_session_id: "sess-root".into(),
+            sender_path: "/root".into(),
+            recipient_session_id: "sess-child".into(),
+            recipient_path: "/root/build".into(),
+            kind: AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "child initial task".into(),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.notice_seq, 6);
+    // Raw JSONL retains unclosed calls without creating User prompt_index or parent rewind points.
+    assert!(!chat::rewind::rewind_points_path(&path).exists());
+    let raw = handle.items().await.unwrap();
+    assert_eq!(
+        raw.iter()
+            .filter(|i| matches!(i, ConversationItem::ToolResult(_)))
+            .count(),
+        0
+    );
+    assert!(raw
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => u.prompt_index,
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .is_empty());
+    // First build_request synthesizes "interrupted" results immediately before TurnAborted.
+    let req = handle
+        .build_request(
+            vec![],
+            ProviderScope::new(ApiBackend::ChatCompletions, "p", "m"),
+        )
+        .await
+        .unwrap();
+    let tr_positions: Vec<usize> = req
+        .request
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, i)| {
+            matches!(i, ConversationItem::ToolResult(r) if r.content == "interrupted")
+                .then_some(idx)
+        })
+        .collect();
+    let aborted_pos = req
+        .request
+        .items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::TurnAborted(_)))
+        .unwrap();
+    assert_eq!(tr_positions.len(), 2);
+    assert!(tr_positions.into_iter().all(|p| p < aborted_pos));
 }

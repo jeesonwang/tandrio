@@ -18,9 +18,9 @@
 - 不改 `SetSkillEnabled`、写盘、斜杠解析、Skill 名规范化、MCP 连接、会话删盘语义。
 - `/model` `/copy` `/rewind` `/status` `/rename` `/queue` 底卡点窗外仍吞掉不关。
 - `InputEvent` 不新增变体。点窗外 / `[X]` 关窗不发事件。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 - 每个任务单独提交；不要 `git add .`。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 - **对齐断言必须用显示列宽，禁止 `str::find` 字节下标。** `›`（U+203A）和 `⌄`（U+2304）各 3 字节、1 列宽。`line_text` / `buffer_row` 拼接后 `find("Today A")` 在 `› Today A` 上是 `4`，在 `  Older C` 上是 `2`。
 
 ---
@@ -29,8 +29,8 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/modal_window.rs` | `ModalListRowKind::slot` + `modal_list_row_line` 符号槽/颜色 |
-| `crates/nanobuild/src/tui/app.rs` | 四窗集成断言；MCP 工具行缩进；`handle_modal_click` 点窗外关窗 |
+| `crates/tandrio/src/tui/modal_window.rs` | `ModalListRowKind::slot` + `modal_list_row_line` 符号槽/颜色 |
+| `crates/tandrio/src/tui/app.rs` | 四窗集成断言；MCP 工具行缩进；`handle_modal_click` 点窗外关窗 |
 
 执行顺序：**T1 → T2 → T3**。T1 必须连同 `app.rs` 里三条 `◆` 断言一起改，避免中间 commit 红。
 
@@ -39,8 +39,8 @@
 ### Task 1: 共享行 chrome + 四窗 `◆` 断言
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`（只改断言，不改 MCP 工具缩进、不改点击）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`（只改断言，不改 MCP 工具缩进、不改点击）
 
 **Interfaces:**
 - Consumes: 现有 `modal_list_row_line(label, right, width, selected, kind) -> Line`
@@ -256,7 +256,7 @@
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond selected_plain_leaf_uses_chevron_and_branch_purple header_and_leaf_titles_share_column selected_header_keeps_fold_glyph selected_expandable_leaf_keeps_fold_glyph_in_branch_purple expandable_leaf_uses_chevron_when_collapsed resume_modal_uses_caret_column_leaves help_modal_plain_leaves_use_caret_slot skills_modal_puts_source_in_right_column -- --nocapture
+cargo test -p tandrio --lib --offline -- unselected_plain_leaf_reserves_caret_column_without_diamond selected_plain_leaf_uses_chevron_and_branch_purple header_and_leaf_titles_share_column selected_header_keeps_fold_glyph selected_expandable_leaf_keeps_fold_glyph_in_branch_purple expandable_leaf_uses_chevron_when_collapsed resume_modal_uses_caret_column_leaves help_modal_plain_leaves_use_caret_slot skills_modal_puts_source_in_right_column -- --nocapture
 ```
 
 Expected: 新 unit tests FAIL（仍是 `◆` / 叶子标题在 4 列）。`selected_header_keeps_fold_glyph` 可能已 PASS。三条 `app.rs` 测试 FAIL（仍有 `◆` 或找不到 `›` 在标题左侧两列）。
@@ -333,7 +333,7 @@ Run: 同 Step 2。Expected: PASS。
 再跑：
 
 ```bash
-cargo test -p nanobuild --lib --offline -- modal_ resume_modal skills_modal help_modal mcps_server_row --quiet
+cargo test -p tandrio --lib --offline -- modal_ resume_modal skills_modal help_modal mcps_server_row --quiet
 ```
 
 Expected: 上述全绿。MCP 工具行缩进仍是 6 空格，T2 再改；本任务不要为此改产品代码。
@@ -341,7 +341,7 @@ Expected: 上述全绿。MCP 工具行缩进仍是 6 空格，T2 再改；本任
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/modal_window.rs crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 fix(tui): align modal leaf chrome with Codex caret column
 
@@ -356,7 +356,7 @@ EOF
 ### Task 2: MCP 工具行缩进
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`render_mcps_modal` 工具行；`mcps_server_row_uses_chevron_until_tools_expand`）
+- Modify: `crates/tandrio/src/tui/app.rs`（`render_mcps_modal` 工具行；`mcps_server_row_uses_chevron_until_tools_expand`）
 
 **Interfaces:**
 - Consumes: T1 的 2 列符号槽（服务器标题从列 2 起）
@@ -381,7 +381,7 @@ EOF
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- mcps_server_row_uses_chevron_until_tools_expand -- --nocapture
+cargo test -p tandrio --lib --offline -- mcps_server_row_uses_chevron_until_tools_expand -- --nocapture
 ```
 
 Expected: FAIL，`echo_x` 比 `docs_x + 2` 更大（今日 6 空格相对新的标题列偏右 2）。
@@ -404,12 +404,12 @@ Expected: FAIL，`echo_x` 比 `docs_x + 2` 更大（今日 6 空格相对新的�
 
 - [x] **Step 4: 跑测确认通过**
 
-Run: 同 Step 2，再 `cargo test -p nanobuild --lib --offline -- mcps_ --quiet`。Expected: PASS。
+Run: 同 Step 2，再 `cargo test -p tandrio --lib --offline -- mcps_ --quiet`。Expected: PASS。
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 fix(tui): indent MCP tool rows under the modal title column
 EOF
@@ -421,7 +421,7 @@ EOF
 ### Task 3: 点窗外关窗
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`handle_modal_click`；鼠标测试）
+- Modify: `crates/tandrio/src/tui/app.rs`（`handle_modal_click`；鼠标测试）
 
 **Interfaces:**
 - Consumes: 现有 `close_modal()`、`modal_chrome.popup_area`、`modal_pointer_capture`（`close_modal` **不清** capture）
@@ -510,7 +510,7 @@ EOF
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- help_modal_click_outside_closes_without_selecting_scrollback resume_modal_click_inside_padding_does_not_close skills_modal_click_outside_closes_even_while_searching resume_modal_click_outside_closes_pending_delete -- --nocapture
+cargo test -p tandrio --lib --offline -- help_modal_click_outside_closes_without_selecting_scrollback resume_modal_click_inside_padding_does_not_close skills_modal_click_outside_closes_even_while_searching resume_modal_click_outside_closes_pending_delete -- --nocapture
 ```
 
 Expected: 三条关窗测试 FAIL（窗仍开着）。`resume_modal_click_inside_padding_does_not_close` 已 PASS。
@@ -539,7 +539,7 @@ Expected: 三条关窗测试 FAIL（窗仍开着）。`resume_modal_click_inside
 Run: 同 Step 2。再跑：
 
 ```bash
-cargo test -p nanobuild --lib --offline --quiet
+cargo test -p tandrio --lib --offline --quiet
 ```
 
 Expected: 全绿。`copy`/`status`/`model` 的 click-outside 测试仍开着那些叠层。无 `dead_code`（`MODAL_DIAMOND` 已在 T1 删除）。
@@ -547,7 +547,7 @@ Expected: 全绿。`copy`/`status`/`model` 的 click-outside 测试仍开着那�
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 fix(tui): close modal windows on click outside
 

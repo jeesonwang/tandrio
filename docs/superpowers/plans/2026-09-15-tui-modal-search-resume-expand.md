@@ -18,9 +18,9 @@
 - 打开即可过滤；空 `/` 仍只聚焦。`e` 进搜索，不展开。
 - Resume Enter 仍 resume。点叶子只选中，不展开。
 - Conversation「6」是消息条数。jsonl 尾扫 1 MiB。`Metadata::created()` 失败画 `-`，不用 Linux ctime。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`；chat crate 测：`cargo test -p chat --lib --offline <filter>`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`；chat crate 测：`cargo test -p chat --lib --offline <filter>`。
 - 每个任务单独提交；不要 `git add .`。
-- crate 名是 `nanobuild` 和 `chat`。
+- crate 名是 `tandrio` 和 `chat`。
 
 ---
 
@@ -28,11 +28,11 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/modal_window.rs` | `Type to search`、分割线、行 painter 的 FollowTitle / 徽章 |
-| `crates/nanobuild/src/tui/modal_list.rs` | `visible_rows` 可跳过组头 |
-| `crates/nanobuild/src/tui/app.rs` | 四窗 layout；Skills 列；Resume 扁平与展开绘制/键/命中 |
-| `crates/nanobuild/src/extensions_ui.rs` | `skill_modal_badge`；Resume 时间/字段格式化；删除 TUI 对年龄组的依赖 |
-| `crates/nanobuild/src/session_ui.rs` | `SessionPickerEntry` 增加 id / created_at / git_branch |
+| `crates/tandrio/src/tui/modal_window.rs` | `Type to search`、分割线、行 painter 的 FollowTitle / 徽章 |
+| `crates/tandrio/src/tui/modal_list.rs` | `visible_rows` 可跳过组头 |
+| `crates/tandrio/src/tui/app.rs` | 四窗 layout；Skills 列；Resume 扁平与展开绘制/键/命中 |
+| `crates/tandrio/src/extensions_ui.rs` | `skill_modal_badge`；Resume 时间/字段格式化；删除 TUI 对年龄组的依赖 |
+| `crates/tandrio/src/session_ui.rs` | `SessionPickerEntry` 增加 id / created_at / git_branch |
 | `crates/chat/src/session_preview.rs` | 会话 id、created_at、git_branch 扫描；Conversation 尾扫 |
 | `crates/chat/src/lib.rs` | 导出新类型与函数 |
 | `README.md` / `README.zh-CN.md` | `/skills` 徽章文案、`/resume` 可展开 |
@@ -44,8 +44,8 @@
 ### Task 1: `Type to search` + 搜索栏下分割线
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`（`render_search_bar` 占位；新增 `paint_search_divider`、`modal_search_stack`）
-- Modify: `crates/nanobuild/src/tui/app.rs`（四张窗 content：搜索 → 分割线 → 列表；`help_list_view_rows` / `skills_list_view_rows` / `mcps_list_view_rows` / `resume_list_view_rows` 各多减 1 行）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`（`render_search_bar` 占位；新增 `paint_search_divider`、`modal_search_stack`）
+- Modify: `crates/tandrio/src/tui/app.rs`（四张窗 content：搜索 → 分割线 → 列表；`help_list_view_rows` / `skills_list_view_rows` / `mcps_list_view_rows` / `resume_list_view_rows` 各多减 1 行）
 - Test: 同文件现有 `search_bar_*` 与 `help_modal_is_centered_and_not_a_bottom_card`、`resume_picker_overlays_history_and_emits_selected_path`、skills 搜索占位测试
 
 **Interfaces:**
@@ -121,7 +121,7 @@
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p nanobuild --lib --offline search_bar_placeholder_is_type_to_search search_divider_fills_row_with_dim_box_drawing modal_search_stack_puts_divider_between_search_and_list -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline search_bar_placeholder_is_type_to_search search_divider_fills_row_with_dim_box_drawing modal_search_stack_puts_divider_between_search_and_list -- --nocapture`
 
 Expected: FAIL，`paint_search_divider` / `modal_search_stack` 未定义，或占位仍是 ` / to search`。
 
@@ -187,14 +187,14 @@ pub fn modal_search_stack(content: Rect, extra_top: u16) -> Option<(Rect, Rect, 
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline search_bar_placeholder_is_type_to_search search_divider_fills_row_with_dim_box_drawing modal_search_stack_puts_divider_between_search_and_list help_modal_is_centered_and_not_a_bottom_card resume_picker_overlays_history_and_emits_selected_path skills_modal_esc_after_slash_unfocuses_search_without_closing -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline search_bar_placeholder_is_type_to_search search_divider_fills_row_with_dim_box_drawing modal_search_stack_puts_divider_between_search_and_list help_modal_is_centered_and_not_a_bottom_card resume_picker_overlays_history_and_emits_selected_path skills_modal_esc_after_slash_unfocuses_search_without_closing -- --nocapture`
 
-Expected: PASS。再跑 `cargo test -p nanobuild --lib --offline` 修仍断言 `/ to search` 的测试。
+Expected: PASS。再跑 `cargo test -p tandrio --lib --offline` 修仍断言 `/ to search` 的测试。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/modal_window.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): use Type to search and a divider under the modal search bar"
 ```
 
@@ -203,9 +203,9 @@ git commit -m "feat(tui): use Type to search and a divider under the modal searc
 ### Task 2: Skills `[disabled]` + FollowTitle 右栏
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`（`ModalListRightAlign`、`ModalListBadge`、`modal_list_row_line_with`）
-- Modify: `crates/nanobuild/src/extensions_ui.rs`（新增 `skill_modal_badge`；**不要**改 `skill_badge`，回退表格仍是 `user/model`）
-- Modify: `crates/nanobuild/src/tui/app.rs`（`paint_modal_leaf` 增加 align/badge/dim_label；`skills_skill_columns` 不再把徽章编进 label）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`（`ModalListRightAlign`、`ModalListBadge`、`modal_list_row_line_with`）
+- Modify: `crates/tandrio/src/extensions_ui.rs`（新增 `skill_modal_badge`；**不要**改 `skill_badge`，回退表格仍是 `user/model`）
+- Modify: `crates/tandrio/src/tui/app.rs`（`paint_modal_leaf` 增加 align/badge/dim_label；`skills_skill_columns` 不再把徽章编进 label）
 - Modify: `README.md`、`README.zh-CN.md`（`/skills` 列表说明：开着无徽章，关掉 `[disabled]`；不要写 `enabled`）
 
 **Interfaces:**
@@ -392,7 +392,7 @@ pub fn skill_modal_badge(skill: &SkillInfo) -> Option<&'static str>;
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p nanobuild --lib --offline skill_modal_badge_only_marks_disabled follow_title_puts_right_column_after_label_not_at_edge disabled_unselected_skill_dims_name_and_paints_error_badge disabled_selected_skill_keeps_error_badge_and_purple_title skills_modal_hides_eligibility_and_marks_disabled -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline skill_modal_badge_only_marks_disabled follow_title_puts_right_column_after_label_not_at_edge disabled_unselected_skill_dims_name_and_paints_error_badge disabled_selected_skill_keeps_error_badge_and_purple_title skills_modal_hides_eligibility_and_marks_disabled -- --nocapture`
 
 Expected: FAIL，新函数未定义。
 
@@ -417,14 +417,14 @@ README：把 “user/model eligibility” 改成关掉显示 `[disabled]`，开�
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline skill_modal_badge follow_title_puts disabled_unselected_skill disabled_selected_skill skills_modal_hides_eligibility format_skills_status_uses_kind -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline skill_modal_badge follow_title_puts disabled_unselected_skill disabled_selected_skill skills_modal_hides_eligibility format_skills_status_uses_kind -- --nocapture`
 
 Expected: PASS。`format_skills_status` 仍含 `user/model`。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/extensions_ui.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/modal_window.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/extensions_ui.rs README.md README.zh-CN.md
 git commit -m "feat(tui): show [disabled] on skills and left-align the description"
 ```
 
@@ -433,9 +433,9 @@ git commit -m "feat(tui): show [disabled] on skills and left-align the descripti
 ### Task 3: Resume 去掉 Today / This week / Older
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_list.rs`（`visible_rows_ex(..., headers: bool)`）
-- Modify: `crates/nanobuild/src/tui/app.rs`（`prepare_resume_modal` / `resume_modal_groups` 单组平铺；绘制与键用 `headers: false`；改 `resume_picker_groups_today_and_older`、`resume_modal_uses_caret_column_leaves`）
-- Modify: `crates/nanobuild/src/extensions_ui.rs`（TUI 不再调用 `resume_age_group` / `resume_group_header`；若无引用则删除这两个函数、`ResumeAgeGroup` 及其测试）
+- Modify: `crates/tandrio/src/tui/modal_list.rs`（`visible_rows_ex(..., headers: bool)`）
+- Modify: `crates/tandrio/src/tui/app.rs`（`prepare_resume_modal` / `resume_modal_groups` 单组平铺；绘制与键用 `headers: false`；改 `resume_picker_groups_today_and_older`、`resume_modal_uses_caret_column_leaves`）
+- Modify: `crates/tandrio/src/extensions_ui.rs`（TUI 不再调用 `resume_age_group` / `resume_group_header`；若无引用则删除这两个函数、`ResumeAgeGroup` 及其测试）
 
 **Interfaces:**
 - Consumes: 现有 `visible_rows(groups, state)`
@@ -509,7 +509,7 @@ Resume 单组：`id: "sessions"`，`label: ""`（反正不画），items 按 `st
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p nanobuild --lib --offline resume_picker_is_flat_mtime_list_without_age_headers visible_rows_ex_can_omit_headers resume_modal_uses_caret_column_leaves -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_picker_is_flat_mtime_list_without_age_headers visible_rows_ex_can_omit_headers resume_modal_uses_caret_column_leaves -- --nocapture`
 
 Expected: FAIL，仍画出 `Today (` 或 `visible_rows_ex` 未定义。
 
@@ -523,14 +523,14 @@ Expected: FAIL，仍画出 `Today (` 或 `visible_rows_ex` 未定义。
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline resume_picker_is_flat resume_picker_overlays resume_modal_uses_caret visible_rows_ex_can_omit -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_picker_is_flat resume_picker_overlays resume_modal_uses_caret visible_rows_ex_can_omit -- --nocapture`
 
 Expected: PASS。再跑全库，修仍找 `Today (` 组头的 Resume 测试。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_list.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/extensions_ui.rs
+git add crates/tandrio/src/tui/modal_list.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/extensions_ui.rs
 git commit -m "feat(tui): flatten the resume modal and drop age-group headers"
 ```
 
@@ -541,11 +541,11 @@ git commit -m "feat(tui): flatten the resume modal and drop age-group headers"
 **Files:**
 - Modify: `crates/chat/src/session_preview.rs`
 - Modify: `crates/chat/src/lib.rs`（导出）
-- Modify: `crates/nanobuild/src/session_ui.rs`（`SessionPickerEntry` 字段；`resume_picker_entries` 填充）
-- Modify: `crates/nanobuild/src/extensions_ui.rs`（`format_relative_time_long`、`format_session_timestamp`、`format_resume_session_value`）
-- Modify: `crates/nanobuild/src/tui/app.rs` 测试里的 `picker_entry` 补默认字段（`resume_entries()` 走它）
-- Modify: `crates/nanobuild/src/session_ui.rs` 约 3502 行另一处 `SessionPickerEntry { ... }` 字面量，同样补 `id` / `created_at` / `git_branch`
-- Test: `crates/chat/src/session_preview.rs`、`crates/nanobuild/src/extensions_ui.rs`、`crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/session_ui.rs`（`SessionPickerEntry` 字段；`resume_picker_entries` 填充）
+- Modify: `crates/tandrio/src/extensions_ui.rs`（`format_relative_time_long`、`format_session_timestamp`、`format_resume_session_value`）
+- Modify: `crates/tandrio/src/tui/app.rs` 测试里的 `picker_entry` 补默认字段（`resume_entries()` 走它）
+- Modify: `crates/tandrio/src/session_ui.rs` 约 3502 行另一处 `SessionPickerEntry { ... }` 字面量，同样补 `id` / `created_at` / `git_branch`
+- Test: `crates/chat/src/session_preview.rs`、`crates/tandrio/src/extensions_ui.rs`、`crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: 现有 `session_picker_title`、`scan_conversation_items`、`ConversationItem::is_environment_context`
@@ -749,7 +749,7 @@ Run: `cargo test -p chat --lib --offline session_picker_meta_reads_branch_and_cr
 
 Expected: FAIL，符号未定义。
 
-Run: `cargo test -p nanobuild --lib --offline format_relative_time_long_matches_codex_buckets format_resume_session_value_joins_title_and_id -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline format_relative_time_long_matches_codex_buckets format_resume_session_value_joins_title_and_id -- --nocapture`
 
 Expected: FAIL。
 
@@ -775,14 +775,14 @@ Expected: FAIL。
 
 Run: `cargo test -p chat --lib --offline session_picker_meta_reads_branch_and_created_at transcript_preview_from_tail_returns_last_six_messages transcript_preview_from_tail_blank_user_is_empty -- --nocapture`
 
-Run: `cargo test -p nanobuild --lib --offline format_relative_time_long format_resume_session_value resume_picker_entries_exclude_current -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline format_relative_time_long format_resume_session_value resume_picker_entries_exclude_current -- --nocapture`
 
 Expected: PASS。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/chat/src/session_preview.rs crates/chat/src/lib.rs crates/nanobuild/src/session_ui.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/extensions_ui.rs crates/nanobuild/src/tui/app.rs
+git add crates/chat/src/session_preview.rs crates/chat/src/lib.rs crates/tandrio/src/session_ui.rs crates/tandrio/src/session_ui_tests.rs crates/tandrio/src/extensions_ui.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(chat): load resume picker metadata and transcript tail previews"
 ```
 
@@ -791,8 +791,8 @@ git commit -m "feat(chat): load resume picker metadata and transcript tail previ
 ### Task 5: Resume `←`/`→` 展开 Codex 详情块
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`SessionPickerState.expanded` / `transcript_cache`；`handle_session_picker_key` 叶子 `Left`/`Right`；`render_resume_modal` 按绘制高度画详情和 hits；底栏 `←/→ expand`；`set_session_picker` 重置逻辑）
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`（可选：`resume_expanded_detail_lines(...)` -> `Vec<Line<'static>>`，避免 `app.rs` 再膨胀）
+- Modify: `crates/tandrio/src/tui/app.rs`（`SessionPickerState.expanded` / `transcript_cache`；`handle_session_picker_key` 叶子 `Left`/`Right`；`render_resume_modal` 按绘制高度画详情和 hits；底栏 `←/→ expand`；`set_session_picker` 重置逻辑）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`（可选：`resume_expanded_detail_lines(...)` -> `Vec<Line<'static>>`，避免 `app.rs` 再膨胀）
 - Modify: `README.md` / `README.zh-CN.md`（`/resume`：可展开会话详情，不写时间分组）
 
 **Interfaces:**
@@ -1003,7 +1003,7 @@ fn resume_expanded_detail_lines(
 
 - [ ] **Step 2: 跑测试，确认 RED**
 
-Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands_codex_details_and_left_collapses resume_click_maps_through_expanded_detail_height resume_detail_hits_use_leaf_index_without_group_id resume_filter_does_not_clear_expanded resume_refresh_keeps_expanded_if_path_remains resume_expanded_missing_preview_keeps_conversation_header -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_arrow_right_expands_codex_details_and_left_collapses resume_click_maps_through_expanded_detail_height resume_detail_hits_use_leaf_index_without_group_id resume_filter_does_not_clear_expanded resume_refresh_keeps_expanded_if_path_remains resume_expanded_missing_preview_keeps_conversation_header -- --nocapture`
 
 Expected: FAIL，`Right` 无操作，缓冲无 `Session:`；或两条标题仍相邻（`y == first_y + 1`）。  
 不要用「点一下不展开 + 按 e」当 RED：那是今日已有行为，会假绿。
@@ -1024,18 +1024,18 @@ README `/resume` 句：去掉时间分组暗示，写可 `←`/`→` 展开详�
 
 - [ ] **Step 4: 跑测试，确认 GREEN**
 
-Run: `cargo test -p nanobuild --lib --offline resume_arrow_right_expands resume_click_maps_through resume_detail_hits_use_leaf resume_filter_does_not_clear resume_refresh_keeps_expanded resume_expanded_missing resume_picker_is_flat resume_picker_overlays -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_arrow_right_expands resume_click_maps_through resume_detail_hits_use_leaf resume_filter_does_not_clear resume_refresh_keeps_expanded resume_expanded_missing resume_picker_is_flat resume_picker_overlays -- --nocapture`
 
 Expected: PASS。回归：打开 Resume 后 `key('e')` 仍只把 `query` 变成 `"e"`，不出现 `Session:`。
 
-Run: `cargo test -p nanobuild --lib --offline` 与 `cargo test -p chat --lib --offline`
+Run: `cargo test -p tandrio --lib --offline` 与 `cargo test -p chat --lib --offline`
 
 Expected: 全绿。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/modal_window.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/modal_window.rs README.md README.zh-CN.md
 git commit -m "feat(tui): expand resume sessions with Codex-style details"
 ```
 

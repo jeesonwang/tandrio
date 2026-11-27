@@ -15,7 +15,7 @@ fn sample_req(arguments: &str) -> ConversationRequest {
     ConversationRequest::new(
         scope(ApiBackend::ChatCompletions, "test", "grok-4"),
         vec![
-            ConversationItem::system("you are nanobuild"),
+            ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
                 "",
@@ -251,6 +251,7 @@ fn opaque_items_are_skipped_entirely() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -284,6 +285,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -382,7 +384,7 @@ fn data_png() -> ImageRef {
 fn chat_tool_images_are_a_following_user_message() {
     let escaped_id = "call]\nid";
     let items = vec![
-        ConversationItem::system("you are nanobuild"),
+        ConversationItem::system("you are tandrio"),
         user_item("look", vec![ImageRef::remote("https://x/i.png").unwrap()]),
         tool_item("call_1", "note", vec![data_png()]),
         tool_item(
@@ -399,7 +401,7 @@ fn chat_tool_images_are_a_following_user_message() {
     let persisted_json = serde_json::to_string(&req.items).unwrap();
     assert!(!persisted_json.contains(UNTRUSTED_TOOL_IMAGE_PREFACE));
     match &req.items[0] {
-        ConversationItem::System(system) => assert_eq!(system.content, "you are nanobuild"),
+        ConversationItem::System(system) => assert_eq!(system.content, "you are tandrio"),
         other => panic!("{other:?}"),
     }
 
@@ -416,7 +418,7 @@ fn chat_tool_images_are_a_following_user_message() {
     assert_eq!(synthetic_at, 4);
     assert_eq!(messages[2]["role"].as_str(), Some("tool"));
     assert_eq!(messages[3]["role"].as_str(), Some("tool"));
-    let system = format!("you are nanobuild\n\n{UNTRUSTED_TOOL_IMAGE_PARAGRAPH}");
+    let system = format!("you are tandrio\n\n{UNTRUSTED_TOOL_IMAGE_PARAGRAPH}");
     assert_eq!(messages[0]["content"].as_str(), Some(system.as_str()));
     assert_eq!(
         messages[0]["content"]
@@ -647,6 +649,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let messages = encode_chat_completions(&req).unwrap()["messages"].clone();
     assert_eq!(messages.as_array().unwrap().len(), 3);
@@ -712,4 +715,15 @@ fn packed_responses_tool_id_uses_the_call_id_on_the_chat_wire() {
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages[0]["tool_calls"][0]["id"], "c1");
     assert_eq!(messages[1]["tool_call_id"], "c1");
+}
+
+#[test]
+fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
+    let mut req = sample_req("{}").with_parallel_tool_calls(true);
+    let body = encode_chat_completions(&req).unwrap();
+    assert_eq!(body["parallel_tool_calls"], serde_json::json!(true));
+
+    req.tool_choice = ToolChoice::None;
+    let body = encode_chat_completions(&req).unwrap();
+    assert!(body.get("parallel_tool_calls").is_none());
 }

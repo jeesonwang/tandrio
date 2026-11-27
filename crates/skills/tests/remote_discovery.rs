@@ -140,7 +140,7 @@ impl DiscoverySource for CancelledSource {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
-            if path == PathBuf::from("/remote/project/.nanobuild/skills/SKILL.md") {
+            if path == PathBuf::from("/remote/project/.tandrio/skills/SKILL.md") {
                 Ok(b"---\nname: first\ndescription: First skill\n---\nContent.\n".to_vec())
             } else {
                 Err(SkillSourceError::cancelled())
@@ -154,7 +154,7 @@ impl DiscoverySource for CancelledSource {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stage = self.stage;
         Box::pin(async move {
-            let first_root = PathBuf::from("/remote/project/.nanobuild/skills");
+            let first_root = PathBuf::from("/remote/project/.tandrio/skills");
             let second_root = PathBuf::from("/remote/project/.agents/skills");
             if path == first_root || stage == 2 {
                 Ok(vec![SkillSourceEntry {

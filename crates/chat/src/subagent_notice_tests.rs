@@ -1,35 +1,63 @@
 use std::sync::Arc;
 
 use protocol::{
-    ApiBackend, ConversationItem, ProviderScope, SubagentNoticeDraft, SubagentNoticeItem,
-    SubagentNoticeStatus, TokenUsage, ToolCall, UsageCompleteness,
+    AgentMessageDraft, AgentMessageItem, AgentMessageKind, AgentTurnStatus, ApiBackend,
+    BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus,
+    ConversationItem, ProviderScope, SessionMetaItem, TokenUsage, ToolCall, TurnAbortedItem,
+    UsageCompleteness, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 
 use crate::persist_fault::fail_atomic_replace_for;
 use crate::{
-    assemble_compacted_history, is_compactable, last_user_index, prepare_compact_history,
-    prepare_lossy_history, ChatError, ChatStateHandle, CompactCommitBudget, RequestAnchor,
+    assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
+    fit_skeleton_working_tail, is_compactable, is_fork_boundary_reminder, last_turn_anchor_index,
+    last_user_index, merge_rewind_history, overlay_live_envelope, prepare_compact_history,
+    prepare_lossy_history, ChatError, ChatStateHandle, CompactAssembleOptions, CompactCommitBudget,
+    RequestAnchor, CONTINUATION_PREFIX,
 };
 
 fn scope() -> ProviderScope {
     ProviderScope::new(ApiBackend::ChatCompletions, "test", "notice-model")
 }
 
-fn draft(agent: &str, submission: &str, message: impl Into<String>) -> SubagentNoticeDraft {
-    SubagentNoticeDraft {
-        agent_id: agent.into(),
-        status: SubagentNoticeStatus::Completed,
-        submission_id: submission.into(),
-        message: message.into(),
-        result_truncated: false,
+fn draft(agent: &str, submission: &str, message: impl Into<String>) -> AgentMessageDraft {
+    AgentMessageDraft {
+        message_id: format!("{agent}-{submission}"),
+        sender_session_id: format!("sess-{agent}"),
+        sender_path: format!("/root/{agent}"),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some(submission.into()),
+        status: Some(AgentTurnStatus::Completed),
+        body: message.into(),
+        truncated: false,
     }
 }
 
-fn notices(items: &[ConversationItem]) -> Vec<&SubagentNoticeItem> {
+fn bg_draft(delivery_id: &str, task_id: &str, summary: &str) -> BackgroundTaskNoticeDraft {
+    BackgroundTaskNoticeDraft {
+        delivery_id: delivery_id.into(),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: task_id.into(),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(150),
+            label: "test-task".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: summary.into(),
+    }
+}
+
+fn notices(items: &[ConversationItem]) -> Vec<&AgentMessageItem> {
     items
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice),
+            ConversationItem::AgentMessage(notice) => Some(notice),
             _ => None,
         })
         .collect()
@@ -77,13 +105,13 @@ async fn subagent_notice_preserves_tool_pairing() {
     .await
     .unwrap();
     let first = chat
-        .append_subagent_notice(draft("agent", "sub-1", "notice-mid"))
+        .append_agent_message(draft("agent", "sub-1", "notice-mid"))
         .await
         .unwrap();
     chat.push_item(ConversationItem::tool_result("call-a", "result-a"))
         .await
         .unwrap();
-    chat.append_subagent_notice(draft("agent", "sub-2", "notice-between"))
+    chat.append_agent_message(draft("agent", "sub-2", "notice-between"))
         .await
         .unwrap();
     chat.push_item(ConversationItem::tool_result("call-b", "result-b"))
@@ -92,7 +120,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     let stored = chat.items().await.unwrap();
     let messages: Vec<&str> = notices(&stored)
         .iter()
-        .map(|notice| notice.message.as_str())
+        .map(|notice| notice.body.as_str())
         .collect();
     assert_eq!(messages, ["notice-mid", "notice-between"]);
     let call_at = stored
@@ -102,7 +130,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     let mid_at = stored
         .iter()
         .position(
-            |item| matches!(item, ConversationItem::SubagentNotice(n) if n.message == "notice-mid"),
+            |item| matches!(item, ConversationItem::AgentMessage(n) if n.body == "notice-mid"),
         )
         .unwrap();
     let result_a = stored
@@ -129,7 +157,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     assert_eq!(notices(&reloaded_items).len(), 2);
 
     let duplicate = reloaded
-        .append_subagent_notice(draft("agent", "sub-1", "other-body"))
+        .append_agent_message(draft("agent", "sub-1", "other-body"))
         .await
         .unwrap();
     assert_eq!(duplicate.notice_seq, first.notice_seq);
@@ -141,7 +169,7 @@ async fn subagent_notice_preserves_tool_pairing() {
         .await
         .unwrap();
     broken
-        .append_subagent_notice(draft("agent", "gap", "between"))
+        .append_agent_message(draft("agent", "gap", "between"))
         .await
         .unwrap();
     broken.push_user_message("real-user".into()).await.unwrap();
@@ -172,7 +200,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     let anchor: RequestAnchor = built.anchor.clone();
     assert_eq!(anchor.notice_seq, 0);
     let receipt = chat
-        .append_subagent_notice(draft("agent", "inflight", "n".repeat(40)))
+        .append_agent_message(draft("agent", "inflight", "n".repeat(40)))
         .await
         .unwrap();
     assert!(receipt.notice_seq > anchor.notice_seq);
@@ -187,7 +215,13 @@ async fn subagent_notice_preserves_inflight_usage() {
     let ledger = chat.usage_snapshot().await.unwrap();
     assert_eq!(ledger.authoritative_total, Some(1000));
     assert_eq!(ledger.authoritative_notice_seq, anchor.notice_seq);
-    assert_eq!(ledger.estimated_since_model, 40u64.div_ceil(4));
+    let stored_items = chat.items().await.unwrap();
+    let expected_tokens = notices(&stored_items)
+        .into_iter()
+        .map(|msg| protocol::agent_message_fragment(msg).len())
+        .sum::<usize>()
+        .div_ceil(4) as u64;
+    assert_eq!(ledger.estimated_since_model, expected_tokens);
     assert_eq!(
         ledger.usage_anchor_item_count,
         chat.items().await.unwrap().len() as u64
@@ -257,7 +291,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     failed.push_user_message("ask".into()).await.unwrap();
     let built = failed.build_request(Vec::new(), scope()).await.unwrap();
     let kept = failed
-        .append_subagent_notice(draft("agent", "kept", "kept-notice"))
+        .append_agent_message(draft("agent", "kept", "kept-notice"))
         .await
         .unwrap();
     fail_atomic_replace_for(failed.path());
@@ -331,7 +365,7 @@ async fn compact_mismatch_keeps_notice_receipt() {
     meta.usage.authoritative_total = Some(1000);
     meta.notice_seq_high_water = 1;
     meta.notice_receipts
-        .insert(crate::usage::notice_key("agent", "sub"), 1);
+        .insert(crate::usage::agent_turn_result_key("sess-agent", "sub"), 1);
     crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     assert_eq!(
@@ -339,7 +373,7 @@ async fn compact_mismatch_keeps_notice_receipt() {
         None
     );
     let receipt = chat
-        .append_subagent_notice(draft("agent", "sub", "again"))
+        .append_agent_message(draft("agent", "sub", "again"))
         .await
         .unwrap();
     assert_eq!(receipt.notice_seq, 1);
@@ -357,7 +391,7 @@ async fn prompt_index_repair_keeps_notice_receipts() {
     meta.history_epoch = 4;
     meta.notice_seq_high_water = 9;
     meta.notice_receipts
-        .insert(crate::usage::notice_key("agent", "sub"), 9);
+        .insert(crate::usage::agent_turn_result_key("sess-agent", "sub"), 9);
     crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
 
     let chat = ChatStateHandle::load(path.clone(), "sys".into())
@@ -371,12 +405,12 @@ async fn prompt_index_repair_keeps_notice_receipts() {
     assert_eq!(
         stored
             .notice_receipts
-            .get(&crate::usage::notice_key("agent", "sub")),
+            .get(&crate::usage::agent_turn_result_key("sess-agent", "sub")),
         Some(&9)
     );
     assert!(stored.next_prompt_index >= 4);
     let receipt = chat
-        .append_subagent_notice(draft("agent", "sub", "again"))
+        .append_agent_message(draft("agent", "sub", "again"))
         .await
         .unwrap();
     assert_eq!(receipt.notice_seq, 9);
@@ -388,7 +422,7 @@ async fn subagent_notice_commit_sample_is_atomic() {
     chat.push_user_message("ask".into()).await.unwrap();
     let built = chat.build_request(Vec::new(), scope()).await.unwrap();
     let kept = chat
-        .append_subagent_notice(draft("agent", "kept", "kept-notice"))
+        .append_agent_message(draft("agent", "kept", "kept-notice"))
         .await
         .unwrap();
     let before_len = chat.items().await.unwrap().len();
@@ -474,7 +508,7 @@ async fn subagent_notice_survives_commit_rules() {
         .await
         .unwrap();
     let early = chat
-        .append_subagent_notice(draft("agent", "early", "early-notice"))
+        .append_agent_message(draft("agent", "early", "early-notice"))
         .await
         .unwrap();
     chat.push_user_message("tail".into()).await.unwrap();
@@ -496,13 +530,13 @@ async fn subagent_notice_survives_commit_rules() {
     let again = chat.snapshot_for_compact().await.unwrap();
     assert_eq!(again.revision, snapshot.revision + 1);
     let tail = chat
-        .append_subagent_notice(draft("agent", "tail", "tail-notice"))
+        .append_agent_message(draft("agent", "tail", "tail-notice"))
         .await
         .unwrap();
     let prepared = prepare_compact_history(snapshot.items.to_vec());
     assert!(notices(&prepared)
         .iter()
-        .any(|notice| notice.message == "early-notice"));
+        .any(|notice| notice.body == "early-notice"));
     assert_eq!(
         last_user_index(&snapshot.items),
         snapshot.items.iter().rposition(
@@ -514,7 +548,7 @@ async fn subagent_notice_survives_commit_rules() {
     assert!(
         !notices(&assembled)
             .iter()
-            .any(|notice| notice.message == "early-notice")
+            .any(|notice| notice.body == "early-notice")
             || notices(&assembled)
                 .iter()
                 .all(|notice| notice.notice_seq != early.notice_seq)
@@ -535,7 +569,7 @@ async fn subagent_notice_survives_commit_rules() {
     let ledger = chat.usage_snapshot().await.unwrap();
     assert_eq!(ledger.authoritative_notice_seq, tail.notice_seq);
     let replay = chat
-        .append_subagent_notice(draft("agent", "early", "ignored"))
+        .append_agent_message(draft("agent", "early", "ignored"))
         .await
         .unwrap();
     assert_eq!(replay.notice_seq, early.notice_seq);
@@ -545,7 +579,7 @@ async fn subagent_notice_survives_commit_rules() {
     race.push_user_message("tail".into()).await.unwrap();
     let snapshot = race.snapshot_for_compact().await.unwrap();
     let kept = race
-        .append_subagent_notice(draft("agent", "race", "race-notice"))
+        .append_agent_message(draft("agent", "race", "race-notice"))
         .await
         .unwrap();
     race.push_user_message("mutated".into()).await.unwrap();
@@ -570,7 +604,7 @@ async fn subagent_notice_survives_commit_rules() {
     sized.push_user_message("tail".into()).await.unwrap();
     let snapshot = sized.snapshot_for_compact().await.unwrap();
     let kept = sized
-        .append_subagent_notice(draft("agent", "sized", "sized-notice"))
+        .append_agent_message(draft("agent", "sized", "sized-notice"))
         .await
         .unwrap();
     let err = sized
@@ -594,7 +628,7 @@ async fn subagent_notice_survives_commit_rules() {
     fault.push_user_message("tail".into()).await.unwrap();
     let snapshot = fault.snapshot_for_compact().await.unwrap();
     let kept = fault
-        .append_subagent_notice(draft("agent", "fault", "fault-notice"))
+        .append_agent_message(draft("agent", "fault", "fault-notice"))
         .await
         .unwrap();
     fail_atomic_replace_for(fault.path());
@@ -619,13 +653,18 @@ async fn subagent_notice_survives_commit_rules() {
 
     let lossy = prepare_lossy_history(vec![
         ConversationItem::system("sys"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 1,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Cancelled,
-            submission_id: "lossy".into(),
-            message: "keep-me".into(),
-            result_truncated: false,
+            message_id: "msg-lossy".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("lossy".into()),
+            status: Some(AgentTurnStatus::Interrupted),
+            body: "keep-me".into(),
+            truncated: false,
         }),
     ]);
     assert_eq!(notices(&lossy).len(), 1);
@@ -635,13 +674,18 @@ async fn subagent_notice_survives_commit_rules() {
 fn subagent_notice_tail_rules() {
     let items = vec![
         ConversationItem::system("sys"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 1,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Failed,
-            submission_id: "before".into(),
-            message: "before-user".into(),
-            result_truncated: false,
+            message_id: "msg-before".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("before".into()),
+            status: Some(AgentTurnStatus::Errored),
+            body: "before-user".into(),
+            truncated: false,
         }),
         ConversationItem::user("only-user"),
     ];
@@ -650,17 +694,22 @@ fn subagent_notice_tail_rules() {
     let prepared = prepare_compact_history(items.clone());
     assert!(notices(&prepared)
         .iter()
-        .any(|notice| notice.message == "before-user"));
+        .any(|notice| notice.body == "before-user"));
     let tail = vec![
         ConversationItem::system("sys"),
         ConversationItem::user("only-user"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 2,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Completed,
-            submission_id: "after".into(),
-            message: "after-user".into(),
-            result_truncated: false,
+            message_id: "msg-after".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("after".into()),
+            status: Some(AgentTurnStatus::Completed),
+            body: "after-user".into(),
+            truncated: false,
         }),
     ];
     assert!(!is_compactable(&tail));
@@ -668,14 +717,14 @@ fn subagent_notice_tail_rules() {
     let found = notices(&assembled);
     let kept: Vec<_> = found
         .iter()
-        .filter(|notice| notice.message == "after-user")
+        .filter(|notice| notice.body == "after-user")
         .collect();
     assert_eq!(kept.len(), 1);
     assert!(matches!(
         assembled
             .iter()
-            .find(|item| matches!(item, ConversationItem::SubagentNotice(_))),
-        Some(ConversationItem::SubagentNotice(_))
+            .find(|item| matches!(item, ConversationItem::AgentMessage(_))),
+        Some(ConversationItem::AgentMessage(_))
     ));
 }
 
@@ -683,8 +732,17 @@ fn subagent_notice_tail_rules() {
 async fn owned_notice_short_write_latches_failure_before_next_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("owned-notice.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"schema_version\":4}\n",
+            "{\"type\":\"identity_watermark\",\"version\":1,\"namespace\":\"0123456789abcdef0123456789abcdef\",\"history_epoch\":0,\"next_sequence\":1}\n",
+            "{\"type\":\"system\",\"content\":\"sys\"}\n"
+        ),
+    )
+    .unwrap();
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(
+    let chat = ChatStateHandle::load_with_environment_budget(
         path.clone(),
         "sys".into(),
         None,
@@ -693,10 +751,8 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
     .await
     .unwrap();
     let workspace = protocol::ContentWorkspace::reserve_with_items(&budget, 1, 16 * 1024).unwrap();
-    let content = workspace
-        .take(1, "agent".len() + "seg".len() + "body".len())
-        .unwrap();
-    let payload = protocol::SubagentNoticePayload {
+    let content = workspace.take(1, 512).unwrap();
+    let payload = protocol::AgentMessagePayload {
         draft: draft("agent", "seg", "body"),
         content: Some(content),
         workspace: Some(workspace.clone()),
@@ -704,7 +760,7 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
     let original = std::fs::read(&path).unwrap();
     crate::persist_fault::fail_short_append_for(path.clone());
     let failure = chat
-        .append_subagent_notice_owned(payload)
+        .append_agent_message_owned(payload)
         .await
         .unwrap_err();
     assert!(failure.to_string().contains("injected short write"));
@@ -712,7 +768,7 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
     assert!(partial.starts_with(&original) && partial.len() > original.len());
     assert_ne!(partial.last().copied(), Some(b'\n'));
     let next = chat
-        .append_subagent_notice(draft("agent", "next", "must not append"))
+        .append_agent_message(draft("agent", "next", "must not append"))
         .await;
     assert!(
         matches!(next, Err(ChatError::PersistenceFailed(_))),
@@ -764,13 +820,13 @@ async fn owned_notice_failure_repeated_oversized_returns_unused_growth_to_its_wo
     .unwrap();
     let mut available = Vec::new();
     for _ in 0..3 {
-        let content = workspace.take(1, body_len + 8).unwrap();
-        let payload = protocol::SubagentNoticePayload {
+        let content = workspace.take(1, body_len + 512).unwrap();
+        let payload = protocol::AgentMessagePayload {
             draft: draft("agent", "seg", "x".repeat(body_len)),
             content: Some(content),
             workspace: Some(workspace.clone()),
         };
-        let result = chat.append_subagent_notice_owned(payload).await;
+        let result = chat.append_agent_message_owned(payload).await;
         assert!(
             matches!(result, Err(ChatError::OversizedJsonlItem { .. })),
             "{result:?}"
@@ -800,8 +856,17 @@ async fn owned_notice_failure_repeated_oversized_returns_unused_growth_to_its_wo
 async fn owned_notice_failure_encoding_requires_its_own_credit_before_writing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("encoding.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"schema_version\":4}\n",
+            "{\"type\":\"identity_watermark\",\"version\":1,\"namespace\":\"0123456789abcdef0123456789abcdef\",\"history_epoch\":0,\"next_sequence\":1}\n",
+            "{\"type\":\"system\",\"content\":\"sys\"}\n"
+        ),
+    )
+    .unwrap();
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(
+    let chat = ChatStateHandle::load_with_environment_budget(
         path.clone(),
         "sys".into(),
         None,
@@ -815,17 +880,17 @@ async fn owned_notice_failure_encoding_requires_its_own_credit_before_writing() 
     let workspace = protocol::ContentWorkspace::reserve_with_items(
         &budget,
         1,
-        body_len + 8 + crate::native_history_growth_bytes(),
+        body_len + 512 + crate::native_history_growth_bytes(),
     )
     .unwrap();
-    let content = workspace.take(1, body_len + 8).unwrap();
-    let payload = protocol::SubagentNoticePayload {
+    let content = workspace.take(1, body_len + 512).unwrap();
+    let payload = protocol::AgentMessagePayload {
         draft: draft("agent", "seg", "\0".repeat(body_len)),
         content: Some(content),
         workspace: Some(workspace.clone()),
     };
     let original = std::fs::read(&path).unwrap();
-    let result = chat.append_subagent_notice_owned(payload).await;
+    let result = chat.append_agent_message_owned(payload).await;
     assert!(
         matches!(result, Err(ChatError::ContentBudgetExceeded)),
         "unfunded independent escaped buffer must be rejected before allocation/write: {result:?}"
@@ -842,8 +907,17 @@ async fn owned_notice_real_file_full_quota_and_dropped_waiter_retains_source_unt
     use crate::{arm_writer_pause_for_test, SessionWriteLease, WriterPause};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("full-quota.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"schema_version\":4}\n",
+            "{\"type\":\"identity_watermark\",\"version\":1,\"namespace\":\"0123456789abcdef0123456789abcdef\",\"history_epoch\":0,\"next_sequence\":1}\n",
+            "{\"type\":\"system\",\"content\":\"sys\"}\n"
+        ),
+    )
+    .unwrap();
     let budget = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(
+    let chat = ChatStateHandle::load_with_environment_budget(
         path.clone(),
         "sys".into(),
         None,
@@ -859,8 +933,8 @@ async fn owned_notice_real_file_full_quota_and_dropped_waiter_retains_source_unt
         body_bytes + 10 * repetitions + 4096 + crate::native_history_growth_bytes(),
     )
     .unwrap();
-    let content = workspace.take(1, body_bytes + 8).unwrap();
-    let payload = protocol::SubagentNoticePayload {
+    let content = workspace.take(1, body_bytes + 512).unwrap();
+    let payload = protocol::AgentMessagePayload {
         draft: draft("agent", "seg", "\0é\\".repeat(repetitions)),
         content: Some(content),
         workspace: Some(workspace.clone()),
@@ -875,7 +949,7 @@ async fn owned_notice_real_file_full_quota_and_dropped_waiter_retains_source_unt
     let gate = arm_writer_pause_for_test(&path, WriterPause::HistoryWrite);
     let waiting = tokio::spawn({
         let chat = chat.clone();
-        async move { chat.append_subagent_notice_owned(payload).await }
+        async move { chat.append_agent_message_owned(payload).await }
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_entered())
         .await
@@ -898,7 +972,7 @@ async fn owned_notice_real_file_full_quota_and_dropped_waiter_retains_source_unt
     drop(pressure);
     let stored = chat.items().await.unwrap();
     assert_eq!(notices(&stored).len(), 1);
-    assert_eq!(notices(&stored)[0].message.len(), body_bytes);
+    assert_eq!(notices(&stored)[0].body.len(), body_bytes);
     assert_eq!(
         std::fs::read(&path).unwrap(),
         bytes,
@@ -1053,7 +1127,7 @@ async fn owned_notice_rejects_foreign_workspace_even_when_real_scratch_is_alread
     let content = actual.take(1, 12).unwrap();
     let original = std::fs::read(&path).unwrap();
     let result = chat
-        .append_subagent_notice_owned(protocol::SubagentNoticePayload {
+        .append_agent_message_owned(protocol::AgentMessagePayload {
             draft: draft("agent", "seg", "body"),
             content: Some(content),
             workspace: Some(foreign.clone()),
@@ -1065,4 +1139,1697 @@ async fn owned_notice_rejects_foreign_workspace_even_when_real_scratch_is_alread
     drop((chat, actual, foreign));
     assert_eq!((first.snapshot().items, first.snapshot().bytes), (0, 0));
     assert_eq!((second.snapshot().items, second.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn background_task_notice_deduplicates_on_delivery_id_and_reconciles_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_path = dir.path().join("bg_notice.jsonl");
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+
+    let d1 = bg_draft("delivery-1", "task-1", "Task 1 completed");
+    let r1 = chat.append_background_task_notice(d1.clone()).await.unwrap();
+    assert_eq!(r1.notice_seq, 1);
+
+    // Append twice with same delivery_id -> second returns existing notice_seq without duplicating JSONL line
+    let r1_dup = chat.append_background_task_notice(d1).await.unwrap();
+    assert_eq!(r1_dup.notice_seq, 1);
+
+    let items = chat.items().await.unwrap();
+    let bg_notices: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bg_notices.len(), 1);
+    assert_eq!(bg_notices[0].delivery_id, "delivery-1");
+
+    // Reopen session and verify reconcile_notice_book advances high_water and records key cleanly
+    chat.shutdown_history().await.unwrap();
+    let reopened = ChatStateHandle::load(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let reopened_items = reopened.items().await.unwrap();
+    let meta = crate::usage::read_meta(&crate::usage::meta_path_for(&session_path))
+        .unwrap()
+        .unwrap();
+    let (book, invalidate) = crate::usage::reconcile_notice_book(&meta, &reopened_items);
+    assert!(!invalidate);
+    assert_eq!(book.high_water, 1);
+    let key = crate::usage::bg_task_notice_key("delivery-1");
+    assert_eq!(book.receipts.get(&key), Some(&1));
+
+    // Append new delivery_id -> gets high_water + 1 (i.e. 2)
+    let d2 = bg_draft("delivery-2", "task-2", "Task 2 completed");
+    let r2 = reopened.append_background_task_notice(d2).await.unwrap();
+    assert_eq!(r2.notice_seq, 2);
+
+    let reopened_items2 = reopened.items().await.unwrap();
+    let bg_notices2: Vec<_> = reopened_items2
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bg_notices2.len(), 2);
+    assert_eq!(bg_notices2[1].delivery_id, "delivery-2");
+    assert_eq!(bg_notices2[1].notice_seq, 2);
+}
+
+fn agent_msg_draft(
+    message_id: &str,
+    sender_session_id: &str,
+    kind: AgentMessageKind,
+    turn_id: Option<&str>,
+    body: &str,
+) -> AgentMessageDraft {
+    AgentMessageDraft {
+        message_id: message_id.into(),
+        sender_session_id: sender_session_id.into(),
+        sender_path: "/root/worker".into(),
+        recipient_session_id: "sess-parent".into(),
+        recipient_path: "/root".into(),
+        kind,
+        turn_id: turn_id.map(str::to_string),
+        status: (kind == AgentMessageKind::TurnResult).then_some(AgentTurnStatus::Completed),
+        body: body.into(),
+        truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn append_agent_message_dedups_by_message_id_and_turn_result_and_upgrades_v2_v3_header_and_restores_ledger(
+) {
+    // 1. Schema v2 -> v4 atomic upgrade on append_agent_message, plus failed-upgrade rollback safety.
+    let dir_v2 = tempfile::tempdir().unwrap();
+    let v2_path = dir_v2.path().join("v2.jsonl");
+    let sys_line = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user_line = serde_json::to_string(&ConversationItem::user("hello")).unwrap();
+    let v2_original = format!("{{\"schema_version\":2}}\n{sys_line}\n{user_line}\n");
+    std::fs::write(&v2_path, &v2_original).unwrap();
+
+    let v2_chat = ChatStateHandle::load(v2_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    fail_atomic_replace_for(v2_path.clone());
+    let err = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "msg-fail",
+            "sess-a",
+            AgentMessageKind::Message,
+            None,
+            "should not commit",
+        ))
+        .await
+        .expect_err("injected atomic replace failure");
+    assert!(matches!(err, ChatError::PersistenceFailed(_)));
+    assert_eq!(std::fs::read_to_string(&v2_path).unwrap(), v2_original);
+
+    // Retry succeeds and upgrades header to schema_version 4.
+    let r1 = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "msg-1",
+            "sess-a",
+            AgentMessageKind::Message,
+            None,
+            "first message",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.notice_seq, 1);
+    let v2_disk = std::fs::read_to_string(&v2_path).unwrap();
+    assert_eq!(v2_disk.lines().next().unwrap(), r#"{"schema_version":4}"#);
+
+    // Duplicate Message with same message_id returns existing notice_seq without duplicating JSONL row.
+    let r1_dup = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "msg-1",
+            "sess-a",
+            AgentMessageKind::Message,
+            None,
+            "different body",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1_dup.notice_seq, 1);
+
+    // TurnResult deduplicates by (sender_session_id, turn_id) even if message_id differs.
+    let r2 = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "turn-msg-1",
+            "sess-a",
+            AgentMessageKind::TurnResult,
+            Some("turn-42"),
+            "turn complete",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2.notice_seq, 2);
+    let r2_dup = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "turn-msg-2-different-id",
+            "sess-a",
+            AgentMessageKind::TurnResult,
+            Some("turn-42"),
+            "duplicate turn result",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2_dup.notice_seq, 2);
+
+    // Different sender_session_id with same turn_id gets a new notice_seq.
+    let r3 = v2_chat
+        .append_agent_message(agent_msg_draft(
+            "turn-msg-3",
+            "sess-b",
+            AgentMessageKind::TurnResult,
+            Some("turn-42"),
+            "other sender turn",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3.notice_seq, 3);
+
+    let stored = v2_chat.items().await.unwrap();
+    let agent_msgs: Vec<_> = stored
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::AgentMessage(_)))
+        .collect();
+    assert_eq!(agent_msgs.len(), 3);
+
+    // 2. Schema v3 -> v4 atomic upgrade on append_agent_message & TurnAborted push.
+    let dir_v3 = tempfile::tempdir().unwrap();
+    let v3_path = dir_v3.path().join("v3.jsonl");
+    let route_line = serde_json::to_string(&ConversationItem::Route(protocol::RouteItem {
+        provider: "openai".into(),
+        model: "gpt-5".into(),
+        thinking: None,
+    }))
+    .unwrap();
+    std::fs::write(
+        &v3_path,
+        format!("{{\"schema_version\":3}}\n{sys_line}\n{route_line}\n{user_line}\n"),
+    )
+    .unwrap();
+    let v3_chat = ChatStateHandle::load(v3_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let r_v3 = v3_chat
+        .append_agent_message(agent_msg_draft(
+            "v3-msg",
+            "sess-c",
+            AgentMessageKind::Followup,
+            None,
+            "v3 upgrade",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_v3.notice_seq, 1);
+    assert_eq!(
+        std::fs::read_to_string(&v3_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+        r#"{"schema_version":4}"#
+    );
+
+    let dir_v3_abort = tempfile::tempdir().unwrap();
+    let v3_abort_path = dir_v3_abort.path().join("v3_abort.jsonl");
+    std::fs::write(
+        &v3_abort_path,
+        format!("{{\"schema_version\":3}}\n{sys_line}\n{route_line}\n"),
+    )
+    .unwrap();
+    let v3_abort_chat = ChatStateHandle::load(v3_abort_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    v3_abort_chat
+        .push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "interrupted".into(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&v3_abort_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+        r#"{"schema_version":4}"#
+    );
+
+    // 3. TokenLedger::restore_against_items counts AgentMessage with notice_seq > authoritative_notice_seq
+    //    and never double-counts post-anchor AgentMessage items in tail.
+    let ledger_chat = open_chat().await;
+    ledger_chat.push_user_message("ask".into()).await.unwrap();
+    let built = ledger_chat.build_request(Vec::new(), scope()).await.unwrap();
+    let anchor: RequestAnchor = built.anchor.clone();
+    assert_eq!(anchor.notice_seq, 0);
+
+    let inflight_draft = agent_msg_draft(
+        "inflight-agent-msg",
+        "sess-worker",
+        AgentMessageKind::Message,
+        None,
+        &"x".repeat(120),
+    );
+    let receipt = ledger_chat
+        .append_agent_message(inflight_draft.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt.notice_seq, 1);
+
+    ledger_chat
+        .commit_sample(
+            anchor.clone(),
+            vec![ConversationItem::assistant("reply", Vec::new())],
+            complete(1000),
+            "",
+        )
+        .await
+        .unwrap();
+
+    let inflight_item = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: receipt.notice_seq,
+        message_id: inflight_draft.message_id,
+        sender_session_id: inflight_draft.sender_session_id,
+        sender_path: inflight_draft.sender_path,
+        recipient_session_id: inflight_draft.recipient_session_id,
+        recipient_path: inflight_draft.recipient_path,
+        kind: inflight_draft.kind,
+        turn_id: inflight_draft.turn_id,
+        status: inflight_draft.status,
+        body: inflight_draft.body,
+        truncated: inflight_draft.truncated,
+    });
+    let expected_agent_msg_tokens =
+        crate::usage::estimate_items_tokens(std::slice::from_ref(&inflight_item));
+
+    let live_ledger = ledger_chat.usage_snapshot().await.unwrap();
+    assert_eq!(live_ledger.authoritative_total, Some(1000));
+    assert_eq!(live_ledger.authoritative_notice_seq, 0);
+    assert_eq!(live_ledger.estimated_since_model, expected_agent_msg_tokens);
+
+    // Push a post-anchor AgentMessage too and check restore_against_items directly + on reload.
+    let post_anchor = ledger_chat
+        .append_agent_message(agent_msg_draft(
+            "post-anchor-agent-msg",
+            "sess-worker",
+            AgentMessageKind::TurnResult,
+            Some("t-2"),
+            &"y".repeat(80),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(post_anchor.notice_seq, 2);
+
+    let post_anchor_item = ledger_chat.items().await.unwrap().last().unwrap().clone();
+    let expected_total_uncovered = expected_agent_msg_tokens
+        + crate::usage::estimate_items_tokens(std::slice::from_ref(&post_anchor_item));
+
+    let ledger_path = ledger_chat.path();
+    ledger_chat.shutdown_history().await.unwrap();
+    let reloaded = ChatStateHandle::load(ledger_path, "sys".into())
+        .await
+        .unwrap();
+    let restored = reloaded.usage_snapshot().await.unwrap();
+    assert_eq!(restored.authoritative_total, Some(1000));
+    assert_eq!(restored.authoritative_notice_seq, 0);
+    assert_eq!(
+        restored.estimated_since_model, expected_total_uncovered,
+        "AgentMessage must not be double-counted between notice-seq loop and tail loop"
+    );
+    // Dedup survives reload too.
+    let dup_after_reload = reloaded
+        .append_agent_message(agent_msg_draft(
+            "different-id",
+            "sess-worker",
+            AgentMessageKind::TurnResult,
+            Some("t-2"),
+            "dup",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup_after_reload.notice_seq, 2);
+}
+
+#[test]
+fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("child title".into()),
+        manual: true,
+    });
+    let fork_boundary = ConversationItem::system_reminder(
+        "<fork_context source=\"/root\">parent handoff</fork_context>",
+    );
+    assert!(is_fork_boundary_reminder(&fork_boundary));
+
+    let followup_1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "f1".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: None,
+        status: None,
+        body: "first task".into(),
+        truncated: false,
+    });
+    let peer_msg = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "m2".into(),
+        sender_session_id: "sess-peer".into(),
+        sender_path: "/root/peer".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "peer note".into(),
+        truncated: false,
+    });
+    let followup_2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "f2".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: None,
+        status: None,
+        body: "second task".into(),
+        truncated: false,
+    });
+    let (old_asst, old_tool) = (
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c-old".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        ConversationItem::tool_result("c-old", "x".repeat(400)),
+    );
+    let (new_asst, new_tool) = (
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c-new".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        ConversationItem::tool_result("c-new", "ok"),
+    );
+
+    // A. fork_turns="none": zero User items (other than env), anchors on last Followup AgentMessage.
+    let fork_none_items = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        fork_boundary.clone(),
+        followup_1.clone(),
+        old_asst.clone(),
+        old_tool.clone(),
+        peer_msg.clone(),
+        followup_2.clone(),
+        new_asst.clone(),
+        new_tool.clone(),
+    ];
+    assert_eq!(last_user_index(&fork_none_items), None);
+    assert_eq!(last_turn_anchor_index(&fork_none_items), Some(8));
+    assert!(is_compactable(&fork_none_items));
+
+    let prepared = prepare_compact_history(fork_none_items.clone());
+    assert!(prepared.contains(&fork_boundary));
+
+    let assembled = assemble_compacted_history_with(
+        &fork_none_items,
+        "summary 1",
+        CompactAssembleOptions {
+            tail_token_budget: 16_000,
+            extra_reminders: vec!["AGENTS: rule".into()],
+        },
+    )
+    .unwrap();
+    assert!(assembled.contains(&fork_boundary));
+    assert!(assembled.contains(&followup_2));
+    assert!(!assembled.contains(&followup_1));
+    assert!(!assembled.contains(&peer_msg));
+
+    let overlaid = overlay_live_envelope(assembled, &fork_none_items);
+    assert_eq!(&overlaid[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+    assert_eq!(&overlaid[4], &followup_2);
+
+    // Repeated compaction + drop_extra_compaction_reminders + fit_skeleton_working_tail
+    // never drops or duplicates fork_boundary.
+    let mut duplicated = overlaid.clone();
+    duplicated.insert(4, fork_boundary.clone());
+    let deduped = overlay_live_envelope(duplicated, &fork_none_items);
+    assert_eq!(
+        deduped
+            .iter()
+            .filter(|i| is_fork_boundary_reminder(i))
+            .count(),
+        1
+    );
+    assert_eq!(&deduped[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+
+    let after_drop = drop_extra_compaction_reminders(deduped.clone(), &["AGENTS:", "<fork_context"]);
+    assert!(after_drop.contains(&fork_boundary));
+    assert!(!after_drop.iter().any(|i| matches!(i, ConversationItem::SystemReminder(r) if r.content == "AGENTS: rule")));
+
+    // Second compaction cycle
+    let assembled_2 = assemble_compacted_history_with(
+        &deduped,
+        "summary 2",
+        CompactAssembleOptions::default(),
+    )
+    .unwrap();
+    let overlaid_2 = overlay_live_envelope(assembled_2, &deduped);
+    assert_eq!(
+        overlaid_2
+            .iter()
+            .filter(|i| is_fork_boundary_reminder(i))
+            .count(),
+        1
+    );
+    assert_eq!(&overlaid_2[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+
+    // fit_skeleton_working_tail (called by shrink_assembled_history) preserves
+    // [System, User(env), SessionMeta*, SystemReminder(<fork_context...>)]
+    let shrunk_input = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        fork_boundary.clone(),
+        followup_2.clone(),
+        old_asst,
+        old_tool,
+        new_asst.clone(),
+        new_tool.clone(),
+        ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary 2")),
+    ];
+    let budget: u64 = [
+        &sys,
+        &env,
+        &meta,
+        &fork_boundary,
+        &followup_2,
+        &new_asst,
+        &new_tool,
+        &ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary 2")),
+    ]
+    .iter()
+    .map(|i| crate::usage::estimate_items_tokens(std::slice::from_ref(i)))
+    .sum();
+    let shrunk = fit_skeleton_working_tail(shrunk_input, budget);
+    assert_eq!(&shrunk[0..5], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone(), followup_2.clone()]);
+    assert!(!shrunk.iter().any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-old")));
+    assert!(shrunk.iter().any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-new")));
+
+    // Rewind merge + overlay_live_envelope preserves a single fork_boundary.
+    let rewind_merged = overlay_live_envelope(
+        merge_rewind_history(&fork_none_items, &overlaid_2),
+        &overlaid_2,
+    );
+    assert_eq!(
+        rewind_merged
+            .iter()
+            .filter(|i| is_fork_boundary_reminder(i))
+            .count(),
+        1
+    );
+    assert_eq!(&rewind_merged[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+
+    // B. fork_turns="all": skips stale inherited pre-fork User / Followup items!
+    let pre_fork_user = ConversationItem::user("stale parent prompt");
+    let pre_fork_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 10,
+        message_id: "pre-fork-followup".into(),
+        sender_session_id: "sess-grandparent".into(),
+        sender_path: "/".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: None,
+        status: None,
+        body: "stale parent followup".into(),
+        truncated: false,
+    });
+    let fork_all_before_child_task = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        pre_fork_user.clone(),
+        pre_fork_followup.clone(),
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }),
+        fork_boundary.clone(),
+    ];
+    assert_eq!(last_turn_anchor_index(&fork_all_before_child_task), None);
+
+    let mut fork_all_with_child_task = fork_all_before_child_task;
+    fork_all_with_child_task.push(followup_1.clone());
+    assert_eq!(
+        last_turn_anchor_index(&fork_all_with_child_task),
+        Some(7)
+    );
+    assert!(is_compactable(&fork_all_with_child_task));
+}
+
+#[test]
+fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_ordering() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+
+    // (a) Exact fork.rs mid-turn fork ordering:
+    // [System, Env, <fork_context session_id="child-1" ...>, inherited User(prompt_index=None),
+    //  inherited Followup(recipient_session_id="parent-1"), Assistant(unclosed tool call),
+    //  TurnAborted("fork_boundary")]
+    let child_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_user = ConversationItem::user("parent user prompt with prompt_index=None");
+    let inherited_parent_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "parent-f1".into(),
+        sender_session_id: "sess-other".into(),
+        sender_path: "/root/other".into(),
+        recipient_session_id: "parent-1".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("p-turn-1".into()),
+        status: None,
+        body: "inherited parent followup".into(),
+        truncated: false,
+    });
+    let unclosed_asst = ConversationItem::assistant("calling spawn", vec![call("c-spawn")]);
+    let fork_abort = ConversationItem::TurnAborted(TurnAbortedItem {
+        reason: "fork_boundary".into(),
+    });
+
+    let mut mid_turn_fork_items = vec![
+        sys.clone(),
+        env.clone(),
+        child_boundary,
+        inherited_user.clone(),
+        inherited_parent_followup,
+        unclosed_asst,
+        fork_abort,
+    ];
+    assert_eq!(
+        last_turn_anchor_index(&mid_turn_fork_items),
+        None,
+        "must not match inherited User(prompt_index=None) or inherited parent Followup before child Followup"
+    );
+
+    // Non-Followup note to child still does not create a turn anchor.
+    mid_turn_fork_items.push(ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "child-note-1".into(),
+        sender_session_id: "parent-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "context note".into(),
+        truncated: false,
+    }));
+    assert_eq!(last_turn_anchor_index(&mid_turn_fork_items), None);
+
+    let child_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 4,
+        message_id: "child-f1".into(),
+        sender_session_id: "parent-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("c-turn-1".into()),
+        status: None,
+        body: "child initial task".into(),
+        truncated: false,
+    });
+    mid_turn_fork_items.push(child_followup.clone());
+    assert_eq!(
+        last_turn_anchor_index(&mid_turn_fork_items),
+        Some(mid_turn_fork_items.len() - 1)
+    );
+
+    // (b) Idle-parent grandchild fork (parent_is_mid_turn = false -> NO TurnAborted("fork_boundary")):
+    // [System, Env, <fork_context session_id="grandchild-1" ...>, inherited Followup(recipient_session_id="child-1"), Assistant("done")]
+    let gc_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let mut idle_gc_items = vec![
+        sys.clone(),
+        env.clone(),
+        gc_boundary,
+        inherited_user,
+        child_followup,
+        ConversationItem::assistant("done", Vec::new()),
+    ];
+    assert_eq!(
+        last_turn_anchor_index(&idle_gc_items),
+        None,
+        "idle-parent grandchild fork without TurnAborted must not match inherited child-1 Followup or User"
+    );
+
+    let gc_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 5,
+        message_id: "gc-f1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-turn-1".into()),
+        status: None,
+        body: "grandchild task".into(),
+        truncated: false,
+    });
+    idle_gc_items.push(gc_followup);
+    assert_eq!(
+        last_turn_anchor_index(&idle_gc_items),
+        Some(idle_gc_items.len() - 1)
+    );
+}
+
+#[test]
+fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_continuation_leak() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("worker session".into()),
+        manual: false,
+    });
+    let fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+
+    let f1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 10,
+        message_id: "turn1-followup".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t1".into()),
+        status: None,
+        body: "turn 1 task".into(),
+        truncated: false,
+    });
+    let asst1 = ConversationItem::assistant("running turn 1 tool", vec![call("c-t1")]);
+    let tool1 = ConversationItem::tool_result("c-t1", "turn 1 tool output");
+
+    let f2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 11,
+        message_id: "turn2-followup".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t2".into()),
+        status: None,
+        body: "turn 2 task".into(),
+        truncated: false,
+    });
+    let asst2 = ConversationItem::assistant("running turn 2 tool", vec![call("c-t2")]);
+    let tool2 = ConversationItem::tool_result("c-t2", "turn 2 tool output");
+
+    for with_fork_all in [false, true] {
+        let mut pre_compact_1 = vec![sys.clone(), env.clone(), meta.clone()];
+        if with_fork_all {
+            pre_compact_1.push(fork_boundary.clone());
+            pre_compact_1.push(ConversationItem::user("inherited parent prompt"));
+            pre_compact_1.push(ConversationItem::TurnAborted(TurnAbortedItem {
+                reason: "fork_boundary".into(),
+            }));
+        }
+        pre_compact_1.extend([f1.clone(), asst1.clone(), tool1.clone()]);
+
+        // Compact 1 (tail_token_budget = 0 so Turn 1's Assistant/ToolResult are dropped from live!)
+        let archive_1 = merge_rewind_history(&[], &pre_compact_1);
+        let assembled_1 = assemble_compacted_history_with(
+            &pre_compact_1,
+            "summary after turn 1",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap();
+        let compacted_1 = overlay_live_envelope(assembled_1, &pre_compact_1);
+
+        // Child Turn 2 runs on top of compacted_1, then Compact 2 happens.
+        let mut pre_compact_2 = compacted_1;
+        pre_compact_2.extend([f2.clone(), asst2.clone(), tool2.clone()]);
+
+        let archive_2 = merge_rewind_history(&archive_1, &pre_compact_2);
+        let assembled_2 = assemble_compacted_history_with(
+            &pre_compact_2,
+            "summary after turn 2",
+            CompactAssembleOptions::default(),
+        )
+        .unwrap();
+        let compacted_2 = overlay_live_envelope(assembled_2, &pre_compact_2);
+        let compacted_2_no_tail = crate::drop_working_tail(compacted_2.clone());
+
+        let rewind_view = overlay_live_envelope(
+            merge_rewind_history(&archive_2, &compacted_2_no_tail),
+            &compacted_2_no_tail,
+        );
+
+        // Also check direct merge when live already compacted past archive_1's last message_id.
+        let direct_post_compact_2 =
+            overlay_live_envelope(merge_rewind_history(&archive_1, &compacted_2), &compacted_2);
+
+        for (label, history) in [
+            ("sequential", &rewind_view),
+            ("post_second_compact", &direct_post_compact_2),
+        ] {
+            let pos = |target: &ConversationItem| {
+                history
+                    .iter()
+                    .position(|item| item == target)
+                    .unwrap_or_else(|| {
+                        panic!("missing {target:?} in {label} (fork_all={with_fork_all}): {history:?}")
+                    })
+            };
+            let p_f1 = pos(&f1);
+            let p_a1 = pos(&asst1);
+            let p_t1 = pos(&tool1);
+            let p_f2 = pos(&f2);
+            let p_a2 = pos(&asst2);
+            let p_t2 = pos(&tool2);
+            assert!(
+                p_f1 < p_a1 && p_a1 < p_t1 && p_t1 < p_f2 && p_f2 < p_a2 && p_a2 < p_t2,
+                "out of order in {label} (fork_all={with_fork_all}): {history:?}"
+            );
+            assert!(
+                !history.iter().any(|item| matches!(
+                    item,
+                    ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+                )),
+                "continuation summary leaked into rewind_history ({label}, fork_all={with_fork_all}): {history:?}"
+            );
+            if with_fork_all {
+                assert_eq!(
+                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    1,
+                    "expected 1 fork_context reminder ({label})"
+                );
+                assert_eq!(
+                    &history[0..4],
+                    &[
+                        sys.clone(),
+                        env.clone(),
+                        meta.clone(),
+                        fork_boundary.clone()
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    0
+                );
+                assert_eq!(&history[0..3], &[sys.clone(), env.clone(), meta.clone()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
+    let sys = ConversationItem::system("grandchild sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("grandchild".into()),
+        manual: false,
+    });
+    let gc_fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_child_fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_child_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "child-f1".into(),
+        sender_session_id: "root-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("c-t1".into()),
+        status: None,
+        body: "child task".into(),
+        truncated: false,
+    });
+    let gc_followup_1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "gc-f1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-t1".into()),
+        status: None,
+        body: "grandchild task 1".into(),
+        truncated: false,
+    });
+    let gc_asst = ConversationItem::assistant("gc work", vec![call("c-gc-1")]);
+    let gc_tool = ConversationItem::tool_result("c-gc-1", "gc tool out");
+
+    let items = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        gc_fork_boundary.clone(),
+        inherited_child_fork_boundary.clone(),
+        inherited_child_followup,
+        ConversationItem::assistant("child done", Vec::new()),
+        gc_followup_1.clone(),
+        gc_asst,
+        gc_tool,
+    ];
+
+    let assembled = assemble_compacted_history(&items, "gc summary 1").unwrap();
+    assert!(
+        assembled.contains(&gc_fork_boundary),
+        "assemble_compacted_history must keep grandchild's own first <fork_context>: {assembled:?}"
+    );
+    assert!(
+        !assembled.contains(&inherited_child_fork_boundary),
+        "assemble_compacted_history must not keep inherited parent <fork_context>: {assembled:?}"
+    );
+
+    let mut overlaid = overlay_live_envelope(assembled, &items);
+    assert_eq!(
+        overlaid.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+        1
+    );
+    assert_eq!(
+        &overlaid[0..4],
+        &[
+            sys,
+            env,
+            meta,
+            gc_fork_boundary
+        ]
+    );
+    assert!(!overlaid.contains(&inherited_child_fork_boundary));
+    assert_eq!(
+        last_turn_anchor_index(&overlaid),
+        overlaid.iter().position(|i| i == &gc_followup_1),
+        "after compaction/overlay, last_turn_anchor_index must still match grandchild-1 Followup"
+    );
+
+    let gc_followup_2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "gc-f2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-t2".into()),
+        status: None,
+        body: "grandchild task 2".into(),
+        truncated: false,
+    });
+    overlaid.push(gc_followup_2);
+    assert_eq!(
+        last_turn_anchor_index(&overlaid),
+        Some(overlaid.len() - 1)
+    );
+}
+
+#[test]
+fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_and_preserves_tail() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("child".into()),
+        manual: false,
+    });
+    let fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+
+    let f1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "m1".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t1".into()),
+        status: None,
+        body: "turn 1 task".into(),
+        truncated: false,
+    });
+    let mid_msg = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "m2".into(),
+        sender_session_id: "sess-peer".into(),
+        sender_path: "/root/peer".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "x".repeat(400),
+        truncated: false,
+    });
+    let (kept_asst, kept_tool) = (
+        ConversationItem::assistant("kept call", vec![call("c-kept")]),
+        ConversationItem::tool_result("c-kept", "kept out"),
+    );
+
+    let pre_compact_1 = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        fork_boundary.clone(),
+        f1.clone(),
+        mid_msg.clone(),
+        kept_asst.clone(),
+        kept_tool.clone(),
+    ];
+    let archive_1 = merge_rewind_history(&[], &pre_compact_1);
+
+    // Budget fits [kept_asst, kept_tool] ONLY, folding mid_msg ("m2") into summary while keeping f1 ("m1").
+    let kept_tail_tokens =
+        crate::usage::estimate_items_tokens(&[kept_asst.clone(), kept_tool.clone()]);
+    let assembled_1 = assemble_compacted_history_with(
+        &pre_compact_1,
+        "summary folding m2",
+        CompactAssembleOptions {
+            tail_token_budget: kept_tail_tokens,
+            extra_reminders: Vec::new(),
+        },
+    )
+    .unwrap();
+    let compacted_1 = overlay_live_envelope(assembled_1, &pre_compact_1);
+    assert!(compacted_1.contains(&f1));
+    assert!(!compacted_1.contains(&mid_msg), "m2 must be folded into summary");
+    assert!(compacted_1.contains(&kept_tool));
+
+    // (a) Same-turn work continues after Compaction 1 (`asst1b`, `tool1b`), then rewind_history is inspected.
+    let (asst1b, tool1b) = (
+        ConversationItem::assistant("post-compact-1 call", vec![call("c-1b")]),
+        ConversationItem::tool_result("c-1b", "post-compact-1 out"),
+    );
+    let mut same_turn_live = compacted_1;
+    same_turn_live.extend([asst1b.clone(), tool1b.clone()]);
+
+    let same_turn_rewind = overlay_live_envelope(
+        merge_rewind_history(&archive_1, &same_turn_live),
+        &same_turn_live,
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &f1).count(),
+        1,
+        "m1 must not be duplicated in same-turn rewind: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &mid_msg).count(),
+        1,
+        "folded m2 must be preserved in rewind_history: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &kept_tool).count(),
+        1,
+        "kept_tool must not be duplicated: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &tool1b).count(),
+        1,
+        "tool1b must be preserved: {same_turn_rewind:?}"
+    );
+
+    // (b) Turn 2 (`f2("m3")`, `asst2`, `tool2`) runs on top of same_turn_live, then Compaction 2 runs.
+    let f2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "m3".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t2".into()),
+        status: None,
+        body: "turn 2 task".into(),
+        truncated: false,
+    });
+    let (asst2, tool2) = (
+        ConversationItem::assistant("turn 2 call", vec![call("c-2")]),
+        ConversationItem::tool_result("c-2", "turn 2 out"),
+    );
+    let mut pre_compact_2 = same_turn_live;
+    pre_compact_2.extend([f2.clone(), asst2.clone(), tool2.clone()]);
+
+    let archive_2 = merge_rewind_history(&archive_1, &pre_compact_2);
+    let assembled_2 = assemble_compacted_history(&pre_compact_2, "summary 2").unwrap();
+    let compacted_2 = overlay_live_envelope(assembled_2, &pre_compact_2);
+    let final_rewind =
+        overlay_live_envelope(merge_rewind_history(&archive_2, &compacted_2), &compacted_2);
+
+    for expected in [
+        &f1, &mid_msg, &kept_asst, &kept_tool, &asst1b, &tool1b, &f2, &asst2, &tool2,
+    ] {
+        assert_eq!(
+            final_rewind.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected exactly 1 copy of {expected:?} in final_rewind: {final_rewind:?}"
+        );
+    }
+    let idx = |target: &ConversationItem| final_rewind.iter().position(|i| i == target).unwrap();
+    assert!(
+        idx(&f1) < idx(&mid_msg)
+            && idx(&mid_msg) < idx(&kept_asst)
+            && idx(&kept_asst) < idx(&kept_tool)
+            && idx(&kept_tool) < idx(&asst1b)
+            && idx(&asst1b) < idx(&tool1b)
+            && idx(&tool1b) < idx(&f2)
+            && idx(&f2) < idx(&asst2)
+            && idx(&asst2) < idx(&tool2),
+        "strict chronological order violated: {final_rewind:?}"
+    );
+    assert!(!final_rewind.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+    )));
+}
+
+#[tokio::test]
+async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation() {
+    let chat = open_chat().await;
+    chat.push_user_message("parent task".into()).await.unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "running tool",
+        vec![ToolCall {
+            id: "fork-unpaired-1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+        reason: "fork_boundary".into(),
+    }))
+    .await
+    .unwrap();
+    chat.append_agent_message(AgentMessageDraft {
+        message_id: "fork-followup-1".into(),
+        sender_session_id: "sess-parent".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: None,
+        status: None,
+        body: "continue work".into(),
+        truncated: false,
+    })
+    .await
+    .unwrap();
+
+    // Simulate compact_chat sequence: snapshot_for_compact -> prepare_compact_history -> build_request (for estimated_context_tokens) -> commit_compact.
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    let prepared = prepare_compact_history(snapshot.items.to_vec());
+    let repair_check_idx = prepared
+        .iter()
+        .position(|i| matches!(i, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "fork-unpaired-1")))
+        .expect("mid-conversation unpaired assistant preserved");
+    assert!(
+        matches!(
+            prepared.get(repair_check_idx + 1),
+            Some(ConversationItem::ToolResult(tr)) if tr.tool_call_id == "fork-unpaired-1"
+        ),
+        "prepare_compact_history must pair mid-conversation unpaired tool_call before encoding: {prepared:?}"
+    );
+
+    let _req = chat.build_request(Vec::new(), scope()).await.unwrap();
+    let assembled = assemble_compacted_history(&snapshot.items, "summary").unwrap();
+    chat.commit_compact(snapshot, assembled, budget(10_000, 10))
+        .await
+        .expect("build_request between snapshot_for_compact and commit_compact must not fail with ConcurrentMutation");
+}
+
+#[tokio::test]
+async fn repair_failure_does_not_mutate_in_memory_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path_compact = dir.path().join("repair-compact-atomic.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("ask".into()).await.unwrap();
+    chat_compact
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-mid-call")],
+        ))
+        .await
+        .unwrap();
+    chat_compact
+        .push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }))
+        .await
+        .unwrap();
+    let before_compact = chat_compact.items().await.unwrap();
+
+    fail_atomic_replace_for(path_compact);
+    assert!(
+        chat_compact.snapshot_for_compact().await.is_err(),
+        "snapshot_for_compact should fail when repair rewrite fails"
+    );
+    assert_eq!(
+        chat_compact.items().await.unwrap(),
+        before_compact,
+        "failed repair in snapshot_for_compact must not mutate in-memory items"
+    );
+
+    let path_req = dir.path().join("repair-request-atomic.jsonl");
+    let chat_req = ChatStateHandle::spawn(path_req.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_req.push_user_message("ask".into()).await.unwrap();
+    chat_req
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-trailing-call")],
+        ))
+        .await
+        .unwrap();
+    let before_req = chat_req.items().await.unwrap();
+
+    fail_atomic_replace_for(path_req);
+    assert!(
+        chat_req.build_request(Vec::new(), scope()).await.is_err(),
+        "build_request should fail when repair rewrite fails"
+    );
+    assert_eq!(
+        chat_req.items().await.unwrap(),
+        before_req,
+        "failed repair in repair_and_build must not mutate in-memory items"
+    );
+}
+
+#[test]
+fn background_task_notice_truncation_caps_oversized_entries_and_zero_tail_budget_drops_keepables() {
+    let huge = "x".repeat(2_000);
+    let item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "d-1".into(),
+        entries: vec![
+            BackgroundTaskNoticeEntry {
+                task_id: "t-1".into(),
+                status: BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(10),
+                label: huge.clone(),
+                output_note: Some(huge.clone()),
+                cleanup_unconfirmed: false,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "t-2".into(),
+                status: BackgroundTaskNoticeStatus::Failed,
+                exit_code: Some(1),
+                signal: None,
+                duration_ms: Some(20),
+                label: huge.clone(),
+                output_note: Some(huge),
+                cleanup_unconfirmed: false,
+            },
+        ],
+        remaining_pending: 0,
+        summary: "two tasks completed".into(),
+    });
+    let fitted = crate::fit_conversation_to_budget(vec![item], 80);
+    assert_eq!(fitted.len(), 1);
+    let ConversationItem::BackgroundTaskNotice(notice) = &fitted[0] else {
+        panic!("expected BackgroundTaskNotice");
+    };
+    let frag = protocol::background_task_notice_fragment(notice);
+    assert!(
+        frag.len() <= 80 * 4,
+        "truncated fragment exceeded byte budget ({} > {}): {frag}",
+        frag.len(),
+        80 * 4
+    );
+
+    let big_user = ConversationItem::user("user anchor");
+    let big_assistant = ConversationItem::assistant("A".repeat(2_000), Vec::new());
+    let skeleton = vec![
+        ConversationItem::system("sys"),
+        big_user,
+        big_assistant,
+        ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+    ];
+    let compacted = fit_skeleton_working_tail(skeleton, 5);
+    assert!(
+        !compacted.iter().any(|i| matches!(i, ConversationItem::Assistant(_))),
+        "oversized keepable assistant must be omitted when max_tokens <= protected: {compacted:?}"
+    );
+}
+
+#[test]
+fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
+    let sys = ConversationItem::system("root sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("mixed session".into()),
+        manual: false,
+    });
+    let mut u1 = ConversationItem::user("user turn 1");
+    if let ConversationItem::User(u) = &mut u1 {
+        u.prompt_index = Some(1);
+    }
+    let a1 = ConversationItem::assistant("a1", vec![call("c1")]);
+    let t1 = ConversationItem::tool_result("c1", "r1");
+
+    let m1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "msg-1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m1".into()),
+        status: None,
+        body: "agent wakeup 1".into(),
+        truncated: false,
+    });
+    let a2 = ConversationItem::assistant("a2", vec![call("c2")]);
+    let t2 = ConversationItem::tool_result("c2", "r2");
+
+    let m2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "msg-2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m2".into()),
+        status: None,
+        body: "agent wakeup 2".into(),
+        truncated: false,
+    });
+    let a3 = ConversationItem::assistant("a3", Vec::new());
+
+    // Compact 1 after User(1):
+    let pre_1 = vec![sys.clone(), env.clone(), meta.clone(), u1.clone(), a1.clone(), t1.clone()];
+    let archive_1 = merge_rewind_history(&[], &pre_1);
+    let c1 = overlay_live_envelope(
+        assemble_compacted_history_with(
+            &pre_1,
+            "s1",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap(),
+        &pre_1,
+    );
+    // Simulate compacted state where User(1) anchor was dropped (e.g. drop_working_tail / lossy)
+    // and only AgentMessage(m1) turn follows, then Compact 2, then m2, then Compact 3.
+    let mut pre_2 = crate::drop_working_tail(c1);
+    pre_2.extend([m1.clone(), a2.clone(), t2.clone()]);
+    let archive_2 = merge_rewind_history(&archive_1, &pre_2);
+    let c2 = overlay_live_envelope(
+        assemble_compacted_history_with(
+            &pre_2,
+            "s2",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap(),
+        &pre_2,
+    );
+    let mut pre_3 = c2;
+    pre_3.extend([m2.clone(), a3.clone()]);
+    let archive_3 = merge_rewind_history(&archive_2, &pre_3);
+
+    for expected in [&u1, &a1, &t1, &m1, &a2, &t2, &m2, &a3] {
+        assert_eq!(
+            archive_3.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected exactly one copy of {expected:?} in {archive_3:?}"
+        );
+    }
+}
+
+#[test]
+fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent_messages() {
+    let sys = ConversationItem::system("sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("mixed".into()),
+        manual: false,
+    });
+    let mut u1 = ConversationItem::user("user 1");
+    if let ConversationItem::User(u) = &mut u1 {
+        u.prompt_index = Some(1);
+    }
+    let a1 = ConversationItem::assistant("a1", Vec::new());
+    let m1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "msg-1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m1".into()),
+        status: None,
+        body: "agent wakeup 1".into(),
+        truncated: false,
+    });
+    let a2 = ConversationItem::assistant("a2", Vec::new());
+    let m2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "msg-2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m2".into()),
+        status: None,
+        body: "agent wakeup 2".into(),
+        truncated: false,
+    });
+    let a3 = ConversationItem::assistant("a3", Vec::new());
+    let mut u2 = ConversationItem::user("user 2");
+    if let ConversationItem::User(u) = &mut u2 {
+        u.prompt_index = Some(2);
+    }
+    let a4 = ConversationItem::assistant("a4", Vec::new());
+
+    let archive = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        u1.clone(),
+        a1.clone(),
+        m1.clone(),
+        a2.clone(),
+    ];
+    let live = vec![
+        sys,
+        env,
+        meta,
+        m1.clone(),
+        ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+        m2.clone(),
+        a3.clone(),
+        u2.clone(),
+        a4.clone(),
+    ];
+    let merged = merge_rewind_history(&archive, &live);
+    for expected in [&u1, &a1, &m1, &a2, &m2, &a3, &u2, &a4] {
+        assert_eq!(
+            merged.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected one copy of {expected:?} in {merged:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn push_uncommitted_repair_failure_does_not_poison_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("push-uncommitted-repair.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "running",
+        vec![call("unpaired-push-call")],
+    ))
+    .await
+    .unwrap();
+    let before = chat.items().await.unwrap();
+
+    fail_atomic_replace_for(path);
+    assert!(
+        chat.push_user_message("next prompt".into()).await.is_err(),
+        "uncommitted atomic replace failure should fail push"
+    );
+    assert_eq!(
+        chat.items().await.unwrap(),
+        before,
+        "uncommitted repair failure must not poison failed or mutate items"
+    );
+    chat.push_user_message("retry prompt".into())
+        .await
+        .expect("retry after uncommitted rewrite failure should succeed");
+}
+
+#[tokio::test]
+async fn spawn_forked_derives_next_prompt_index_from_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spawn-forked-prompt-idx.jsonl");
+    let mut inherited = ConversationItem::user("inherited prompt");
+    if let ConversationItem::User(u) = &mut inherited {
+        u.prompt_index = Some(3);
+    }
+    let items = vec![
+        ConversationItem::system("sys"),
+        inherited,
+        ConversationItem::assistant("ok", Vec::new()),
+    ];
+    let chat = ChatStateHandle::spawn_forked(path, items).await.unwrap();
+    let reserved = chat.reserve_prompt_index().await.unwrap();
+    assert_eq!(reserved, 4);
+}
+
+#[tokio::test]
+async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after_committed_rewrite() {
+    use crate::persist_fault::fail_reopen_after_rewrite_for;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let path_req = dir.path().join("poisoned-build-req.jsonl");
+    let chat_req = ChatStateHandle::spawn(path_req.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_req.push_user_message("ask".into()).await.unwrap();
+    chat_req
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-poison-req")],
+        ))
+        .await
+        .unwrap();
+
+    fail_reopen_after_rewrite_for(path_req.clone());
+    fail_reopen_after_rewrite_for(path_req);
+    let req_err = chat_req
+        .build_request(Vec::new(), scope())
+        .await
+        .expect_err("committed rewrite that fails reopen must poison and fail repair_and_build");
+    assert!(matches!(req_err, ChatError::PersistenceFailed(_)));
+
+    let path_compact = dir.path().join("poisoned-compact.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("ask".into()).await.unwrap();
+    chat_compact
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-poison-compact")],
+        ))
+        .await
+        .unwrap();
+    chat_compact
+        .push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }))
+        .await
+        .unwrap();
+
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    fail_reopen_after_rewrite_for(path_compact);
+    let compact_err = chat_compact
+        .snapshot_for_compact()
+        .await
+        .expect_err("committed rewrite that fails reopen must poison and fail snapshot_for_compact");
+    assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
+}
+
+#[tokio::test]
+async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_across_all_writers() {
+    use crate::persist_fault::fail_reopen_after_rewrite_for;
+    use crate::usage::{meta_path_for, read_meta};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. push_items_batch: double reopen failure keeps disk items aligned, preserves session_path for future/delete, and returns Err.
+    let path_batch = dir.path().join("poison-batch.jsonl");
+    let chat_batch = ChatStateHandle::spawn(path_batch.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_batch.push_user_message("u1".into()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_batch.clone());
+    fail_reopen_after_rewrite_for(path_batch.clone());
+    let err = chat_batch
+        .push_items_batch(vec![ConversationItem::interjection_user("steer")])
+        .await
+        .expect_err("double reopen failure in push_batch must return Err");
+    assert!(matches!(err, ChatError::PersistenceFailed(_)));
+    chat_batch
+        .delete()
+        .await
+        .expect("poisoned session must retain session_path so delete succeeds");
+
+    // 2. commit_sample: double reopen failure persists updated .meta.json usage & receipts AND returns Err.
+    let path_sample = dir.path().join("poison-sample.jsonl");
+    let chat_sample = ChatStateHandle::spawn(path_sample.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_sample.push_user_message("ask".into()).await.unwrap();
+    let built = chat_sample.build_request(Vec::new(), scope()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_sample.clone());
+    fail_reopen_after_rewrite_for(path_sample.clone());
+    let sample_err = chat_sample
+        .commit_sample(
+            built.anchor,
+            vec![ConversationItem::assistant("reply", Vec::new())],
+            TokenUsage {
+                total_tokens: Some(420),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect_err("double reopen failure in commit_sample must return Err");
+    assert!(matches!(sample_err, ChatError::PersistenceFailed(_)));
+    let meta_sample = read_meta(&meta_path_for(&path_sample))
+        .expect("meta read")
+        .expect("poisoned commit_sample must still write .meta.json");
+    assert_eq!(meta_sample.usage.authoritative_total, Some(420));
+
+    // 3. replace_items: double reopen failure persists updated .meta.json (incremented history_epoch) AND returns Err.
+    let path_replace = dir.path().join("poison-replace.jsonl");
+    let chat_replace = ChatStateHandle::spawn(path_replace.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_replace.push_user_message("old".into()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_replace.clone());
+    fail_reopen_after_rewrite_for(path_replace.clone());
+    let replace_err = chat_replace
+        .replace_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("replaced"),
+        ])
+        .await
+        .expect_err("double reopen failure in replace must return Err");
+    assert!(matches!(replace_err, ChatError::PersistenceFailed(_)));
+    let meta_replace = read_meta(&meta_path_for(&path_replace))
+        .expect("meta read")
+        .expect("poisoned replace must still write .meta.json");
+    assert!(meta_replace.history_epoch >= 1);
+
+    // 4. commit_compact: double reopen failure persists .meta.json AND returns Err.
+    let path_compact = dir.path().join("poison-compact.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("long".into()).await.unwrap();
+    let snap = chat_compact.snapshot_for_compact().await.unwrap();
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    let compact_err = chat_compact
+        .commit_compact(
+            snap,
+            vec![ConversationItem::system("sys"), ConversationItem::user("summary")],
+            CompactCommitBudget {
+                context_window: 10_000,
+                estimate: Arc::new(|_| 10),
+            },
+        )
+        .await
+        .expect_err("double reopen failure in commit_compact must return Err");
+    assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
+    assert!(read_meta(&meta_path_for(&path_compact)).unwrap().is_some());
+
+    // 5. append_agent_message v4 upgrade on v3 JSONL: double reopen failure returns Err.
+    let path_v3 = dir.path().join("poison-v3-upgrade.jsonl");
+    std::fs::write(
+        &path_v3,
+        concat!(
+            "{\"schema_version\":3}\n",
+            "{\"type\":\"system\",\"content\":\"sys\"}\n"
+        ),
+    )
+    .unwrap();
+    let chat_v3 = ChatStateHandle::spawn(path_v3.clone(), "sys".into())
+        .await
+        .unwrap();
+    fail_reopen_after_rewrite_for(path_v3.clone());
+    fail_reopen_after_rewrite_for(path_v3);
+    let upgrade_err = chat_v3
+        .append_agent_message(draft("child", "t1", "done"))
+        .await
+        .expect_err("double reopen failure in v4 upgrade push must return Err");
+    assert!(matches!(upgrade_err, ChatError::PersistenceFailed(_)));
 }

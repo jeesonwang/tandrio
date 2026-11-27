@@ -41,6 +41,8 @@ fn config(id: &str) -> SamplerConfig {
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, id, "m"),
     }
@@ -182,8 +184,11 @@ fn live_route(url: &str) -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     }

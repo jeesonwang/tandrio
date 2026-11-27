@@ -3,7 +3,7 @@
 日期：2026-08-23  
 状态：已确认  
 范围：默认交互入口从「原生滚动 + reedline」换成全屏轻量 TUI。`-p` 无头不变。  
-取代：`2026-08-18-nanobuild-mvp-design.md` 里「不用 alt-screen / ratatui」和「reedline DefaultPrompt」两条会话 UI 决策。  
+取代：`2026-08-18-tandrio-mvp-design.md` 里「不用 alt-screen / ratatui」和「reedline DefaultPrompt」两条会话 UI 决策。\
 修订：screen footer 权限词着色见 `2026-09-21-tui-footer-permission-color-design.md`。toast 按 kind 整行上色、权限开关文案、流式块光标见 `2026-09-21-tui-toast-kind-and-streaming-cursor-design.md`。footer 文案与拼接仍以本文 §3 为准。  
 修订：斜杠集合增加 `/settings`，见 `2026-09-23-tui-settings-design.md`。  
 修订：内置工具增加 `todo_write`，当前清单画在输入框上方。见 `2026-09-23-todo-write-design.md`。  
@@ -17,7 +17,7 @@
 ### 目标
 
 - 消掉当前 reedline `DefaultPrompt` 与流式 `print!` 抢 stdout 造成的乱版（右侧重绘时间戳、CJK 被截、markdown 原样、工具行糊进正文）
-- 默认 `nanobuild` 进入全屏 TUI：顶栏、可滚动 transcript、底部输入、权限叠层
+- 默认 `tandrio` 进入全屏 TUI：顶栏、可滚动 transcript、底部输入、权限叠层
 - 斜杠命令输入 `/` 后前缀推荐，Tab 补全；命令集合与现在一致
 - 现有斜杠、队列、权限 `y/a/n`、Ctrl-C、compact/rewind/clear/resume 语义保持
 - 交互模式要求 stdin **和** stdout 都是 TTY；否则提示改用 `-p` 并以退出码 2 离开。测试注入 `InputEvent` 时走 `NullView`，不进 alt-screen、不要求 TTY
@@ -68,7 +68,7 @@ footer      右对齐：model · permission · queued N
 - cwd：把 `$HOME` 前缀换成 `~`
 - token：尚未收到 `Usage` 时右侧留空，禁止画 `0 / 256K`
 - token 格式：`<1000` 原样；否则 `{n}K`（`n = used / 1000`，四舍五入到整数）。分母同格式，来自 `SamplerConfig.context_window`
-- 宽度不够：先丢右侧 token，再中间截断 cwd（`~/wo…/nanobuild`）
+- 宽度不够：先丢右侧 token，再中间截断 cwd（`~/wo…/tandrio`）
 
 footer 权限档文案：
 
@@ -166,7 +166,7 @@ session actor 在这些点调用 `chat.usage_snapshot()` 与 `estimate_items_tok
 回归句（宽度 80、时间列开）不得在任何一行出现 `23/2026` 或把 `PM` 接在汉字后面：
 
 ```text
-我是 **nanobuild**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。
+我是 **tandrio**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。
 ```
 
 ## 6. Resume / rewind / clear 回放
@@ -199,10 +199,10 @@ GetItems {
 
 ## 7. 模块
 
-全部 TUI 在 `crates/nanobuild`。shell 只加 `Usage` 与 `GetItems`。
+全部 TUI 在 `crates/tandrio`。shell 只加 `Usage` 与 `GetItems`。
 
 ```text
-crates/nanobuild/src/
+crates/tandrio/src/
   session_ui.rs       协调循环；对 SessionView 说话；不 print
   input.rs            parse_input / 续行 / SlashCommand（不加 /quit）
   permission_ui.rs    不变
@@ -248,7 +248,7 @@ trait SessionView {
 | --- | --- |
 | 测试注入 `input_rx`（`run_session_ui_with_input*`） | `NullView`，**不**进 alt-screen |
 | stdin 与 stdout 都是 TTY，且走真实输入 | `TuiView` |
-| 其它交互启动（缺 TTY、管道） | **不进入会话循环**：stderr 提示 `nanobuild interactive UI requires a TTY; use -p`，退出码 2 |
+| 其它交互启动（缺 TTY、管道） | **不进入会话循环**：stderr 提示 `tandrio interactive UI requires a TTY; use -p`，退出码 2 |
 
 不实现第二套行式交互 UI。`-p` 仍走 `headless.rs`（它已有 `_ => {}`，可忽略 `Usage`）。
 
@@ -346,9 +346,9 @@ Turn 中可发送。User 条立刻出现。footer `queued N`。Ctrl-C 丢队列�
 
 合并门槛：`cargo test --workspace`。
 
-现有 `crates/nanobuild/tests/session_ui.rs` 继续注入 `InputEvent`，不得进入 alt-screen。
+现有 `crates/tandrio/tests/session_ui.rs` 继续注入 `InputEvent`，不得进入 alt-screen。
 
-新单测（`crates/nanobuild/src/tui/` 或 `crates/nanobuild/tests/tui_*.rs`）：
+新单测（`crates/tandrio/src/tui/` 或 `crates/tandrio/tests/tui_*.rs`）：
 
 | 对象 | 断言 |
 | --- | --- |

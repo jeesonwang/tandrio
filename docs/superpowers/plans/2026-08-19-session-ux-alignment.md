@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 在现有 nanobuild MVP 上落地规格 `docs/superpowers/specs/2026-08-19-session-ux-alignment-design.md` 的 7 点：bash 会话态、后台任务、权限中间档、SystemReminder、compact、prompt 队列、bash 流式输出。
+**Goal:** 在现有 Tandrio MVP 上落地规格 `docs/superpowers/specs/2026-08-19-session-ux-alignment-design.md` 的 7 点：bash 会话态、后台任务、权限中间档、SystemReminder、compact、prompt 队列、bash 流式输出。
 
-**Architecture:** 不改 crate 依赖方向。会话态 / 任务表挂在已有的那一份 `Arc<ToolBridge>` 上。Reminder 是 `ConversationItem` 新变体，出网仍编成 user。Compact 与队列进 `nanobuild-shell`：手动 compact 在 actor 内串行，队列状态以 actor 快照为准。权限 grant 进 `PermissionHandle`。tools 通过 `ToolContext.output` 推字节，不依赖 `SessionEvent`。
+**Architecture:** 不改 crate 依赖方向。会话态 / 任务表挂在已有的那一份 `Arc<ToolBridge>` 上。Reminder 是 `ConversationItem` 新变体，出网仍编成 user。Compact 与队列进 `tandrio-shell`：手动 compact 在 actor 内串行，队列状态以 actor 快照为准。权限 grant 进 `PermissionHandle`。tools 通过 `ToolContext.output` 推字节，不依赖 `SessionEvent`。
 
 **Tech Stack:** 现有 workspace（Rust 1.85 / edition 2021 / tokio / serde_json / clap / tempfile）。不新增 crate。后台与前台共用现有 `process_group(0)` + `libc::kill(-pgid, …)`。
 
-**grok-build reference baseline（只参考语义，不产生依赖）：** shell 状态保密原则见 `crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs` 的私有 pipe；后台 timeout / 转后台 deadline 见 `crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs`；任务终态与通知见 `crates/codegen/xai-grok-shell/src/terminal/background_task.rs`；actor 权威队列快照见 `crates/codegen/xai-grok-shell/src/session/prompt_queue.rs` 与 `crates/codegen/xai-grok-pager/src/app/dispatch/queue.rs`。nanobuild 只移植这些约束，保留本规格的薄实现。
+**grok-build reference baseline（只参考语义，不产生依赖）：** shell 状态保密原则见 `crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs` 的私有 pipe；后台 timeout / 转后台 deadline 见 `crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs`；任务终态与通知见 `crates/codegen/xai-grok-shell/src/terminal/background_task.rs`；actor 权威队列快照见 `crates/codegen/xai-grok-shell/src/session/prompt_queue.rs` 与 `crates/codegen/xai-grok-pager/src/app/dispatch/queue.rs`。Tandrio 只移植这些约束，保留本规格的薄实现。
 
 ## Global Constraints
 
@@ -30,34 +30,34 @@
 - 每个 session 只构造一次 `ToolBridge`
 - 测试用 `uv` 无关；一律 `cargo test` / `cargo test -p <crate> --offline`
 - 真模型 E2E 不是合并门槛
-- 历史 plan `docs/superpowers/plans/2026-08-18-nanobuild-mvp.md` 不改写
+- 历史 plan `docs/superpowers/plans/2026-08-18-tandrio-mvp.md` 不改写
 
 ---
 
 ## File Structure
 
 ```text
-crates/nanobuild-types/src/conversation.rs          # +SystemReminder
-crates/nanobuild-types/src/conversation/{chat_completions,responses,messages}.rs
-crates/nanobuild-types/tests/{chat_completions,responses,messages}.rs
-crates/nanobuild-chat/src/{handle,commands,actor,persist}.rs
-crates/nanobuild-chat/src/compact.rs                 # NEW: split_for_compact
-crates/nanobuild-chat/tests/persist.rs
-crates/nanobuild-tools/src/{lib,tool,permission,bridge,dispatch}.rs
-crates/nanobuild-tools/src/shell_state.rs            # NEW
-crates/nanobuild-tools/src/tasks.rs                  # NEW
-crates/nanobuild-tools/src/implementations/{bash,await_bash,mod}.rs
-crates/nanobuild-tools/tests/{bash,bridge,edit_tools}.rs
-crates/nanobuild-agent/src/{config,prompt}.rs
-crates/nanobuild-agent/tests/prompt.rs
-crates/nanobuild-shell/src/session/{mod,actor,commands,events,turn,tool_calls,stationarity}.rs
-crates/nanobuild-shell/src/session/compact.rs        # NEW
-crates/nanobuild-shell/tests/{turn_loop,cancel}.rs
-crates/nanobuild-sampler/src/scripted.rs             # +测试用 gated response
-crates/nanobuild/src/{cli,lib,session_ui,input,permission_ui,permission_headless,headless}.rs
-crates/nanobuild/tests/{cli_config,session_ui,headless}.rs
+crates/tandrio-types/src/conversation.rs          # +SystemReminder
+crates/tandrio-types/src/conversation/{chat_completions,responses,messages}.rs
+crates/tandrio-types/tests/{chat_completions,responses,messages}.rs
+crates/tandrio-chat/src/{handle,commands,actor,persist}.rs
+crates/tandrio-chat/src/compact.rs                 # NEW: split_for_compact
+crates/tandrio-chat/tests/persist.rs
+crates/tandrio-tools/src/{lib,tool,permission,bridge,dispatch}.rs
+crates/tandrio-tools/src/shell_state.rs            # NEW
+crates/tandrio-tools/src/tasks.rs                  # NEW
+crates/tandrio-tools/src/implementations/{bash,await_bash,mod}.rs
+crates/tandrio-tools/tests/{bash,bridge,edit_tools}.rs
+crates/tandrio-agent/src/{config,prompt}.rs
+crates/tandrio-agent/tests/prompt.rs
+crates/tandrio-shell/src/session/{mod,actor,commands,events,turn,tool_calls,stationarity}.rs
+crates/tandrio-shell/src/session/compact.rs        # NEW
+crates/tandrio-shell/tests/{turn_loop,cancel}.rs
+crates/tandrio-sampler/src/scripted.rs             # +测试用 gated response
+crates/tandrio/src/{cli,lib,session_ui,input,permission_ui,permission_headless,headless}.rs
+crates/tandrio/tests/{cli_config,session_ui,headless}.rs
 README.md  README.zh-CN.md
-docs/superpowers/specs/2026-08-18-nanobuild-mvp-design.md
+docs/superpowers/specs/2026-08-18-tandrio-mvp-design.md
 ```
 
 ---
@@ -65,11 +65,11 @@ docs/superpowers/specs/2026-08-18-nanobuild-mvp-design.md
 ### Task 1: bash 会话态（cwd + export）
 
 **Files:**
-- Create: `crates/nanobuild-tools/src/shell_state.rs`
-- Modify: `crates/nanobuild-tools/src/lib.rs`
-- Modify: `crates/nanobuild-tools/src/bridge.rs`（`ToolBridge` 持有 `Arc<Mutex<ShellState>>`）
-- Modify: `crates/nanobuild-tools/src/implementations/bash.rs`（包装命令、结束后 `apply_dump`）
-- Test: `crates/nanobuild-tools/tests/bash.rs`
+- Create: `crates/tandrio-tools/src/shell_state.rs`
+- Modify: `crates/tandrio-tools/src/lib.rs`
+- Modify: `crates/tandrio-tools/src/bridge.rs`（`ToolBridge` 持有 `Arc<Mutex<ShellState>>`）
+- Modify: `crates/tandrio-tools/src/implementations/bash.rs`（包装命令、结束后 `apply_dump`）
+- Test: `crates/tandrio-tools/tests/bash.rs`
 
 **Interfaces:**
 - Consumes: 现有 `BashTool` / `BashRegistry` / `ToolContext.cwd`（会话根）
@@ -93,7 +93,7 @@ docs/superpowers/specs/2026-08-18-nanobuild-mvp-design.md
 
 - [ ] **Step 1: 写失败测试**
 
-在 `crates/nanobuild-tools/tests/bash.rs` 追加：
+在 `crates/tandrio-tools/tests/bash.rs` 追加：
 
 ```rust
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn second_call_sees_cd_and_exported_var() {
     std::fs::create_dir(&nested).unwrap();
     let registry = Arc::new(BashRegistry::new());
     let state = Arc::new(std::sync::Mutex::new(
-        nanobuild_tools::ShellState::new(dir.path().to_path_buf()),
+        tandrio_tools::ShellState::new(dir.path().to_path_buf()),
     ));
     let tool = BashTool {
         registry,
@@ -149,15 +149,15 @@ async fn second_call_sees_cd_and_exported_var() {
 }
 
 #[test]
-fn apply_dump_drops_internal_nanobuild_vars() {
-    let mut state = nanobuild_tools::ShellState::new(std::env::temp_dir());
+fn apply_dump_drops_internal_tandrio_vars() {
+    let mut state = tandrio_tools::ShellState::new(std::env::temp_dir());
     let dump = format!(
-        "{}\nexport FOO='ok'\nexport NANOBUILD_SHELL_STATE='/tmp/x'\nexport SHLVL='2'\n",
+        "{}\nexport FOO='ok'\nexport TANDRIO_SHELL_STATE='/tmp/x'\nexport SHLVL='2'\n",
         std::env::temp_dir().display()
     );
     assert!(state.apply_dump(&dump));
     assert!(state.exports.contains("FOO="));
-    assert!(!state.exports.contains("NANOBUILD_SHELL_STATE"));
+    assert!(!state.exports.contains("TANDRIO_SHELL_STATE"));
     assert!(!state.exports.contains("SHLVL="));
 }
 
@@ -166,7 +166,7 @@ fn apply_dump_drops_internal_nanobuild_vars() {
 fn private_state_file_is_mode_0600_and_removed_on_drop() {
     use std::os::unix::fs::PermissionsExt;
 
-    let file = nanobuild_tools::private_state_file().unwrap();
+    let file = tandrio_tools::private_state_file().unwrap();
     let path = file.path().to_path_buf();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     drop(file);
@@ -187,12 +187,12 @@ pub struct ToolContext {
 }
 ```
 
-所有现存 `ToolContext { cwd, cancel }` 构造点补 `output: None`（`crates/nanobuild-tools/tests/*`、`crates/nanobuild-shell/src/session/tool_calls.rs`）。
+所有现存 `ToolContext { cwd, cancel }` 构造点补 `output: None`（`crates/tandrio-tools/tests/*`、`crates/tandrio-shell/src/session/tool_calls.rs`）。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash second_call_sees_cd_and_exported_var
+cargo test -p tandrio-tools --offline --test bash second_call_sees_cd_and_exported_var
 ```
 
 Expected: FAIL（`BashTool` 没有 `state`，或第二次 `pwd` 回到会话根）。
@@ -204,7 +204,7 @@ Expected: FAIL（`BashTool` 没有 `state`，或第二次 `pwd` 回到会话根�
 ```rust
 use std::path::{Path, PathBuf};
 
-const DROP_PREFIX: &str = "NANOBUILD_";
+const DROP_PREFIX: &str = "TANDRIO_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
 
 pub struct ShellState {
@@ -283,13 +283,13 @@ fn shell_single_quote(s: &str) -> String {
 
 `ToolBridge::new` 创建 `state: Arc::new(Mutex::new(ShellState::new(PathBuf::new())))`，`register(BashTool { registry, state })`。
 
-`tempfile` 已在 workspace 中，直接作为 `nanobuild-tools` 的普通 dependency 使用（不能只放 dev-dependencies）。
+`tempfile` 已在 workspace 中，直接作为 `tandrio-tools` 的普通 dependency 使用（不能只放 dev-dependencies）。
 
 - [ ] **Step 4: 跑测试，确认通过**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash
-cargo test -p nanobuild-shell --offline
+cargo test -p tandrio-tools --offline --test bash
+cargo test -p tandrio-shell --offline
 ```
 
 Expected: PASS。现有 bash timeout/cancel 测试不得回归。
@@ -297,7 +297,7 @@ Expected: PASS。现有 bash timeout/cancel 测试不得回归。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-tools crates/nanobuild-shell/src/session/tool_calls.rs
+git add crates/tandrio-tools crates/tandrio-shell/src/session/tool_calls.rs
 git commit -m "$(cat <<'EOF'
 feat(tools): persist bash cwd and exported env across calls
 
@@ -310,18 +310,18 @@ EOF
 ### Task 2: 后台 bash + `await_bash`
 
 **Files:**
-- Create: `crates/nanobuild-tools/src/tasks.rs`
-- Create: `crates/nanobuild-tools/src/implementations/await_bash.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/mod.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/bash.rs`
-- Modify: `crates/nanobuild-tools/src/bridge.rs`（`TaskRegistry`；`kill_all_background`）
-- Modify: `crates/nanobuild-tools/src/permission.rs`（`AUTO_ALLOW_TOOLS` 加 `await_bash`）
-- Modify: `crates/nanobuild-agent/src/config.rs`（builtin tools 加 `await_bash`）
-- Modify: `crates/nanobuild-agent/src/prompt.rs`（prompt 补一句）
-- Modify: `crates/nanobuild-shell/src/session/actor.rs`（Shutdown 调 `bridge.kill_all_background()`）
-- Test: `crates/nanobuild-tools/tests/bash.rs`
-- Test: `crates/nanobuild-shell/tests/cancel.rs`（idle Shutdown 后台清理）
-- Test: `crates/nanobuild-agent/tests/prompt.rs`（若断言工具列表）
+- Create: `crates/tandrio-tools/src/tasks.rs`
+- Create: `crates/tandrio-tools/src/implementations/await_bash.rs`
+- Modify: `crates/tandrio-tools/src/implementations/mod.rs`
+- Modify: `crates/tandrio-tools/src/implementations/bash.rs`
+- Modify: `crates/tandrio-tools/src/bridge.rs`（`TaskRegistry`；`kill_all_background`）
+- Modify: `crates/tandrio-tools/src/permission.rs`（`AUTO_ALLOW_TOOLS` 加 `await_bash`）
+- Modify: `crates/tandrio-agent/src/config.rs`（builtin tools 加 `await_bash`）
+- Modify: `crates/tandrio-agent/src/prompt.rs`（prompt 补一句）
+- Modify: `crates/tandrio-shell/src/session/actor.rs`（Shutdown 调 `bridge.kill_all_background()`）
+- Test: `crates/tandrio-tools/tests/bash.rs`
+- Test: `crates/tandrio-shell/tests/cancel.rs`（idle Shutdown 后台清理）
+- Test: `crates/tandrio-agent/tests/prompt.rs`（若断言工具列表）
 
 **Interfaces:**
 - Consumes: Task 1 的 `ShellState`；现有 `kill_pgid` / `read_capped`
@@ -493,12 +493,12 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
 }
 ```
 
-`explicit_timeout_still_kills_immediate_background_task` 与 `block_until_background_keeps_original_deadline` 放 `crates/nanobuild-tools/tests/bash.rs`；`idle_shutdown_kills_and_reaps_background_tasks` 放 `crates/nanobuild-shell/tests/cancel.rs`。辅助函数 `live_bridge` / `ctx` 写在对应测试文件里。`ToolBridge::mvp()` 必须 register `AwaitBashTool`。
+`explicit_timeout_still_kills_immediate_background_task` 与 `block_until_background_keeps_original_deadline` 放 `crates/tandrio-tools/tests/bash.rs`；`idle_shutdown_kills_and_reaps_background_tasks` 放 `crates/tandrio-shell/tests/cancel.rs`。辅助函数 `live_bridge` / `ctx` 写在对应测试文件里。`ToolBridge::mvp()` 必须 register `AwaitBashTool`。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash background_returns_task_id_without_waiting
+cargo test -p tandrio-tools --offline --test bash background_returns_task_id_without_waiting
 ```
 
 Expected: FAIL（`background` 被忽略，`sleep 30` 走到默认 120s 或测试超时前被现有 timeout 杀掉且无 `task_id`）。
@@ -546,9 +546,9 @@ Prompt 追加一句：`Use background=true or block_until_ms on bash for long jo
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash
-cargo test -p nanobuild-agent --offline
-cargo test -p nanobuild-shell --offline
+cargo test -p tandrio-tools --offline --test bash
+cargo test -p tandrio-agent --offline
+cargo test -p tandrio-shell --offline
 ```
 
 Expected: PASS。
@@ -556,7 +556,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-tools crates/nanobuild-agent crates/nanobuild-shell/src/session/actor.rs
+git add crates/tandrio-tools crates/tandrio-agent crates/tandrio-shell/src/session/actor.rs
 git commit -m "$(cat <<'EOF'
 feat(tools): background bash and await_bash
 
@@ -569,14 +569,14 @@ EOF
 ### Task 3: 权限 sticky allow + AcceptEdits
 
 **Files:**
-- Modify: `crates/nanobuild-agent/src/config.rs`
-- Modify: `crates/nanobuild-tools/src/permission.rs`
-- Modify: `crates/nanobuild-tools/src/lib.rs`（re-export `PermissionGrant` / `is_edit_tool`）
-- Modify: `crates/nanobuild-shell/src/session/tool_calls.rs`
-- Modify: `crates/nanobuild/src/{cli,lib,permission_ui,permission_headless,session_ui,input}.rs`
-- Modify: `crates/nanobuild-shell/tests/turn_loop.rs`（`ScriptedPermission` 补新方法）
-- Modify: `crates/nanobuild/tests/{session_ui,cli_config,headless}.rs`
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs` 新用例
+- Modify: `crates/tandrio-agent/src/config.rs`
+- Modify: `crates/tandrio-tools/src/permission.rs`
+- Modify: `crates/tandrio-tools/src/lib.rs`（re-export `PermissionGrant` / `is_edit_tool`）
+- Modify: `crates/tandrio-shell/src/session/tool_calls.rs`
+- Modify: `crates/tandrio/src/{cli,lib,permission_ui,permission_headless,session_ui,input}.rs`
+- Modify: `crates/tandrio-shell/tests/turn_loop.rs`（`ScriptedPermission` 补新方法）
+- Modify: `crates/tandrio/tests/{session_ui,cli_config,headless}.rs`
+- Test: `crates/tandrio-shell/tests/turn_loop.rs` 新用例
 
 **Interfaces:**
 - Consumes: 现有 `PermissionHandle::{request,set_bypass,bypass}`
@@ -612,7 +612,7 @@ EOF
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/nanobuild-shell/tests/turn_loop.rs`：
+`crates/tandrio-shell/tests/turn_loop.rs`：
 
 ```rust
 struct RecordingPermission {
@@ -658,24 +658,24 @@ async fn granted_path_is_not_asked_again() {
 }
 ```
 
-`crates/nanobuild/tests/cli_config.rs`：
+`crates/tandrio/tests/cli_config.rs`：
 
 ```rust
 #[test]
 fn cli_parses_accept_edits() {
-    let cli = Cli::try_parse_from(["nanobuild", "--accept-edits"]).unwrap();
+    let cli = Cli::try_parse_from(["tandrio", "--accept-edits"]).unwrap();
     assert!(cli.accept_edits);
 }
 ```
 
-`crates/nanobuild/tests/session_ui.rs` 给 `parse_input("/accept-edits")` 断言 `SlashCommand::AcceptEdits`。
+`crates/tandrio/tests/session_ui.rs` 给 `parse_input("/accept-edits")` 断言 `SlashCommand::AcceptEdits`。
 
 把 `ScriptedPermission` / `HeadlessPermission` / `InteractivePermission` / `AtomicPermission` 全部补上新方法，否则编译不过。TDD 这一步：先改 trait（让编译红在测试断言，而不是缺方法）。若希望测试先红：先写测试里对 `accept_edits()` 的行为断言，再实现自动过行逻辑。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-shell --offline --test turn_loop accept_edits_skips_write_but_asks_bash
+cargo test -p tandrio-shell --offline --test turn_loop accept_edits_skips_write_but_asks_bash
 ```
 
 Expected: FAIL（write_file 仍走 `request`，被 Deny）。
@@ -737,7 +737,7 @@ Expected: PASS。`deny_does_not_execute_but_loop_continues` 仍过。`default_ca
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-agent crates/nanobuild-tools crates/nanobuild-shell crates/nanobuild
+git add crates/tandrio-agent crates/tandrio-tools crates/tandrio-shell crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat: AcceptEdits and per-session permission grants
 
@@ -750,14 +750,14 @@ EOF
 ### Task 4: SystemReminder 一等 item
 
 **Files:**
-- Modify: `crates/nanobuild-types/src/conversation.rs`
-- Modify: `crates/nanobuild-types/src/conversation/{chat_completions,responses,messages}.rs`
-- Modify: `crates/nanobuild-types/tests/{chat_completions,responses,messages}.rs`
+- Modify: `crates/tandrio-types/src/conversation.rs`
+- Modify: `crates/tandrio-types/src/conversation/{chat_completions,responses,messages}.rs`
+- Modify: `crates/tandrio-types/tests/{chat_completions,responses,messages}.rs`
 - Create fixtures or在现有测试里追加一条 reminder
-- Modify: `crates/nanobuild-chat/src/{handle,commands,actor}.rs`
-- Modify: `crates/nanobuild-shell/src/session/turn.rs`（nudge 改 `push_system_reminder`）
-- Modify: `crates/nanobuild-shell/src/session/stationarity.rs`（`stationarity_nudge` 返回**裸正文**，不含标签；包装放 encoder）
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs` 的 `eighth_identical_tool_call_injects_nudge_before_next_sample`：断言 `items()` 里存在 `SystemReminder`，且没有相同正文的 `User`
+- Modify: `crates/tandrio-chat/src/{handle,commands,actor}.rs`
+- Modify: `crates/tandrio-shell/src/session/turn.rs`（nudge 改 `push_system_reminder`）
+- Modify: `crates/tandrio-shell/src/session/stationarity.rs`（`stationarity_nudge` 返回**裸正文**，不含标签；包装放 encoder）
+- Test: `crates/tandrio-shell/tests/turn_loop.rs` 的 `eighth_identical_tool_call_injects_nudge_before_next_sample`：断言 `items()` 里存在 `SystemReminder`，且没有相同正文的 `User`
 
 **Interfaces:**
 - Consumes: 现有 `ConversationItem` tagged serde（`rename_all = "snake_case"` → JSONL `"type":"system_reminder"`）
@@ -772,7 +772,7 @@ EOF
   }
   ```
 
-出网包装函数放 `nanobuild-types/src/conversation.rs`：
+出网包装函数放 `tandrio-types/src/conversation.rs`：
 
 ```rust
 pub fn wrap_system_reminder(content: &str) -> String {
@@ -788,7 +788,7 @@ pub fn wrap_system_reminder(content: &str) -> String {
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/nanobuild-types/tests/chat_completions.rs`：
+`crates/tandrio-types/tests/chat_completions.rs`：
 
 ```rust
 #[test]
@@ -824,7 +824,7 @@ assert!(!items.iter().any(|i| matches!(i, ConversationItem::User(u) if u.content
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-types --offline --test chat_completions system_reminder_encodes_as_wrapped_user
+cargo test -p tandrio-types --offline --test chat_completions system_reminder_encodes_as_wrapped_user
 ```
 
 Expected: FAIL（没有 `system_reminder` 变体）。
@@ -840,9 +840,9 @@ ctx.chat.push_system_reminder(stationarity_nudge(...)).await
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild-types --offline
-cargo test -p nanobuild-chat --offline
-cargo test -p nanobuild-shell --offline
+cargo test -p tandrio-types --offline
+cargo test -p tandrio-chat --offline
+cargo test -p tandrio-shell --offline
 ```
 
 Expected: PASS。
@@ -850,7 +850,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-types crates/nanobuild-chat crates/nanobuild-shell
+git add crates/tandrio-types crates/tandrio-chat crates/tandrio-shell
 git commit -m "$(cat <<'EOF'
 feat: persist stationarity nudges as SystemReminder
 
@@ -863,14 +863,14 @@ EOF
 ### Task 5: `/compact` + 上下文超限 compact 一次再采样
 
 **Files:**
-- Create: `crates/nanobuild-chat/src/compact.rs`
-- Modify: `crates/nanobuild-chat/src/{lib,handle,commands,actor}.rs`（`Replace` 命令）
-- Create: `crates/nanobuild-shell/src/session/compact.rs`
-- Modify: `crates/nanobuild-shell/src/session/{mod,actor,commands,turn}.rs`
-- Modify: `crates/nanobuild/src/{input,session_ui}.rs`
-- Modify: `crates/nanobuild-sampler/src/scripted.rs`（仅增加测试可控的 gated response）
-- Test: `crates/nanobuild-chat/tests/persist.rs` 或 `crates/nanobuild-chat/src/compact.rs` 的 `#[cfg(test)]`
-- Test: `crates/nanobuild-shell/tests/turn_loop.rs`
+- Create: `crates/tandrio-chat/src/compact.rs`
+- Modify: `crates/tandrio-chat/src/{lib,handle,commands,actor}.rs`（`Replace` 命令）
+- Create: `crates/tandrio-shell/src/session/compact.rs`
+- Modify: `crates/tandrio-shell/src/session/{mod,actor,commands,turn}.rs`
+- Modify: `crates/tandrio/src/{input,session_ui}.rs`
+- Modify: `crates/tandrio-sampler/src/scripted.rs`（仅增加测试可控的 gated response）
+- Test: `crates/tandrio-chat/tests/persist.rs` 或 `crates/tandrio-chat/src/compact.rs` 的 `#[cfg(test)]`
+- Test: `crates/tandrio-shell/tests/turn_loop.rs`
 
 **Interfaces:**
 - Consumes: Task 4 的 `SystemReminder`、`ChatStateHandle::items`、`SamplerHandle::submit`
@@ -907,7 +907,7 @@ EOF
 
 - [ ] **Step 1: 写失败测试**
 
-`crates/nanobuild-chat/src/compact.rs`：
+`crates/tandrio-chat/src/compact.rs`：
 
 ```rust
 #[test]
@@ -1002,7 +1002,7 @@ scripted sampler 必须按 submit 顺序吐事件；现有 `scripted_handle` 已
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-chat --offline keeps_system_and_last_two_user_turns
+cargo test -p tandrio-chat --offline keeps_system_and_last_two_user_turns
 ```
 
 Expected: FAIL（没有 `split_for_compact`）。
@@ -1038,9 +1038,9 @@ match drain_sample(...) {
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild-chat --offline
-cargo test -p nanobuild-shell --offline
-cargo test -p nanobuild --offline
+cargo test -p tandrio-chat --offline
+cargo test -p tandrio-shell --offline
+cargo test -p tandrio --offline
 ```
 
 Expected: PASS。
@@ -1048,7 +1048,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-chat crates/nanobuild-shell crates/nanobuild
+git add crates/tandrio-chat crates/tandrio-shell crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat: compact history and retry once on context overflow
 
@@ -1061,10 +1061,10 @@ EOF
 ### Task 6: Prompt 队列
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/{actor,commands,events}.rs`
-- Modify: `crates/nanobuild/src/{input,session_ui,headless}.rs`
-- Test: `crates/nanobuild-shell/tests/{turn_loop,cancel,subscribe}.rs`
-- Test: `crates/nanobuild/tests/session_ui.rs`（`InputPolicy` / 排队文案）
+- Modify: `crates/tandrio-shell/src/session/{actor,commands,events}.rs`
+- Modify: `crates/tandrio/src/{input,session_ui,headless}.rs`
+- Test: `crates/tandrio-shell/tests/{turn_loop,cancel,subscribe}.rs`
+- Test: `crates/tandrio/tests/session_ui.rs`（`InputPolicy` / 排队文案）
 
 **Interfaces:**
 - Consumes: 现有 `SessionCommand::Prompt` / `RunningTurn`
@@ -1139,7 +1139,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-shell --offline --test turn_loop second_prompt_queues_and_runs_after_first
+cargo test -p tandrio-shell --offline --test turn_loop second_prompt_queues_and_runs_after_first
 ```
 
 Expected: FAIL（现在 actor 对第二条回 `Error { "a turn is already running" }`）。
@@ -1173,8 +1173,8 @@ UI 不再用单个、会被后续输入覆盖的 `prompt_rx` 驱动状态。每�
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild-shell --offline
-cargo test -p nanobuild --offline
+cargo test -p tandrio-shell --offline
+cargo test -p tandrio --offline
 ```
 
 Expected: PASS。`/clear` 在 turn+队列时仍先 Cancel（队列被清空），再开新会话。
@@ -1182,7 +1182,7 @@ Expected: PASS。`/clear` 在 turn+队列时仍先 Cancel（队列被清空）�
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-shell crates/nanobuild
+git add crates/tandrio-shell crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat: queue prompts submitted during a running turn
 
@@ -1195,12 +1195,12 @@ EOF
 ### Task 7: bash 流式输出
 
 **Files:**
-- Modify: `crates/nanobuild-tools/src/tool.rs`（Task 1 已加 `ToolOutputDelta` / `output`）
-- Modify: `crates/nanobuild-tools/src/implementations/bash.rs`（`read_capped` 边读边 send）
-- Modify: `crates/nanobuild-shell/src/session/{events,tool_calls}.rs`
-- Modify: `crates/nanobuild/src/{session_ui,headless}.rs`
-- Test: `crates/nanobuild-tools/tests/bash.rs`
-- Test: `crates/nanobuild/tests/headless.rs` 或 `session_ui.rs`
+- Modify: `crates/tandrio-tools/src/tool.rs`（Task 1 已加 `ToolOutputDelta` / `output`）
+- Modify: `crates/tandrio-tools/src/implementations/bash.rs`（`read_capped` 边读边 send）
+- Modify: `crates/tandrio-shell/src/session/{events,tool_calls}.rs`
+- Modify: `crates/tandrio/src/{session_ui,headless}.rs`
+- Test: `crates/tandrio-tools/tests/bash.rs`
+- Test: `crates/tandrio/tests/headless.rs` 或 `session_ui.rs`
 
 **Interfaces:**
 - Consumes: Task 1 的 `ToolContext.output`；Task 2 后台 reader
@@ -1234,12 +1234,12 @@ async fn bash_emits_output_deltas() {
 }
 ```
 
-`crates/nanobuild/tests/headless.rs`：scripted 一次 `bash` 不够（工具是真跑的）。用真实 `AgentHost` + scripted 模型只返回一次 bash `printf` 再结束，捕获 stderr 含 `hello`。
+`crates/tandrio/tests/headless.rs`：scripted 一次 `bash` 不够（工具是真跑的）。用真实 `AgentHost` + scripted 模型只返回一次 bash `printf` 再结束，捕获 stderr 含 `hello`。
 
 - [ ] **Step 2: 跑测试，确认失败**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash bash_emits_output_deltas
+cargo test -p tandrio-tools --offline --test bash bash_emits_output_deltas
 ```
 
 Expected: FAIL（`acc` 为空）。
@@ -1273,8 +1273,8 @@ let _ = pump.await;
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild-tools --offline --test bash
-cargo test -p nanobuild --offline
+cargo test -p tandrio-tools --offline --test bash
+cargo test -p tandrio --offline
 cargo test --workspace --offline
 ```
 
@@ -1283,7 +1283,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-tools crates/nanobuild-shell crates/nanobuild
+git add crates/tandrio-tools crates/tandrio-shell crates/tandrio
 git commit -m "$(cat <<'EOF'
 feat: stream bash output into the session UI
 
@@ -1298,8 +1298,8 @@ EOF
 **Files:**
 - Modify: `README.md`
 - Modify: `README.zh-CN.md`
-- Modify: `docs/superpowers/specs/2026-08-18-nanobuild-mvp-design.md`（§2 表、工具数、权限档、turn 中输入、compaction、nudge）
-- 不改：`docs/superpowers/plans/2026-08-18-nanobuild-mvp.md`
+- Modify: `docs/superpowers/specs/2026-08-18-tandrio-mvp-design.md`（§2 表、工具数、权限档、turn 中输入、compaction、nudge）
+- 不改：`docs/superpowers/plans/2026-08-18-tandrio-mvp.md`
 
 **Interfaces:**
 - Consumes: Task 1–7 已落地的行为

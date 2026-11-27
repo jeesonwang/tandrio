@@ -683,7 +683,7 @@ async def _agent_turn(
         if protocol == 1:
             init_params = {
                 "protocolVersion": 1,
-                "clientInfo": {"name": "nanobuild-interop", "version": "0"},
+                "clientInfo": {"name": "tandrio-interop", "version": "0"},
                 "clientCapabilities": {
                     "fs": {"readTextFile": True, "writeTextFile": True}
                 },
@@ -692,7 +692,7 @@ async def _agent_turn(
         else:
             init_params = {
                 "protocolVersion": 2,
-                "info": {"name": "nanobuild-interop", "version": "0"},
+                "info": {"name": "tandrio-interop", "version": "0"},
                 "capabilities": {},
             }
             auth_method = "auth/login"
@@ -838,7 +838,7 @@ async def _full(binary, protocol, output):
         state_dir.mkdir()
         (workspace / "note.txt").write_text(_DISK + "\n", encoding="utf-8")
         chat = LocalChat()
-        config_dir = state_dir / ".nanobuild"
+        config_dir = state_dir / ".tandrio"
         config_dir.mkdir()
         (config_dir / "config.toml").write_text(_config(chat.port), encoding="utf-8")
         observed = protocol

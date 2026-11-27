@@ -1,0 +1,835 @@
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+use ratatui::Frame;
+use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, TerminationReason};
+
+use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
+use crate::tui::modal_window::{
+    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+};
+use crate::ui::InputEvent;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TasksViewMode {
+    List,
+    LogPage {
+        owner_session_id: Option<String>,
+        task_id: String,
+        page: Option<TaskLogPage>,
+        scroll: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TasksState {
+    pub tasks: Vec<TaskRecordSnapshot>,
+    pub selected: usize,
+    pub list_scroll: std::cell::Cell<usize>,
+    pub mode: TasksViewMode,
+    page_history: Vec<u64>,
+    log_wrap_width: std::cell::Cell<usize>,
+}
+
+impl TasksState {
+    pub fn new(mut tasks: Vec<TaskRecordSnapshot>) -> Self {
+        sort_grouped_tasks(&mut tasks);
+        Self {
+            tasks,
+            selected: 0,
+            list_scroll: std::cell::Cell::new(0),
+            mode: TasksViewMode::List,
+            page_history: Vec::new(),
+            log_wrap_width: std::cell::Cell::new(0),
+        }
+    }
+
+    pub fn is_list_view(&self) -> bool {
+        matches!(self.mode, TasksViewMode::List)
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskRecordSnapshot> {
+        self.tasks.get(self.selected)
+    }
+
+    pub fn refresh_tasks(&mut self, mut new_tasks: Vec<TaskRecordSnapshot>) {
+        let selected_key = self
+            .selected_task()
+            .map(|t| (t.owner_session_id.clone(), t.id.clone()));
+        sort_grouped_tasks(&mut new_tasks);
+        self.tasks = new_tasks;
+        if let Some((owner, id)) = selected_key {
+            if let Some(idx) = self
+                .tasks
+                .iter()
+                .position(|t| t.owner_session_id == owner && t.id == id)
+            {
+                self.selected = idx;
+            } else {
+                self.selected = self.selected.min(self.tasks.len().saturating_sub(1));
+            }
+        } else {
+            self.selected = self.selected.min(self.tasks.len().saturating_sub(1));
+        }
+    }
+
+    pub fn receive_log_page(&mut self, owner_session_id: Option<String>, page: TaskLogPage) {
+        if let TasksViewMode::LogPage {
+            owner_session_id: current_owner,
+            task_id,
+            page: current_page,
+            scroll,
+        } = &mut self.mode
+        {
+            if page.task_id == *task_id && owner_session_id == *current_owner {
+                if let Some(old) = current_page.as_ref() {
+                    if page.offset > old.offset {
+                        self.page_history.push(old.offset);
+                    } else if page.offset < old.offset {
+                        while self
+                            .page_history
+                            .last()
+                            .is_some_and(|offset| *offset >= page.offset)
+                        {
+                            self.page_history.pop();
+                        }
+                    }
+                }
+                *current_page = Some(page);
+                *scroll = 0;
+            }
+        }
+    }
+
+    pub(crate) fn render_scroll_state(&self) -> (usize, usize) {
+        (self.log_wrap_width.get(), self.list_scroll.get())
+    }
+
+    pub(crate) fn sync_render_scroll_state(&self, log_wrap_width: usize, list_scroll: usize) {
+        self.log_wrap_width.set(log_wrap_width);
+        self.list_scroll.set(list_scroll);
+    }
+}
+
+fn find_task<'a>(
+    tasks: &'a [TaskRecordSnapshot],
+    owner_session_id: Option<&str>,
+    task_id: &str,
+) -> Option<&'a TaskRecordSnapshot> {
+    tasks
+        .iter()
+        .find(|t| t.id == task_id && t.owner_session_id.as_deref() == owner_session_id)
+}
+
+pub(crate) fn sort_grouped_tasks(tasks: &mut [TaskRecordSnapshot]) {
+    tasks.sort_by(|a, b| {
+        let phase_order = |p: TaskPhase| match p {
+            TaskPhase::Starting | TaskPhase::Running => 0,
+            TaskPhase::Draining => 1,
+            TaskPhase::Terminal => 2,
+        };
+        phase_order(a.phase)
+            .cmp(&phase_order(b.phase))
+            .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
+            .then_with(|| a.owner_agent_path.cmp(&b.owner_agent_path))
+            .then_with(|| a.owner_session_id.cmp(&b.owner_session_id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+pub(crate) fn handle_key(
+    state: &mut TasksState,
+    key: KeyEvent,
+    ctx: OverlayCtx<'_>,
+) -> Option<InputEvent> {
+    if overlay_blocks_modified_char(&key) {
+        return None;
+    }
+    match &mut state.mode {
+        TasksViewMode::List => handle_list_key(state, key, ctx),
+        TasksViewMode::LogPage {
+            owner_session_id,
+            task_id,
+            page,
+            scroll,
+        } => {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') | KeyCode::Backspace
+            ) {
+                state.mode = TasksViewMode::List;
+                None
+            } else {
+                handle_log_page_key(
+                    state.tasks.as_slice(),
+                    owner_session_id.as_deref(),
+                    task_id,
+                    page,
+                    scroll,
+                    key,
+                    ctx,
+                    &state.page_history,
+                    state.log_wrap_width.get(),
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn move_selection(state: &mut TasksState, delta: i32, ctx: OverlayCtx<'_>) {
+    match &mut state.mode {
+        TasksViewMode::List => {
+            if state.tasks.is_empty() {
+                state.selected = 0;
+                return;
+            }
+            let max_idx = state.tasks.len().saturating_sub(1);
+            state.selected = state
+                .selected
+                .saturating_add_signed(delta as isize)
+                .min(max_idx);
+        }
+        TasksViewMode::LogPage { page, scroll, .. } => {
+            let wrap_width = state.log_wrap_width.get();
+            let max_scroll = page
+                .as_ref()
+                .map(|p| {
+                    crate::tui::wrap::wrap_display(
+                        &p.content,
+                        if wrap_width == 0 {
+                            ctx.width.max(1) as usize
+                        } else {
+                            wrap_width
+                        },
+                    )
+                    .len()
+                })
+                .unwrap_or(0)
+                .saturating_sub(1);
+            *scroll = scroll
+                .saturating_add_signed(delta as isize)
+                .min(max_scroll);
+        }
+    }
+}
+
+fn handle_list_key(
+    state: &mut TasksState,
+    key: KeyEvent,
+    ctx: OverlayCtx<'_>,
+) -> Option<InputEvent> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k' | 'K') => {
+            state.selected = state.selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j' | 'J') => {
+            if !state.tasks.is_empty() {
+                state.selected = (state.selected + 1).min(state.tasks.len().saturating_sub(1));
+            }
+            None
+        }
+        KeyCode::PageUp => {
+            state.selected = state.selected.saturating_sub(ctx.page_step.max(1) as usize);
+            None
+        }
+        KeyCode::PageDown => {
+            if !state.tasks.is_empty() {
+                state.selected = (state.selected + ctx.page_step.max(1) as usize)
+                    .min(state.tasks.len().saturating_sub(1));
+            }
+            None
+        }
+        KeyCode::Home => {
+            state.selected = 0;
+            None
+        }
+        KeyCode::End => {
+            if !state.tasks.is_empty() {
+                state.selected = state.tasks.len().saturating_sub(1);
+            }
+            None
+        }
+        KeyCode::Enter => {
+            if let Some(task) = state.selected_task() {
+                let owner_session_id = task.owner_session_id.clone();
+                let task_id = task.id.clone();
+                state.page_history.clear();
+                state.mode = TasksViewMode::LogPage {
+                    owner_session_id: owner_session_id.clone(),
+                    task_id: task_id.clone(),
+                    page: None,
+                    scroll: 0,
+                };
+                Some(InputEvent::TasksSelectPage {
+                    owner_session_id,
+                    task_id,
+                    offset: 0,
+                })
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('x' | 'X' | 's' | 'S') | KeyCode::Delete => {
+            if let Some(task) = state.selected_task() {
+                if matches!(
+                    task.phase,
+                    TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
+                ) {
+                    Some(InputEvent::TasksKill {
+                        owner_session_id: task.owner_session_id.clone(),
+                        task_id: task.id.clone(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        KeyCode::Esc => None,
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_log_page_key(
+    tasks: &[TaskRecordSnapshot],
+    owner_session_id: Option<&str>,
+    task_id: &str,
+    page: &mut Option<TaskLogPage>,
+    scroll: &mut usize,
+    key: KeyEvent,
+    ctx: OverlayCtx<'_>,
+    page_history: &[u64],
+    wrap_width: usize,
+) -> Option<InputEvent> {
+    let max_scroll = page
+        .as_ref()
+        .map(|p| {
+            crate::tui::wrap::wrap_display(
+                &p.content,
+                if wrap_width == 0 {
+                    ctx.width.max(1) as usize
+                } else {
+                    wrap_width
+                },
+            )
+            .len()
+        })
+        .unwrap_or(0)
+        .saturating_sub(1);
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k' | 'K') => {
+            *scroll = scroll.saturating_sub(1);
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j' | 'J') => {
+            *scroll = scroll.saturating_add(1).min(max_scroll);
+            None
+        }
+        KeyCode::PageUp => {
+            *scroll = scroll.saturating_sub(ctx.page_step.max(1) as usize);
+            None
+        }
+        KeyCode::PageDown => {
+            *scroll = scroll
+                .saturating_add(ctx.page_step.max(1) as usize)
+                .min(max_scroll);
+            None
+        }
+        KeyCode::Home => {
+            *scroll = 0;
+            None
+        }
+        KeyCode::End => {
+            *scroll = max_scroll;
+            None
+        }
+        KeyCode::Char('n' | 'N') | KeyCode::Right => {
+            if let Some(p) = page.as_ref() {
+                if !p.eof {
+                    return Some(InputEvent::TasksSelectPage {
+                        owner_session_id: owner_session_id.map(str::to_string),
+                        task_id: p.task_id.clone(),
+                        offset: p.next_offset,
+                    });
+                }
+            }
+            None
+        }
+        KeyCode::Char('p' | 'P') | KeyCode::Left => {
+            if let Some(p) = page.as_ref() {
+                if p.offset > 0 {
+                    let prev_offset = page_history.last().copied().unwrap_or(0);
+                    return Some(InputEvent::TasksSelectPage {
+                        owner_session_id: owner_session_id.map(str::to_string),
+                        task_id: p.task_id.clone(),
+                        offset: prev_offset,
+                    });
+                }
+            }
+            None
+        }
+        KeyCode::Char('x' | 'X' | 's' | 'S') | KeyCode::Delete => {
+            let active = find_task(tasks, owner_session_id, task_id)
+                .map(|t| {
+                    matches!(
+                        t.phase,
+                        TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
+                    )
+                })
+                .unwrap_or_else(|| page.as_ref().map(|p| !p.completed).unwrap_or(true));
+            if active {
+                Some(InputEvent::TasksKill {
+                    owner_session_id: owner_session_id.map(str::to_string),
+                    task_id: task_id.to_string(),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn format_duration(started_at_ms: u64, finished_at_ms: Option<u64>) -> String {
+    let elapsed_ms = match finished_at_ms {
+        Some(fin) => fin.saturating_sub(started_at_ms),
+        None => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(started_at_ms);
+            now_ms.saturating_sub(started_at_ms)
+        }
+    };
+    if elapsed_ms < 1000 {
+        format!("{elapsed_ms}ms")
+    } else if elapsed_ms < 60_000 {
+        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
+    } else {
+        let mins = elapsed_ms / 60_000;
+        let secs = (elapsed_ms % 60_000) / 1000;
+        format!("{mins}m {secs}s")
+    }
+}
+
+pub(crate) fn format_status(
+    phase: TaskPhase,
+    termination: Option<&TerminationReason>,
+    cleanup_unconfirmed: bool,
+) -> String {
+    let base = match phase {
+        TaskPhase::Starting => "starting".to_string(),
+        TaskPhase::Running => "running".to_string(),
+        TaskPhase::Draining => "draining".to_string(),
+        TaskPhase::Terminal => match termination {
+            Some(TerminationReason::Exited(0)) => "completed (exit 0)".to_string(),
+            Some(TerminationReason::Exited(code)) => format!("failed (exit {code})"),
+            Some(TerminationReason::Signaled(sig)) => format!("failed (signal {sig})"),
+            Some(TerminationReason::TimedOut) => "timed out".to_string(),
+            Some(TerminationReason::UserStopped) => "stopped by user".to_string(),
+            Some(TerminationReason::ModelStopped) => "stopped by model".to_string(),
+            Some(TerminationReason::SessionClosed) => "session closed".to_string(),
+            Some(TerminationReason::InterruptedOnRestart) => "interrupted on restart".to_string(),
+            Some(TerminationReason::WaitError(err)) => format!("wait error: {err}"),
+            Some(TerminationReason::Unknown) | None => "unknown".to_string(),
+        },
+    };
+    if cleanup_unconfirmed {
+        format!("{base} [unconfirmed cleanup]")
+    } else {
+        base
+    }
+}
+
+pub(crate) fn format_log_availability(avail: &LogAvailability) -> &'static str {
+    match avail {
+        LogAvailability::Available => "available",
+        LogAvailability::Unavailable => "unavailable",
+        LogAvailability::Incomplete(_) => "incomplete",
+        LogAvailability::Evicted => "evicted",
+    }
+}
+
+pub(crate) fn paint_task_row(
+    task: &TaskRecordSnapshot,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
+    let desc = task.description.as_deref().unwrap_or(&task.command);
+    let owner = task
+        .owner_agent_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/root");
+    let label = format!("{} [{}] {}", task.id, owner, desc);
+    let duration = format_duration(task.started_at_ms, task.finished_at_ms);
+    let status = format_status(
+        task.phase,
+        task.termination.as_ref(),
+        task.cleanup_unconfirmed,
+    );
+    let log_avail = format_log_availability(&task.log_availability);
+    let right = format!("{duration}  {status}  log: {log_avail}");
+    paint_modal_leaf(
+        &label,
+        &right,
+        selected,
+        width,
+        None,
+        ModalListRowStyle::default(),
+        "",
+    )
+}
+
+pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state: &TasksState) {
+    let area = frame.area();
+    let sizing = ModalSizing::large();
+    match &state.mode {
+        TasksViewMode::List => {
+            let config = ModalWindowConfig {
+                title: "Background Tasks",
+                shortcuts: &["↑/↓ nav", "Enter log", "x stop", "Esc close"],
+                sizing,
+            };
+            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            else {
+                return;
+            };
+            render_list_view(frame.buffer_mut(), content_area.content, state);
+        }
+        TasksViewMode::LogPage {
+            owner_session_id,
+            task_id,
+            page,
+            scroll,
+        } => {
+            let matched = find_task(state.tasks.as_slice(), owner_session_id.as_deref(), task_id);
+            let active = matched
+                .map(|t| {
+                    matches!(
+                        t.phase,
+                        TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
+                    )
+                })
+                .unwrap_or_else(|| page.as_ref().map(|p| !p.completed).unwrap_or(true));
+            let title = match matched.and_then(|t| t.owner_agent_path.as_deref()) {
+                Some(path) if !path.is_empty() => format!("Task {task_id} [{path}] Log"),
+                _ => format!("Task {task_id} Log"),
+            };
+            let shortcuts: &[&str] = if active {
+                &["↑/↓ scroll", "n next", "p prev", "x stop", "Esc back"]
+            } else {
+                &["↑/↓ scroll", "n next", "p prev", "Esc back"]
+            };
+            let config = ModalWindowConfig {
+                title: &title,
+                shortcuts,
+                sizing,
+            };
+            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            else {
+                return;
+            };
+            state
+                .log_wrap_width
+                .set(content_area.content.width as usize);
+            render_log_page_view(
+                frame.buffer_mut(),
+                content_area.content,
+                task_id,
+                page.as_ref(),
+                *scroll,
+            );
+        }
+    }
+}
+
+fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &TasksState) {
+    if content.width < 5 || content.height == 0 {
+        return;
+    }
+    let width = content.width as usize;
+
+    if state.tasks.is_empty() {
+        let line = paint_modal_leaf(
+            "No background tasks",
+            "",
+            false,
+            width,
+            None,
+            ModalListRowStyle::default(),
+            "",
+        );
+        line.render(content, buf);
+        return;
+    }
+
+    let mut running = Vec::new();
+    let mut draining = Vec::new();
+    let mut terminal = Vec::new();
+
+    for (idx, task) in state.tasks.iter().enumerate() {
+        match task.phase {
+            TaskPhase::Starting | TaskPhase::Running => running.push((idx, task)),
+            TaskPhase::Draining => draining.push((idx, task)),
+            TaskPhase::Terminal => terminal.push((idx, task)),
+        }
+    }
+
+    let mut all_lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_visual_idx = 0;
+
+    let groups = [
+        ("Running", running),
+        ("Draining", draining),
+        ("Terminal", terminal),
+    ];
+
+    for (name, items) in groups {
+        if items.is_empty() {
+            continue;
+        }
+        all_lines.push(paint_modal_header(
+            &format!("{name} ({})", items.len()),
+            false,
+            false,
+            width,
+            "",
+        ));
+        for (task_idx, task) in items {
+            let is_sel = task_idx == state.selected;
+            if is_sel {
+                selected_visual_idx = all_lines.len();
+            }
+            all_lines.push(paint_task_row(task, is_sel, width));
+        }
+    }
+
+    let visible_rows = content.height as usize;
+    let mut scroll = if state.selected == 0 {
+        0
+    } else {
+        state.list_scroll.get()
+    };
+    let max_scroll = all_lines.len().saturating_sub(visible_rows);
+    scroll = scroll.min(max_scroll);
+    if selected_visual_idx < scroll {
+        scroll = selected_visual_idx;
+    } else if visible_rows > 0 && selected_visual_idx >= scroll + visible_rows {
+        scroll = selected_visual_idx.saturating_sub(visible_rows - 1);
+    }
+    state.list_scroll.set(scroll);
+
+    for (i, line) in all_lines
+        .into_iter()
+        .skip(scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let row_area = Rect {
+            x: content.x,
+            y: content.y + i as u16,
+            width: content.width,
+            height: 1,
+        };
+        line.render(row_area, buf);
+    }
+}
+
+fn render_log_page_view(
+    buf: &mut ratatui::buffer::Buffer,
+    content: Rect,
+    task_id: &str,
+    page: Option<&TaskLogPage>,
+    scroll: usize,
+) {
+    if content.width < 5 || content.height == 0 {
+        return;
+    }
+    let width = content.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let Some(page) = page else {
+        lines.push(Line::from(Span::styled(
+            format!("Loading log for task {task_id}..."),
+            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+        )));
+        for (i, line) in lines.into_iter().take(content.height as usize).enumerate() {
+            let row_area = Rect {
+                x: content.x,
+                y: content.y + i as u16,
+                width: content.width,
+                height: 1,
+            };
+            line.render(row_area, buf);
+        }
+        return;
+    };
+
+    let eof_str = if page.eof { "EOF" } else { "more" };
+    let range_end = page.offset.saturating_add(page.content.len() as u64);
+    lines.push(Line::from(vec![Span::styled(
+        format!(
+            "Offset {}..{} / {} bytes ({})",
+            page.offset, range_end, page.total_log_bytes, eof_str
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    )]));
+
+    let mut note_spans = vec![
+        Span::styled(
+            "Log status: ",
+            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+        ),
+        Span::styled(
+            format_log_availability(&page.log_availability),
+            Style::default(),
+        ),
+    ];
+    if let LogAvailability::Incomplete(reason) = &page.log_availability {
+        note_spans.push(Span::styled(
+            format!(" ({reason})"),
+            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+        ));
+    }
+    if let Some(note) = &page.integrity_note {
+        note_spans.push(Span::styled(
+            " | Note: ",
+            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+        ));
+        note_spans.push(Span::styled(note.clone(), Style::default()));
+    }
+    lines.push(Line::from(note_spans));
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(width),
+        Style::default().fg(ratatui::style::Color::Rgb(80, 80, 80)),
+    )));
+
+    if page.content.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(no output)",
+            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+        )));
+    } else {
+        for row in crate::tui::wrap::wrap_display(&page.content, width)
+            .into_iter()
+            .skip(scroll)
+        {
+            lines.push(Line::from(row));
+        }
+    }
+
+    for (i, line) in lines.into_iter().take(content.height as usize).enumerate() {
+        let row_area = Rect {
+            x: content.x,
+            y: content.y + i as u16,
+            width: content.width,
+            height: 1,
+        };
+        line.render(row_area, buf);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    fn page(offset: u64, next_offset: u64, text: &str) -> TaskLogPage {
+        TaskLogPage {
+            task_id: "t".into(),
+            offset,
+            next_offset,
+            total_log_bytes: 200_000,
+            total_stream_bytes: 200_000,
+            content: text.into(),
+            eof: false,
+            completed: true,
+            log_availability: LogAvailability::Available,
+            integrity_note: None,
+        }
+    }
+    fn context() -> OverlayCtx<'static> {
+        OverlayCtx {
+            width: 20,
+            height: 10,
+            page_step: 5,
+            queued: &[],
+            cwd: std::path::Path::new("/"),
+        }
+    }
+    #[test]
+    fn previous_page_uses_actual_utf8_boundaries() {
+        let mut state = TasksState::new(vec![]);
+        state.mode = TasksViewMode::LogPage {
+            owner_session_id: None,
+            task_id: "t".into(),
+            page: None,
+            scroll: 0,
+        };
+        state.receive_log_page(None, page(0, 65535, "中"));
+        state.receive_log_page(None, page(65535, 131070, "中"));
+        state.receive_log_page(None, page(131070, 150000, "中"));
+        let result = handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            context(),
+        );
+        assert_eq!(
+            result,
+            Some(InputEvent::TasksSelectPage {
+                owner_session_id: None,
+                task_id: "t".into(),
+                offset: 65535
+            })
+        );
+        state.receive_log_page(None, page(65535, 131070, "中"));
+        let result = handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            context(),
+        );
+        assert_eq!(
+            result,
+            Some(InputEvent::TasksSelectPage {
+                owner_session_id: None,
+                task_id: "t".into(),
+                offset: 0
+            })
+        );
+    }
+    #[test]
+    fn long_log_lines_wrap_and_scroll_to_tail() {
+        let mut state = TasksState::new(vec![]);
+        state.mode = TasksViewMode::LogPage {
+            owner_session_id: None,
+            task_id: "t".into(),
+            page: None,
+            scroll: 0,
+        };
+        state.log_wrap_width.set(20);
+        state.receive_log_page(None, page(0, 60, &format!("{}TAILMARK", "a".repeat(60))));
+        for _ in 0..3 {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                context(),
+            );
+        }
+        let TasksViewMode::LogPage { page, scroll, .. } = &state.mode else {
+            panic!("log view");
+        };
+        assert_eq!(*scroll, 3);
+        let area = Rect::new(0, 0, 20, 8);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        render_log_page_view(&mut buf, area, "t", page.as_ref(), *scroll);
+        let rendered: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("TAILMARK"), "{rendered}");
+    }
+}

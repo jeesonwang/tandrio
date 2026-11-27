@@ -1,4 +1,4 @@
-# nanobuild MCP 与 Skill 功能规格
+# Tandrio MCP 与 Skill 功能规格
 
 日期：2026-09-08  
 修订：2026-09-09，补齐展示、事件、异步操作与回放契约。同日注明 stdio 为换行分隔 JSON-RPC；锁定会话级 MCP 初始化、以及无模型可调用 Skill 时不注册 `load_skill`。同日再锁定：Initialize mailbox 屏障、dirty refresh 由已登记 turn 启动、origin 指纹脱敏、stdio 8 MiB 包装。2026-09-14，S2 名字改为加载时规范化，见 [2026-09-14-skill-name-normalize-design.md](./2026-09-14-skill-name-normalize-design.md)。2026-09-23，内置工具增加 `todo_write` 后，A1 的计数为 9，见 [2026-09-23-todo-write-design.md](./2026-09-23-todo-write-design.md)。  
@@ -8,9 +8,9 @@
 
 ## 1. 目标与设计选择
 
-MCP 让 nanobuild 调用外部程序或服务提供的工具；Skill 是包含 `SKILL.md` 的目录，用文字说明某类任务如何完成，并可附带脚本、参考资料。Skill 本身不产生额外执行权限；其正文要求调用 MCP 或 bash 时，仍经过同一工具权限链。
+MCP 让 Tandrio 调用外部程序或服务提供的工具；Skill 是包含 `SKILL.md` 的目录，用文字说明某类任务如何完成，并可附带脚本、参考资料。Skill 本身不产生额外执行权限；其正文要求调用 MCP 或 bash 时，仍经过同一工具权限链。
 
-目标是参考 Grok Build 的源码边界，在 nanobuild 中实现两个可分别验收的子系统：
+目标是参考 Grok Build 的源码边界，在 Tandrio 中实现两个可分别验收的子系统：
 
 1. **MCP 客户端**：配置服务器、连接、发现工具、供模型调用、处理结果、取消与释放资源。
 2. **Skill**：发现目录、解析元数据、发布简短目录、由模型或用户按需加载正文、在恢复会话时保持历史一致。
@@ -23,15 +23,15 @@ MCP 让 nanobuild 调用外部程序或服务提供的工具；Skill 是包含 `
 | 一个通用 `mcp_call(server, tool, arguments)` | 注册简单，模型工具目录较小 | 模型拿不到原生 schema；还需额外搜索/描述工具 | 大规模工具目录阶段再评估 |
 | 整体移植 Grok 扩展框架 | 功能接近上游 | 带入 ACP、插件、OAuth、远程管理及 xAI 类型耦合 | 不采用 |
 
-本文所有限制、命令、默认值和分期都是 **nanobuild 的设计决定**；只有第 2 节明确标为源码事实的部分代表 Grok 当前实现。
+本文所有限制、命令、默认值和分期都是 **Tandrio 的设计决定**；只有第 2 节明确标为源码事实的部分代表 Grok 当前实现。
 
 ## 2. 依据与完整对齐清单
 
 ### 2.1 源码基线与证据限度
 
-- nanobuild：`1cf0854d21ee61ce037dc70459ef603c852b4d41`，工作区另有 TUI 活动组文档及 CHANGELOG 改动，本提案不修改它们。
+- Tandrio：`1cf0854d21ee61ce037dc70459ef603c852b4d41`，工作区另有 TUI 活动组文档及 CHANGELOG 改动，本提案不修改它们。
 - Grok Build：`72a61251fcffb464bcc687aeb5a998e5a98ec0c9`，参考本机 `/Users/wjs/work/ossp/grok-build`。
-- 图谱使用 Tier 2，nanobuild generation 为 `2026-09-04T17:13:25Z`，Grok 为 `2026-09-04T16:51:46Z`。已对所依赖路径检查 coverage。多个文件返回 `metadata_changed`，且 Grok 的 `get_tool_registrations` 图谱片段实际落到另一个函数，故关键结论以直接读取的当前源码为准。
+- 图谱使用 Tier 2，Tandrio generation 为 `2026-09-04T17:13:25Z`，Grok 为 `2026-09-04T16:51:46Z`。已对所依赖路径检查 coverage。多个文件返回 `metadata_changed`，且 Grok 的 `get_tool_registrations` 图谱片段实际落到另一个函数，故关键结论以直接读取的当前源码为准。
 - 下表是本次功能范围的对齐清单，不是对 Grok 全仓所有扩展能力的穷尽审计；宽检索已收窄到相关模块，未以宽检索第一页作完整性结论。
 - 未运行 Grok MCP/Skill 实例；这是源码推导出的设计，不代表端到端兼容性已验证。
 
@@ -39,10 +39,10 @@ MCP 让 nanobuild 调用外部程序或服务提供的工具；Skill 是包含 `
 
 以下路径均相对于 Grok Build 根目录；函数名是检索锚点，避免依赖已漂移的图谱行号。
 
-| 能力 | 源码依据与核对结果 | nanobuild 决策 |
+| 能力 | 源码依据与核对结果 | Tandrio 决策 |
 | --- | --- | --- |
 | 配置与传输 | `crates/codegen/xai-grok-config-types/src/mcp.rs`：`McpServerTransportConfig` 区分 command/args/env/cwd 与 URL/headers；`McpServerConfig` 有 enabled、超时及 OAuth 字段 | 首期支持 stdio、Streamable HTTP、环境变量凭据、enabled、服务器级超时 |
-| 依赖隔离 | `crates/codegen/xai-grok-mcp/Cargo.toml` 使用 rmcp 3.2、reqwest 0.13，隔离于其他 crate 使用的 0.12 | 新建 `nanobuild-mcp`；不升级 sampler 的 reqwest |
+| 依赖隔离 | `crates/codegen/xai-grok-mcp/Cargo.toml` 使用 rmcp 3.2、reqwest 0.13，隔离于其他 crate 使用的 0.12 | 新建 `tandrio-mcp`；不升级 sampler 的 reqwest |
 | 初始化与发现 | `crates/codegen/xai-grok-mcp/src/servers.rs`：`ensure_initialized`、`get_tool_registrations`；初始化后循环 next_cursor 取工具；缺失 schema type/properties 时补 object/空 properties | 首期采用，并增加循环游标和目录总量限制 |
 | 动态注册 | 同文件 `McpTool::into_registration`、`McpErasedTool`；限定工具名为 server + `__` + tool，校验歧义及 provider 名称 | 首期采用限定名及身份映射，碰撞不覆盖 |
 | 会话集成 | `crates/codegen/xai-grok-shell/src/session/acp_session_impl/mcp.rs`：`ensure_mcp_tools_initialized`、`register_mcp_tool`、`unregister_server_tools`；初始化/注册/移除由会话协调，过滤 disabled/model-invisible 工具 | 首期采用会话所有权、原子替换和工具过滤；不复制 ACP 通信 |
@@ -53,32 +53,32 @@ MCP 让 nanobuild 调用外部程序或服务提供的工具；Skill 是包含 `
 | 元数据 | `crates/codegen/xai-grok-tools/src/implementations/skills/types.rs`：`SkillInfo` 包含 name、description、scope、path、user_invocable、disable_model_invocation、allowed_tools、model 等 | 支持基础字段及两个 invocation 开关；执行权限/model/插件字段明确不生效 |
 | 按需加载 | `crates/codegen/xai-grok-tools/src/implementations/opencode/skill/mod.rs`：`SkillTool::run` 查找、读正文、返回内容与目录，未知/歧义返回错误 | 使用 `load_skill` 工具；不把所有正文塞进初始 prompt |
 | 参数展开 | `crates/codegen/xai-grok-tools/src/implementations/skills/skill.rs`：`apply_substitutions` 支持 `$ARGUMENTS`、位置参数、SKILL_DIR、SESSION_ID 和 vendor 别名 | 首期只支持 `$ARGUMENTS` 与 `${SKILL_DIR}`；明确不执行命令替换 |
-| 用户调用 | `SkillInfo` 有用户调用资格和命令身份；上游有 slash 集成模块 | 首期 `/skills`、`/skill <name> [args]`、`/<name> [args]`；此处是 nanobuild 命令设计，不宣称逐字复刻上游 slash 协议 |
+| 用户调用 | `SkillInfo` 有用户调用资格和命令身份；上游有 slash 集成模块 | 首期 `/skills`、`/skill <name> [args]`、`/<name> [args]`；此处是 Tandrio 命令设计，不宣称逐字复刻上游 slash 协议 |
 | 高阶生态 | 上游发现代码合并插件、bundled、server sources，元数据支持 paths 条件和 model/effort | 后续增加插件、预装、条件触发、文件监听、独立执行上下文；首期不加载这些语义 |
 
 MCP `tools/list` 分页、`tools/call` 和 `isError` 结果区分可参照 [MCP Tools](https://modelcontextprotocol.io/specification/2024-11-05/server/tools) 与 [2025-06-18 schema](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/schema.mdx)。stdio 传输按 MCP 规范使用换行分隔的 JSON-RPC，消息内部不得含未转义换行；rmcp `3.2.0` 的 `AsyncRwTransport` / `TokioChildProcess` 按行读写，不是 LSP 式 Content-Length。HTTP transport API 以锁定版本的 [rmcp 文档](https://docs.rs/rmcp/3.2.0/rmcp/transport/index.html) 为准；实现时不能从搜索页的 `latest` 推导依赖版本。
 
-### 2.3 nanobuild 现有边界
+### 2.3 Tandrio 现有边界
 
 | 当前代码 | 现状与改造位置 |
 | --- | --- |
-| `crates/nanobuild-tools/src/tool.rs` | `Tool` 的 id/description 为静态字符串，Args 由 schemars 生成；保留此接口服务内置工具 |
-| `crates/nanobuild-tools/src/dispatch.rs` | `ErasedTool::id() -> &str`、`definition() -> ToolSpec`、`call(Value)` 已满足动态工具的基本需要；MCP 直接实现它 |
-| `crates/nanobuild-tools/src/bridge.rs` | 目前 register 使用 `&mut self`，定义和调用共享 HashMap；增加受控动态注册与快照 |
-| `crates/nanobuild-shell/src/host.rs` | `build_agent_and_bridge` 构造同一个 Arc 交给 Agent 和 TurnCtx；扩展在此装配，继续保持同一实例 |
-| `crates/nanobuild-shell/src/session/turn.rs` | 每次采样前从 bridge 取定义并交给 chat.build_request；在这里取本轮稳定工具快照 |
-| `crates/nanobuild-shell/src/session/tool_calls.rs` | 统一预检、权限、执行、取消和结果持久化；外部调用必须进入这条链 |
-| `crates/nanobuild-tools/src/rules.rs`、`permission.rs` | 现有访问类型为 Bash/Edit/Read，未知名称 accesses_for 返回空；需显式新增 MCP 访问类型，不能靠名字碰巧获得保护 |
-| `crates/nanobuild-agent/src/prompt.rs`、`builder.rs` | 已支持 AGENTS.md 与 NANOBUILD_HOME；加入 Skill 目录，保持正文按需读取 |
-| `crates/nanobuild-chat/src/handle.rs`、`crates/nanobuild-types/src/conversation.rs` | 已有 System/User/ToolResult/SystemReminder；resume 会应用当前 system prompt，首期沿用现有 history 类型 |
-| `crates/nanobuild-shell/src/session/compact.rs` | 预算已包含 tools；目录和加载正文也必须计入预算，不绕过 compact |
-| `crates/nanobuild/src/config.rs`、`input.rs`、`session_ui.rs` | 配置目前来自用户 config.toml；slash 为静态匹配；添加配置解析及命令分派 |
+| `crates/tandrio-tools/src/tool.rs` | `Tool` 的 id/description 为静态字符串，Args 由 schemars 生成；保留此接口服务内置工具 |
+| `crates/tandrio-tools/src/dispatch.rs` | `ErasedTool::id() -> &str`、`definition() -> ToolSpec`、`call(Value)` 已满足动态工具的基本需要；MCP 直接实现它 |
+| `crates/tandrio-tools/src/bridge.rs` | 目前 register 使用 `&mut self`，定义和调用共享 HashMap；增加受控动态注册与快照 |
+| `crates/tandrio-shell/src/host.rs` | `build_agent_and_bridge` 构造同一个 Arc 交给 Agent 和 TurnCtx；扩展在此装配，继续保持同一实例 |
+| `crates/tandrio-shell/src/session/turn.rs` | 每次采样前从 bridge 取定义并交给 chat.build_request；在这里取本轮稳定工具快照 |
+| `crates/tandrio-shell/src/session/tool_calls.rs` | 统一预检、权限、执行、取消和结果持久化；外部调用必须进入这条链 |
+| `crates/tandrio-tools/src/rules.rs`、`permission.rs` | 现有访问类型为 Bash/Edit/Read，未知名称 accesses_for 返回空；需显式新增 MCP 访问类型，不能靠名字碰巧获得保护 |
+| `crates/tandrio-agent/src/prompt.rs`、`builder.rs` | 已支持 AGENTS.md 与 TANDRIO_HOME；加入 Skill 目录，保持正文按需读取 |
+| `crates/tandrio-chat/src/handle.rs`、`crates/tandrio-types/src/conversation.rs` | 已有 System/User/ToolResult/SystemReminder；resume 会应用当前 system prompt，首期沿用现有 history 类型 |
+| `crates/tandrio-shell/src/session/compact.rs` | 预算已包含 tools；目录和加载正文也必须计入预算，不绕过 compact |
+| `crates/tandrio/src/config.rs`、`input.rs`、`session_ui.rs` | 配置目前来自用户 config.toml；slash 为静态匹配；添加配置解析及命令分派 |
 
 ## 3. 首期交付边界
 
 **MCP 必须完成**：stdio + Streamable HTTP；initialize/工具分页/调用；稳定限定名；权限；取消、超时、失败隔离；状态查询和手动 reconnect；list_changed 标脏并在下一用户 turn 前刷新；旧工具移除；文本/structuredContent 的有界输出；三种 provider 协议的回归。
 
-**Skill 必须完成**：原生 `.nanobuild/skills` 与通用 `.agents/skills`；用户目录和显式路径；YAML frontmatter；目录覆盖/禁用；元数据 prompt；`load_skill`；slash；恢复/压缩；手动 `/skills reload`。
+**Skill 必须完成**：原生 `.tandrio/skills` 与通用 `.agents/skills`；用户目录和显式路径；YAML frontmatter；目录覆盖/禁用；元数据 prompt；`load_skill`；slash；恢复/压缩；手动 `/skills reload`。
 
 **后续才做**：MCP server 模式、旧 HTTP+SSE transport、OAuth 登录/refresh、MCP resources/prompts/sampling/elicitation、MCP Apps、多媒体结果原生转发、工具搜索/懒发现、跨会话连接池、配置写入管理命令；Skill 市场/下载/插件包、内置包、vendor 目录自动扫描、文件系统 watcher、条件 paths、位置参数、model/effort 切换、自动运行脚本。
 
@@ -88,20 +88,20 @@ MCP `tools/list` 分页、`tools/call` 和 `isError` 结果区分可参照 [MCP 
 
 ```mermaid
 flowchart TD
-    CLI[nanobuild 配置与输入] --> Host[nanobuild-shell 会话协调]
-    Host --> MCP[nanobuild-mcp 客户端与生命周期]
-    Host --> Skills[nanobuild-skills 发现与加载]
-    Host --> Agent[nanobuild-agent prompt]
-    Agent --> Tools[nanobuild-tools ToolBridge]
+    CLI[tandrio 配置与输入] --> Host[tandrio-shell 会话协调]
+    Host --> MCP[tandrio-mcp 客户端与生命周期]
+    Host --> Skills[tandrio-skills 发现与加载]
+    Host --> Agent[tandrio-agent prompt]
+    Agent --> Tools[tandrio-tools ToolBridge]
     MCP --> Tools
     Tools --> Skills
-    Host --> Chat[nanobuild-chat 历史与预算]
-    Host --> Sampler[nanobuild-sampler 多 provider]
+    Host --> Chat[tandrio-chat 历史与预算]
+    Host --> Sampler[tandrio-sampler 多 provider]
 ```
 
-- `nanobuild-mcp` 负责 rmcp/HTTP/进程、配置类型、状态、McpToolAdapter；依赖 tools/types，不依赖 shell/agent/sampler。
-- `nanobuild-skills` 负责文件发现、解析、覆盖、模板展开；不依赖 tools/shell。`nanobuild-tools` 内的 LoadSkillTool 调用它，agent 仅接收其目录。
-- `nanobuild-shell` 持有每个会话自己的 ExtensionRuntime（McpRuntime + SkillCatalog 快照）；新建、恢复、clear、退出均走统一装配/释放路径。
+- `tandrio-mcp` 负责 rmcp/HTTP/进程、配置类型、状态、McpToolAdapter；依赖 tools/types，不依赖 shell/agent/sampler。
+- `tandrio-skills` 负责文件发现、解析、覆盖、模板展开；不依赖 tools/shell。`tandrio-tools` 内的 LoadSkillTool 调用它，agent 仅接收其目录。
+- `tandrio-shell` 持有每个会话自己的 ExtensionRuntime（McpRuntime + SkillCatalog 快照）；新建、恢复、clear、退出均走统一装配/释放路径。
 - registry 存储 `Arc<dyn ErasedTool>` 与宿主生成的 origin 信息。`snapshot()` 返回排序的不可变目录；执行批次使用产生该模型响应的同一快照。锁只覆盖 clone/替换，不跨网络 await。
 - 目录更新只在两个用户 turn 之间提交。同一 turn 内的多次模型采样使用同一 generation；服务器中途死亡可让调用失败，但不会把旧名称重路由到新连接。
 - 客户端运行时绑定独立 lifetime cancel，用户 Ctrl-C 使用 turn cancel；取消一次调用不等于永久销毁其他 MCP 连接。
@@ -110,7 +110,7 @@ flowchart TD
 
 ### M1 配置
 
-扩展现有 `~/.nanobuild/config.toml` 的 `[mcp_servers.<name>]`。首期不自动读取仓库 `.mcp.json` 或项目 config 来启动命令；需要项目服务时由用户在个人配置中声明 cwd。此范围与 Skill 的本地目录发现不同。
+扩展现有 `~/.tandrio/config.toml` 的 `[mcp_servers.<name>]`。首期不自动读取仓库 `.mcp.json` 或项目 config 来启动命令；需要项目服务时由用户在个人配置中声明 cwd。此范围与 Skill 的本地目录发现不同。
 
 ```toml
 [mcp_servers.files]
@@ -162,7 +162,7 @@ action = "allow"
 
 非交互模式不等待 stdin；未满足 allow/bypass 的 Ask 返回失败 ToolResult。MCP 名称为 `read_file` 等同名原始工具时也不得走内置 auto-allow。权限 UI 展示真实 server/tool 和有界参数摘要，错误格式与工具结果保持一致。
 
-MCP 调用默认进入现有全局 Exclusive mutation gate，避免与本地写工具并发；不凭服务端只读注解解除。远端服务和 stdio 子进程不受 nanobuild 文件路径 guard 的执行级约束，MCP 授权也不提供远端副作用的 rewind。TUI 在该调用详情说明“外部操作无法由 /rewind 撤销”。
+MCP 调用默认进入现有全局 Exclusive mutation gate，避免与本地写工具并发；不凭服务端只读注解解除。远端服务和 stdio 子进程不受 Tandrio 文件路径 guard 的执行级约束，MCP 授权也不提供远端副作用的 rewind。TUI 在该调用详情说明“外部操作无法由 /rewind 撤销”。
 
 ### M4 状态、取消、刷新
 
@@ -195,7 +195,7 @@ ignore = ["/absolute/path/team-skills/legacy"]
 disabled = ["deploy"]
 ```
 
-默认 enabled=true。自动来源从会话初始 cwd 沿祖先到 Git worktree root（含 root）；没有 Git root 时只扫描 cwd。每层先 `.nanobuild/skills`，再 `.agents/skills`。其后依次为 `NANOBUILD_HOME/skills`（未设时 `~/.nanobuild/skills`）、`~/.agents/skills`、paths 按配置顺序。较近层覆盖较远层，同层原生目录优先。显式路径相对 config 文件目录，`~/` 展开用户 home。
+默认 enabled=true。自动来源从会话初始 cwd 沿祖先到 Git worktree root（含 root）；没有 Git root 时只扫描 cwd。每层先 `.tandrio/skills`，再 `.agents/skills`。其后依次为 `TANDRIO_HOME/skills`（未设时 `~/.tandrio/skills`）、`~/.agents/skills`、paths 按配置顺序。较近层覆盖较远层，同层原生目录优先。显式路径相对 config 文件目录，`~/` 展开用户 home。
 
 支持 root/SKILL.md 和递归子目录/SKILL.md；每个根最多深度 8、10,000 个目录项，单文件 256 KiB，最终最多 256 个 Skill；达到限制报告错误和来源，不静默丢条目。读取/遍历放 spawn_blocking，不阻塞 async runtime。目录内不跟随符号链接；显式根本身先 canonicalize，以该位置为信任边界。
 
@@ -228,7 +228,7 @@ name 先按 Grok `normalize_skill_name` 规范化（trim、ASCII 小写、非 `[
 | true | true | true | 允许 | 拒绝 |
 | true | false | true | 拒绝 | 拒绝 |
 
-这张表是 nanobuild 的明确语义，不复制上游不同工具实现间可能存在的资格过滤差异。
+这张表是 Tandrio 的明确语义，不复制上游不同工具实现间可能存在的资格过滤差异。
 
 `load_skill` 参数为 `{ "name": "review", "args": "HEAD~1..HEAD" }`，name 必填、args 默认空。不接受任意文件路径，只从已发布 catalog 解析（查询名先规范化再精确匹配规范键）。关闭 skills、catalog 为空、或没有任何模型可调用条目时，都不注册该工具；用户 slash 仍可使用已发现的用户可调用 Skill。仅当 catalog 含至少一条模型可调用条目时才把 `load_skill` 加入工具表。
 
@@ -318,8 +318,8 @@ reconnect/reload 立即返回 operation_id 加 completion 接收端；用户 Ski
 
 T11 验收勾选（2026-09-09，loopback fixture / scripted sampler；无真实 MCP 登录）：
 
-- A1–A12：`cargo test -p nanobuild-shell --test extensions_e2e` 通过（含无配置 8 工具、三 provider × docs__echo/load_skill、Skill 后 MCP Ask/Deny、startup/tool cancel、repeat cursor、stale refresh、compact/reload、resume/clear 回收、HTTP loopback、fixture_fault）。
-- A13–A18：T6a/T10a 自动化套件加 `cargo test -p nanobuild extensions_e2e_tests` 通过（模型 load_skill → MCP 允许/拒绝与用户 slash 的实时/JSONL 回放）。窄终端 40/80/120 列为自动回归，不是手工 TUI。
+- A1–A12：`cargo test -p tandrio-shell --test extensions_e2e` 通过（含无配置 8 工具、三 provider × docs__echo/load_skill、Skill 后 MCP Ask/Deny、startup/tool cancel、repeat cursor、stale refresh、compact/reload、resume/clear 回收、HTTP loopback、fixture_fault）。
+- A13–A18：T6a/T10a 自动化套件加 `cargo test -p tandrio extensions_e2e_tests` 通过（模型 load_skill → MCP 允许/拒绝与用户 slash 的实时/JSONL 回放）。窄终端 40/80/120 列为自动回归，不是手工 TUI。
 - 未验证：OAuth/真实 MCP 登录、交互 TUI 手测（`/mcp` reconnect、`/skills reload`、Ctrl-C、clear、resume、窄终端目测）。
 
 ## 9. 后续阶段及评审重点

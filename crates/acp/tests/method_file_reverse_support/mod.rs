@@ -1194,10 +1194,13 @@ fn route() -> shell::RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
         startup_thinking: None,
         thinking_map: Default::default(),
+        parallel_tool_calls: None,
     }
 }
 
@@ -1233,7 +1236,17 @@ pub async fn child_editor_session() {
     let handle = cell.handle().clone();
     let control = handle.subagent_control().unwrap();
     let cancel = CancellationToken::new();
-    let mut spawning = Box::pin(control.spawn("child editor task".into(), &cancel));
+    let mut spawning = Box::pin(control.spawn_agent(
+        "worker",
+        "child editor task".into(),
+        None,
+        tools::ForkTurns::None,
+        None,
+        None,
+        None,
+        "call-file-editor",
+        &cancel,
+    ));
     let child = tokio::time::timeout(WAIT, async {
         loop {
             tokio::select! {
@@ -1246,7 +1259,7 @@ pub async fn child_editor_session() {
     tokio::time::timeout(WAIT, async {
         loop {
             if control.snapshots().await.unwrap().iter().any(|row| {
-                row.agent_id == child.agent_id && row.status == tools::SubagentStatus::Completed
+                row.canonical_path == child.task_name && row.status == tools::AgentStatus::Completed
             }) && !scene.fs_writes.is_empty()
             {
                 break;

@@ -14,11 +14,11 @@
 
 - `/copy` 用 8 行卡挑选已落盘的助手回复，写入现有异步剪贴板。
 - `/status` 用 8 行只读卡展示当前会话事实。
-- `/model` 从 `~/.nanobuild/config.toml` 的 `[[models]]` 列出可切换模型；选中后从下一轮生效，不写回配置。
+- `/model` 从 `~/.tandrio/config.toml` 的 `[[models]]` 列出可切换模型；选中后从下一轮生效，不写回配置。
 
 ### 非目标
 
-- 不把 nanobuild 改成多 `base_url` / 多 provider。
+- 不把 Tandrio 改成多 `base_url` / 多 provider。
 - `/model` 不请求 `{base_url}/models` 来填名单。现有 `model_discovery` 仍只给**已选中模型**补 `context_window` / `max_completion_tokens`。
 - 不在 `/status` 里改设置。
 - 不复制 User 条、工具输出、Thought（那些仍走拖选 / 块复制）。
@@ -130,7 +130,7 @@ name = "Grok 3"
 
 `id` 必填、trim 后非空。重复 `id`：后者覆盖前者，打开卡时 toast 一次 `duplicate model id: {id}`。`name` 缺省等于 `id`。`context_window` / `max_completion_tokens` 可选；有则切换时采用并视为用户覆盖（与 CLI/env/toml 顶层覆盖同一档，**不再**对该模型跑 discovery）。
 
-顶层 `model` / `base_url` / `api` / `api_key` 语义不变。启动仍只用顶层 `model`（或 CLI / `NANOBUILD_MODEL`）。`[[models]]` 不参与启动解析，只服务于 `/model`。
+顶层 `model` / `base_url` / `api` / `api_key` 语义不变。启动仍只用顶层 `model`（或 CLI / `TANDRIO_MODEL`）。`[[models]]` 不参与启动解析，只服务于 `/model`。
 
 ### 7.2 打开时重读
 

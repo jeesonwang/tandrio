@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,12 +47,7 @@ fn bash_tool(
     tasks: Arc<TaskRegistry>,
     backend: Arc<dyn CommandBackend>,
 ) -> BashTool {
-    BashTool {
-        registry: Arc::new(BashRegistry::new()),
-        state,
-        tasks,
-        backend,
-    }
+    BashTool::new(Arc::new(BashRegistry::new()), state, tasks).with_backend(backend)
 }
 
 fn ctx(dir: &std::path::Path) -> ToolContext {
@@ -143,7 +138,6 @@ async fn native_foreground_and_background_state() {
                 command: format!("touch '{}'", marker.display()),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -170,7 +164,6 @@ async fn native_foreground_and_background_state() {
                 ),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -196,7 +189,6 @@ async fn native_foreground_and_background_state() {
                 command: "sleep 30".into(),
                 timeout: Some(200),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -250,8 +242,7 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='background-must-not-stick'; sleep 30".into(),
                 timeout: None,
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -279,6 +270,8 @@ async fn native_foreground_and_background_state() {
             TaskOutputArgs {
                 task_ids: vec![immediate_id.clone()],
                 timeout: Some(0),
+                offset: None,
+                length: None,
             },
         )
         .await;
@@ -312,6 +305,8 @@ async fn native_foreground_and_background_state() {
             TaskOutputArgs {
                 task_ids: vec![immediate_id.clone()],
                 timeout: Some(2_000),
+                offset: None,
+                length: None,
             },
         )
         .await;
@@ -329,7 +324,6 @@ async fn native_foreground_and_background_state() {
                 command: "cd / && export DEMO='moved'; sleep 30".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: Some(150),
             },
         )
@@ -347,15 +341,28 @@ async fn native_foreground_and_background_state() {
                     command: format!("true # {index}"),
                     timeout: None,
                     description: None,
-                    background: Some(true),
-                    block_until_ms: None,
+                    block_until_ms: Some(0),
                 },
             )
             .await;
         assert!(finished.ok, "{}", finished.prompt_text);
+        let running: Vec<_> = registry
+            .running_snapshots()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        if running.len() >= 16 {
+            registry.wait_all(&running, 5_000).await;
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        let snaps = registry.snapshots();
+        for snap in &snaps {
+            if !snap.status.is_running() {
+                registry.mark_delivered(&snap.id);
+            }
+        }
         let snaps = registry.snapshots();
         let true_running = snaps
             .iter()
@@ -673,7 +680,6 @@ async fn check_backend_error_secret(fail_spawn: bool) {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -751,7 +757,6 @@ async fn foreground_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -788,8 +793,7 @@ async fn background_wait_error_keeps_unconfirmed_command_owned() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -921,7 +925,6 @@ async fn foreground_cleanup_failure_keeps_the_confirmed_exit_owner() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -969,8 +972,7 @@ async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -1112,8 +1114,7 @@ async fn kill_during_confirmed_exit_cleanup_does_not_signal_or_duplicate_release
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -1178,8 +1179,7 @@ async fn concurrent_cleanup_retries_share_the_in_flight_release() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -1252,8 +1252,7 @@ async fn cancelled_cleanup_retry_remains_unconfirmed_and_retryable() {
                 command: "true".into(),
                 timeout: Some(1_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -1476,8 +1475,7 @@ async fn background_task_reports_output_delivery_failure_after_shell_exit() {
                 command: format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
                 timeout: Some(5_000),
                 description: None,
-                background: Some(true),
-                block_until_ms: None,
+                block_until_ms: Some(0),
             },
         )
         .await;
@@ -1545,7 +1543,6 @@ async fn foreground_output_rejection_preserves_confirmed_shell_state() {
         ),
         timeout: Some(5_000),
         description: None,
-        background: None,
         block_until_ms: None,
     };
     let run = tokio::spawn(async move { tool.run(&context, args).await });
@@ -1907,17 +1904,14 @@ async fn termination_reaps_leader_and_stops_descendant_that_ignores_term() {
 }
 
 fn running_task(command: &str, handle: Arc<dyn CommandHandle>) -> BackgroundTask {
-    BackgroundTask {
-        command: command.to_string(),
-        handle,
-        output: Arc::new(Mutex::new(String::new())),
-        status: Arc::new(Mutex::new(TaskStatus::Running)),
-        notify: Arc::new(Notify::new()),
-        waiter: Mutex::new(None),
-        pump: Mutex::new(None),
-        completed_seq: Arc::new(AtomicU64::new(0)),
-        active_waiters: Arc::new(AtomicUsize::new(0)),
-    }
+    let mut task = BackgroundTask::new_test(
+        command.to_string(),
+        0,
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
+    task.handle = Some(handle);
+    task
 }
 
 #[tokio::test]

@@ -115,6 +115,9 @@ pub struct ToolContext {
     pub discovery: Option<Arc<dyn skills::DiscoverySource>>,
     /// Optional owner for publishing a client terminal before release.
     pub terminal_observer: Option<Arc<dyn crate::TerminalObserver>>,
+    pub call_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -130,6 +133,9 @@ impl std::fmt::Debug for ToolContext {
             .field("acp_confirmed", &self.acp_confirmed)
             .field("has_files", &self.files.is_some())
             .field("has_discovery", &self.discovery.is_some())
+            .field("call_id", &self.call_id)
+            .field("turn_id", &self.turn_id)
+            .field("has_output_pump_slot", &self.output_pump_slot.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -159,6 +165,9 @@ impl ToolContext {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         }
     }
 
@@ -262,11 +271,35 @@ impl ToolContext {
         self
     }
 
+    pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
+        self.call_id = Some(call_id.into());
+        self
+    }
+
+    pub fn with_opt_call_id(mut self, call_id: Option<String>) -> Self {
+        self.call_id = call_id;
+        self
+    }
+
+    pub fn with_turn_id(mut self, turn_id: Option<String>) -> Self {
+        self.turn_id = turn_id;
+        self
+    }
+
+    pub fn with_output_pump_slot(
+        mut self,
+        slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    ) -> Self {
+        self.output_pump_slot = slot;
+        self
+    }
+
     pub(crate) async fn observe_change_before(&self, path: &Path) -> Option<FileChangeToken> {
         let observer = self.changes.clone()?;
         let ctx = self.clone();
         let path = path.to_path_buf();
-        (tokio::spawn(async move { observer.before_write(&ctx, &path).await }).await)
+        tokio::spawn(async move { observer.before_write(&ctx, &path).await })
+            .await
             .unwrap_or_default()
     }
 
@@ -880,6 +913,9 @@ pub trait Tool: Send + Sync + 'static {
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    fn parameters_schema(&self) -> serde_json::Value {
+        crate::schema::generate_schema::<Self::Args>()
+    }
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output;
 }
 

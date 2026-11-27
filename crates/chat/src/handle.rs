@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ClientMessageMeta, ConversationItem, ProviderScope, RouteItem,
-    SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec, UserItem,
+    AgentMessageDraft, AgentMessageReceipt, AssistantItem, BackgroundTaskNoticeDraft,
+    BackgroundTaskNoticeReceipt, ClientMessageMeta, ConversationItem, ProviderScope, RouteItem,
+    TokenUsage, ToolResultItem, ToolSpec, UserItem,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -378,6 +379,60 @@ impl ChatStateHandle {
         .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?
     }
 
+    pub async fn spawn_forked(path: PathBuf, items: Vec<ConversationItem>) -> ChatResult<Self> {
+        let io_budget = persist::HistoryIoFunding::new(None);
+        tokio::task::spawn_blocking(move || {
+            persist::on_history_io_lane(io_budget, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async move {
+                    let lease = SessionWriteLease::acquire(&path)?;
+                    persist::recover_history_stage(&path)?;
+                    crate::session_transactions::check_session_admission(&path)?;
+                    persist::write_jsonl_file_atomic(&path, &items).await?;
+                    let file = persist::open_private_append(&path).await?;
+                    let version = persist::jsonl_header_for_items(&items);
+                    let format = persist::PersistenceFormat::from_schema_version(version);
+                    let persistence = actor::ChatPersistence::File {
+                        path: path.clone(),
+                        writer: file,
+                        format,
+                        version_floor: version,
+                        watermark: None,
+                        prepend_record_separator: false,
+                        skipped_raw_lines: Vec::new(),
+                    };
+                    let next_prompt_index = crate::rewind::next_index_from_items(&items).max(1);
+                    let meta = usage::SessionMeta::new(
+                        next_prompt_index,
+                        items.len() as u64,
+                        TokenLedger::default(),
+                    );
+                    let (notices, _) = usage::reconcile_notice_book(&meta, &items);
+                    let len = items.len();
+                    Self::start(
+                        path.clone(),
+                        Some(path),
+                        persistence,
+                        items,
+                        vec![None; len],
+                        vec![None; len],
+                        TokenLedger::default(),
+                        next_prompt_index,
+                        0,
+                        notices,
+                        Some(lease),
+                        None,
+                    )
+                    .await
+                })
+            })
+        })
+        .await
+        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?
+    }
+
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
         Self::load_with_environment(path, current_system, None).await
     }
@@ -643,7 +698,7 @@ impl ChatStateHandle {
                     ChatError::PersistenceFailed("file writer missing its owned IO lane".into())
                 })?
             }
-            actor::ChatPersistence::Injected(_) => None,
+            actor::ChatPersistence::Injected(_) | actor::ChatPersistence::Poisoned { .. } => None,
         };
         let budget_slot = io_funding
             .as_ref()
@@ -1163,27 +1218,38 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn append_subagent_notice(
+    pub async fn append_background_task_notice(
         &self,
-        notice: SubagentNoticeDraft,
-    ) -> ChatResult<SubagentNoticeReceipt> {
-        self.append_subagent_notice_owned(notice.into()).await
+        notice: BackgroundTaskNoticeDraft,
+    ) -> ChatResult<BackgroundTaskNoticeReceipt> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendBackgroundTaskNotice { notice, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn append_subagent_notice_owned(
+    pub async fn append_agent_message(
         &self,
-        notice: protocol::SubagentNoticePayload,
-    ) -> ChatResult<SubagentNoticeReceipt> {
-        if let Some(content) = &notice.content {
+        message: AgentMessageDraft,
+    ) -> ChatResult<AgentMessageReceipt> {
+        self.append_agent_message_owned(message.into()).await
+    }
+
+    pub async fn append_agent_message_owned(
+        &self,
+        message: protocol::AgentMessagePayload,
+    ) -> ChatResult<AgentMessageReceipt> {
+        if let Some(content) = &message.content {
             if let Some(funding) = &self.io_funding {
-                funding.bind_from(content.budget(), notice.workspace.as_ref())?;
+                funding.bind_from(content.budget(), message.workspace.as_ref())?;
             } else {
                 self.bind_native_budget(content.budget())?;
             }
         }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(ChatCommand::AppendSubagentNotice { notice, reply })
+            .send(ChatCommand::AppendAgentMessage { message, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

@@ -23,7 +23,7 @@
 
 **Files:**
 - Modify: `crates/shell/src/session/events.rs` `PromptQueueState`
-- Modify: `crates/nanobuild/src/session_ui.rs` `PromptQueueView`
+- Modify: `crates/tandrio/src/session_ui.rs` `PromptQueueView`
 - Modify: `crates/shell/src/session/actor.rs` `publish_queue_state`
 - Modify: every `PromptQueueState { queued_count` match in tests (`turn_loop.rs`, `session_ui.rs`, `transcript.rs`, `skills_cli.rs`, `session_ui_tests.rs`)
 
@@ -109,10 +109,10 @@ Use the existing scripted sampler / turn_loop harness.
 ### Task 3: `/queue` overlay + empty-input ↑
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs`, `tui/slash.rs` (`SlashCommand::Queue`)
-- Modify: `crates/nanobuild/src/tui/mod.rs` `set_queue_pane(Option<QueuePane>) -> bool`
-- Modify: `crates/nanobuild/src/tui/app.rs` — pane in the copy/status/model/rename group; keys per spec; footer hint; close when `queued` becomes empty. Also `slash_rows.max(queue_rows)`, `modal_overlay_open`, click/paste swallow, `input_focused`, `begin_text_selection`.
-- Modify: `crates/nanobuild/src/session_ui.rs` — `/queue` empty → toast `queue empty`; NullView prints `1. preview` FIFO
+- Modify: `crates/tandrio/src/input.rs`, `tui/slash.rs` (`SlashCommand::Queue`)
+- Modify: `crates/tandrio/src/tui/mod.rs` `set_queue_pane(Option<QueuePane>) -> bool`
+- Modify: `crates/tandrio/src/tui/app.rs` — pane in the copy/status/model/rename group; keys per spec; footer hint; close when `queued` becomes empty. Also `slash_rows.max(queue_rows)`, `modal_overlay_open`, click/paste swallow, `input_focused`, `begin_text_selection`.
+- Modify: `crates/tandrio/src/session_ui.rs` — `/queue` empty → toast `queue empty`; NullView prints `1. preview` FIFO
 - Test: `app.rs`, `session_ui_tests.rs`
 
 **Interfaces:**

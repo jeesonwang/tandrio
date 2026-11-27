@@ -32,7 +32,7 @@ Ctrl+C 表示停 **当前这一轮**。已经打进队列的 follow-up 是下一
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 排队项 | 留下 | Grok 交互取消保留队列；用户已经写好的 follow-up 不是当前轮的一部分 |
-| 呈现 | 仍是逐条列表 | nanobuild 已有 `e` / 重排 / Send now；不要拼进 composer |
+| 呈现 | 仍是逐条列表 | Tandrio 已有 `e` / 重排 / Send now；不要拼进 composer |
 | 取消后 drip-feed | 不开队头 | stop 停这一轮；下一句用 Send now，或等之后一轮正常结束 |
 | TUI Ctrl+C 的 `Cancel` | 普通 turn 为 `false`；手动 compact 为 `true` | 保留普通 turn 的等待项；压缩取消保留旧行为 |
 | Ctrl+C 忙闲判断 | 专用判断，不修改共享 `queue.busy()` | 等待项不是当前可取消的工作；其他命令仍使用原来的 busy 语义 |

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 让展开的 Nanobuild 工具块具有连续轨道和按工具类型划分的可读、可复制渲染。
+**Goal:** 让展开的 Tandrio 工具块具有连续轨道和按工具类型划分的可读、可复制渲染。
 
 **Architecture:** 在现有 `PaintedLine` 上增加纯渲染元数据，`render.rs` 负责将工具文本拆成语义行，`app.rs` 负责绘制轨道、背景和状态色。保留 `TranscriptEntry::Tool` 的数据形状与 `ScrollbackCache` 的选择/锚点逻辑。
 
@@ -22,9 +22,9 @@
 ### Task 1: 工具行元数据与连续轨道
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/theme.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/theme.rs`
 
 **Interfaces:**
 - Produces: `PaintedLine` 可描述工具轨道、命令与内部空行；`paint_entry_line` 根据该描述绘制一列状态色轨道。
@@ -35,7 +35,7 @@
 
 - [ ] **Step 2: 运行失败测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::expanded_bash_uses_a_continuous_tool_frame tui::app::tests::tool_frame_status_colors`
+Run: `cargo test -p tandrio tui::render::tests::expanded_bash_uses_a_continuous_tool_frame tui::app::tests::tool_frame_status_colors`
 
 Expected: FAIL，因为 `PaintedLine` 尚无轨道元数据，现有输出只有 `  │ ` 前缀。
 
@@ -45,15 +45,15 @@ Expected: FAIL，因为 `PaintedLine` 尚无轨道元数据，现有输出只有
 
 - [ ] **Step 4: 运行聚焦测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::expanded_bash_uses_a_continuous_tool_frame tui::app::tests::tool_frame_status_colors`
+Run: `cargo test -p tandrio tui::render::tests::expanded_bash_uses_a_continuous_tool_frame tui::app::tests::tool_frame_status_colors`
 
 Expected: PASS。
 
 ### Task 2: Bash 命令与普通输出层级
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: Task 1 的轨道元数据。
@@ -65,7 +65,7 @@ Expected: PASS。
 
 - [ ] **Step 2: 运行失败测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::bash_command_separates_prompt_path_and_body tui::app::tests::tool_frame_chrome_is_not_selectable`
+Run: `cargo test -p tandrio tui::render::tests::bash_command_separates_prompt_path_and_body tui::app::tests::tool_frame_chrome_is_not_selectable`
 
 Expected: FAIL，因为当前命令与 stdout 均作为 `ToolOutput` 的 dim 文本绘制。
 
@@ -75,16 +75,16 @@ Expected: FAIL，因为当前命令与 stdout 均作为 `ToolOutput` 的 dim 文
 
 - [ ] **Step 4: 运行聚焦测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::bash_command_separates_prompt_path_and_body tui::app::tests::tool_frame_chrome_is_not_selectable`
+Run: `cargo test -p tandrio tui::render::tests::bash_command_separates_prompt_path_and_body tui::app::tests::tool_frame_chrome_is_not_selectable`
 
 Expected: PASS。
 
 ### Task 3: Diff 的语义行与背景
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/theme.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/theme.rs`
 
 **Interfaces:**
 - Produces: `diff --git`、`---`/`+++`、`@@`、增加和删除行的语义样式；仅增删行申请浅色背景。
@@ -95,7 +95,7 @@ Expected: PASS。
 
 - [ ] **Step 2: 运行失败测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::diff_output_classifies_metadata_hunks_and_changes tui::app::tests::diff_change_rows_paint_semantic_backgrounds`
+Run: `cargo test -p tandrio tui::render::tests::diff_output_classifies_metadata_hunks_and_changes tui::app::tests::diff_change_rows_paint_semantic_backgrounds`
 
 Expected: FAIL，因为当前所有 stdout 行都使用同一 `ToolOutput` 样式。
 
@@ -105,15 +105,15 @@ Expected: FAIL，因为当前所有 stdout 行都使用同一 `ToolOutput` 样�
 
 - [ ] **Step 4: 运行聚焦测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::diff_output_classifies_metadata_hunks_and_changes tui::app::tests::diff_change_rows_paint_semantic_backgrounds`
+Run: `cargo test -p tandrio tui::render::tests::diff_output_classifies_metadata_hunks_and_changes tui::app::tests::diff_change_rows_paint_semantic_backgrounds`
 
 Expected: PASS。
 
 ### Task 4: Search、Read 与 List 的专用呈现
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Produces: Search 的路径/行号/匹配计数，以及 Read/List 的路径/目录名 span 样式；未知工具走普通回退。
@@ -124,7 +124,7 @@ Expected: PASS。
 
 - [ ] **Step 2: 运行失败测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::tool_profiles_highlight_stable_path_structures`
+Run: `cargo test -p tandrio tui::render::tests::tool_profiles_highlight_stable_path_structures`
 
 Expected: FAIL，因为当前只有 grep 路径相对化，没有专用 span 样式。
 
@@ -134,15 +134,15 @@ Expected: FAIL，因为当前只有 grep 路径相对化，没有专用 span 样
 
 - [ ] **Step 4: 运行聚焦测试**
 
-Run: `cargo test -p nanobuild tui::render::tests::tool_profiles_highlight_stable_path_structures`
+Run: `cargo test -p tandrio tui::render::tests::tool_profiles_highlight_stable_path_structures`
 
 Expected: PASS。
 
 ### Task 5: 兼容性回归与验证
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`（仅在现有锚点/选择测试需要明确新约束时）
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`（仅在现有锚点/选择测试需要明确新约束时）
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: Tasks 1–4 的完整渲染元数据。
@@ -154,7 +154,7 @@ Expected: PASS。
 
 - [ ] **Step 2: 运行失败测试**
 
-Run: `cargo test -p nanobuild tui::scrollback::tests::tool_frame_preserves_output_anchors tui::app::tests::tool_frame_selection_and_narrow_layout_regression`
+Run: `cargo test -p tandrio tui::scrollback::tests::tool_frame_preserves_output_anchors tui::app::tests::tool_frame_selection_and_narrow_layout_regression`
 
 Expected: FAIL 或需要补齐元数据的锚点/选择处理。
 
@@ -164,6 +164,6 @@ Expected: FAIL 或需要补齐元数据的锚点/选择处理。
 
 - [ ] **Step 4: 运行完整验证**
 
-Run: `cargo fmt --all -- --check && cargo test -p nanobuild && cargo clippy -p nanobuild --all-targets -- -D warnings && git diff --check`
+Run: `cargo fmt --all -- --check && cargo test -p tandrio && cargo clippy -p tandrio --all-targets -- -D warnings && git diff --check`
 
 Expected: 所有测试、格式、Clippy 和差异检查通过。

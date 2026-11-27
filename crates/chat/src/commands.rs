@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use protocol::{
-    ClientMessageMeta, ConversationItem, ProviderScope, RequestPayload, RouteItem,
-    SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
+    AgentMessagePayload, AgentMessageReceipt, BackgroundTaskNoticeDraft,
+    BackgroundTaskNoticeReceipt, ClientMessageMeta, ConversationItem, ProviderScope,
+    RequestPayload, RouteItem, TokenUsage, ToolSpec, UserItem,
 };
 use tokio::sync::oneshot;
 
@@ -169,9 +170,13 @@ pub(crate) enum ChatCommand {
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
     },
-    AppendSubagentNotice {
-        notice: protocol::SubagentNoticePayload,
-        reply: oneshot::Sender<ChatResult<SubagentNoticeReceipt>>,
+    AppendBackgroundTaskNotice {
+        notice: BackgroundTaskNoticeDraft,
+        reply: oneshot::Sender<ChatResult<BackgroundTaskNoticeReceipt>>,
+    },
+    AppendAgentMessage {
+        message: AgentMessagePayload,
+        reply: oneshot::Sender<ChatResult<AgentMessageReceipt>>,
     },
     SnapshotForCompact {
         reply: oneshot::Sender<ChatResult<CompactSnapshot>>,

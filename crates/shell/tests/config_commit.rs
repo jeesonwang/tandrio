@@ -43,6 +43,8 @@ fn endpoint(
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
     }
 }
 
@@ -67,6 +69,7 @@ fn route_snapshot(
         reasoning,
         startup_thinking: startup,
         thinking_map,
+        parallel_tool_calls: None,
     }
 }
 

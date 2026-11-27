@@ -28,7 +28,7 @@
 
 显示设计可实施：高信息量的 Edit / Bash 默认展开，重复检索默认收起；组头可独立导航；展开状态与选中态分离；失败和运行提示不因弱化标题消失。视觉示例中的省略成员 / Bash 正文仅为说明，真实渲染按 spec 显示。
 
-2026-09-08 本地核对：图项目 `nanobuild`，Tier 2，图 generation `2026-09-04T17:13:25Z`，相关源码 metadata 已改变，图定位后已回读当前源码。执行时重新检查最新 diff 和覆盖率，以下用符号定位，不依赖旧行号。
+2026-09-08 本地核对：图项目 `tandrio`，Tier 2，图 generation `2026-09-04T17:13:25Z`，相关源码 metadata 已改变，图定位后已回读当前源码。执行时重新检查最新 diff 和覆盖率，以下用符号定位，不依赖旧行号。
 
 | 当前边界 | 执行含义 |
 | --- | --- |
@@ -46,23 +46,23 @@
 
 | 文件 | 责任 |
 | --- | --- |
-| 新建 `crates/nanobuild/src/tui/activity.rs` | run 扫描、typed target、独立状态迁移；不绘制、不执行工具 |
-| 新建 `crates/nanobuild/src/tui/activity_header.rs` | 分桶文案、状态区、单行宽度预算；不管理焦点 |
-| 修改 `crates/nanobuild/src/tui/mod.rs` | 注册两个模块及内部导出 |
-| 修改 `crates/nanobuild/src/tui/transcript.rs` | 失败 Edit 保留开合；默认值和事件回归 |
-| 修改 `crates/nanobuild/src/tui/scrollback.rs` | DisplayEntry、缓存失效、目标行范围、来源锚点、两级渲染接入 |
-| 修改 `crates/nanobuild/src/tui/render.rs` | 分离成员头 / body，Search 裁剪、header metadata、单卡一致性 |
-| 修改 `crates/nanobuild/src/tui/tool_display.rs`、`tool_renderers/mod.rs` | 复用单成员结构化正文，移除旧组专属拼接 |
-| 修改 `crates/nanobuild/src/tui/tool_renderers/read.rs` | 移除被替代的旧组路径头拼接，保留单 Read 3a |
-| 修改 `crates/nanobuild/src/tui/markdown.rs` | 增加仅供标题使用的状态 / 指示符 role，更新穷尽匹配 |
-| 修改 `crates/nanobuild/src/tui/app.rs` | TUI 组状态、键鼠路由、滚动、绘制样式、会话清理 |
+| 新建 `crates/tandrio/src/tui/activity.rs` | run 扫描、typed target、独立状态迁移；不绘制、不执行工具 |
+| 新建 `crates/tandrio/src/tui/activity_header.rs` | 分桶文案、状态区、单行宽度预算；不管理焦点 |
+| 修改 `crates/tandrio/src/tui/mod.rs` | 注册两个模块及内部导出 |
+| 修改 `crates/tandrio/src/tui/transcript.rs` | 失败 Edit 保留开合；默认值和事件回归 |
+| 修改 `crates/tandrio/src/tui/scrollback.rs` | DisplayEntry、缓存失效、目标行范围、来源锚点、两级渲染接入 |
+| 修改 `crates/tandrio/src/tui/render.rs` | 分离成员头 / body，Search 裁剪、header metadata、单卡一致性 |
+| 修改 `crates/tandrio/src/tui/tool_display.rs`、`tool_renderers/mod.rs` | 复用单成员结构化正文，移除旧组专属拼接 |
+| 修改 `crates/tandrio/src/tui/tool_renderers/read.rs` | 移除被替代的旧组路径头拼接，保留单 Read 3a |
+| 修改 `crates/tandrio/src/tui/markdown.rs` | 增加仅供标题使用的状态 / 指示符 role，更新穷尽匹配 |
+| 修改 `crates/tandrio/src/tui/app.rs` | TUI 组状态、键鼠路由、滚动、绘制样式、会话清理 |
 | 现有各文件 `#[cfg(test)] mod tests` | 就近添加单元 / 集成行为测试；不单独创建二进制或公共测试 API |
 
 任务顺序：1 → 2 → 3 → 4 → 5 → 6 → 7。任务 2/3 的纯模块可独立验证；任务 4/5 才接入真实 UI。不要为并行而同时改同一个 `app.rs` / `scrollback.rs`。
 
 ## Task 1：锁定默认开合及失败 Edit 行为
 
-**Files:** Modify/Test `crates/nanobuild/src/tui/transcript.rs`。
+**Files:** Modify/Test `crates/tandrio/src/tui/transcript.rs`。
 
 **Interfaces:** 沿用 `TranscriptModel::apply_event`、`set_collapsed`、`replace_items`。将 `collapse_failed_edit` 更名为 `record_failed_edit(summary: &mut String, output: &mut String, display: &Option<ToolDisplayData>, fallback_reason: &str)`，保留整理 summary / 错误原因的逻辑，不再接收或修改 collapsed。
 
@@ -98,14 +98,14 @@ fn activity_denied_edit_keeps_expansion() {
 }
 ```
 
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild activity_`。默认矩阵可能已通过；权限拒绝展开测试应因当前强制折叠失败，记录实际断言，不能把已有通过当作新增行为证据。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio activity_`。默认矩阵可能已通过；权限拒绝展开测试应因当前强制折叠失败，记录实际断言，不能把已有通过当作新增行为证据。
 - [ ] 去掉 `record_failed_edit` 的 collapsed 参数及赋值，修改两个调用点；删除调用处不再需要的字段绑定。保留错误文本、display hunks、call_id 匹配和状态更新。
 - [ ] 将矩阵复制到历史构造入口（按现有 `readonly_tools_default_collapsed` 的 `ConversationItem` 构造方式）；为 false / true 两种用户状态分别发送 `ToolOutputDelta`、`ToolFinished { ok: false }` 并断言状态不变。更新原取消预览测试名称及期望，保留 hunks 和 cancelled 断言。Thought 用现有 ReasoningDelta / 完成测试验证默认折叠且手动展开保留。
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild tui::transcript::tests`；全部通过后审查局部 diff，按执行授权提交检查点 `fix(tui): preserve tool expansion through failures`。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio tui::transcript::tests`；全部通过后审查局部 diff，按执行授权提交检查点 `fix(tui): preserve tool expansion through failures`。
 
 ## Task 2：混合 run、独立目标与状态迁移纯模块
 
-**Files:** Create/Test `crates/nanobuild/src/tui/activity.rs`; Modify `crates/nanobuild/src/tui/mod.rs`。
+**Files:** Create/Test `crates/tandrio/src/tui/activity.rs`; Modify `crates/tandrio/src/tui/mod.rs`。
 
 **Interfaces（新增类型，全为 pub(crate)）：**
 
@@ -165,7 +165,7 @@ fn activity_mixed_run_uses_first_tool_id() {
 }
 ```
 
-- [ ] 注册模块，运行 `cargo test -p nanobuild --bin nanobuild activity::tests`，确认新接口尚未实现时失败。
+- [ ] 注册模块，运行 `cargo test -p tandrio --bin tandrio activity::tests`，确认新接口尚未实现时失败。
 - [ ] 按扫描白名单实现：Read/List/Grep 与已完成 Thought 延伸片段；所有其他 variant 打断。片段工具计数少于 2 时逐条 Single。保存原顺序，group_id 跳过领先 Thought，成员引用范围不能漏尾 Thought。
 - [ ] 实现状态方法，重复 set 不增加 revision。reconcile 对新旧成员集合求交：多来源优先合并；单来源继承；无来源以已有展开成员或 keep_visible 初始化。只用旧组 expanded 判断旧组是否开启，不能用其中隐藏成员的 collapsed 重开它；完成迁移后丢弃不再存在的组键。
 - [ ] 加入表驱动断言覆盖 spec 3–5、7、9–11：两个关闭来源 + 未阅读 Thought 合并仍关；任一来源开则开；阅读 Thought 合并开；拆组继承；代表删除重键；clear 后同 id 不继承。可将真实 model 条目 clone 为 Vec 后修改 Thought live 或删除条目，测试纯迁移，不给生产 model 增加测试专用变更 API。
@@ -173,7 +173,7 @@ fn activity_mixed_run_uses_first_tool_id() {
 
 ## Task 3：组标签、状态区与窄屏预算
 
-**Files:** Create/Test `crates/nanobuild/src/tui/activity_header.rs`; Modify `crates/nanobuild/src/tui/mod.rs`, `markdown.rs`。
+**Files:** Create/Test `crates/tandrio/src/tui/activity_header.rs`; Modify `crates/tandrio/src/tui/mod.rs`, `markdown.rs`。
 
 **Interfaces:** 消费真实 `TranscriptEntry`。新增 `ActivityHeader { buckets: Vec<(ActivityKind, usize, bool)>, running: usize, failed: usize }`，`ActivityKind::{Read, Search, List}`；`ActivityHeader::from_members(&[&TranscriptEntry]) -> Self`、`label(&self) -> String`、`spans(&self, expanded: bool, width: usize) -> Vec<MdSpan>`。buckets 的 bool 表示该桶存在 Running。新增 `SpanRole::{ToolIndicator, ToolRunning, ToolFailed}`，仅用于显示，更新所有穷尽 role 匹配，普通 Markdown 不产生这些 role。
 
@@ -195,14 +195,14 @@ fn activity_status_survives_narrow_width() {
 }
 ```
 
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild activity_header::tests` 确认失败。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio activity_header::tests` 确认失败。
 - [ ] 使用 Vec 保持首次桶顺序，计数所有状态调用；Thought 忽略。生成动词、名词复数、统一状态后缀，各状态为独立 span，禁止依赖纯字符串后缀猜颜色。
 - [ ] 先预留开合符与完整状态，剩余桶右截断加省略号；状态放不下依次用计数紧凑式和符号紧凑式。宽度 2–4 有状态时省略指示符；宽度 1 失败优先；0 返回空。按 grapheme 与 `UnicodeWidthStr` 累加，不拆 emoji / 中文。普通单卡标题在 Task 4 复用相同预算算法，路径部分才允许中间截断。
 - [ ] 增加 80/20/5/4/2/1/0、多个失败计数、无状态、单状态、首次 List / 重复同路径测试；断言列宽不超预算、状态 role 不丢。所有穷尽匹配编译通过，检查点 `feat(tui): render bounded activity summaries`。
 
 ## Task 4：接入两级渲染与缓存版本
 
-**Files:** Modify/Test `scrollback.rs`, `render.rs`, `tool_display.rs`, `tool_renderers/mod.rs`, `tool_renderers/read.rs`（均位于 `crates/nanobuild/src/tui/`）。
+**Files:** Modify/Test `scrollback.rs`, `render.rs`, `tool_display.rs`, `tool_renderers/mod.rs`, `tool_renderers/read.rs`（均位于 `crates/tandrio/src/tui/`）。
 
 **Interfaces:** 消费 Task 2/3。`ScrollbackCache::sync_activity(&mut self, model: &TranscriptModel, width: usize, cwd: Option<&Path>, units: &[ActivityUnit], state: &ActivityState, session_epoch: u64)` 为新增生产同步入口。新增 `render_activity_member(entry: &TranscriptEntry, width: usize, cwd: Option<&Path>) -> Vec<PaintedLine>`，输出一个单行头及按 collapsed 决定的 body。`PaintedLine` 增加 `target: Option<InteractionTarget>` 与 `header: Option<HeaderPresentation>`；`HeaderPresentation { readonly: bool, expanded: bool, group: bool }`，derive Clone/Copy/Debug/PartialEq/Eq。旧单卡 renderer 继续可用，但必须填入相同 metadata。
 
@@ -232,17 +232,17 @@ fn activity_toggle_invalidates_without_model_change() {
 }
 ```
 
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild activity_toggle_invalidates_without_model_change` 确认新接口 / 行数断言失败。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio activity_toggle_invalidates_without_model_change` 确认新接口 / 行数断言失败。
 - [ ] DisplayEntry 由 ActivityUnit 投影，组 snapshot 名称为 `activity_group`，members 指向原条目。group_expanded 来自 state；绝不调用 all(tool_collapsed)。组头用 Task 3，展开时逐成员画头，只有展开成员调用原 body renderer。
 - [ ] 抽取单成员 head/body 边界，不通过“渲染整张卡后删第一行”复用。Read body 直接走现有 render_display 代码行，不调用 read_path_line 重复路径；List/Search/Thought 在组内去掉框线及组内卡片间空行。结构化内容的 source offset 以成员为局部起点，不以组拼接位置为起点。
 - [ ] 缓存同步签名包含 state.revision、session_epoch 与原有 model/environment 版本；成员 cache key 可直接保存完整 TranscriptEntry clone 并比较（延续当前快照策略）。复用比较必须含组状态与有序成员；只在变化后更新 generation。旧 sync 测试便利入口内部创建默认状态调用新入口，不能在生产路径每帧创建默认状态。
 - [ ] 移除 Search head/tail 裁剪分支：`grep` 与 Read/List 一样不裁剪已返回 body；保持 Bash `TOOL_OUTPUT_VISIBLE_LINES`。结构化和 Generic 截断标记保留。为 24 行 Search 比较单卡与组内内容；断言单 Read 路径出现一次，两个展开 Read 正文同时存在，收组后消失再展开恢复。
 - [ ] 迁移旧同名组测试到 activity_group；在生产引用移除后清理旧 `read_file_group` / `list_dir_group` 专用拼接和死代码。不要为了保留旧截图期望再留一套并行分组模型。
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild tui::scrollback::tests` 和 `cargo test -p nanobuild --bin nanobuild tui::render::tests`，完成后检查点 `feat(tui): render two-level activity groups`。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio tui::scrollback::tests` 和 `cargo test -p tandrio --bin tandrio tui::render::tests`，完成后检查点 `feat(tui): render two-level activity groups`。
 
 ## Task 5：目标导航、点击与滚动锚点统一
 
-**Files:** Modify/Test `crates/nanobuild/src/tui/app.rs`, `scrollback.rs`。
+**Files:** Modify/Test `crates/tandrio/src/tui/app.rs`, `scrollback.rs`。
 
 **Interfaces:** `TuiView` 持有 `ActivityState`、上一版 `Vec<ActivityUnit>` 和 `session_epoch: u64`，selection 改为 `Option<InteractionTarget>`。缓存新增 `interactive_targets() -> Vec<InteractionTarget>`、`target_span(InteractionTarget) -> Option<(usize, usize)>`；`interactive_in_view` 返回 typed target；`LineHit` 携带 `target: InteractionTarget`。`ScrollAnchor` 的身份改为 target，保留现有 AnchorPoint 与 visual generation。非交互文本锚点仍用 `Member(id)` 作为条目来源，但不加入交互序列。
 
@@ -261,7 +261,7 @@ assert_eq!(cache.line_hit(head).unwrap().target, expected[0]);
 assert_eq!(cache.line_hit(member).unwrap().target, expected[1]);
 ```
 
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild activity_` 确认未迁移目标的测试失败，再实现按目标建立行范围。Header 查找必须同时匹配 target 和 AnchorPoint::Header；正文定位匹配 target/region/offset，不能回退为整组 start_line。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio activity_` 确认未迁移目标的测试失败，再实现按目标建立行范围。Header 查找必须同时匹配 target 和 AnchorPoint::Header；正文定位匹配 target/region/offset，不能回退为整组 start_line。
 - [ ] `sync_scrollback` 顺序：从旧布局及当前 selection/anchor 取 keep_visible → 扫描新 units → reconcile → 映射 focus/anchor → sync_activity → 解析新行位置。后续普通重绘不重置组状态。彻底移除无条件 representative_id 重映射。
 - [ ] 键盘按 spec 表路由，核心动作按以下分支组织；`id` / `group_id` 从当前 target 和 units 取得，不通过数字相等推断类型：
 
@@ -281,11 +281,11 @@ Enter 使用上述 toggle；Right/Left 使用明确状态判定。展开组头 R
 - [ ] 鼠标释放时根据未拖拽的 header hit 切换目标；正文 / gutter / gap 不切组。改造现有鼠标测试，分别点击数字 id 相同的组头和首成员。拖拽选择必须抑制 toggle，不能 mouse-down 先收组破坏复制。
 - [ ] 手动开合保存目标头屏幕行，内容锚定保存来源偏移；折叠隐藏回组头，删除回最近存活条目，距离相同优先后方；夹取合法 scroll。选择另一个目标时使其标题可见；若滚动定位与旧锚点冲突，以显式导航目标可见为准。流式 follow 保持底部，显式操作退出，End 恢复。
 - [ ] 完整 replace_items 清状态、上一布局、selection、text_selection、命中/anchor，增加 session_epoch；局部变更使用 reconcile，不当作全会话替换。扩展现有 `replace_items_clears_selection_hits_and_anchor_late_copy_only_toasts` 验证同数字 id 也不泄漏。
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild tui::app::tests` 与 scrollback tests；检查点 `feat(tui): navigate activity headers and members independently`。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio tui::app::tests` 与 scrollback tests；检查点 `feat(tui): navigate activity headers and members independently`。
 
 ## Task 6：选中符号、标题亮度与复制一致性
 
-**Files:** Modify/Test `crates/nanobuild/src/tui/app.rs`, `render.rs`, `scrollback.rs`；消费 Task 3 的 role 与 Task 4 的 HeaderPresentation。
+**Files:** Modify/Test `crates/tandrio/src/tui/app.rs`, `render.rs`, `scrollback.rs`；消费 Task 3 的 role 与 Task 4 的 HeaderPresentation。
 
 **Interfaces:** 将绘制调用改为 `paint_entry_line(line: PaintedLine, width: usize, animation_tick: u64, selected: bool) -> Line<'static>`。selected 由 typed hit + scrollback focus 在绘制前决定；`compose_style` 增加 `header: Option<HeaderPresentation>, selected: bool` 参数。没有 header 时完整沿用正文样式。
 
@@ -306,7 +306,7 @@ fn activity_unselected_status_is_not_dimmed() {
 }
 ```
 
-- [ ] 运行 `cargo test -p nanobuild --bin nanobuild activity_unselected_status_is_not_dimmed` 确认失败。
+- [ ] 运行 `cargo test -p tandrio --bin tandrio activity_unselected_status_is_not_dimmed` 确认失败。
 - [ ] 绘制前判定 selected；ToolIndicator span 才可替换 `◆` / `›` / `⌄`，不能全行字符串 replace。Thought/Bash/Edit 保持 `◆`；组头仅取自身 expanded。三个符号同列宽，所以纯选中不重排正文。极窄屏未产生指示符 span 时不补画字符。
 - [ ] 样式优先级：状态 role → 展开组头常亮 → 选中语义色 → 普通未选中标题 DIM → 原正文处理。明确清理 inherited dim modifier，防止 FAILED 已上色仍变暗。Running 动画仅选中标题使用，失败片段不被波纹覆盖；不要将整张 ToolOutput 变灰。
 - [ ] 生成 SelectableLine 时从来源范围排除 ToolIndicator 和 Read gutter；组头复制实际可见标签/状态，成员 body 保留原 joiner 与源偏移。单行标题截断时复制不恢复隐藏字符串；纯选中变符号不改可复制文本。
@@ -323,10 +323,10 @@ fn activity_unselected_status_is_not_dimmed() {
 - [ ] 运行聚焦与整体验证（本 crate 是 bin，不能用不存在的 `--lib`）：
 
 ```bash
-cargo test -p nanobuild --bin nanobuild tui::
+cargo test -p tandrio --bin tandrio tui::
 cargo fmt --all -- --check
-cargo clippy -p nanobuild --all-targets -- -D warnings
-cargo test -p nanobuild
+cargo clippy -p tandrio --all-targets -- -D warnings
+cargo test -p tandrio
 cargo test --workspace
 git diff --check
 ```

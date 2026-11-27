@@ -5,13 +5,13 @@
 修订：第一个词是 `/rewind` 时，后面的文字忽略，仍打开 picker。不报 `InvalidUsage`。`/rewindfoo` 不是这条命令。保留 `OverlayOpen::RewindConfirm`。  
 修订：截断时去掉切点之后的 `route`，并把当前端点绑回剩余的最后一条。见 `2026-09-28-providers-and-effort-design.md`。  
 范围：交互斜杠 `/rewind` 不再按编号确认。回到某一轮仍用现有 picker 和确认卡。解析与 `session_ui` 共用。  
-参考：`crates/nanobuild/src/input.rs` 的 `SlashCommand::Rewind`，`session_ui/commands.rs` 的打开路径，`tui/slash.rs` 的幽灵字。  
+参考：`crates/tandrio/src/input.rs` 的 `SlashCommand::Rewind`，`session_ui/commands.rs` 的打开路径，`tui/slash.rs` 的幽灵字。\
 取代：下列文档里把 `/rewind N` 或 `/rewind [N]` 写成用户入口的句子。内部 `SessionCommand::Rewind { target }`、rewind sidecar、压缩后仍可回到被丢掉的 user 轮次，仍以 `2026-09-18-compaction-strategy-design.md` 与 `2026-09-09-compaction-full-replace-design.md` 为准。
 
 - `2026-09-16-tui-session-ui-layering-design.md` §5：有参数则 `Open(RewindConfirm)`
 - `2026-09-11-tui-interaction-consistency-design.md` §4：幽灵字 ` [N]`
 - `2026-08-23-session-tui-design.md` 斜杠表：restore to prompt N
-- `2026-08-18-nanobuild-mvp-design.md` 斜杠列表：`/rewind [N]`
+- `2026-08-18-tandrio-mvp-design.md` 斜杠列表：`/rewind [N]`
 - `2026-09-07-tui-input-readline-design.md`：`/rewind` 的非法参数沿用旧报错
 
 ## 1. 背景

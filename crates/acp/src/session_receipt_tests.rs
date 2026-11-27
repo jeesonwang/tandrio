@@ -302,13 +302,21 @@ impl crate::SessionFactory for LongSessionIdFactory {
         let backing_handle = runtime.handle;
         tokio::spawn(async move {
             while let Some(command) = command_receiver.recv().await {
-                if let SessionCommand::ConfirmShutdown { respond_to } = command {
-                    let result = backing_handle.shutdown().await;
-                    let history = backing_handle.shutdown_history().await;
-                    let _ = respond_to.send(result.and(history));
-                    return;
+                match command {
+                    SessionCommand::ConfirmShutdown { respond_to } => {
+                        let result = backing_handle.shutdown().await;
+                        let history = backing_handle.shutdown_history().await;
+                        let _ = respond_to.send(result.and(history));
+                        return;
+                    }
+                    SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                        let result = backing_handle.shutdown_with_report().await;
+                        let history = backing_handle.shutdown_history().await;
+                        let _ = respond_to.send(result.and_then(|report| history.map(|()| report)));
+                        return;
+                    }
+                    other => backing_handle.send(other),
                 }
-                backing_handle.send(command);
             }
             let _ = backing_handle.shutdown().await;
             let _ = backing_handle.shutdown_history().await;

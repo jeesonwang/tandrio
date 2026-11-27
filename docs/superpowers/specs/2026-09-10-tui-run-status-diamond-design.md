@@ -3,7 +3,7 @@
 日期：2026-09-10  
 状态：已审核，待实现
 
-范围：nanobuild TUI 中 `bash` 工具卡的展示动词、状态菱形，以及所有展开工具左轨的颜色。  
+范围：Tandrio TUI 中 `bash` 工具卡的展示动词、状态菱形，以及所有展开工具左轨的颜色。\
 参考：Grok Build execute 单卡 Label 风格（`Run` + 状态色菱形）；Recap 中性暗色左轨。  
 取代：`2026-09-03-tool-frame-rendering-design.md` 中「完成态轨道紫色、运行态蓝波纹、失败态红色」；该文档示例里的 `◆ Bash`。  
 修订：`2026-09-08-tui-activity-group-design.md` 中 Bash 单卡标题的文字状态后缀约定——bash 改为由菱形承载状态，不再写 ` running` / ` failed`。活动组、只读行开合符、Edit / Search / List 后缀不受影响。
@@ -12,7 +12,7 @@
 
 当前 TUI 把 `bash` 画成 `◆ Bash  <摘要>`。未选中标题整行 `DIM`；运行和失败靠文字后缀 ` running` / ` failed` 以及按状态上色的左轨。成功左轨是紫色 `BRANCH`，成功标题不写绿色 `ok`。
 
-Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`；时态只用在命令组头）。菱形随状态变色。Nanobuild 的 bash 会打断活动组，不会出现命令组头，因此单卡一律 `Run`。左轨不跟 Grok execute 的绿/品红/红，统一做成 Recap 那种静态暗色，状态只留在 bash 菱形上。
+Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`；时态只用在命令组头）。菱形随状态变色。Tandrio 的 bash 会打断活动组，不会出现命令组头，因此单卡一律 `Run`。左轨不跟 Grok execute 的绿/品红/红，统一做成 Recap 那种静态暗色，状态只留在 bash 菱形上。
 
 ## 目标
 
@@ -51,8 +51,8 @@ Grok Build 的 execute 单卡动词是固定的 `Run`（不是 `Running` / `Ran`
 展开：
 
 ```text
-◆ Run  cargo test -p nanobuild --lib
-│  $ cargo test -p nanobuild --lib
+◆ Run  cargo test -p tandrio --lib
+│  $ cargo test -p tandrio --lib
 │
 │  running 12 tests
 ```

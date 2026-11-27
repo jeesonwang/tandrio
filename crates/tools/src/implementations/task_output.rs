@@ -37,13 +37,19 @@ pub struct TaskOutputArgs {
         description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
     )]
     pub timeout: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Optional byte offset to start reading full logs for a single task.")]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum bytes to read for a single task (up to 65536).")]
+    pub length: Option<usize>,
 }
 
 pub struct TaskOutputTool {
     pub tasks: Arc<TaskRegistry>,
 }
 
-fn snapshot_text(snap: &TaskSnapshot) -> String {
+fn snapshot_text(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> String {
     let mut body = snap.output.clone();
     if !body.is_empty() {
         if !body.ends_with('\n') {
@@ -51,12 +57,58 @@ fn snapshot_text(snap: &TaskSnapshot) -> String {
         }
         body.push('\n');
     }
-    body.push_str(&snap.status.as_line());
+    let rec = tasks.record_snapshot(id);
+    let status_line = if let Some(ref r) = rec {
+        if r.phase == crate::tasks::TaskPhase::Draining {
+            "draining".to_string()
+        } else {
+            snap.status.as_line()
+        }
+    } else {
+        snap.status.as_line()
+    };
+    body.push_str(&status_line);
+
+    if let Some(r) = rec {
+        if let Some(ref term) = r.termination {
+            let term_str = match term {
+                crate::tasks::TerminationReason::Exited(c) => format!("exited ({c})"),
+                crate::tasks::TerminationReason::Signaled(s) => format!("signaled ({s})"),
+                crate::tasks::TerminationReason::TimedOut => "timed_out".to_string(),
+                crate::tasks::TerminationReason::UserStopped => "user_stopped".to_string(),
+                crate::tasks::TerminationReason::ModelStopped => "model_stopped".to_string(),
+                crate::tasks::TerminationReason::SessionClosed => "session_closed".to_string(),
+                crate::tasks::TerminationReason::InterruptedOnRestart => {
+                    "interrupted_on_restart".to_string()
+                }
+                crate::tasks::TerminationReason::WaitError(e) => format!("wait_error: {e}"),
+                crate::tasks::TerminationReason::Unknown => "unknown".to_string(),
+            };
+            body.push_str(&format!("\ntermination_reason: {term_str}"));
+        }
+        if r.cleanup_unconfirmed {
+            body.push_str("\ncleanup_unconfirmed: true");
+        }
+        if r.output_drain_incomplete {
+            body.push_str("\noutput_drain_incomplete: true");
+        }
+        let log_avail_str = match &r.log_availability {
+            crate::tasks::LogAvailability::Available => "available",
+            crate::tasks::LogAvailability::Unavailable => "unavailable",
+            crate::tasks::LogAvailability::Incomplete(reason) => reason.as_str(),
+            crate::tasks::LogAvailability::Evicted => "evicted",
+        };
+        body.push_str(&format!("\nlog_availability: {log_avail_str}"));
+    }
     body
 }
 
-fn is_finished(snap: &TaskSnapshot) -> bool {
-    !snap.status.is_running()
+fn is_finished(tasks: &TaskRegistry, id: &str, snap: &TaskSnapshot) -> bool {
+    if let Some(rec) = tasks.record_snapshot(id) {
+        rec.phase == crate::tasks::TaskPhase::Terminal
+    } else {
+        !snap.status.is_running()
+    }
 }
 
 fn task_item(id: &str, snap: Option<&TaskSnapshot>, not_found: String) -> TaskItem {
@@ -131,6 +183,111 @@ impl Tool for TaskOutputTool {
                 "invalid arguments",
             );
         }
+        if ids.len() != 1 && (args.offset.is_some() || args.length.is_some()) {
+            return ToolRunResult::new(
+                false,
+                "Pagination parameters (offset/length) are only supported for a single task ID.",
+                "invalid arguments",
+            );
+        }
+
+        if args.offset.is_some() || args.length.is_some() {
+            let id = &ids[0];
+            let Some(log_store) = self.tasks.log_store() else {
+                return ToolRunResult::new(
+                    false,
+                    format!("Task log unavailable for {id} (no log storage configured)"),
+                    "log unavailable",
+                );
+            };
+            let offset = args.offset.unwrap_or(0);
+            let length = args
+                .length
+                .unwrap_or(crate::task_logs::MAX_LOG_PAGE_BYTES)
+                .min(crate::task_logs::MAX_LOG_PAGE_BYTES);
+            return match log_store.read_log_page(id, offset, length) {
+                Ok(page) => {
+                    let snap = self.tasks.record_snapshot(id);
+                    let termination_reason = snap.as_ref().and_then(|s| s.termination.clone());
+                    let cleanup_unconfirmed = snap
+                        .as_ref()
+                        .map(|s| s.cleanup_unconfirmed)
+                        .unwrap_or(false);
+
+                    #[derive(Debug, serde::Serialize)]
+                    struct PaginatedResponse {
+                        task_id: String,
+                        offset: u64,
+                        next_offset: u64,
+                        total_log_bytes: u64,
+                        total_stream_bytes: u64,
+                        content: String,
+                        eof: bool,
+                        completed: bool,
+                        log_availability: crate::tasks::LogAvailability,
+                        integrity_note: Option<String>,
+                        termination_reason: Option<crate::tasks::TerminationReason>,
+                        cleanup_unconfirmed: bool,
+                    }
+
+                    let resp = PaginatedResponse {
+                        task_id: page.task_id.clone(),
+                        offset: page.offset,
+                        next_offset: page.next_offset,
+                        total_log_bytes: page.total_log_bytes,
+                        total_stream_bytes: page.total_stream_bytes,
+                        content: page.content.clone(),
+                        eof: page.eof,
+                        completed: page.completed,
+                        log_availability: page.log_availability,
+                        integrity_note: page.integrity_note,
+                        termination_reason,
+                        cleanup_unconfirmed,
+                    };
+
+                    let prompt_text = serde_json::to_string_pretty(&resp).unwrap_or_default();
+                    let result = ToolRunResult::new(
+                        true,
+                        prompt_text,
+                        format!(
+                            "get_task_output {id} (offset {offset}..{})",
+                            page.next_offset
+                        ),
+                    );
+                    with_task_display(
+                        result,
+                        vec![TaskItem {
+                            id: clamp_display_text(id, MAX_DISPLAY_BYTES),
+                            status: if page.completed {
+                                ToolDisplayStatus::Completed { exit_code: None }
+                            } else {
+                                ToolDisplayStatus::Running
+                            },
+                            output: page.content,
+                            output_truncated: false,
+                        }],
+                    )
+                }
+                Err(crate::task_logs::TaskLogError::NotFound(id)) => {
+                    let message = self.tasks.not_found_message(&id, false);
+                    with_task_display(
+                        ToolRunResult::new(false, message.clone(), "unknown task"),
+                        vec![task_item(&id, None, message)],
+                    )
+                }
+                Err(crate::task_logs::TaskLogError::Unavailable) => ToolRunResult::new(
+                    false,
+                    format!("Task log unavailable for {id}"),
+                    "log unavailable",
+                ),
+                Err(err) => ToolRunResult::new(
+                    false,
+                    format!("Failed to read task log for {id}: {err}"),
+                    "io error",
+                ),
+            };
+        }
+
         let waits = args.timeout.is_some_and(|ms| ms > 0);
         let timeout = args.timeout.unwrap_or(0).min(MAX_WAIT_MS);
         let results = if waits {
@@ -145,7 +302,11 @@ impl Tool for TaskOutputTool {
             let id = &ids[0];
             return match results.into_iter().next().and_then(|(_, snap)| snap) {
                 Some(snap) => with_task_display(
-                    ToolRunResult::new(true, snapshot_text(&snap), format!("get_task_output {id}")),
+                    ToolRunResult::new(
+                        true,
+                        snapshot_text(&self.tasks, id, &snap),
+                        format!("get_task_output {id}"),
+                    ),
                     vec![task_item(id, Some(&snap), String::new())],
                 ),
                 None => {
@@ -161,15 +322,29 @@ impl Tool for TaskOutputTool {
         let total = results.len();
         let completed = results
             .iter()
-            .filter(|(_, snap)| snap.as_ref().is_some_and(is_finished))
+            .filter(|(id, snap)| {
+                snap.as_ref()
+                    .is_some_and(|s| is_finished(&self.tasks, id, s))
+            })
             .count();
         let mode = if waits { "wait_all" } else { "poll" };
         let mut sections = Vec::new();
         let mut tasks = Vec::with_capacity(results.len());
+        // Keep every task's identity and terminal status within the model's
+        // result budget rather than letting one noisy task hide its peers.
+        let output_budget = (MAX_DISPLAY_BYTES / total.max(1)).saturating_sub(512);
         for (id, snap) in &results {
             match snap {
                 Some(snap) => {
-                    sections.push(format!("=== {id} ===\n{}", snapshot_text(snap)));
+                    let mut bounded = snap.clone();
+                    bounded.output = crate::implementations::bash::truncate_head_tail(
+                        &snap.output,
+                        output_budget.saturating_sub(64),
+                    );
+                    sections.push(format!(
+                        "=== {id} ===\n{}",
+                        snapshot_text(&self.tasks, id, &bounded)
+                    ));
                     tasks.push(task_item(id, Some(snap), String::new()));
                 }
                 None => {
@@ -284,6 +459,8 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: vec![],
                     timeout: None,
+                    offset: None,
+                    length: None,
                 },
             )
             .await;
@@ -305,6 +482,8 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: ids,
                     timeout: None,
+                    offset: None,
+                    length: None,
                 },
             )
             .await;
@@ -327,6 +506,8 @@ mod tests {
                 TaskOutputArgs {
                     task_ids: vec!["missing-a".into(), "missing-b".into()],
                     timeout: Some(0),
+                    offset: None,
+                    length: None,
                 },
             )
             .await;

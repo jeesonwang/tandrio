@@ -247,7 +247,7 @@ async fn review_disabled_provider_keeps_the_turn_snapshot() {
     )
     .await;
     rig.set_client_capabilities(
-        json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{}}},"subagents":{}}),
+        json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{}}},"subagents":{}}),
     );
     rig.initialize().await;
     let session = rig.open_session().await;
@@ -307,8 +307,15 @@ async fn review_disabled_provider_keeps_the_turn_snapshot() {
     );
     let control = handle.subagent_control().expect("subagents");
     let child = control
-        .spawn(
+        .spawn_agent(
+            "worker",
             "child task".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-disabled-route",
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -1088,12 +1095,15 @@ fn committed() -> shell::CommittedConfig {
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
     };
     let route = RouteSnapshot {
         route_name: "provider/a".into(),
         model_id: "same/model".into(),
         endpoint,
         reasoning: true,
+        parallel_tool_calls: None,
         startup_thinking: Some(ThinkingLevel::High),
         thinking_map: BTreeMap::new(),
     };

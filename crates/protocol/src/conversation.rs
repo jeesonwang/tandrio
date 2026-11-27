@@ -31,37 +31,126 @@ pub enum ConversationItem {
     BackendToolCall(BackendToolCallItem),
     SessionMeta(SessionMetaItem),
     Route(RouteItem),
-    SubagentNotice(SubagentNoticeItem),
+    #[serde(rename = "background_task_notice")]
+    BackgroundTaskNotice(BackgroundTaskNoticeItem),
+    #[serde(rename = "agent_message")]
+    AgentMessage(AgentMessageItem),
+    #[serde(rename = "turn_aborted")]
+    TurnAborted(TurnAbortedItem),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SubagentNoticeStatus {
+pub enum AgentMessageKind {
+    Message,
+    Followup,
+    TurnResult,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnStatus {
     Completed,
-    Failed,
-    Cancelled,
+    Errored,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeItem {
+pub struct AgentMessageItem {
     pub notice_seq: u64,
-    pub agent_id: String,
-    pub status: SubagentNoticeStatus,
-    pub submission_id: String,
-    pub message: String,
-    pub result_truncated: bool,
+    pub message_id: String,
+    pub sender_session_id: String,
+    pub sender_path: String,
+    pub recipient_session_id: String,
+    pub recipient_path: String,
+    pub kind: AgentMessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentTurnStatus>,
+    pub body: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
-/// An actual notice allocation in transit. It is moved, never cloned. The
+/// Agent message fields before the recipient chat actor assigns `notice_seq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageDraft {
+    pub message_id: String,
+    pub sender_session_id: String,
+    pub sender_path: String,
+    pub recipient_session_id: String,
+    pub recipient_path: String,
+    pub kind: AgentMessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentTurnStatus>,
+    pub body: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageReceipt {
+    pub notice_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnAbortedItem {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskNoticeStatus {
+    Completed,
+    Failed,
+    TimedOut,
+    StoppedByUser,
+    StoppedByModel,
+    SessionClosed,
+    InterruptedOnRestart,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeEntry {
+    pub task_id: String,
+    pub status: BackgroundTaskNoticeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_note: Option<String>,
+    #[serde(default)]
+    pub cleanup_unconfirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeItem {
+    pub notice_seq: u64,
+    pub delivery_id: String,
+    pub entries: Vec<BackgroundTaskNoticeEntry>,
+    #[serde(default)]
+    pub remaining_pending: usize,
+    pub summary: String,
+}
+
+/// An actual agent-message allocation in transit. It is moved, never cloned. The
 /// content claim follows its strings into native history; the workspace is
 /// only additional prepaid processing space on that same ledger.
-pub struct SubagentNoticePayload {
-    pub draft: SubagentNoticeDraft,
+pub struct AgentMessagePayload {
+    pub draft: AgentMessageDraft,
     pub content: Option<crate::ContentReservation>,
     pub workspace: Option<std::sync::Arc<crate::ContentWorkspace>>,
 }
-impl From<SubagentNoticeDraft> for SubagentNoticePayload {
-    fn from(draft: SubagentNoticeDraft) -> Self {
+impl From<AgentMessageDraft> for AgentMessagePayload {
+    fn from(draft: AgentMessageDraft) -> Self {
         Self {
             draft,
             content: None,
@@ -72,16 +161,15 @@ impl From<SubagentNoticeDraft> for SubagentNoticePayload {
 
 /// Notice fields before the parent chat actor assigns `notice_seq`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeDraft {
-    pub agent_id: String,
-    pub status: SubagentNoticeStatus,
-    pub submission_id: String,
-    pub message: String,
-    pub result_truncated: bool,
+pub struct BackgroundTaskNoticeDraft {
+    pub delivery_id: String,
+    pub entries: Vec<BackgroundTaskNoticeEntry>,
+    pub remaining_pending: usize,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeReceipt {
+pub struct BackgroundTaskNoticeReceipt {
     pub notice_seq: u64,
 }
 
@@ -444,6 +532,9 @@ pub struct ConversationRequest {
     /// Caller-resolved wire value. Not part of persisted JSONL.
     #[serde(default, skip_serializing)]
     pub reasoning: ReasoningRequest,
+    /// Caller-requested parallel tool call execution. Not part of persisted JSONL.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl ConversationRequest {
@@ -470,7 +561,13 @@ impl ConversationRequest {
             tool_choice: ToolChoice::Auto,
             image_root: None,
             reasoning: ReasoningRequest::Omit,
+            parallel_tool_calls: None,
         }
+    }
+
+    pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
+        self.parallel_tool_calls = Some(parallel);
+        self
     }
 
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
@@ -620,7 +717,10 @@ impl fmt::Display for ProviderStateError {
 
 pub mod notice;
 
-pub use notice::normalize_subagent_notices;
+pub use notice::{
+    agent_message_fragment, background_task_notice_fragment, normalize_notices,
+    turn_aborted_fragment,
+};
 
 #[derive(Default)]
 struct EncodedSizeCounter {
@@ -1151,6 +1251,21 @@ impl ConversationItem {
                 .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG),
             _ => false,
         }
+    }
+
+    pub fn notice_seq(&self) -> Option<u64> {
+        match self {
+            Self::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+            Self::AgentMessage(msg) => Some(msg.notice_seq),
+            _ => None,
+        }
+    }
+
+    pub fn is_notice(&self) -> bool {
+        matches!(
+            self,
+            Self::BackgroundTaskNotice(_) | Self::AgentMessage(_)
+        )
     }
 }
 

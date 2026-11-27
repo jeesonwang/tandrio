@@ -3,7 +3,7 @@
 日期：2026-09-08  
 状态：审核修订完成，待实现
 
-范围：nanobuild TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。  
+范围：Tandrio TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。\
 参考：Grok Build `xai-grok-pager` 的 `verb_group.rs`、`VerbGroupKind`、展开组截图（组头 `⌄` + muted 成员一行）。  
 扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态左轨，标题保持亮，折叠才变暗。2026-09-23：这条左轨是 `FRAME` `#343048`（Grok Oscura `selection_border`）。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。展开标题里的范围、条目数、匹配数仍是 `DIM`。左轨是 `FRAME` `#343048`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`search_replace` 与 `bash` 的内建默认仍是展开。该默认可在 `/settings` 改为折叠，见 `2026-09-23-tui-settings-design.md`。
 取代：`scrollback.rs` 里「仅连续同名 `read_file` / `list_dir` 且 `ToolStatus::Ok` 才合成 `*_group`」的分组规则。  
@@ -86,8 +86,8 @@ Bash 默认展开不等于无限展示输出：保留现有输出预算、显示
 
 ```text
 ⌄ Searched 5 patterns, Read 7 files
-◆ Search  "chevron|caret" in **/*.rs in crates/nanobuild/src/tui
-◆ Search  "◆|›" in **/*.rs in crates/nanobuild/src (31 matches in 5 files)
+◆ Search  "chevron|caret" in **/*.rs in crates/tandrio/src/tui
+◆ Search  "◆|›" in **/*.rs in crates/tandrio/src (31 matches in 5 files)
 ◆ Thought for 2.6s
 ◆ Read  scrollback_pane.rs  (1271-1320 of 1419)
 ◆ Read  app.rs  (2889-2918 of 8146)
@@ -105,7 +105,7 @@ Bash 默认展开不等于无限展示输出：保留现有输出预算、显示
 
 ```text
 ⌄ Searched 5 patterns, Read 7 files
-◆ Search  "chevron|caret" in **/*.rs in crates/nanobuild/src/tui
+◆ Search  "chevron|caret" in **/*.rs in crates/tandrio/src/tui
 › Read  scrollback_pane.rs  (1271-1320 of 1419)
 ◆ Read  app.rs  (2889-2918 of 8146)
 ```
@@ -116,7 +116,7 @@ Bash 默认展开不等于无限展示输出：保留现有输出预算、显示
 
 ```text
 ⌄ Searched 5 patterns, Read 7 files
-◆ Search  "chevron|caret" in **/*.rs in crates/nanobuild/src/tui
+◆ Search  "chevron|caret" in **/*.rs in crates/tandrio/src/tui
 │ ⌄ Read  scrollback_pane.rs  (1271-1320 of 1419)
 │
 │   1271  fn paint_expandable_indicator(
@@ -139,7 +139,7 @@ Read 正文规则与单卡 3a 相同：路径只在成员头上；body 的行号
 
 › Listed 1 dir, Searched 1 pattern, Read 2 files
 
-◆ Bash  cargo test -p nanobuild --lib
+◆ Bash  cargo test -p tandrio --lib
 
 ◆ Edit  scrollback.rs  +12/-4
 
@@ -347,7 +347,7 @@ display_entries：扫描混合活动 run
 | `⌄` | U+2304 | 展开组头；选中且已展开的只读行 |
 | `◆` | U+25C6 | 未选中的只读行；Bash / Edit / Thought 单卡 |
 
-三个符号都必须是 1 列宽。不需要 Windows ConHost 回退路径（nanobuild TUI 目标环境不是 ConHost）。
+三个符号都必须是 1 列宽。不需要 Windows ConHost 回退路径（Tandrio TUI 目标环境不是 ConHost）。
 
 开合符是**选中态叠在子弹上的替换**，不是第二种卡片类型：未选中的只读行（无论单卡还是组成员）始终画 `◆`；选中后按折叠/展开换成 `›` / `⌄`。活动组头例外：它没有 `◆`，正常宽度下折叠为 `›`、展开为 `⌄`。以上符号规则在极窄宽度下让位于状态提示，具体按窄终端预算规则省略，不额外占列。
 

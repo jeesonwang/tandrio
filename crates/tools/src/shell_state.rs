@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use protocol::ExecutionOwner;
 
-const DROP_PREFIX: &str = "NANOBUILD_";
+const DROP_PREFIX: &str = "TANDRIO_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
 
 pub struct ShellState {

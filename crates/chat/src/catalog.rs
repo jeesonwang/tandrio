@@ -114,7 +114,7 @@ impl SessionCatalog {
         namespace: Option<&str>,
     ) -> ChatResult<CatalogSnapshot> {
         for path in [
-            self.layout.root.join(".nanobuild"),
+            self.layout.root.join(".tandrio"),
             sessions_root(&self.layout),
         ] {
             match fs::symlink_metadata(path) {
@@ -237,7 +237,7 @@ fn expire(snapshots: &mut Vec<StoredSnapshot>, now: Instant) {
 }
 
 fn sessions_root(layout: &SessionStorageLayout) -> PathBuf {
-    layout.root.join(".nanobuild").join("sessions")
+    layout.root.join(".tandrio").join("sessions")
 }
 
 fn hash_session_dirs(root: &Path) -> ChatResult<Vec<PathBuf>> {

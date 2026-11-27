@@ -260,6 +260,10 @@ pub trait CommandBackend: Send + Sync {
     fn accepts_shell_wrapper(&self) -> bool {
         true
     }
+
+    fn is_native(&self) -> bool {
+        false
+    }
 }
 
 /// Client terminal capability and ACP confirmation are not an OS sandbox.

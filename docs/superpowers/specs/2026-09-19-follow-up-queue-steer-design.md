@@ -1,9 +1,9 @@
-# nanobuild follow-up：Queue 与 Steer
+# Tandrio follow-up：Queue 与 Steer
 
 日期：2026-09-19  
 状态：主体已落地。2026-09-22 修订待实现。
 范围：Turn 进行中的 follow-up 默认排队；可持久化切到 Steer；Ctrl+Enter / Ctrl+O 在下一个安全点注入当前 turn（不取消）。修正排队时立刻 `echo_user` 的观感。  
-参考：Grok `FollowUpBehavior`（默认 queue）与 mid-turn interjection；本仓 `crates/shell/src/session/actor.rs`、`turn.rs`、`events.rs`；`crates/nanobuild/src/session_ui/commands.rs`、`tui/overlays/queue.rs`。  
+参考：Grok `FollowUpBehavior`（默认 queue）与 mid-turn interjection；本仓 `crates/shell/src/session/actor.rs`、`turn.rs`、`events.rs`；`crates/tandrio/src/session_ui/commands.rs`、`tui/overlays/queue.rs`。\
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`、Send now、Ctrl+C 丢队）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（入队自动亮、Unfocused 不抢 composer）；`2026-09-20-queue-inline-list-design.md`（Codex 式轻量列表）。本文改的是「Enter 进哪条通道、何时 echo、如何注入」。Send now 取消语义保持队列 spec。  
 不抄：Grok 本地/服务双队列、combine follow-ups、ACP/leader、第一次排队教学 toast、设置弹窗、`<user_query>` 包装。  
 修订：TUI 列表不再画 `skill` 旁注；`steer` / `steering` 着色见 `2026-09-21-tui-queue-list-color-design.md`。`QueuedKind::Skill`、中途 skill 只等待仍以本文为准。  
@@ -44,7 +44,7 @@
 - 连续 follow-up 合并成一条 prompt
 - Steer 技能展开（中途 skill 默认只等待；见 §2）
 - 打断正在进行的 `drain_sample` / `execute_tool_calls` / `compact_chat`
-- CLI 旗标或 `NANOBUILD_*` 环境变量
+- CLI 旗标或 `TANDRIO_*` 环境变量
 - 常驻 transcript 队列预览条（仍只走输入框上方轻量列表）
 
 ## 2. 路由
@@ -157,7 +157,7 @@ Ctrl+M 仍是 Enter（现有 TTY 测试），不能当 steer。
 
 ### 3.2 写入对话
 
-nanobuild User 没有 `<user_query>` 包装，这里也不加。一次注入通过 chat actor 的**单个原子 batch**写两条：
+Tandrio User 没有 `<user_query>` 包装，这里也不加。一次注入通过 chat actor 的**单个原子 batch**写两条：
 
 1. `SystemReminder`，内容固定为：
 
@@ -241,7 +241,7 @@ chat batch 任一落盘失败：turn `Error`；guard resolve 已持久化集合�
 
 ### 4.1 配置
 
-`~/.nanobuild/config.toml` 顶层：
+`~/.tandrio/config.toml` 顶层：
 
 ```toml
 follow_up_behavior = "queue"   # 默认；或 "steer"
@@ -364,17 +364,17 @@ TUI 按 `prompt_id` 去重，避免空闲路径若也发了 start 事件会画�
 
 ## 8. 实现落点（供后续 plan，不在本文展开任务切分）
 
-- `crates/nanobuild/src/config.rs`：读/写 `follow_up_behavior`
-- `crates/nanobuild/src/input.rs`、`tui/slash.rs`：`/steer`、Help
-- `crates/nanobuild/src/session_ui/commands.rs`：运行中不 echo、投递 `inject`、空 Enter / 空 Ctrl+Enter Send now 队头；`SteerCurrent` 按前缀插入
+- `crates/tandrio/src/config.rs`：读/写 `follow_up_behavior`
+- `crates/tandrio/src/input.rs`、`tui/slash.rs`：`/steer`、Help
+- `crates/tandrio/src/session_ui/commands.rs`：运行中不 echo、投递 `inject`、空 Enter / 空 Ctrl+Enter Send now 队头；`SteerCurrent` 按前缀插入
 - `crates/shell/src/session/actor.rs`：`enqueue_prompt` 对带 `inject_target` 的普通 Prompt 插在第一条普通等待行之前
-- `crates/nanobuild/src/tui/app.rs`、`overlays/queue.rs`、`overlays/mod.rs`、`render.rs`：键、footer、列表标记；Focused 时 Ctrl+Enter / Ctrl+O 是 noop 且不等于 Send now；Ctrl+O 仍在 `overlay_blocks_modified_char` 之前被列表消费
+- `crates/tandrio/src/tui/app.rs`、`overlays/queue.rs`、`overlays/mod.rs`、`render.rs`：键、footer、列表标记；Focused 时 Ctrl+Enter / Ctrl+O 是 noop 且不等于 Send now；Ctrl+O 仍在 `overlay_blocks_modified_char` 之前被列表消费
 - `crates/shell/src/session/commands.rs`、`actor.rs`、`events.rs`：`FollowUpRoute`、`TurnKey`、原地 lease/resolve、pending transition、finish admission 关闭、显式 `Steered` 回执、队列广播、start/steer 事件
 - `crates/shell/src/session/turn.rs`、`mentions.rs`：安全点（含 Empty / stationarity / max turns）、cancel-aware lease guard、信封、附件绑定、注入后复位 stationarity
 - `crates/chat/src/actor.rs`、`handle.rs`：原子 `push_items_batch`
 - `crates/protocol/src/conversation.rs`：向后兼容的 `UserItem.interjection`
 - `crates/chat/src/compact.rs`：真实 User 按 `interjection == false` 识别；working tail 保留 steer User 与注入 reminder
-- `crates/nanobuild/src/session_ui/mod.rs`、`event_loop.rs`、`lib.rs`：经 `SessionUiOptions` 传递初始 `follow_up_behavior`
+- `crates/tandrio/src/session_ui/mod.rs`、`event_loop.rs`、`lib.rs`：经 `SessionUiOptions` 传递初始 `follow_up_behavior`
 - `README.md` / `README.zh-CN.md`
 
 现有队列 spec 的 Send now / Ctrl+C / `e`/`d`/`j`/`k` 仍然有效；本文覆盖「Enter 默认排队不 echo」和 Steer 注入。

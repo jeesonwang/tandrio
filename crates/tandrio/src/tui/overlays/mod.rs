@@ -1,0 +1,882 @@
+pub(crate) mod copy;
+pub(crate) mod delete;
+pub(crate) mod effort;
+pub(crate) mod help;
+pub(crate) mod mcps;
+pub(crate) mod model;
+pub(crate) mod permission;
+pub(crate) mod queue;
+pub(crate) mod rename;
+pub(crate) mod resume;
+pub(crate) mod rewind;
+pub(crate) mod settings;
+pub(crate) mod skills;
+pub(crate) mod status;
+pub(crate) mod subagents;
+pub(crate) mod tasks;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+
+use super::modal_list::{ModalListState, VisibleRow};
+use super::modal_window::{
+    modal_list_row_line_with, ModalListRowKind, ModalListRowStyle, ModalWindowState,
+};
+use crate::settings_menu::SettingsSnapshot;
+use crate::tui::clipboard::CopyKind;
+use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
+use shell::QueuedPromptView;
+
+pub(crate) use copy::CopyState;
+pub(crate) use delete::DeleteState;
+pub(crate) use effort::EffortState;
+pub(crate) use help::HelpState;
+pub(crate) use mcps::McpsState;
+pub(crate) use model::ModelState;
+pub(crate) use queue::QueueState;
+pub(crate) use rename::RenameState;
+pub(crate) use resume::ResumeState;
+pub(crate) use rewind::RewindState;
+pub(crate) use skills::SkillsState;
+pub(crate) use status::StatusState;
+pub(crate) use subagents::AgentsState;
+pub(crate) use tasks::TasksState;
+
+pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverlayCtx<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub page_step: i32,
+    pub queued: &'a [QueuedPromptView],
+    pub cwd: &'a Path,
+}
+
+pub(crate) struct OverlayLayout {
+    pub copy_rows: usize,
+    pub status_rows: usize,
+    pub model_rows: usize,
+    pub effort_rows: usize,
+    pub rename_rows: usize,
+    pub rewind_rows: usize,
+    pub delete_rows: usize,
+}
+
+pub(crate) struct OverlayHost {
+    pub help: Option<HelpState>,
+    pub resume: Option<ResumeState>,
+    pub mcps: Option<McpsState>,
+    pub skills: Option<SkillsState>,
+    pub copy: Option<CopyState>,
+    pub status: Option<StatusState>,
+    pub agents: Option<AgentsState>,
+    pub model: Option<ModelState>,
+    pub effort: Option<EffortState>,
+    pub rename: Option<RenameState>,
+    pub queue: Option<QueueState>,
+    pub(crate) queue_scroll: usize,
+    pub(crate) queue_visible: usize,
+    pub(crate) queue_yielded: bool,
+    pub queue_prev_len: usize,
+    pub rewind: Option<RewindState>,
+    pub rewind_background_warning: Option<String>,
+    pub delete: Option<DeleteState>,
+    pub settings: Option<SettingsSnapshot>,
+    pub tasks: Option<TasksState>,
+    pub modal_list: ModalListState,
+    pub modal_chrome: ModalWindowState,
+    clipboard_copy: Option<(CopyKind, String)>,
+}
+
+impl Default for OverlayHost {
+    fn default() -> Self {
+        Self {
+            help: None,
+            resume: None,
+            mcps: None,
+            skills: None,
+            copy: None,
+            status: None,
+            agents: None,
+            model: None,
+            effort: None,
+            rename: None,
+            queue: None,
+            queue_scroll: 0,
+            queue_visible: 0,
+            queue_yielded: false,
+            queue_prev_len: 0,
+            rewind: None,
+            rewind_background_warning: None,
+            delete: None,
+            settings: None,
+            tasks: None,
+            modal_list: ModalListState::new(),
+            modal_chrome: ModalWindowState::new(),
+            clipboard_copy: None,
+        }
+    }
+}
+
+impl OverlayHost {
+    pub fn open(&mut self, cmd: OverlayOpen) -> OverlayAck {
+        match cmd {
+            OverlayOpen::Help { session_id } => {
+                self.help = Some(HelpState { session_id });
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Resume { entries } => {
+                self.resume = ResumeState::new(&entries);
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Mcps { servers } => {
+                self.mcps = Some(McpsState {
+                    servers,
+                    expanded: BTreeSet::new(),
+                });
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Skills { items } => {
+                self.skills = Some(SkillsState { items });
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Copy { items } => {
+                self.copy = if items.is_empty() {
+                    None
+                } else {
+                    Some(CopyState { items, selected: 0 })
+                };
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Status { lines } => {
+                self.status = Some(StatusState { lines, selected: 0 });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Agents => {
+                self.agents = Some(AgentsState {
+                    selected: 0,
+                    rows: 0,
+                });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Model { current, entries } => {
+                let selected = entries
+                    .iter()
+                    .position(|entry| entry.token == current)
+                    .unwrap_or(0);
+                self.model = Some(ModelState {
+                    current,
+                    entries,
+                    selected,
+                });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Effort { current, levels } => {
+                let selected = levels
+                    .iter()
+                    .position(|level| level == &current)
+                    .unwrap_or(0);
+                self.effort = Some(EffortState {
+                    current,
+                    levels,
+                    selected,
+                });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Rename { initial } => {
+                let cursor = initial.len();
+                let mut state = RenameState {
+                    buffer: initial,
+                    cursor,
+                };
+                state.clamp_cursor();
+                self.rename = Some(state);
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Queue => {
+                if let Some(pane) = self.queue.as_mut() {
+                    pane.focused = true;
+                    self.queue_yielded = false;
+                } else {
+                    self.queue = Some(QueueState {
+                        selected: 0,
+                        focused: true,
+                    });
+                }
+                OverlayAck::Hosted
+            }
+            OverlayOpen::RewindPicker { points } => {
+                self.rewind = RewindState::picker(points);
+                OverlayAck::Hosted
+            }
+            OverlayOpen::RewindConfirm { target, preview } => {
+                self.rewind = Some(RewindState::confirm(target, preview));
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Delete => {
+                self.delete = Some(DeleteState::confirm());
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Tasks { tasks } => {
+                self.tasks = Some(TasksState::new(tasks));
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, cmd: OverlayRefresh, ctx: OverlayCtx<'_>) -> OverlayAck {
+        match cmd {
+            OverlayRefresh::Mcps { servers } => {
+                mcps::refresh(
+                    &mut self.mcps,
+                    &mut self.modal_list,
+                    servers,
+                    ctx.width,
+                    ctx.height,
+                );
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::Skills { items } => {
+                skills::refresh(
+                    &mut self.skills,
+                    &mut self.modal_list,
+                    items,
+                    ctx.width,
+                    ctx.height,
+                );
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::Resume { entries } => {
+                resume::refresh(
+                    &mut self.resume,
+                    &mut self.modal_list,
+                    entries,
+                    ctx.width,
+                    ctx.height,
+                );
+                if self.resume.is_none() {
+                    self.modal_chrome = ModalWindowState::new();
+                }
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::Settings { snapshot } => {
+                self.settings = Some(snapshot);
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::Tasks { tasks } => {
+                if let Some(state) = self.tasks.as_mut() {
+                    state.refresh_tasks(tasks);
+                }
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::TaskLogPage {
+                owner_session_id,
+                page,
+            } => {
+                if let Some(state) = self.tasks.as_mut() {
+                    state.receive_log_page(owner_session_id, page);
+                }
+                OverlayAck::Hosted
+            }
+        }
+    }
+
+    pub fn close(&mut self, kind: OverlayKind) {
+        match kind {
+            OverlayKind::Help => self.help = None,
+            OverlayKind::Resume => self.resume = None,
+            OverlayKind::Mcps => self.mcps = None,
+            OverlayKind::Skills => self.skills = None,
+            OverlayKind::Copy => self.copy = None,
+            OverlayKind::Status => self.status = None,
+            OverlayKind::Agents => self.agents = None,
+            OverlayKind::Model => self.model = None,
+            OverlayKind::Effort => self.effort = None,
+            OverlayKind::Rename => self.rename = None,
+            OverlayKind::Queue => self.hide_queue(),
+            OverlayKind::Rewind => {
+                self.rewind = None;
+                self.rewind_background_warning = None;
+            }
+            OverlayKind::Delete => self.delete = None,
+            OverlayKind::Settings => self.settings = None,
+            OverlayKind::Tasks => self.tasks = None,
+        }
+        if matches!(
+            kind,
+            OverlayKind::Help
+                | OverlayKind::Resume
+                | OverlayKind::Mcps
+                | OverlayKind::Skills
+                | OverlayKind::Settings
+                | OverlayKind::Tasks
+        ) {
+            self.modal_list = ModalListState::new();
+            self.modal_chrome = ModalWindowState::new();
+        }
+    }
+
+    pub fn close_all(&mut self) {
+        self.help = None;
+        self.resume = None;
+        self.mcps = None;
+        self.skills = None;
+        self.copy = None;
+        self.status = None;
+        self.agents = None;
+        self.model = None;
+        self.effort = None;
+        self.rename = None;
+        self.hide_queue();
+        self.rewind = None;
+        self.rewind_background_warning = None;
+        self.delete = None;
+        self.settings = None;
+        self.tasks = None;
+        self.modal_list = ModalListState::new();
+        self.modal_chrome = ModalWindowState::new();
+    }
+
+    pub fn queue_focused(&self) -> bool {
+        !self.queue_yielded && self.queue.as_ref().is_some_and(|pane| pane.focused)
+    }
+
+    pub(crate) fn queue_painted(&self) -> bool {
+        self.queue.is_some() && !self.queue_yielded
+    }
+
+    pub fn queue_list_rows(&self, queued_len: usize) -> u16 {
+        if !self.queue_painted() {
+            return 0;
+        }
+        queue::list_height(queued_len, self.queue_focused())
+    }
+
+    pub fn hide_queue(&mut self) {
+        self.queue = None;
+        self.queue_yielded = false;
+        self.queue_prev_len = 0;
+        self.queue_scroll = 0;
+        self.queue_visible = 0;
+    }
+
+    pub(crate) fn queue_page_step(&self) -> i32 {
+        if self.queue_visible == 0 {
+            1
+        } else {
+            self.queue_visible.min(queue::QUEUE_WINDOW) as i32
+        }
+    }
+
+    pub(crate) fn reveal_queue(&mut self) {
+        if self.queue_visible == 0 {
+            return;
+        }
+        let Some(selected) = self.queue.as_ref().map(|pane| pane.selected) else {
+            return;
+        };
+        self.queue_scroll =
+            queue::reveal_queue_scroll(self.queue_scroll, selected, self.queue_visible);
+    }
+
+    pub fn unfocus_queue(&mut self) {
+        if let Some(pane) = self.queue.as_mut() {
+            pane.focused = false;
+        }
+    }
+
+    pub fn yield_queue(&mut self) {
+        self.unfocus_queue();
+        self.suspend_queue();
+    }
+
+    pub(crate) fn suspend_queue(&mut self) {
+        if self.queue.is_some() {
+            self.queue_yielded = true;
+        }
+    }
+
+    pub fn restore_yielded_queue(&mut self) {
+        if self.queue_yielded && self.queue.is_some() {
+            self.queue_yielded = false;
+        }
+    }
+
+    pub fn is_open(&self, kind: OverlayKind) -> bool {
+        match kind {
+            OverlayKind::Help => self.help.is_some(),
+            OverlayKind::Resume => self.resume.is_some(),
+            OverlayKind::Mcps => self.mcps.is_some(),
+            OverlayKind::Skills => self.skills.is_some(),
+            OverlayKind::Copy => self.copy.is_some(),
+            OverlayKind::Status => self.status.is_some(),
+            OverlayKind::Agents => self.agents.is_some(),
+            OverlayKind::Model => self.model.is_some(),
+            OverlayKind::Effort => self.effort.is_some(),
+            OverlayKind::Rename => self.rename.is_some(),
+            OverlayKind::Queue => self.queue.is_some(),
+            OverlayKind::Rewind => self.rewind.is_some(),
+            OverlayKind::Delete => self.delete.is_some(),
+            OverlayKind::Settings => self.settings.is_some(),
+            OverlayKind::Tasks => self.tasks.is_some(),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+        if self.delete.is_some() {
+            let event = delete::handle_key(self.delete.as_mut().unwrap(), key, ctx);
+            if matches!(
+                event,
+                Some(InputEvent::DeleteConfirm | InputEvent::DeleteCancel)
+            ) {
+                self.delete = None;
+            }
+            return event;
+        }
+        if self.rewind.is_some() {
+            let event = rewind::handle_key(self.rewind.as_mut().unwrap(), key, ctx);
+            if matches!(
+                event,
+                Some(InputEvent::RewindConfirm { .. } | InputEvent::RewindCancel)
+            ) {
+                self.rewind = None;
+                self.rewind_background_warning = None;
+            }
+            return event;
+        }
+        if self.tasks.is_some() {
+            let was_list = self.tasks.as_ref().is_some_and(|s| s.is_list_view());
+            let event = tasks::handle_key(self.tasks.as_mut().unwrap(), key, ctx);
+            if matches!(key.code, KeyCode::Esc) && was_list {
+                self.close(OverlayKind::Tasks);
+            }
+            return event;
+        }
+        if self.resume.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty()
+                && !self
+                    .resume
+                    .as_ref()
+                    .is_some_and(|state| state.pending_delete);
+            let event = resume::handle_key(
+                self.resume.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Resume);
+            }
+            return event;
+        }
+        if self.help.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = help::handle_key(
+                self.help.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Help);
+            }
+            return event;
+        }
+        if let Some(snapshot) = self.settings.clone() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = settings::handle_key_at(
+                &snapshot,
+                key,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+                ctx.width,
+                ctx.height,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Settings);
+            }
+            return event;
+        }
+        if self.mcps.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = mcps::handle_key(
+                self.mcps.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Mcps);
+            }
+            return event;
+        }
+        if self.skills.is_some() {
+            let esc_closes = matches!(key.code, KeyCode::Esc)
+                && !self.modal_list.search_active
+                && self.modal_list.query.is_empty();
+            let event = skills::handle_key(
+                self.skills.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.modal_list,
+                &mut self.modal_chrome,
+            );
+            if esc_closes {
+                self.close(OverlayKind::Skills);
+            }
+            return event;
+        }
+        if self.copy.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
+            let event = copy::handle_key(
+                self.copy.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.clipboard_copy,
+            );
+            if close {
+                self.copy = None;
+            }
+            return event;
+        }
+        if self.agents.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = subagents::handle_key(self.agents.as_mut().unwrap(), key, ctx);
+            if !blocked && matches!(key.code, KeyCode::Esc) {
+                self.agents = None;
+            }
+            return event;
+        }
+        if self.status.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = status::handle_key(
+                self.status.as_mut().unwrap(),
+                key,
+                ctx,
+                &mut self.clipboard_copy,
+            );
+            if !blocked && matches!(key.code, KeyCode::Esc) {
+                self.status = None;
+            }
+            return event;
+        }
+        if self.model.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close_current = !blocked
+                && matches!(key.code, KeyCode::Enter)
+                && self.model.as_ref().is_some_and(model::is_current);
+            let event = model::handle_key(self.model.as_mut().unwrap(), key, ctx);
+            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
+                self.model = None;
+            }
+            return event;
+        }
+        if self.effort.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close_current = !blocked
+                && matches!(key.code, KeyCode::Enter)
+                && self.effort.as_ref().is_some_and(effort::is_current);
+            let event = effort::handle_key(self.effort.as_mut().unwrap(), key, ctx);
+            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
+                self.effort = None;
+            }
+            return event;
+        }
+        if self.rename.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
+            let event = rename::handle_key(self.rename.as_mut().unwrap(), key, ctx);
+            if close {
+                self.rename = None;
+            }
+            return event;
+        }
+        if self.queue.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            if !blocked
+                && matches!(key.code, KeyCode::Down)
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && self
+                    .queue
+                    .as_ref()
+                    .is_some_and(|pane| pane.selected == ctx.queued.len().saturating_sub(1))
+            {
+                self.reveal_queue();
+                if let Some(pane) = self.queue.as_mut() {
+                    pane.focused = false;
+                }
+                return None;
+            }
+            let event = queue::handle_key(self.queue.as_mut().unwrap(), key, ctx);
+            if !blocked
+                && (matches!(key.code, KeyCode::Esc)
+                    || matches!(
+                        event,
+                        Some(
+                            InputEvent::QueueBeginEdit(_)
+                                | InputEvent::QueueSendNow(_)
+                                | InputEvent::QueueTake(_)
+                        )
+                    ))
+            {
+                self.unfocus_queue();
+            }
+            return event;
+        }
+        None
+    }
+
+    pub fn take_clipboard_copy(&mut self) -> Option<(CopyKind, String)> {
+        self.clipboard_copy.take()
+    }
+
+    pub fn push_query_chars(&mut self, chars: impl IntoIterator<Item = char>, ctx: OverlayCtx<'_>) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.help.as_mut() {
+            help::push_help_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::push_query_chars(&snapshot, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.skills.as_mut() {
+            skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.mcps.as_mut() {
+            mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32, ctx: OverlayCtx<'_>) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.help.as_mut() {
+            help::move_help_selection(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::move_selection(&snapshot, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.mcps.as_ref() {
+            mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.copy.as_mut() {
+            copy::move_selection(state, delta);
+        } else if let Some(state) = self.status.as_mut() {
+            status::move_selection(state, delta);
+        } else if let Some(state) = self.agents.as_mut() {
+            subagents::move_selection(state, delta);
+        } else if let Some(state) = self.model.as_mut() {
+            model::move_selection(state, delta);
+        } else if let Some(state) = self.effort.as_mut() {
+            effort::move_selection(state, delta);
+        } else if let Some(state) = self.tasks.as_mut() {
+            tasks::move_selection(state, delta, ctx);
+        } else if let Some(state) = self.queue.as_mut() {
+            queue::move_selection(state, delta, ctx.queued.len());
+        }
+    }
+
+    pub fn scroll_details(&mut self, delta: i32, ctx: OverlayCtx<'_>) -> bool {
+        if let Some(state) = self.resume.as_ref() {
+            let consumed = resume::scroll_details(state, &mut self.modal_list, delta, ctx);
+            if consumed {
+                if let Some(state) = self.resume.as_mut() {
+                    resume::disarm_delete(state);
+                }
+            }
+            consumed
+        } else if let Some(state) = self.mcps.as_ref() {
+            mcps::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else if let Some(state) = self.help.as_ref() {
+            help::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else if let Some(snapshot) = self.settings.clone() {
+            settings::scroll_details(&snapshot, &mut self.modal_list, delta, ctx)
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::scroll_details(state, &mut self.modal_list, delta, ctx)
+        } else {
+            false
+        }
+    }
+
+    pub fn disarm_resume_delete(&mut self) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::disarm_delete(state);
+        }
+    }
+
+    pub fn details_view_rows(&self, width: u16, height: u16) -> usize {
+        let search = self.modal_list.search_active;
+        if let Some(state) = self.resume.as_ref() {
+            resume::list_view_rows(width, height, state, search)
+        } else if self.help.is_some() {
+            help::list_view_rows(width, height, search)
+        } else if self.settings.is_some() {
+            settings::list_view_rows(width, height, search)
+        } else if self.skills.is_some() {
+            skills::list_view_rows(width, height, search)
+        } else {
+            mcps::list_view_rows(width, height, search)
+        }
+    }
+
+    pub fn layout(&self) -> OverlayLayout {
+        OverlayLayout {
+            copy_rows: self
+                .copy
+                .as_ref()
+                .map(|overlay| overlay.items.len())
+                .unwrap_or(0),
+            status_rows: self
+                .status
+                .as_ref()
+                .map(|overlay| overlay.lines.len())
+                .unwrap_or(0),
+            model_rows: self
+                .model
+                .as_ref()
+                .map(|overlay| overlay.entries.len())
+                .unwrap_or(0),
+            effort_rows: self
+                .effort
+                .as_ref()
+                .map(|overlay| overlay.levels.len())
+                .unwrap_or(0),
+            rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
+            rewind_rows: self
+                .rewind
+                .as_ref()
+                .map(|s| {
+                    s.row_count()
+                        + usize::from(
+                            self.rewind_background_warning.is_some()
+                                && matches!(s, RewindState::Confirm { .. }),
+                        )
+                })
+                .unwrap_or(0),
+            delete_rows: self.delete.as_ref().map(|_| 2).unwrap_or(0),
+        }
+    }
+
+    pub fn dismiss_peers(&mut self, keep: OverlayKind) {
+        if keep != OverlayKind::Help {
+            self.help = None;
+        }
+        if keep != OverlayKind::Mcps {
+            self.mcps = None;
+        }
+        if keep != OverlayKind::Skills {
+            self.skills = None;
+        }
+        if keep != OverlayKind::Resume {
+            self.resume = None;
+        }
+        if keep != OverlayKind::Settings {
+            self.settings = None;
+        }
+        if keep != OverlayKind::Tasks {
+            self.tasks = None;
+        }
+        self.copy = None;
+        self.status = None;
+        self.agents = None;
+        self.model = None;
+        self.effort = None;
+        self.rename = None;
+        if keep == OverlayKind::Queue {
+            self.queue_yielded = false;
+        } else if self.queue.is_some() {
+            self.suspend_queue();
+        }
+        self.modal_list = ModalListState::new();
+        self.modal_chrome = ModalWindowState::new();
+    }
+}
+
+pub(crate) fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        )
+}
+
+pub(crate) fn paint_modal_header(
+    label: &str,
+    collapsed: bool,
+    selected: bool,
+    width: usize,
+    query: &str,
+) -> Line<'static> {
+    modal_list_row_line_with(
+        label,
+        "",
+        width,
+        selected,
+        ModalListRowKind::Header { collapsed },
+        ModalListRowStyle::default(),
+        query,
+    )
+}
+
+pub(crate) fn paint_modal_leaf(
+    label: &str,
+    right: &str,
+    selected: bool,
+    width: usize,
+    collapsed: Option<bool>,
+    style: ModalListRowStyle,
+    query: &str,
+) -> Line<'static> {
+    modal_list_row_line_with(
+        label,
+        right,
+        width,
+        selected,
+        ModalListRowKind::Leaf { collapsed },
+        style,
+        query,
+    )
+}
+
+pub(crate) fn modal_hit(
+    index: usize,
+    rect: Rect,
+    row: &VisibleRow,
+) -> (usize, Rect, Option<String>) {
+    (
+        index,
+        rect,
+        match row {
+            VisibleRow::Header { group_id, .. } => Some(group_id.clone()),
+            VisibleRow::Leaf { .. } => None,
+        },
+    )
+}

@@ -185,26 +185,23 @@ async fn paid_and_native_appends_can_be_replayed_after_malformed_eof() {
             let receipt = request.resume().await.unwrap();
             assert_eq!(receipt.byte_offset, fixture.unsealed.len() as u64);
         } else {
-            let workspace =
-                protocol::ContentWorkspace::reserve_with_items(&fixture.budget, 1, 16 * 1024)
-                    .unwrap();
-            let agent = "synthetic-agent";
-            let submission = "synthetic-receipt";
-            let content = workspace
-                .take(1, agent.len() + submission.len() + message.len())
+            let store = ClientContentStore::open(&fixture.path).unwrap();
+            let staged = store
+                .stage(vec![serde_json::json!({"type": "text", "text": message})])
+                .await
                 .unwrap();
+            let prepared = store.publish_ready(staged).await.unwrap();
+            let meta = protocol::ClientMessageMeta {
+                message_id: "synthetic-client-msg".into(),
+                content_ref: prepared.content_ref().clone(),
+                history_epoch: 0,
+            };
+            let user = match ConversationItem::user(message) {
+                ConversationItem::User(user) => user,
+                _ => unreachable!(),
+            };
             writer
-                .append_subagent_notice_owned(protocol::SubagentNoticePayload {
-                    draft: protocol::SubagentNoticeDraft {
-                        agent_id: agent.into(),
-                        submission_id: submission.into(),
-                        status: protocol::SubagentNoticeStatus::Completed,
-                        message: message.into(),
-                        result_truncated: false,
-                    },
-                    content: Some(content),
-                    workspace: Some(workspace),
-                })
+                .append_client_user(user, prepared, meta)
                 .await
                 .unwrap();
         }
@@ -216,7 +213,7 @@ async fn paid_and_native_appends_can_be_replayed_after_malformed_eof() {
         let items = writer.items().await.unwrap();
         assert!(items.iter().any(|item| match item {
             ConversationItem::Assistant(row) if native => row.content == message,
-            ConversationItem::SubagentNotice(row) if !native => row.message == message,
+            ConversationItem::User(row) if !native => row.content == message,
             _ => false,
         }));
         fixture.assert_raw_once();

@@ -175,7 +175,7 @@ impl SdkWireRig {
                     "method": "initialize",
                     "params": {
                         "protocolVersion": 2,
-                        "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                        "info": {"name": "tandrio-client", "version": "0.1.0"},
                         "capabilities": {}
                     }
                 }),
@@ -339,7 +339,7 @@ impl SdkWireRig {
                     "method": "initialize",
                     "params": {
                         "protocolVersion": 2,
-                        "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                        "info": {"name": "tandrio-client", "version": "0.1.0"},
                         "capabilities": {}
                     }
                 }),
@@ -539,7 +539,7 @@ fn v1_agent(
 ) -> impl ConnectTo<Client> {
     let prompt_state = shared.clone();
     let cancel_state = shared;
-    let agent = Agent.builder().name("nanobuild-v1");
+    let agent = Agent.builder().name("tandrio-v1");
     let agent = if let Some(hook) = hook {
         agent.with_budget_hook(hook)
     } else {
@@ -553,7 +553,7 @@ fn v1_agent(
                 responder.respond(
                     v1::InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(v1::AgentCapabilities::new())
-                        .agent_info(v1::Implementation::new("nanobuild", "0.1.0")),
+                        .agent_info(v1::Implementation::new("tandrio", "0.1.0")),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -636,7 +636,7 @@ fn v2_agent(
 ) -> impl ConnectTo<Client> {
     let prompt_state = shared.clone();
     let cancel_state = shared;
-    let agent = Agent.v2().name("nanobuild-v2");
+    let agent = Agent.v2().name("tandrio-v2");
     let agent = if let Some(hook) = hook {
         agent.with_budget_hook(hook)
     } else {
@@ -650,7 +650,7 @@ fn v2_agent(
                 responder.respond(
                     v2::InitializeResponse::new(
                         request.protocol_version,
-                        v2::Implementation::new("nanobuild", "0.1.0"),
+                        v2::Implementation::new("tandrio", "0.1.0"),
                     )
                     .capabilities(
                         v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
@@ -754,7 +754,7 @@ fn canary_router(shared: Shared) -> impl ConnectTo<Client> {
 fn canary_v2(shared: Shared) -> impl ConnectTo<Client> {
     Agent
         .v2()
-        .name("nanobuild-v2-canary")
+        .name("tandrio-v2-canary")
         .on_receive_request(
             async move |request: v2::InitializeRequest,
                         responder: Responder<v2::InitializeResponse>,
@@ -762,7 +762,7 @@ fn canary_v2(shared: Shared) -> impl ConnectTo<Client> {
                 responder.respond(
                     v2::InitializeResponse::new(
                         request.protocol_version,
-                        v2::Implementation::new("nanobuild", "0.1.0"),
+                        v2::Implementation::new("tandrio", "0.1.0"),
                     )
                     .capabilities(
                         v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
@@ -809,7 +809,7 @@ fn admission_v2(
     Agent
         .v2()
         .with_budget_hook(hook)
-        .name("nanobuild-v2")
+        .name("tandrio-v2")
         .on_receive_request(
             async move |request: v2::InitializeRequest,
                         responder: Responder<v2::InitializeResponse>,
@@ -817,7 +817,7 @@ fn admission_v2(
                 responder.respond(
                     v2::InitializeResponse::new(
                         request.protocol_version,
-                        v2::Implementation::new("nanobuild", "0.1.0"),
+                        v2::Implementation::new("tandrio", "0.1.0"),
                     )
                     .capabilities(
                         v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
@@ -919,7 +919,7 @@ fn batch_v2(hook: agent_client_protocol::SharedBudgetHook) -> impl ConnectTo<Cli
     Agent
         .v2()
         .with_budget_hook(hook)
-        .name("nanobuild-v2-batch")
+        .name("tandrio-v2-batch")
         .on_receive_request(
             async move |request: v2::InitializeRequest,
                         responder: Responder<v2::InitializeResponse>,
@@ -927,7 +927,7 @@ fn batch_v2(hook: agent_client_protocol::SharedBudgetHook) -> impl ConnectTo<Cli
                 responder.respond(
                     v2::InitializeResponse::new(
                         request.protocol_version,
-                        v2::Implementation::new("nanobuild", "0.1.0"),
+                        v2::Implementation::new("tandrio", "0.1.0"),
                     )
                     .capabilities(
                         v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
@@ -1147,7 +1147,7 @@ fn initialize_request() -> Value {
         "method": "initialize",
         "params": {
             "protocolVersion": 2,
-            "info": {"name": "nanobuild-client", "version": "0.1.0"},
+            "info": {"name": "tandrio-client", "version": "0.1.0"},
             "capabilities": {}
         }
     })
@@ -1417,7 +1417,7 @@ async fn run_v1_client(
     let cancelled = shared.cancelled.clone();
     Client
         .builder()
-        .name("nanobuild-client")
+        .name("tandrio-client")
         .on_receive_notification(
             {
                 let updates = updates.clone();
@@ -1457,7 +1457,7 @@ async fn run_v1_client(
             let init = connection
                 .send_request(
                     v1::InitializeRequest::new(ProtocolVersion::V1)
-                        .client_info(v1::Implementation::new("nanobuild-client", "0.1.0")),
+                        .client_info(v1::Implementation::new("tandrio-client", "0.1.0")),
                 )
                 .block_task()
                 .await?;
@@ -1500,7 +1500,7 @@ async fn run_v2_client(
     let cancelled = shared.cancelled.clone();
     Client
         .v2()
-        .name("nanobuild-client")
+        .name("tandrio-client")
         .on_receive_notification(
             {
                 let updates = updates.clone();
@@ -1540,7 +1540,7 @@ async fn run_v2_client(
             let init = connection
                 .send_request(v2::InitializeRequest::new(
                     ProtocolVersion::V2,
-                    v2::Implementation::new("nanobuild-client", "0.1.0"),
+                    v2::Implementation::new("tandrio-client", "0.1.0"),
                 ))
                 .block_task()
                 .await?;

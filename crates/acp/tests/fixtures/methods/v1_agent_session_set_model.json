@@ -3,7 +3,7 @@
   "side": "agent",
   "method": "session/set_model",
   "message": "request",
-  "capability_gate": "nanobuild.legacyModelSelection",
+  "capability_gate": "tandrio.legacyModelSelection",
   "stability": "extension",
   "success": true,
   "invalid_params": true,

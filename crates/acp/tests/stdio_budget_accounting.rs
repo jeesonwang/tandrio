@@ -1,7 +1,7 @@
 //! Allocation witnesses for the actual Gateway::serve_stdio adapter.
 //!
 //! Each case runs in its own integration-test subprocess, using real stdin and
-//! stdout. This is an auxiliary gateway probe, not a nanobuild CLI acceptance
+//! stdout. This is an auxiliary gateway probe, not a tandrio CLI acceptance
 //! test. See stdio_budget_support/README.md for that remaining seam.
 
 #[cfg(unix)]

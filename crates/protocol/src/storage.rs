@@ -143,8 +143,33 @@ pub fn item_heap_bytes(item: &ConversationItem, copying: bool) -> usize {
         ConversationItem::Route(v) => {
             text(&v.provider, copying).saturating_add(text(&v.model, copying))
         }
-        ConversationItem::SubagentNotice(v) => text(&v.agent_id, copying)
-            .saturating_add(text(&v.submission_id, copying))
-            .saturating_add(text(&v.message, copying)),
+        ConversationItem::BackgroundTaskNotice(v) => text(&v.delivery_id, copying)
+            .saturating_add(text(&v.summary, copying))
+            .saturating_add(
+                (if copying {
+                    v.entries.len()
+                } else {
+                    v.entries.capacity()
+                })
+                .saturating_mul(size_of::<crate::BackgroundTaskNoticeEntry>()),
+            )
+            .saturating_add(
+                v.entries
+                    .iter()
+                    .map(|e| {
+                        text(&e.task_id, copying)
+                            .saturating_add(text(&e.label, copying))
+                            .saturating_add(optional(&e.output_note, copying))
+                    })
+                    .sum::<usize>(),
+            ),
+        ConversationItem::AgentMessage(v) => text(&v.message_id, copying)
+            .saturating_add(text(&v.sender_session_id, copying))
+            .saturating_add(text(&v.sender_path, copying))
+            .saturating_add(text(&v.recipient_session_id, copying))
+            .saturating_add(text(&v.recipient_path, copying))
+            .saturating_add(optional(&v.turn_id, copying))
+            .saturating_add(text(&v.body, copying)),
+        ConversationItem::TurnAborted(v) => text(&v.reason, copying),
     }
 }

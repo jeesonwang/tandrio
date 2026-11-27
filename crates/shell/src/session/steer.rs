@@ -98,6 +98,16 @@ pub(crate) async fn inject_pending_steers(
     cancel: &CancellationToken,
     close_if_empty: bool,
 ) -> Result<bool, TurnOutcome> {
+    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, true).await
+}
+
+pub(crate) async fn inject_pending_steers_with_empty_pause(
+    ctx: &TurnCtx,
+    target: &TurnKey,
+    cancel: &CancellationToken,
+    close_if_empty: bool,
+    fire_empty_pause: bool,
+) -> Result<bool, TurnOutcome> {
     if cancel.is_cancelled() {
         return Err(TurnOutcome::Cancelled);
     }
@@ -118,7 +128,9 @@ pub(crate) async fn inject_pending_steers(
         return Ok(false);
     };
     if lease.items.is_empty() {
-        await_inject_pause(ctx, |pause| pause.after_empty_lease.clone()).await;
+        if fire_empty_pause {
+            await_inject_pause(ctx, |pause| pause.after_empty_lease.clone()).await;
+        }
         return Ok(false);
     }
 
@@ -128,12 +140,13 @@ pub(crate) async fn inject_pending_steers(
     lease.handoff_to_execution_guard();
     await_inject_pause(ctx, |pause| pause.after_lease.clone()).await;
 
+    let policy = ctx.effective_policy();
     for item in lease.items {
         if cancel.is_cancelled() {
             guard.resolve(SteerResolveReason::Cancelled);
             return Err(TurnOutcome::Cancelled);
         }
-        let attached = attach_mentions(&ctx.cwd, &ctx.policy, &item.text);
+        let attached = attach_mentions(&ctx.cwd, &policy, &item.text);
         emit_attach_skip_notices(&ctx.events, &attached.skips);
         let mut content = item.text;
         if !attached.blocks.is_empty() {

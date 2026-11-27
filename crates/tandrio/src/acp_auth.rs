@@ -1,0 +1,318 @@
+//! Read-only credential loading through the existing application configuration.
+use crate::{Cli, EnvSnapshot};
+use acp::{AuthError, CredentialSource, CredentialState, ProviderEndpointOverride};
+use std::{collections::BTreeSet, fmt, path::PathBuf, sync::Arc};
+pub struct AppCredentialSource {
+    path: Option<PathBuf>,
+    cli: Cli,
+    env: Arc<dyn Fn() -> EnvSnapshot + Send + Sync>,
+}
+impl fmt::Debug for AppCredentialSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppCredentialSource(<redacted>)")
+    }
+}
+impl AppCredentialSource {
+    pub fn new(path: Option<PathBuf>, cli: Cli) -> Self {
+        Self::with_env_reader(path, cli, EnvSnapshot::from_env)
+    }
+    pub fn with_env_reader<F: Fn() -> EnvSnapshot + Send + Sync + 'static>(
+        path: Option<PathBuf>,
+        cli: Cli,
+        env: F,
+    ) -> Self {
+        Self {
+            path,
+            cli,
+            env: Arc::new(env),
+        }
+    }
+}
+impl CredentialSource for AppCredentialSource {
+    fn known_providers(&self) -> Result<Vec<String>, AuthError> {
+        let text = read_source(self.path.as_deref())?;
+        let env = (self.env)();
+        let catalog = crate::config::load_process_catalog_with_policy(
+            text.as_deref(),
+            &self.cli,
+            &env,
+            crate::config::CredentialPolicy::AllowMissingCredentials,
+        )
+        .map_err(config_error)?;
+        Ok(catalog
+            .providers
+            .iter()
+            .map(|provider| provider.route_name.clone())
+            .collect())
+    }
+    fn reload(&self, provider: &str) -> Result<CredentialState, AuthError> {
+        self.reload_with_overlay(provider, None)
+    }
+    fn reload_with_overlay(
+        &self,
+        provider: &str,
+        overlay: Option<&ProviderEndpointOverride>,
+    ) -> Result<CredentialState, AuthError> {
+        if provider.is_empty() || provider.trim() != provider {
+            return Err(AuthError::InvalidProvider);
+        }
+        // Neither parser diagnostics nor warnings cross this secret-bearing boundary.
+        let mut text = read_source(self.path.as_deref())?;
+        let mut env = (self.env)();
+        let mut startup = self.cli.clone();
+        // Inspect the selected raw identity before the CLI's lenient catalog
+        // collapses duplicate providers/models or drops invalid model entries.
+        let process_default = [
+            startup.api.as_deref(),
+            startup.base_url.as_deref(),
+            env.base_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty());
+        let mut selected = SelectedSource::parse(text.as_deref(), provider, process_default)?;
+        if let Some(overlay) = overlay {
+            selected.replace(overlay)?;
+            text = Some(
+                toml::to_string(&selected.document).map_err(|_| AuthError::InvalidConfiguration)?,
+            );
+            if provider == "default" {
+                env.api_key = None;
+                env.base_url = None;
+                startup.api = None;
+                startup.base_url = None;
+            }
+        }
+        let catalog = crate::config::load_process_catalog(text.as_deref(), &startup, &env)
+            .map_err(config_error)?;
+        let definition = catalog
+            .providers
+            .iter()
+            .find(|p| p.route_name == provider)
+            .ok_or(AuthError::AuthRequired)?;
+        if let Some(expected) = &selected.explicit_models {
+            let actual: BTreeSet<_> = definition
+                .models
+                .iter()
+                .map(|model| model.id.clone())
+                .collect();
+            if expected != &actual {
+                return Err(AuthError::InvalidConfiguration);
+            }
+        }
+        let mut configs = Vec::new();
+        for model in &definition.models {
+            let mut cli = startup.clone();
+            cli.model = Some(format!("{provider}/{}", model.id));
+            let cfg = crate::config::load_config_with_dir(
+                &cli,
+                &env,
+                text.as_deref(),
+                self.path.as_deref().and_then(std::path::Path::parent),
+            )
+            .map_err(config_error)?;
+            if cfg.route_name != provider || cfg.model != model.id {
+                return Err(AuthError::InvalidConfiguration);
+            }
+            let provider_scope = protocol::ProviderScope::new(cfg.api, provider, cfg.model.clone());
+            let mut config = sampler::SamplerConfig {
+                base_url: cfg.base_url,
+                api_key: cfg.api_key,
+                model: cfg.model,
+                api_backend: cfg.api,
+                auth_scheme: cfg.auth,
+                headers: cfg.headers,
+                query_params: cfg.query_params,
+                context_window: cfg.context_window,
+                context_window_overridden: cfg.context_window_overridden,
+                max_completion_tokens: cfg.max_completion_tokens,
+                max_completion_tokens_overridden: cfg.max_completion_tokens_overridden,
+                parallel_tool_calls: cfg.parallel_tool_calls,
+                parallel_tool_calls_overridden: cfg.parallel_tool_calls.is_some(),
+                auto_compact_threshold_percent: cfg.auto_compact_threshold_percent,
+                model_discovery: cfg.model_discovery,
+                models_url: cfg.models_url,
+                models_inherit_request_config: cfg.models_inherit_request_config,
+                include_stream_options: cfg.include_stream_options,
+                accepts_images: cfg.accepts_images,
+                generation: 0,
+                provider_scope,
+            };
+            if let Some(overlay) = overlay {
+                // Remove secrets even if an implicit global key was populated by the
+                // existing parser despite auth_scheme=none. No hidden inherited route.
+                config.api_backend = overlay
+                    .api_type
+                    .parse()
+                    .map_err(|_| AuthError::InvalidConfiguration)?;
+                config.provider_scope.backend = config.api_backend;
+                config.base_url = overlay.base_url.clone();
+                config.api_key = None;
+                config.auth_scheme = protocol::AuthScheme::None;
+                config.headers = overlay.headers.pairs().to_vec();
+                config.query_params.clear();
+                config.models_url = None;
+                config.models_inherit_request_config = false;
+            }
+            configs.push(config);
+        }
+        CredentialState::new(provider, configs)
+    }
+}
+
+// A TOML Value represents both inline provider arrays and [[providers]] without
+// imposing a syntax-shape restriction beyond the existing application parser.
+struct SelectedSource {
+    document: toml::Value,
+    provider_index: Option<usize>,
+    explicit_models: Option<BTreeSet<String>>,
+}
+impl SelectedSource {
+    fn parse(text: Option<&str>, provider: &str, process_default: bool) -> Result<Self, AuthError> {
+        let document: toml::Value =
+            toml::from_str(text.unwrap_or("")).map_err(|_| AuthError::InvalidConfiguration)?;
+        let root = document.as_table().ok_or(AuthError::InvalidConfiguration)?;
+        let provider_index = if provider == "default" {
+            // Match config::has_connection_key and process endpoint synthesis.
+            // Named providers may coexist with the implicit top-level default.
+            let connection_keys = [
+                "api",
+                "base_url",
+                "api_key",
+                "auth_scheme",
+                "extra_headers",
+                "query_params",
+                "env_http_headers",
+                "model_discovery",
+                "models_url",
+                "models_inherit_request_config",
+                "include_stream_options",
+                "models",
+                "context_window",
+                "max_completion_tokens",
+            ];
+            if root.contains_key("providers")
+                && !process_default
+                && !connection_keys.iter().any(|key| root.contains_key(*key))
+            {
+                return Err(AuthError::InvalidProvider);
+            }
+            None
+        } else {
+            let entries = root
+                .get("providers")
+                .and_then(toml::Value::as_array)
+                .ok_or(AuthError::AuthRequired)?;
+            // Provider IDs are exact in the original parser (no trimming).
+            let mut selected = entries.iter().enumerate().filter(|(_, entry)| {
+                entry.get("id").and_then(toml::Value::as_str) == Some(provider)
+            });
+            let index = selected
+                .next()
+                .map(|(index, _)| index)
+                .ok_or(AuthError::AuthRequired)?;
+            if selected.next().is_some() {
+                return Err(AuthError::InvalidConfiguration);
+            }
+            Some(index)
+        };
+        let table = match provider_index {
+            Some(index) => root["providers"]
+                .as_array()
+                .and_then(|entries| entries[index].as_table())
+                .ok_or(AuthError::InvalidConfiguration)?,
+            None => root,
+        };
+        let explicit_models = match table.get("models") {
+            None => None,
+            Some(value) => {
+                let models = value.as_array().ok_or(AuthError::InvalidConfiguration)?;
+                let mut ids = BTreeSet::new();
+                for model in models {
+                    // model_from_entry normalizes with str::trim. Preserve this
+                    // exact equivalence when detecting raw duplicates and empties.
+                    let id = model
+                        .get("id")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or(AuthError::InvalidConfiguration)?;
+                    if !ids.insert(id.to_string()) {
+                        return Err(AuthError::InvalidConfiguration);
+                    }
+                }
+                // The implicit provider legitimately synthesizes a model when
+                // no model entries were supplied; it must not be mistaken for a drop.
+                if ids.is_empty() && provider == "default" {
+                    None
+                } else {
+                    Some(ids)
+                }
+            }
+        };
+        Ok(Self {
+            document,
+            provider_index,
+            explicit_models,
+        })
+    }
+    fn replace(&mut self, overlay: &ProviderEndpointOverride) -> Result<(), AuthError> {
+        let table = match self.provider_index {
+            Some(index) => self
+                .document
+                .get_mut("providers")
+                .and_then(toml::Value::as_array_mut)
+                .and_then(|entries| entries.get_mut(index))
+                .and_then(toml::Value::as_table_mut)
+                .ok_or(AuthError::InvalidProvider)?,
+            None => self
+                .document
+                .as_table_mut()
+                .ok_or(AuthError::InvalidConfiguration)?,
+        };
+        // In-memory full replacement, before final credential validation. No
+        // dummy key, user-file write, or inherited source credentials/headers.
+        for field in [
+            "api_key",
+            "api_key_env",
+            "extra_headers",
+            "env_http_headers",
+            "query_params",
+            "models_url",
+            "models_inherit_request_config",
+        ] {
+            table.remove(field);
+        }
+        table.insert("api".into(), toml::Value::String(overlay.api_type.clone()));
+        table.insert(
+            "base_url".into(),
+            toml::Value::String(overlay.base_url.clone()),
+        );
+        table.insert("auth_scheme".into(), toml::Value::String("none".into()));
+        let headers = overlay
+            .headers
+            .pairs()
+            .iter()
+            .map(|(name, value)| (name.clone(), toml::Value::String(value.clone())))
+            .collect();
+        table.insert("extra_headers".into(), toml::Value::Table(headers));
+        Ok(())
+    }
+}
+
+fn config_error(error: crate::config::ConfigError) -> AuthError {
+    match error {
+        crate::config::ConfigError::MissingApiKey
+        | crate::config::ConfigError::MissingEnvVar { .. } => AuthError::AuthRequired,
+        _ => AuthError::InvalidConfiguration,
+    }
+}
+
+fn read_source(path: Option<&std::path::Path>) -> Result<Option<String>, AuthError> {
+    match path.map(std::fs::read_to_string) {
+        None => Ok(None),
+        Some(Ok(text)) => Ok(Some(text)),
+        Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Some(Err(_)) => Err(AuthError::Unavailable),
+    }
+}

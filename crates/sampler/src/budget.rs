@@ -192,7 +192,15 @@ impl TokenEstimateBuilder {
                 self.add_text(item.raw.as_json_str());
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
-            ConversationItem::SubagentNotice(item) => self.add_text(&item.message),
+            ConversationItem::BackgroundTaskNotice(item) => {
+                self.add_text(&protocol::background_task_notice_fragment(item));
+            }
+            ConversationItem::AgentMessage(item) => {
+                self.add_text(&protocol::agent_message_fragment(item));
+            }
+            ConversationItem::TurnAborted(item) => {
+                self.add_text(&protocol::turn_aborted_fragment(item));
+            }
         }
     }
 
@@ -431,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_notice_counts_in_budget() {
+    fn agent_message_counts_in_budget() {
         let scope = protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
             "test",
@@ -439,25 +447,57 @@ mod tests {
         );
         let base =
             ConversationRequest::new(scope.clone(), vec![ConversationItem::user("hi")], vec![]);
-        let message = "n".repeat(40);
+        let agent_msg = protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "n".repeat(40),
+            truncated: false,
+        };
+        let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
         let with_notice = ConversationRequest::new(
             scope.clone(),
-            vec![
-                ConversationItem::user("hi"),
-                ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
-                    notice_seq: 1,
-                    agent_id: "agent".into(),
-                    status: protocol::SubagentNoticeStatus::Completed,
-                    submission_id: "sub".into(),
-                    message: message.clone(),
-                    result_truncated: false,
-                }),
-            ],
+            vec![ConversationItem::AgentMessage(agent_msg)],
             vec![],
         );
-        let delta = estimate_request_token_budget(&with_notice).input_tokens()
-            - estimate_request_token_budget(&base).input_tokens();
-        assert_eq!(delta, (message.len() as u64).saturating_add(3) / 4);
+        assert_eq!(
+            estimate_request_token_budget(&with_notice).input_tokens(),
+            (expected_agent_fragment.len() as u64).saturating_add(3) / 4
+        );
+
+        let bg_item = protocol::BackgroundTaskNoticeItem {
+            notice_seq: 1,
+            delivery_id: "deliv-1".into(),
+            entries: vec![protocol::BackgroundTaskNoticeEntry {
+                task_id: "task-1".into(),
+                status: protocol::BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(100),
+                label: "echo hi".into(),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            }],
+            remaining_pending: 0,
+            summary: "summary text".into(),
+        };
+        let expected_fragment = protocol::background_task_notice_fragment(&bg_item);
+        let with_bg_notice = ConversationRequest::new(
+            scope.clone(),
+            vec![ConversationItem::BackgroundTaskNotice(bg_item)],
+            vec![],
+        );
+        let bg_tokens = estimate_request_token_budget(&with_bg_notice).input_tokens();
+        assert_eq!(
+            bg_tokens,
+            (expected_fragment.len() as u64).saturating_add(3) / 4
+        );
         let with_meta = ConversationRequest::new(
             scope,
             vec![
@@ -574,5 +614,47 @@ mod tests {
                 minimum: 16,
             })
         );
+    }
+
+    #[test]
+    fn agent_message_budget_counts_fragment() {
+        let scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        );
+        let agent_msg = protocol::AgentMessageItem {
+            notice_seq: 7,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-build".into(),
+            sender_path: "/root/build".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-9".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "line1\nline2".into(),
+            truncated: false,
+        };
+        let aborted = protocol::TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        };
+        let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
+        let expected_aborted_fragment = protocol::turn_aborted_fragment(&aborted);
+        let req = ConversationRequest::new(
+            scope,
+            vec![
+                ConversationItem::AgentMessage(agent_msg),
+                ConversationItem::TurnAborted(aborted),
+            ],
+            vec![],
+        );
+        let total_bytes = expected_agent_fragment.len() + expected_aborted_fragment.len();
+        let estimate = estimate_request_token_budget(&req);
+        assert_eq!(
+            estimate.input_tokens(),
+            (total_bytes as u64).saturating_add(3) / 4
+        );
+        assert!(estimate.conservative_input_tokens() >= estimate.input_tokens());
     }
 }

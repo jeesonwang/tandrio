@@ -29,7 +29,7 @@ fn test_scope() -> ProviderScope {
 }
 
 fn write_skill(dir: &Path, name: &str, description: &str, body: &str) -> PathBuf {
-    let skill_dir = dir.join(".nanobuild").join("skills").join(name);
+    let skill_dir = dir.join(".tandrio").join("skills").join(name);
     fs::create_dir_all(&skill_dir).unwrap();
     let path = skill_dir.join("SKILL.md");
     fs::write(
@@ -67,7 +67,7 @@ fn skill_display() -> serde_json::Value {
             "version": 1,
             "name": "review",
             "source": "project",
-            "base_directory": "/repo/.nanobuild/skills/review",
+            "base_directory": "/repo/.tandrio/skills/review",
             "args_preview": "src",
             "body_preview": "OLD_BODY preview",
             "body_truncated": false
@@ -80,7 +80,7 @@ fn sample_invocation() -> SkillInvocationDisplay {
         version: 1,
         name: "review".into(),
         source: "project".into(),
-        base_directory: "/repo/.nanobuild/skills/review".into(),
+        base_directory: "/repo/.tandrio/skills/review".into(),
         original_input: "/review src".into(),
         args_preview: "src".into(),
         body_preview: "OLD_BODY preview".into(),
@@ -147,6 +147,13 @@ async fn loader_ctx(
         changes: None,
         executor_session_id: String::new(),
         change_turn: shell::TurnCtx::idle_change_turn(),
+        background_task_auto_wake: true,
+        tasks_coordinator: shell::TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: None,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy: None,
+        caller_taint: None,
+        event_correlation: None,
     };
     (ctx, chat, session_path, rx)
 }

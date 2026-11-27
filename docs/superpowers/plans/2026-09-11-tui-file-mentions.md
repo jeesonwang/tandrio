@@ -23,7 +23,7 @@
 ### Task 1: Mention parse + attach reader
 
 **Files:**
-- Create: `crates/shell/src/session/mentions.rs` (`parse_file_mentions`, `attach_mentions`). `mod mentions` in `session/mod.rs`. Call from `turn.rs` only. TUI file listing is a separate module: `crates/nanobuild/src/tui/file_mentions.rs`.
+- Create: `crates/shell/src/session/mentions.rs` (`parse_file_mentions`, `attach_mentions`). `mod mentions` in `session/mod.rs`. Call from `turn.rs` only. TUI file listing is a separate module: `crates/tandrio/src/tui/file_mentions.rs`.
 - Test: `mentions.rs`
 
 **Interfaces:**
@@ -80,7 +80,7 @@ Omit `lines` when no range.
 ### Task 2: Workspace file listing
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/file_mentions.rs` `list_mention_files(cwd) -> (Vec<String>, bool truncated)`
+- Create: `crates/tandrio/src/tui/file_mentions.rs` `list_mention_files(cwd) -> (Vec<String>, bool truncated)`
 - Test: same module with temp dirs
 
 **Interfaces:**
@@ -104,8 +104,8 @@ Omit `lines` when no range.
 ### Task 3: Input chips + dropdown
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs` — detect mention token at cursor; Backspace/delete on a chip deletes the whole `@token`; `overlay_open` stays slash-only; add `mention_open()`
-- Modify: `crates/nanobuild/src/tui/app.rs` — draw 8-row card above input (same anchor as slash) when mention token active and no modal/slash; Tab/Enter replace token with `@rel/path`; Esc closes list leaving typed text; not `modal_overlay_open`
+- Modify: `crates/tandrio/src/tui/input_box.rs` — detect mention token at cursor; Backspace/delete on a chip deletes the whole `@token`; `overlay_open` stays slash-only; add `mention_open()`
+- Modify: `crates/tandrio/src/tui/app.rs` — draw 8-row card above input (same anchor as slash) when mention token active and no modal/slash; Tab/Enter replace token with `@rel/path`; Esc closes list leaving typed text; not `modal_overlay_open`
 - Modify: `layout_input` / input render to paint mention tokens with `INPUT_FOCUS` bg + `FG`
 - Test: `input_box.rs`, `app.rs`
 

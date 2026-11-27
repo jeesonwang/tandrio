@@ -1,0 +1,2643 @@
+use std::ops::Range;
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+use super::search_highlight::{highlighted_spans, subsequence_indices};
+
+use super::{
+    wrap_display, ACCENT_PRIMARY, BACKGROUND, BORDER_FOCUS, DIM, FG, PERMISSION_BG,
+    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL,
+};
+
+pub(crate) const MAX_BODY_ROWS: usize = 8;
+pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
+const SCROLLBAR_THUMB_BLOCK: &str = "█";
+
+pub(crate) fn scrollbar_thumb(offset: usize, n: usize, view: usize) -> Option<(usize, usize)> {
+    if view == 0 || n <= view {
+        return None;
+    }
+    let thumb_h = view.saturating_mul(view).saturating_div(n).max(1).min(view);
+    let max_scroll = n - view;
+    let thumb_y = offset.min(max_scroll).saturating_mul(view - thumb_h) / max_scroll;
+    Some((thumb_y, thumb_h))
+}
+
+pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: (usize, usize)) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let x = body.right().saturating_sub(1);
+    let (thumb_y, thumb_h) = thumb;
+    let thumb_end = thumb_y.saturating_add(thumb_h);
+    let buf = frame.buffer_mut();
+    for row in 0..body.height as usize {
+        let y = body.y.saturating_add(row as u16);
+        let on_thumb = row >= thumb_y && row < thumb_end;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            if on_thumb {
+                // Background matches the glyph so the thumb stays a flat bar across the cell.
+                cell.set_symbol(SCROLLBAR_THUMB_BLOCK);
+                cell.set_style(
+                    Style::default()
+                        .fg(rgb(SCROLLBAR_THUMB))
+                        .bg(rgb(SCROLLBAR_THUMB)),
+                );
+            } else {
+                cell.set_symbol(" ");
+                cell.set_style(Style::default().bg(rgb(BACKGROUND)));
+            }
+        }
+    }
+}
+
+pub(crate) fn outer_hpad(width: u16) -> u16 {
+    if width >= 40 {
+        2
+    } else if width >= 8 {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn outer_vpad(height: u16) -> u16 {
+    if height >= 16 {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PermissionChoice {
+    pub key: char,
+    pub submit: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+}
+
+pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
+    PermissionChoice {
+        key: 'y',
+        submit: "y",
+        label: "Allow",
+        short_label: "Allow",
+    },
+    PermissionChoice {
+        key: 'a',
+        submit: "a",
+        label: "Allow for this session",
+        short_label: "Session",
+    },
+    PermissionChoice {
+        key: 'w',
+        submit: "w",
+        label: "Always allow",
+        short_label: "Always",
+    },
+    PermissionChoice {
+        key: 'n',
+        submit: "n",
+        label: "Cancel",
+        short_label: "Cancel",
+    },
+];
+
+pub(crate) struct PermissionCardState {
+    pub(crate) tool_name: String,
+    pub(crate) summary: String,
+    pub(crate) source_agent_id: Option<String>,
+    pub(crate) source_agent_path: Option<String>,
+    pub(crate) command: Option<String>,
+    pub(crate) expanded: bool,
+    pub(crate) edit_preview: bool,
+    pub(crate) body_scroll: usize,
+    pub(crate) selected: usize,
+    pub(crate) hovered: Option<usize>,
+}
+
+impl PermissionCardState {
+    pub(crate) fn new(tool_name: &str, summary: &str) -> Self {
+        Self {
+            tool_name: tool_name.to_string(),
+            summary: summary.to_string(),
+            source_agent_id: None,
+            source_agent_path: None,
+            command: (tool_name == "bash").then(|| summary.to_string()),
+            expanded: false,
+            edit_preview: false,
+            body_scroll: 0,
+            selected: 0,
+            hovered: None,
+        }
+    }
+
+    pub(crate) fn header_tool_line(&self) -> String {
+        let tool = crate::tui::tool_label(&self.tool_name);
+        match self
+            .source_agent_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+        {
+            Some(agent) => format!("{tool} · {agent}"),
+            None => tool.to_string(),
+        }
+    }
+
+    pub(crate) fn option_count(&self) -> usize {
+        PERMISSION_CHOICES.len()
+    }
+
+    pub(crate) fn move_selection(&mut self, delta: i32) {
+        let last = self.option_count().saturating_sub(1) as i32;
+        let next = (self.selected as i32).saturating_add(delta).clamp(0, last);
+        self.selected = next as usize;
+    }
+
+    pub(crate) fn select(&mut self, idx: usize) {
+        if idx < self.option_count() {
+            self.selected = idx;
+        }
+    }
+
+    pub(crate) fn submit_key(&self) -> &'static str {
+        PERMISSION_CHOICES
+            .get(self.selected)
+            .map(|choice| choice.submit)
+            .unwrap_or("n")
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
+        let max = body_len.saturating_sub(visible);
+        if delta < 0 {
+            self.body_scroll = self
+                .body_scroll
+                .saturating_sub((delta.unsigned_abs()) as usize);
+        } else {
+            self.body_scroll = self.body_scroll.saturating_add(delta as usize).min(max);
+        }
+        self.body_scroll = self.body_scroll.min(max);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CardLayout {
+    pub outer: Rect,
+    pub header: Rect,
+    pub body: Rect,
+    pub footer: Rect,
+    pub visible_body: Range<usize>,
+    pub row_hits: Vec<(usize, Rect)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutMode {
+    Normal,
+    PermissionTiny,
+    SlashTiny,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LayoutRequest {
+    pub width: u16,
+    pub height: u16,
+    pub permission: bool,
+    pub permission_body_lines: usize,
+    pub permission_footer_lines: u16,
+    pub slash_rows: usize,
+    /// Rows drawn under the capped list, such as the model name. They do not
+    /// consume `MAX_BODY_ROWS`.
+    pub card_footer_rows: u16,
+    pub confirmation: bool,
+    pub cue: bool,
+    pub toast: bool,
+    pub toast_urgent: bool,
+    pub status: bool,
+    pub todo_list_rows: u16,
+    pub queue_list_rows: u16,
+    pub queue_focused: bool,
+    pub input_content_rows: u16,
+    /// Right-rail columns. `0` keeps the full inner width.
+    pub rail_cols: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenLayout {
+    pub mode: LayoutMode,
+    pub header: Rect,
+    pub transcript: Rect,
+    pub card: Rect,
+    pub confirmation: Rect,
+    pub cue: Rect,
+    pub toast: Rect,
+    pub status: Rect,
+    pub todo_list: Rect,
+    pub queue_list: Rect,
+    pub input: Rect,
+    pub footer: Rect,
+    /// Right rail beside the left stack. Not included in `heights_sum`.
+    pub rail: Rect,
+}
+
+impl ScreenLayout {
+    pub(crate) fn heights_sum(&self) -> u16 {
+        // The rail sits beside the stack, so its rows are not part of the sum.
+        let stacked = self
+            .header
+            .height
+            .saturating_add(self.transcript.height)
+            .saturating_add(self.confirmation.height)
+            .saturating_add(self.cue.height)
+            .saturating_add(self.toast.height)
+            .saturating_add(self.status.height)
+            .saturating_add(self.todo_list.height)
+            .saturating_add(self.queue_list.height)
+            .saturating_add(self.input.height)
+            .saturating_add(self.footer.height);
+        if self.mode == LayoutMode::Normal {
+            stacked
+        } else {
+            stacked.saturating_add(self.card.height)
+        }
+    }
+}
+
+fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+
+pub(crate) fn truncate_width(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        let w = UnicodeWidthStr::width(grapheme);
+        if cols.saturating_add(w) > max {
+            break;
+        }
+        out.push_str(grapheme);
+        cols = cols.saturating_add(w);
+    }
+    out
+}
+
+pub(crate) fn permission_title(width: u16) -> &'static str {
+    const FULL: &str = "Permission required";
+    const SHORT: &str = "Permission";
+    let budget = (width as usize).saturating_sub(4);
+    if UnicodeWidthStr::width(FULL) <= budget {
+        FULL
+    } else {
+        SHORT
+    }
+}
+
+pub(crate) fn permission_digit_index(key: char) -> Option<usize> {
+    let idx = key.to_digit(10)?.checked_sub(1)? as usize;
+    (idx < PERMISSION_CHOICES.len()).then_some(idx)
+}
+
+pub(crate) fn permission_content_width(width: usize) -> usize {
+    let inset = if width >= 5 {
+        4 // One border and one padding cell on each side.
+    } else if width >= 3 {
+        2
+    } else {
+        0
+    };
+    width.saturating_sub(inset)
+}
+
+fn permission_content_origin(area: Rect) -> (u16, u16) {
+    let width = permission_content_width(area.width as usize) as u16;
+    let pad = area.width.saturating_sub(width) / 2;
+    (area.x.saturating_add(pad), width)
+}
+
+pub(crate) fn permission_option_line(
+    index: usize,
+    selected: bool,
+    hovered: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let Some(choice) = PERMISSION_CHOICES.get(index) else {
+        return Line::default();
+    };
+    let row_bg = if selected {
+        rgb(SLASH_SEL)
+    } else if hovered {
+        rgb(PERMISSION_HOVER)
+    } else {
+        rgb(PERMISSION_BG)
+    };
+    let marker = if selected { "●" } else { "○" };
+    let mark = format!("({marker}) ");
+    let num = format!("{}. ", index + 1);
+    let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
+    let label_budget = inner_width.saturating_sub(prefix_cols);
+    let label = if UnicodeWidthStr::width(choice.label) <= label_budget {
+        choice.label
+    } else {
+        choice.short_label
+    };
+    let label = truncate_width(label, label_budget);
+    let used = prefix_cols.saturating_add(UnicodeWidthStr::width(label.as_str()));
+    let pad = " ".repeat(inner_width.saturating_sub(used));
+    let num_style = Style::default().fg(rgb(ACCENT_PRIMARY)).bg(row_bg);
+    let marker_style = if selected {
+        Style::default()
+            .fg(rgb(FG))
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(rgb(DIM)).bg(row_bg)
+    };
+    let mut label_style = Style::default().fg(rgb(FG)).bg(row_bg);
+    if selected {
+        label_style = label_style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(vec![
+        Span::styled(mark, marker_style),
+        Span::styled(num, num_style),
+        Span::styled(format!("{label}{pad}"), label_style),
+    ])
+}
+
+pub(crate) fn layout_permission_card(
+    area: Rect,
+    header_lines: u16,
+    body_lines: usize,
+    option_count: u16,
+    body_scroll: usize,
+    selected: usize,
+) -> CardLayout {
+    if area.width == 0 || area.height == 0 {
+        let empty = Rect::new(area.x, area.y, area.width, 0);
+        return CardLayout {
+            outer: area,
+            header: empty,
+            body: empty,
+            footer: empty,
+            visible_body: 0..0,
+            row_hits: Vec::new(),
+        };
+    }
+
+    // Reserve a full frame only when the header, one body row, and all choices fit.
+    // Smaller cards keep their existing content priority and use partial borders.
+    let framed = area.width >= 3
+        && area.height
+            >= header_lines
+                .saturating_add(u16::from(body_lines > 0))
+                .saturating_add(option_count)
+                .saturating_add(2);
+    let edge = u16::from(framed);
+    let content = Rect::new(
+        area.x,
+        area.y.saturating_add(edge),
+        area.width,
+        area.height.saturating_sub(edge * 2),
+    );
+    let mut pad_top = 1u16.saturating_sub(edge);
+    let mut header_h = header_lines;
+    let mut options_h = option_count
+        .min(content.height)
+        .max(u16::from(option_count > 0));
+    let mut body_h = body_lines.min(content.height as usize) as u16;
+    let mut gap_h = u16::from(body_lines > 0 && option_count > 0);
+
+    let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
+        pad_top
+            .saturating_add(header_h)
+            .saturating_add(body_h)
+            .saturating_add(gap_h)
+            .saturating_add(options_h)
+            <= content.height
+    };
+
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 1 {
+        body_h -= 1;
+    }
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) && pad_top > 0 {
+        pad_top = 0;
+    }
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) && gap_h > 0 {
+        gap_h = 0;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 0 {
+        body_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 1 {
+        header_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && header_h > 0 {
+        header_h -= 1;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && options_h > 1 {
+        options_h -= 1;
+    }
+    if !fits(pad_top, header_h, body_h, gap_h, options_h) {
+        pad_top = 0;
+        header_h = 0;
+        body_h = 0;
+        gap_h = 0;
+        options_h = content.height;
+    }
+
+    let used = pad_top
+        .saturating_add(header_h)
+        .saturating_add(body_h)
+        .saturating_add(gap_h)
+        .saturating_add(options_h);
+    let extra = content.height.saturating_sub(used);
+    let max_body = body_lines.min(content.height as usize) as u16;
+    let grow_body = max_body.saturating_sub(body_h).min(extra);
+    body_h = body_h.saturating_add(grow_body);
+
+    let (inner_x, inner_w) = permission_content_origin(area);
+    let mut y = content.y.saturating_add(pad_top);
+    let header = Rect::new(inner_x, y, inner_w, header_h);
+    y = y.saturating_add(header_h);
+    let body = Rect::new(inner_x, y, inner_w, body_h);
+    let footer = Rect::new(
+        inner_x,
+        content.bottom().saturating_sub(options_h),
+        inner_w,
+        options_h,
+    );
+
+    let vis = body_h as usize;
+    let max_scroll = body_lines.saturating_sub(vis);
+    let scroll = body_scroll.min(max_scroll);
+    let end = scroll.saturating_add(vis).min(body_lines);
+    let visible_body = scroll..end;
+    let option_start = selected
+        .min(option_count.saturating_sub(1) as usize)
+        .saturating_add(1)
+        .saturating_sub(options_h as usize)
+        .min(option_count.saturating_sub(options_h) as usize);
+    let side = u16::from(area.width >= 3);
+    let row_hits = (0..options_h as usize)
+        .map(|row| {
+            let idx = option_start.saturating_add(row);
+            (
+                idx,
+                Rect::new(
+                    area.x.saturating_add(side),
+                    footer.y.saturating_add(row as u16),
+                    area.width.saturating_sub(side * 2),
+                    1,
+                ),
+            )
+        })
+        .collect();
+
+    CardLayout {
+        outer: area,
+        header,
+        body,
+        footer,
+        visible_body,
+        row_hits,
+    }
+}
+
+pub(crate) fn wrap_card_lines(text: &str, inner_width: usize) -> Vec<String> {
+    if inner_width == 0 {
+        return Vec::new();
+    }
+    wrap_display(text, inner_width)
+}
+
+pub(crate) fn slash_row(
+    command: &str,
+    help: &str,
+    selected: bool,
+    inner_width: usize,
+    show_help: bool,
+    query: &str,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let marker = if selected { "› " } else { "  " };
+    let command_text = format!("{marker}{command}");
+    let command_shown = truncate_width(&command_text, inner_width);
+    let needle = query.strip_prefix('/').unwrap_or(query);
+    let indices: Vec<_> = if needle.is_empty() {
+        Vec::new()
+    } else {
+        subsequence_indices(command.strip_prefix('/').unwrap_or(command), needle)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|index| index + marker.chars().count() + usize::from(command.starts_with('/')))
+            .collect()
+    };
+    let mut spans = highlighted_spans(
+        &command_text,
+        &command_shown,
+        &indices,
+        Style::default().fg(rgb(FG)),
+    );
+    if show_help && !help.is_empty() {
+        let used = UnicodeWidthStr::width(command_shown.as_str());
+        let budget = inner_width.saturating_sub(used.saturating_add(1));
+        if budget > 0 {
+            let help = truncate_width(help, budget);
+            if !help.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {help}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+pub(crate) fn mention_row(
+    path: &str,
+    match_indices: &[usize],
+    selected: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let marker = if selected { "› " } else { "  " };
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    let marker_shown = truncate_width(marker, inner_width);
+    used = used.saturating_add(UnicodeWidthStr::width(marker_shown.as_str()));
+    push_styled_span(&mut spans, marker_shown, Style::default().fg(rgb(FG)));
+    if used >= inner_width {
+        return Line::from(spans);
+    }
+    for (char_i, ch) in path.chars().enumerate() {
+        let mut utf8 = [0u8; 4];
+        let grapheme = ch.encode_utf8(&mut utf8);
+        let w = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(w) > inner_width {
+            break;
+        }
+        used = used.saturating_add(w);
+        let mut style = Style::default().fg(rgb(FG));
+        if match_indices.contains(&char_i) {
+            style = style.fg(rgb(ACCENT_PRIMARY)).add_modifier(Modifier::BOLD);
+        }
+        push_styled_span(&mut spans, grapheme.to_string(), style);
+    }
+    Line::from(spans)
+}
+
+fn push_styled_span(spans: &mut Vec<Span<'static>>, text: String, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push_str(&text);
+            return;
+        }
+    }
+    spans.push(Span::styled(text, style));
+}
+
+pub(crate) fn selection_row(
+    label: &str,
+    detail: &str,
+    selected: bool,
+    inner_width: usize,
+    show_detail: bool,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let marker = if selected { "(●) " } else { "(○) " };
+    let marker = truncate_width(marker, inner_width);
+    let marker_width = UnicodeWidthStr::width(marker.as_str());
+    let label = truncate_width(label, inner_width.saturating_sub(marker_width));
+    let mut spans = vec![
+        Span::styled(
+            marker,
+            if selected {
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(rgb(DIM))
+            },
+        ),
+        Span::styled(label.clone(), Style::default().fg(rgb(ACCENT_PRIMARY))),
+    ];
+    if show_detail && !detail.is_empty() {
+        let used = marker_width.saturating_add(UnicodeWidthStr::width(label.as_str()));
+        let budget = inner_width.saturating_sub(used.saturating_add(1));
+        if budget > 0 {
+            let detail = truncate_width(detail, budget);
+            if !detail.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {detail}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+pub(crate) fn plain_selection_row(label: &str, inner_width: usize) -> Line<'static> {
+    plain_selection_row_with_detail(label, "", inner_width, false)
+}
+
+pub(crate) fn plain_selection_row_with_detail(
+    label: &str,
+    detail: &str,
+    inner_width: usize,
+    show_detail: bool,
+) -> Line<'static> {
+    if inner_width == 0 {
+        return Line::default();
+    }
+    let label = truncate_width(label, inner_width);
+    let mut spans = vec![Span::styled(
+        label.clone(),
+        Style::default().fg(rgb(ACCENT_PRIMARY)),
+    )];
+    if show_detail && !detail.is_empty() {
+        let budget = inner_width.saturating_sub(UnicodeWidthStr::width(label.as_str()));
+        if budget > 1 {
+            let detail = truncate_width(detail, budget.saturating_sub(1));
+            if !detail.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {detail}"),
+                    Style::default().fg(rgb(DIM)),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+pub(crate) fn layout_card(
+    area: Rect,
+    header_lines: u16,
+    body_lines: usize,
+    footer_lines: u16,
+    body_scroll: usize,
+) -> CardLayout {
+    if area.width == 0 || area.height == 0 {
+        let empty = Rect::new(area.x, area.y, area.width, 0);
+        return CardLayout {
+            outer: area,
+            header: empty,
+            body: empty,
+            footer: empty,
+            visible_body: 0..0,
+            row_hits: Vec::new(),
+        };
+    }
+
+    // A popup may have only one or two rows without resizing its backdrop.
+    // Spend those rows on selectable items, not borders or a name footer.
+    if area.height < 3 && body_lines > 0 {
+        let visible = body_lines.min(area.height as usize);
+        let scroll = body_scroll.min(body_lines.saturating_sub(visible));
+        let body = Rect::new(area.x, area.y, area.width, visible as u16);
+        let empty = Rect::new(area.x, body.bottom(), area.width, 0);
+        return CardLayout {
+            outer: area,
+            header: Rect::new(area.x, area.y, area.width, 0),
+            body,
+            footer: empty,
+            visible_body: scroll..scroll + visible,
+            row_hits: (0..visible)
+                .map(|row| {
+                    (
+                        scroll + row,
+                        Rect::new(body.x, body.y + row as u16, body.width, 1),
+                    )
+                })
+                .collect(),
+        };
+    }
+
+    let mut top = 1u16;
+    let mut bottom = 1u16;
+    let mut footer_h = footer_lines;
+    let mut header_h = header_lines;
+    let mut body_h = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+
+    let fits = |top: u16, bottom: u16, header_h: u16, body_h: u16, footer_h: u16| {
+        top.saturating_add(bottom)
+            .saturating_add(header_h)
+            .saturating_add(body_h)
+            .saturating_add(footer_h)
+            <= area.height
+    };
+
+    // Keep a selectable row before the footer, including `Model Name`.
+    while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 1 {
+        body_h -= 1;
+    }
+    while !fits(top, bottom, header_h, body_h, footer_h) && footer_h > 0 {
+        footer_h -= 1;
+    }
+    while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 0 {
+        body_h -= 1;
+    }
+    while !fits(top, bottom, header_h, body_h, footer_h) && header_h > 0 {
+        header_h -= 1;
+    }
+    if !fits(top, bottom, header_h, body_h, footer_h) && bottom > 0 {
+        bottom = 0;
+    }
+    while !fits(top, bottom, header_h, body_h, footer_h) && footer_h > 1 {
+        footer_h -= 1;
+    }
+    if !fits(top, bottom, header_h, body_h, footer_h) {
+        if footer_h > 0 && area.height >= 2 {
+            top = 1;
+            bottom = 0;
+            header_h = 0;
+            body_h = 0;
+            footer_h = area.height.saturating_sub(1);
+        } else if footer_h > 0 {
+            top = 0;
+            bottom = 0;
+            header_h = 0;
+            body_h = 0;
+            footer_h = area.height;
+        } else {
+            top = area.height.min(1);
+            bottom = 0;
+            header_h = 0;
+            body_h = area.height.saturating_sub(top);
+        }
+    }
+
+    let used = top
+        .saturating_add(bottom)
+        .saturating_add(header_h)
+        .saturating_add(body_h)
+        .saturating_add(footer_h);
+    let mut extra = area.height.saturating_sub(used);
+    let max_body = (body_lines.min(MAX_BODY_ROWS) as u16).min(area.height);
+    let grow_body = max_body.saturating_sub(body_h).min(extra);
+    body_h = body_h.saturating_add(grow_body);
+    extra = extra.saturating_sub(grow_body);
+    let grow_header = header_lines.saturating_sub(header_h).min(extra);
+    header_h = header_h.saturating_add(grow_header);
+
+    let inner_x = if area.width >= 2 {
+        area.x.saturating_add(1)
+    } else {
+        area.x
+    };
+    let inner_w = area
+        .width
+        .saturating_sub(if area.width >= 2 { 2 } else { 0 });
+    let mut y = area.y.saturating_add(top);
+    let header = Rect::new(inner_x, y, inner_w, header_h);
+    y = y.saturating_add(header_h);
+    let body = Rect::new(inner_x, y, inner_w, body_h);
+    let footer_y = area
+        .y
+        .saturating_add(area.height.saturating_sub(bottom).saturating_sub(footer_h));
+    let footer = Rect::new(inner_x, footer_y, inner_w, footer_h);
+
+    let vis = body_h as usize;
+    let max_scroll = body_lines.saturating_sub(vis);
+    let scroll = body_scroll.min(max_scroll);
+    let end = scroll.saturating_add(vis).min(body_lines);
+    let visible_body = scroll..end;
+    let row_hits = visible_body
+        .clone()
+        .enumerate()
+        .map(|(row, idx)| {
+            (
+                idx,
+                Rect::new(body.x, body.y.saturating_add(row as u16), body.width, 1),
+            )
+        })
+        .collect();
+
+    CardLayout {
+        outer: area,
+        header,
+        body,
+        footer,
+        visible_body,
+        row_hits,
+    }
+}
+
+fn preferred_card_height(req: &LayoutRequest) -> u16 {
+    if req.permission {
+        let foot = req.permission_footer_lines.max(1);
+        let body = u16::try_from(req.permission_body_lines).unwrap_or(u16::MAX);
+        let gap = u16::from(body > 0);
+        2u16.saturating_add(2)
+            .saturating_add(body)
+            .saturating_add(gap)
+            .saturating_add(foot)
+    } else if req.slash_rows > 0 {
+        2u16.saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
+            .saturating_add(req.card_footer_rows)
+    } else {
+        0
+    }
+}
+
+fn useful_card_height(req: &LayoutRequest) -> u16 {
+    if req.permission {
+        let foot = req.permission_footer_lines.max(1);
+        let body = u16::from(req.permission_body_lines > 0);
+        body.saturating_add(foot)
+    } else if req.slash_rows > 0 {
+        3
+    } else {
+        0
+    }
+}
+
+fn rail_split_width(mode: LayoutMode, inner_w: u16, rail_cols: u16) -> u16 {
+    // Tiny modes stay full width. A left stack under 44 columns is not split.
+    if mode != LayoutMode::Normal || rail_cols == 0 {
+        return 0;
+    }
+    if inner_w.saturating_sub(rail_cols) < 44 {
+        return 0;
+    }
+    rail_cols
+}
+
+fn stack_screen(
+    mode: LayoutMode,
+    width: u16,
+    height: u16,
+    mut parts: [u16; 11],
+    rail_cols: u16,
+) -> ScreenLayout {
+    // Tall screens keep a one-row top inset. The footer occupies the last row.
+    let top = if mode == LayoutMode::Normal {
+        outer_vpad(height)
+    } else {
+        0
+    };
+    let pack_h = height.saturating_sub(top);
+    let mut total = parts
+        .iter()
+        .fold(0u16, |acc, part| acc.saturating_add(*part));
+    if total > pack_h {
+        let mut extra = total.saturating_sub(pack_h);
+        for part in parts.iter_mut().rev() {
+            let cut = (*part).min(extra);
+            *part = part.saturating_sub(cut);
+            extra = extra.saturating_sub(cut);
+            if extra == 0 {
+                break;
+            }
+        }
+    }
+    total = parts
+        .iter()
+        .fold(0u16, |acc, part| acc.saturating_add(*part));
+    if total > pack_h {
+        parts = [0; 11];
+    }
+    let pad = outer_hpad(width);
+    let inner_w = width.saturating_sub(pad.saturating_mul(2));
+    let x = if inner_w == 0 { 0 } else { pad };
+    let rail_w = rail_split_width(mode, inner_w, rail_cols);
+    let stack_w = inner_w.saturating_sub(rail_w);
+    let mut y = top;
+    let mut rects = [Rect::default(); 11];
+    for (i, part) in parts.into_iter().enumerate() {
+        let h = part.min(height.saturating_sub(y));
+        // Band 10 is the footer. It keeps the full inner width under both columns.
+        let band_w = if i == 10 { inner_w } else { stack_w };
+        rects[i] = Rect::new(x, y, band_w, h);
+        y = y.saturating_add(h);
+    }
+    let rail_top = rects[1].y;
+    let input_bottom = rects[9].y.saturating_add(rects[9].height);
+    let rail = if rail_w == 0 {
+        Rect::default()
+    } else {
+        Rect::new(
+            x.saturating_add(stack_w),
+            rail_top,
+            rail_w,
+            input_bottom.saturating_sub(rail_top),
+        )
+    };
+    ScreenLayout {
+        mode,
+        header: rects[0],
+        transcript: rects[1],
+        card: rects[2],
+        confirmation: rects[3],
+        cue: rects[4],
+        toast: rects[5],
+        status: rects[6],
+        todo_list: rects[7],
+        queue_list: rects[8],
+        input: rects[9],
+        footer: rects[10],
+        rail,
+    }
+}
+
+fn compact_request(mut req: LayoutRequest) -> LayoutRequest {
+    if req.permission || req.slash_rows > 0 || req.height < 10 {
+        return req;
+    }
+    let transcript = if req.height >= 24 {
+        6
+    } else if req.height >= 16 {
+        4
+    } else {
+        2
+    };
+    let packed = req.height.saturating_sub(outer_vpad(req.height));
+    // Header, footer, header gap, input borders, and a readable transcript.
+    let fixed = 5 + transcript + u16::from(req.status) + u16::from(req.toast) + u16::from(req.cue);
+    let budget = packed.saturating_sub(fixed);
+    let mut input = req.input_content_rows.clamp(1, 6);
+    let fits = |todo: u16, queue: u16, input: u16| {
+        todo.saturating_add(queue).saturating_add(input) <= budget
+    };
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = req.todo_list_rows.min(3);
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.queue_list_rows = req
+            .queue_list_rows
+            .min(if req.queue_focused { 3 } else { 1 });
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = req.todo_list_rows.min(1);
+    }
+    while input > 1 && !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        input -= 1;
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = 0;
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.queue_list_rows = req.queue_list_rows.min(1);
+    }
+    req.input_content_rows = input;
+    req
+}
+
+fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
+    allocate_stacked_screen_inner(compact_request(req))
+}
+
+fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
+    let h = req.height;
+    let w = req.width;
+    if h == 0 {
+        return stack_screen(LayoutMode::Normal, w, h, [0; 11], req.rail_cols);
+    }
+
+    let has_perm = req.permission;
+    let has_slash = !has_perm && req.slash_rows > 0;
+    let preferred_card = preferred_card_height(&req);
+    let useful_card = useful_card_height(&req);
+    let pack_h = h.saturating_sub(outer_vpad(h)).max(1);
+
+    let mut header = 1u16;
+    let mut footer = 1u16;
+    let mut status = u16::from(req.status);
+    let mut toast = u16::from(req.toast);
+    let mut cue = u16::from(req.cue && !has_perm && !has_slash);
+    let mut confirmation = if req.confirmation { 2u16 } else { 0 }.min(pack_h);
+    let desired_input = req.input_content_rows.clamp(1, 6).saturating_add(2);
+    let mut input = desired_input;
+    let mut card = preferred_card;
+    let mut todo_list = req.todo_list_rows;
+    let mut queue_list = req.queue_list_rows;
+
+    let chrome = |header: u16,
+                  card: u16,
+                  confirmation: u16,
+                  cue: u16,
+                  toast: u16,
+                  status: u16,
+                  todo_list: u16,
+                  queue_list: u16,
+                  input: u16,
+                  footer: u16| {
+        header
+            .saturating_add(card)
+            .saturating_add(confirmation)
+            .saturating_add(cue)
+            .saturating_add(toast)
+            .saturating_add(status)
+            .saturating_add(todo_list)
+            .saturating_add(queue_list)
+            .saturating_add(input)
+            .saturating_add(footer)
+    };
+    let refresh = |header: u16,
+                   card: u16,
+                   confirmation: u16,
+                   cue: u16,
+                   toast: u16,
+                   status: u16,
+                   todo_list: u16,
+                   queue_list: u16,
+                   input: u16,
+                   footer: u16| {
+        chrome(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        )
+        .saturating_add(1)
+            <= pack_h
+    };
+    let mut fits_with_trans = refresh(
+        header,
+        card,
+        confirmation,
+        cue,
+        toast,
+        status,
+        todo_list,
+        queue_list,
+        input,
+        footer,
+    );
+
+    if !fits_with_trans && !req.toast_urgent {
+        toast = 0;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    if !fits_with_trans {
+        cue = 0;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    while !fits_with_trans && card > useful_card {
+        card -= 1;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    while !fits_with_trans && todo_list > 0 {
+        todo_list -= 1;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    while !fits_with_trans && queue_list > 0 {
+        queue_list -= 1;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    while !fits_with_trans && input > 3 {
+        input -= 1;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    if !fits_with_trans {
+        status = 0;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    if !fits_with_trans {
+        header = 0;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+    if !fits_with_trans {
+        footer = 0;
+        fits_with_trans = refresh(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        );
+    }
+
+    if !fits_with_trans && has_perm {
+        let card_h = h.saturating_sub(confirmation);
+        return stack_screen(
+            LayoutMode::PermissionTiny,
+            w,
+            h,
+            [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, 0, 0],
+            req.rail_cols,
+        );
+    }
+
+    if !fits_with_trans && has_slash {
+        input = 3.min(h);
+        let remain = h.saturating_sub(input);
+        if remain < 3 {
+            confirmation = 0;
+        }
+        let mut card_h = h.saturating_sub(input).saturating_sub(confirmation);
+        if card_h == 0 && h >= 1 {
+            card_h = 1.min(h);
+            input = h.saturating_sub(card_h).saturating_sub(confirmation);
+        }
+        return stack_screen(
+            LayoutMode::SlashTiny,
+            w,
+            h,
+            [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, input, 0],
+            req.rail_cols,
+        );
+    }
+
+    if !fits_with_trans
+        && chrome(
+            header,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        ) > pack_h
+    {
+        confirmation = confirmation.min(h.saturating_sub(input.min(h)));
+        input = input.min(h);
+        card = card.min(h.saturating_sub(input).saturating_sub(confirmation));
+        header = 0;
+        footer = 0;
+        status = 0;
+        toast = 0;
+        cue = 0;
+    }
+
+    let mut extra = pack_h.saturating_sub(chrome(
+        header,
+        card,
+        confirmation,
+        cue,
+        toast,
+        status,
+        todo_list,
+        queue_list,
+        input,
+        footer,
+    ));
+    let mut trans = 0u16;
+    if extra > 0 {
+        trans = 1;
+        extra -= 1;
+    }
+    if extra > 0 && card > 0 {
+        let grow = extra.min(preferred_card.saturating_sub(card));
+        card = card.saturating_add(grow);
+        extra = extra.saturating_sub(grow);
+    }
+    if extra > 0 && input < desired_input {
+        let grow = extra.min(desired_input.saturating_sub(input));
+        input = input.saturating_add(grow);
+        extra = extra.saturating_sub(grow);
+    }
+    trans = trans.saturating_add(extra);
+
+    fold_header_into_status_row(stack_screen(
+        LayoutMode::Normal,
+        w,
+        h,
+        [
+            header,
+            trans,
+            card,
+            confirmation,
+            cue,
+            toast,
+            status,
+            todo_list,
+            queue_list,
+            input,
+            footer,
+        ],
+        req.rail_cols,
+    ))
+}
+
+fn fold_header_into_status_row(mut screen: ScreenLayout) -> ScreenLayout {
+    if screen.mode != LayoutMode::Normal || screen.header.height == 0 {
+        return screen;
+    }
+    if screen.transcript.y != screen.header.bottom() {
+        return screen;
+    }
+    let lift = screen.header.height;
+    let header_bottom = screen.header.bottom();
+    for band in [
+        &mut screen.transcript,
+        &mut screen.card,
+        &mut screen.confirmation,
+        &mut screen.cue,
+        &mut screen.toast,
+        &mut screen.status,
+        &mut screen.todo_list,
+        &mut screen.queue_list,
+        &mut screen.input,
+        &mut screen.footer,
+        &mut screen.rail,
+    ] {
+        if band.y >= header_bottom {
+            band.y = band.y.saturating_sub(lift);
+        }
+    }
+    screen.header.height = 0;
+    screen.footer.height = screen.footer.height.saturating_add(lift);
+    screen
+}
+
+fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) -> ScreenLayout {
+    let mode = if req.permission {
+        LayoutMode::PermissionTiny
+    } else {
+        LayoutMode::SlashTiny
+    };
+    let extra = outer_vpad(req.height);
+    let mut parts = [
+        stacked.header.height,
+        stacked.transcript.height,
+        stacked.card.height,
+        stacked.confirmation.height,
+        stacked.cue.height,
+        stacked.toast.height,
+        stacked.status.height,
+        stacked.todo_list.height,
+        stacked.queue_list.height,
+        stacked.input.height,
+        stacked.footer.height,
+    ];
+    if extra > 0 {
+        if parts[2] > 0 {
+            parts[2] = parts[2].saturating_add(extra);
+        } else if parts[1] > 0 {
+            parts[1] = parts[1].saturating_add(extra);
+        } else {
+            parts[2] = extra;
+        }
+    }
+    stack_screen(mode, req.width, req.height, parts, req.rail_cols)
+}
+
+pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
+    let has_card = req.permission || req.slash_rows > 0;
+    if !has_card {
+        return allocate_stacked_screen(req);
+    }
+
+    if !req.permission {
+        // Measure the backdrop exactly as if the popup were closed. In
+        // particular, retain compacted panels and the scrollback cue row.
+        let mut base_req = req.clone();
+        base_req.slash_rows = 0;
+        let mut base = allocate_stacked_screen(base_req);
+        let available = if base.transcript.height > 0 {
+            base.transcript
+        } else {
+            // At extreme sizes even a single selectable row overlays the
+            // backdrop rather than resizing the input or transcript.
+            Rect::new(base.input.x, 0, base.input.width, req.height.min(1))
+        };
+        let height = preferred_card_height(&req).min(available.height);
+        base.card = Rect::new(
+            available.x,
+            available.bottom().saturating_sub(height),
+            available.width,
+            height,
+        );
+        return base;
+    }
+
+    let mut fallback = allocate_stacked_screen(req.clone());
+    let mut base_req = req.clone();
+    base_req.permission = false;
+    base_req.permission_body_lines = 0;
+    base_req.slash_rows = 0;
+    // Keep the composer's existing size when measuring space for an overlay.
+    let mut base = allocate_stacked_screen_inner(base_req);
+    let useful = useful_card_height(&req);
+    if base.transcript.height < useful {
+        if fallback.mode == LayoutMode::Normal {
+            fallback = restack_overlay_fallback_as_tiny(&req, fallback);
+        }
+        return fallback;
+    }
+
+    let height = preferred_card_height(&req).min(base.transcript.height);
+    base.card = Rect::new(
+        base.transcript.x,
+        base.transcript.bottom().saturating_sub(height),
+        base.transcript.width,
+        height,
+    );
+    base
+}
+
+pub(crate) fn render_card(
+    frame: &mut Frame<'_>,
+    layout: &CardLayout,
+    title: &str,
+    header_lines: &[String],
+    body_lines: &[Line<'static>],
+    footer_lines: &[Line<'static>],
+    selected: Option<usize>,
+) {
+    if layout.outer.width == 0 || layout.outer.height == 0 {
+        return;
+    }
+
+    frame.render_widget(Clear, layout.outer);
+
+    let first_inner_y = if layout.header.height > 0 {
+        layout.header.y
+    } else if layout.body.height > 0 {
+        layout.body.y
+    } else {
+        layout.footer.y
+    };
+    let has_top = first_inner_y > layout.outer.y;
+    let last_end = layout
+        .footer
+        .y
+        .saturating_add(layout.footer.height)
+        .max(layout.body.y.saturating_add(layout.body.height))
+        .max(layout.header.y.saturating_add(layout.header.height));
+    let has_bottom = last_end < layout.outer.y.saturating_add(layout.outer.height);
+
+    let mut borders = Borders::NONE;
+    if has_top || has_bottom {
+        borders |= Borders::LEFT | Borders::RIGHT;
+    }
+    if has_top {
+        borders |= Borders::TOP;
+    }
+    if has_bottom {
+        borders |= Borders::BOTTOM;
+    }
+
+    let mut block = Block::default()
+        .style(Style::default().bg(rgb(super::BACKGROUND)))
+        .borders(borders)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(rgb(BORDER_FOCUS)));
+    if has_top && !title.is_empty() {
+        block = block.title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(rgb(FG)),
+        ));
+    }
+    frame.render_widget(block, layout.outer);
+
+    let paint_plain = |frame: &mut Frame<'_>, lines: &[String], area: Rect, start: usize| {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        let rows: Vec<Line> = (0..area.height as usize)
+            .map(|row| {
+                let idx = start.saturating_add(row);
+                let text = lines
+                    .get(idx)
+                    .map(|line| truncate_width(line, width))
+                    .unwrap_or_default();
+                Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), area);
+    };
+
+    let paint_body = |frame: &mut Frame<'_>,
+                      lines: &[Line<'static>],
+                      area: Rect,
+                      start: usize,
+                      selected: Option<usize>| {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let width = area.width as usize;
+        let rows: Vec<Line> = (0..area.height as usize)
+            .map(|row| {
+                let idx = start.saturating_add(row);
+                let mut line = lines.get(idx).cloned().unwrap_or_default();
+                if selected == Some(idx) {
+                    let used = line.width();
+                    if used < width {
+                        line.push_span(Span::raw(" ".repeat(width - used)));
+                    }
+                    line = line.patch_style(Style::default().bg(rgb(SLASH_SEL)));
+                }
+                line
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), area);
+    };
+
+    paint_plain(frame, header_lines, layout.header, 0);
+    paint_body(
+        frame,
+        body_lines,
+        layout.body,
+        layout.visible_body.start,
+        selected,
+    );
+    paint_footer(frame, footer_lines, layout.footer);
+}
+
+fn paint_footer(frame: &mut Frame<'_>, lines: &[Line<'static>], area: Rect) {
+    if area.height == 0 || area.width == 0 || lines.is_empty() {
+        return;
+    }
+    let count = area.height as usize;
+    let start = lines.len().saturating_sub(count);
+    let rows: Vec<Line> = (0..count)
+        .map(|row| {
+            lines
+                .get(start.saturating_add(row))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+pub(crate) fn render_permission_card(
+    frame: &mut Frame<'_>,
+    layout: &CardLayout,
+    title: &str,
+    header_lines: &[String],
+    body_lines: &[Line<'static>],
+    selected: usize,
+    hovered: Option<usize>,
+) {
+    if layout.outer.width == 0 || layout.outer.height == 0 {
+        return;
+    }
+
+    frame.render_widget(Clear, layout.outer);
+    let mut borders = Borders::NONE;
+    if layout.outer.width >= 3 {
+        borders |= Borders::LEFT | Borders::RIGHT;
+        if layout.header.y > layout.outer.y {
+            borders |= Borders::TOP;
+        }
+        if layout.footer.bottom() < layout.outer.bottom() {
+            borders |= Borders::BOTTOM;
+        }
+    }
+    frame.render_widget(
+        Block::default()
+            .style(Style::default().bg(rgb(PERMISSION_BG)))
+            .borders(borders)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(rgb(BORDER_FOCUS))),
+        layout.outer,
+    );
+
+    if layout.header.height > 0 && layout.header.width > 0 {
+        let mut rows = Vec::with_capacity(layout.header.height as usize);
+        if layout.header.height >= 1 {
+            rows.push(Line::from(Span::styled(
+                truncate_width(title, layout.header.width as usize),
+                Style::default()
+                    .fg(rgb(FG))
+                    .bg(rgb(PERMISSION_BG))
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if layout.header.height >= 2 {
+            let tool = header_lines.first().cloned().unwrap_or_default();
+            rows.push(Line::from(Span::styled(
+                truncate_width(&tool, layout.header.width as usize),
+                Style::default()
+                    .fg(rgb(ACCENT_PRIMARY))
+                    .bg(rgb(PERMISSION_BG)),
+            )));
+        }
+        while rows.len() < layout.header.height as usize {
+            rows.push(Line::default());
+        }
+        frame.render_widget(Paragraph::new(rows), layout.header);
+    }
+
+    if layout.body.height > 0 && layout.body.width > 0 {
+        let start = layout.visible_body.start;
+        let width = layout.body.width as usize;
+        let rows: Vec<Line> = (0..layout.body.height as usize)
+            .map(|row| {
+                let mut line = body_lines
+                    .get(start.saturating_add(row))
+                    .cloned()
+                    .unwrap_or_default();
+                line = line.patch_style(Style::default().bg(rgb(PERMISSION_BG)));
+                let used = line.width();
+                if used < width {
+                    line.push_span(Span::styled(
+                        " ".repeat(width - used),
+                        Style::default().bg(rgb(PERMISSION_BG)),
+                    ));
+                }
+                line
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), layout.body);
+    }
+
+    if layout.footer.height > 0 && layout.footer.width > 0 {
+        let width = layout.footer.width as usize;
+        let rows: Vec<Line> = (0..layout.footer.height as usize)
+            .map(|row| {
+                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
+                permission_option_line(idx, selected == idx, hovered == Some(idx), width)
+            })
+            .collect();
+        let row_bgs: Vec<Color> = (0..rows.len())
+            .map(|row| {
+                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
+                if selected == idx {
+                    rgb(SLASH_SEL)
+                } else if hovered == Some(idx) {
+                    rgb(PERMISSION_HOVER)
+                } else {
+                    rgb(PERMISSION_BG)
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rows), layout.footer);
+        let buf = frame.buffer_mut();
+        for (idx, row_bg) in row_bgs.into_iter().enumerate() {
+            let y = layout.footer.y.saturating_add(idx as u16);
+            let side = u16::from(layout.outer.width >= 3);
+            for x in layout.outer.x.saturating_add(side)..layout.outer.right().saturating_sub(side)
+            {
+                if x >= layout.footer.x && x < layout.footer.right() {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(Style::default().bg(row_bg));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(w: u16, h: u16) -> Rect {
+        Rect::new(0, 0, w, h)
+    }
+
+    fn req(width: u16, height: u16) -> LayoutRequest {
+        LayoutRequest {
+            width,
+            height,
+            permission: false,
+            permission_body_lines: 0,
+            permission_footer_lines: 1,
+            slash_rows: 0,
+            card_footer_rows: 0,
+            confirmation: false,
+            cue: false,
+            toast: false,
+            toast_urgent: false,
+            status: false,
+            queue_list_rows: 0,
+            queue_focused: false,
+            todo_list_rows: 0,
+            input_content_rows: 1,
+            rail_cols: 0,
+        }
+    }
+
+    fn assert_inset(screen: &ScreenLayout, pad: u16, term_width: u16) {
+        let inner = term_width.saturating_sub(pad.saturating_mul(2));
+        for (name, rect) in [
+            ("header", screen.header),
+            ("transcript", screen.transcript),
+            ("input", screen.input),
+            ("footer", screen.footer),
+            ("queue_list", screen.queue_list),
+            ("todo_list", screen.todo_list),
+        ] {
+            if rect.height == 0 {
+                continue;
+            }
+            assert_eq!(rect.x, pad, "{name} x");
+            assert_eq!(rect.width, inner, "{name} width");
+        }
+    }
+
+    #[test]
+    fn outer_hpad_uses_two_cols_on_wide_terminals() {
+        assert_eq!(outer_hpad(80), 2);
+        assert_eq!(outer_hpad(40), 2);
+        assert_eq!(outer_hpad(39), 1);
+        assert_eq!(outer_hpad(20), 1);
+        assert_eq!(outer_hpad(8), 1);
+        assert_eq!(outer_hpad(7), 0);
+        assert_eq!(outer_hpad(1), 0);
+    }
+
+    #[test]
+    fn outer_vpad_uses_one_row_when_tall_enough() {
+        assert_eq!(outer_vpad(24), 1);
+        assert_eq!(outer_vpad(16), 1);
+        assert_eq!(outer_vpad(15), 0);
+        assert_eq!(outer_vpad(10), 0);
+        assert_eq!(outer_vpad(6), 0);
+    }
+
+    fn next_band_y(screen: &ScreenLayout) -> u16 {
+        for band in [
+            screen.status,
+            screen.todo_list,
+            screen.queue_list,
+            screen.input,
+            screen.footer,
+        ] {
+            if band.height > 0 {
+                return band.y;
+            }
+        }
+        panic!("no band after the transcript: {screen:?}");
+    }
+
+    #[test]
+    fn allocate_screen_folds_the_header_into_a_second_footer_row() {
+        let wide = allocate_screen(req(80, 24));
+        assert_eq!(wide.header.height, 0);
+        assert_eq!(wide.footer.height, 2);
+        assert_eq!(wide.transcript.y, 1);
+        assert_eq!(wide.footer.bottom(), 24);
+        assert_eq!(next_band_y(&wide), wide.transcript.bottom());
+
+        let short = allocate_screen(req(20, 12));
+        assert_eq!(short.header.height, 0);
+        assert_eq!(short.footer.height, 2);
+        assert_eq!(next_band_y(&short), short.transcript.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_keeps_only_the_action_row_when_the_header_would_drop() {
+        let screen = allocate_screen(req(20, 5));
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.footer.height, 1);
+        assert_eq!(screen.transcript.height, 1);
+        assert_eq!(screen.input.height, 3);
+    }
+
+    #[test]
+    fn tiny_permission_hides_footer_while_completions_preserve_it() {
+        let mut perm = req(20, 6);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.footer.height, 0);
+
+        let mut slash = req(20, 6);
+        slash.slash_rows = 8;
+        let screen = allocate_screen(slash);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.transcript, allocate_screen(req(20, 6)).transcript);
+        assert_eq!(screen.footer, allocate_screen(req(20, 6)).footer);
+    }
+
+    #[test]
+    fn allocate_screen_adds_vertical_pad_when_tall() {
+        let wide = allocate_screen(req(80, 24));
+        assert_eq!(wide.transcript.y, 1);
+        assert_eq!(wide.footer.bottom(), 24);
+        let above_input = if wide.status.height > 0 {
+            wide.status.bottom()
+        } else {
+            wide.transcript.bottom()
+        };
+        assert_eq!(
+            wide.input.y, above_input,
+            "status sits on the input top border like Grok, not a blank row"
+        );
+        let short = allocate_screen(req(20, 6));
+        let first = [short.transcript, short.input, short.footer]
+            .into_iter()
+            .find(|part| part.height > 0)
+            .expect("short screen has a content band");
+        assert_eq!(first.y, 0);
+    }
+
+    #[test]
+    fn allocate_screen_keeps_status_flush_with_input_when_status_shown() {
+        let mut r = req(80, 24);
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(
+            screen.input.y,
+            screen.status.bottom(),
+            "Thinking/status must sit against ╭, not a spacer row"
+        );
+    }
+
+    #[test]
+    fn allocate_screen_places_todo_list_between_status_and_queue() {
+        let mut r = req(80, 24);
+        r.status = true;
+        r.todo_list_rows = 2;
+        r.queue_list_rows = 3;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.todo_list.height, 2);
+        assert_eq!(screen.todo_list.y, screen.status.bottom());
+        assert_eq!(screen.queue_list.y, screen.todo_list.bottom());
+        assert_eq!(screen.input.y, screen.queue_list.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_compacts_cards_to_keep_transcript_readable() {
+        let mut r = req(80, 10);
+        r.status = true;
+        r.todo_list_rows = 4;
+        r.queue_list_rows = 3;
+        r.input_content_rows = 1;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.todo_list.height, 0);
+        assert_eq!(screen.queue_list.height, 1);
+        assert!(screen.transcript.height >= 2);
+    }
+
+    #[test]
+    fn allocate_screen_places_queue_list_between_status_and_input() {
+        let mut r = req(80, 24);
+        r.status = true;
+        r.queue_list_rows = 3;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.queue_list.height, 3);
+        assert_eq!(screen.queue_list.y, screen.status.bottom());
+        assert_eq!(screen.input.y, screen.queue_list.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_status_stays_flush_when_queue_list_hidden() {
+        let mut r = req(80, 24);
+        r.status = true;
+        r.queue_list_rows = 0;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.queue_list.height, 0);
+        assert_eq!(screen.input.y, screen.status.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_shrinks_queue_list_before_composer() {
+        let mut r = req(80, 16);
+        r.status = true;
+        r.queue_list_rows = 10;
+        r.input_content_rows = 4;
+        let screen = allocate_screen(r);
+        assert!(
+            screen.input.height >= 3,
+            "composer must keep at least 3 rows, got {}",
+            screen.input.height
+        );
+        assert!(
+            screen.queue_list.height < 10,
+            "queue list must shrink before the composer; height {}",
+            screen.queue_list.height
+        );
+    }
+
+    #[test]
+    fn allocate_screen_insets_wide_and_narrow_stacks() {
+        let wide = allocate_screen(req(80, 24));
+        assert_inset(&wide, 2, 80);
+        let narrow = allocate_screen(req(20, 6));
+        assert_inset(&narrow, 1, 20);
+        let tiny = allocate_screen(req(1, 1));
+        assert_eq!(tiny.header.x, 0);
+        if tiny.header.height > 0 {
+            assert_eq!(tiny.header.width, 1);
+        }
+    }
+
+    fn left_stack_bands(screen: &ScreenLayout) -> [(&'static str, Rect); 9] {
+        [
+            ("transcript", screen.transcript),
+            ("card", screen.card),
+            ("confirmation", screen.confirmation),
+            ("cue", screen.cue),
+            ("toast", screen.toast),
+            ("status", screen.status),
+            ("todo_list", screen.todo_list),
+            ("queue_list", screen.queue_list),
+            ("input", screen.input),
+        ]
+    }
+
+    #[test]
+    fn allocate_screen_opens_a_30_col_rail_at_80() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        let pad = outer_hpad(80);
+        assert_eq!(pad, 2);
+        assert_eq!(outer_vpad(24), 1);
+        assert_eq!(
+            screen.transcript.y, 1,
+            "rail starts under the one-row blank"
+        );
+        for (name, rect) in left_stack_bands(&screen) {
+            assert_eq!(rect.x, pad, "{name} keeps the single outer pad");
+            assert_eq!(rect.width, 46, "{name} uses the left stack");
+        }
+        assert_eq!(screen.rail.x, screen.transcript.right());
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.rail.y, screen.transcript.y);
+        assert_eq!(screen.rail.bottom(), screen.input.bottom());
+        assert!(screen.footer.height > 0);
+        assert_eq!(screen.rail.bottom(), screen.footer.y);
+
+        let closed = allocate_screen(req(80, 24));
+        assert_eq!(closed.rail.width, 0);
+        assert_eq!(closed.rail.height, 0);
+        assert_eq!(closed.transcript.width, 76);
+    }
+
+    #[test]
+    fn allocate_screen_keeps_the_footer_on_the_full_inner_width() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        assert_eq!(screen.footer.x, outer_hpad(80));
+        assert_eq!(screen.footer.width, 76);
+        assert_eq!(screen.footer.right(), screen.rail.right());
+        assert!(screen.transcript.width < screen.footer.width);
+        assert_eq!(
+            screen.footer.height,
+            allocate_screen(req(80, 24)).footer.height
+        );
+    }
+
+    #[test]
+    fn allocate_screen_hides_the_rail_when_the_left_stack_would_be_under_44() {
+        for width in 1..=77 {
+            let mut squeezed = req(width, 24);
+            squeezed.rail_cols = 30;
+            let screen = allocate_screen(squeezed);
+            assert_eq!(screen.rail.width, 0, "width {width}");
+            assert_eq!(screen.rail.height, 0, "width {width}");
+            let plain = allocate_screen(req(width, 24));
+            assert_eq!(screen.transcript, plain.transcript, "width {width}");
+            assert_eq!(screen.input, plain.input, "width {width}");
+            assert_eq!(screen.footer, plain.footer, "width {width}");
+            assert_eq!(screen.card, plain.card, "width {width}");
+        }
+
+        let mut fits = req(78, 24);
+        fits.rail_cols = 30;
+        let screen = allocate_screen(fits);
+        let pad = outer_hpad(78);
+        let inner = 78u16.saturating_sub(pad.saturating_mul(2));
+        assert_eq!(pad, 2);
+        assert_eq!(inner, 74);
+        assert_eq!(screen.transcript.x, pad);
+        assert_eq!(screen.transcript.width, 44);
+        assert_eq!(screen.input.width, 44);
+        assert_eq!(screen.footer.x, pad);
+        assert_eq!(screen.footer.width, inner);
+        assert_eq!(screen.rail.x, screen.transcript.right());
+        assert_eq!(screen.rail.width, 30);
+        assert!(screen.rail.height > 0);
+        assert_eq!(screen.rail.y, screen.transcript.y);
+        assert_eq!(screen.rail.bottom(), screen.input.bottom());
+        assert_eq!(screen.rail.bottom(), screen.footer.y);
+    }
+
+    #[test]
+    fn allocate_screen_rail_is_outside_heights_sum() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        let plain = allocate_screen(req(80, 24));
+        assert!(screen.rail.height > 0);
+        assert_eq!(screen.heights_sum(), plain.heights_sum());
+        assert_eq!(screen.transcript.height, plain.transcript.height);
+        assert_eq!(screen.input.height, plain.input.height);
+        assert_eq!(screen.footer.height, plain.footer.height);
+        assert_eq!(screen.transcript.y, plain.transcript.y);
+        assert_eq!(screen.input.y, plain.input.y);
+        assert_eq!(screen.footer.y, plain.footer.y);
+        let stacked = screen
+            .header
+            .height
+            .saturating_add(screen.transcript.height)
+            .saturating_add(screen.confirmation.height)
+            .saturating_add(screen.cue.height)
+            .saturating_add(screen.toast.height)
+            .saturating_add(screen.status.height)
+            .saturating_add(screen.todo_list.height)
+            .saturating_add(screen.queue_list.height)
+            .saturating_add(screen.input.height)
+            .saturating_add(screen.footer.height);
+        assert_eq!(screen.heights_sum(), stacked);
+        assert!(stacked.saturating_add(screen.rail.height) > stacked);
+        assert!(screen.heights_sum() <= 24);
+    }
+
+    #[test]
+    fn tiny_permission_hides_rail_while_completions_preserve_it() {
+        let mut perm = req(80, 16);
+        perm.rail_cols = 30;
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        perm.cue = true;
+        perm.toast = true;
+        perm.status = true;
+        perm.input_content_rows = 6;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.rail.width, 0);
+        assert_eq!(screen.rail.height, 0);
+        assert_eq!(screen.card.width, 76);
+
+        let mut slash = req(80, 16);
+        slash.rail_cols = 30;
+        slash.slash_rows = 8;
+        slash.cue = true;
+        slash.toast = true;
+        slash.status = true;
+        slash.input_content_rows = 6;
+        let screen = allocate_screen(slash);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.input.width, 46);
+
+        let mut normal = req(80, 24);
+        normal.rail_cols = 30;
+        normal.permission = true;
+        normal.permission_body_lines = 4;
+        normal.permission_footer_lines = 4;
+        let screen = allocate_screen(normal);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.transcript.width, 46);
+        assert_eq!(screen.card.width, 46);
+        assert!(screen.card.bottom() <= screen.transcript.bottom());
+    }
+
+    #[test]
+    fn body_max_eight_rows_header_and_footer_fixed() {
+        let area = area(80, 24);
+        let layout = layout_card(area, 1, 20, 1, 0);
+        assert_eq!(layout.visible_body.len(), 8);
+        assert_eq!(layout.body.height, 8);
+        assert_eq!(layout.header.height, 1);
+        assert_eq!(layout.footer.height, 1);
+        assert!(
+            layout
+                .header
+                .height
+                .saturating_add(layout.body.height)
+                .saturating_add(layout.footer.height)
+                <= area.height
+        );
+
+        let scrolled = layout_card(area, 1, 20, 1, 5);
+        assert_eq!(scrolled.header, layout.header);
+        assert_eq!(scrolled.body, layout.body);
+        assert_eq!(scrolled.footer, layout.footer);
+        assert_eq!(scrolled.visible_body, 5..13);
+        assert_eq!(scrolled.row_hits.len(), 8);
+        assert_eq!(scrolled.row_hits[0].0, 5);
+        assert_eq!(scrolled.row_hits[0].1.y, scrolled.body.y);
+    }
+
+    #[test]
+    fn page_up_page_down_clamp_body_scroll() {
+        let area = area(80, 24);
+        let overflow = layout_card(area, 1, 20, 1, 10_000);
+        assert_eq!(overflow.visible_body, 12..20);
+
+        let mut state = PermissionCardState::new("bash", "x");
+        state.body_scroll = 0;
+        state.scroll_by(-8, 8, 20);
+        assert_eq!(state.body_scroll, 0);
+        state.scroll_by(8, 8, 20);
+        assert_eq!(state.body_scroll, 8);
+        state.scroll_by(8, 8, 20);
+        assert_eq!(state.body_scroll, 12);
+        state.scroll_by(8, 8, 20);
+        assert_eq!(state.body_scroll, 12);
+        state.scroll_by(-8, 8, 20);
+        assert_eq!(state.body_scroll, 4);
+    }
+
+    #[test]
+    fn permission_option_lines_put_selection_marker_before_number() {
+        let selected = permission_option_line(0, true, false, 40);
+        let selected_text: String = selected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(selected_text.starts_with("(●) 1. Allow"));
+
+        let unselected = permission_option_line(1, false, false, 40);
+        let unselected_text: String = unselected
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(unselected_text.starts_with("(○) 2. Allow for this session"));
+        let panel = Color::Rgb(0x1B, 0x1F, 0x27);
+        assert!(
+            unselected
+                .spans
+                .iter()
+                .any(|span| span.style.bg == Some(panel)),
+            "unselected permission option keeps the original panel fill, not USER_BG"
+        );
+        assert!(
+            unselected
+                .spans
+                .iter()
+                .all(|span| span.style.bg != Some(Color::Rgb(0x2A, 0x2F, 0x38))),
+            "permission options must not pick up the lifted user-bar fill"
+        );
+    }
+
+    #[test]
+    fn permission_option_lines_compact_when_narrow() {
+        let wide = permission_option_line(0, true, false, 40);
+        let wide_text: String = wide
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(wide_text.contains("1. "));
+        assert!(wide_text.contains("Allow"));
+        assert!(wide_text.contains('●'));
+
+        let mid = permission_option_line(1, false, false, 16);
+        let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert!(mid_text.contains("Session") || mid_text.contains("Allow for this session"));
+        assert!(UnicodeWidthStr::width(mid_text.trim_end()) <= 16);
+
+        let narrow = permission_option_line(3, false, false, 10);
+        let narrow_text: String = narrow
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(narrow_text.contains("Cancel") || narrow_text.contains('4'));
+        assert!(UnicodeWidthStr::width(narrow_text.trim_end()) <= 10);
+    }
+
+    #[test]
+    fn permission_title_shortens_when_narrow() {
+        assert_eq!(permission_title(80), "Permission required");
+        assert_eq!(permission_title(20), "Permission");
+    }
+
+    #[test]
+    fn permission_layout_keeps_options_and_click_hits() {
+        let layout =
+            layout_permission_card(area(80, 12), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(layout.header.height, 2);
+        assert_eq!(layout.body.height, 3);
+        assert_eq!(layout.footer.height, 4);
+        assert_eq!(layout.row_hits.len(), 4);
+        assert_eq!(layout.row_hits[0].0, 0);
+        assert_eq!(layout.row_hits[0].1.y, layout.footer.y);
+        assert_eq!(layout.row_hits[3].1.y, layout.footer.y + 3);
+        assert!(layout.header.y > layout.outer.y);
+        assert!(layout.footer.bottom() < layout.outer.bottom());
+        for (_, hit) in &layout.row_hits {
+            assert!(hit.x > layout.outer.x);
+            assert!(hit.right() < layout.outer.right());
+        }
+        assert_eq!(
+            layout.footer.y,
+            layout.body.bottom() + 1,
+            "normal permission cards keep one blank row before the choices"
+        );
+
+        let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(tiny.header.height, 2);
+        assert_eq!(tiny.body.height, 0);
+        assert_eq!(tiny.footer.height, 4);
+        assert_eq!(tiny.row_hits.len(), 4);
+        assert_eq!(tiny.footer.y, tiny.body.bottom());
+    }
+
+    #[test]
+    fn permission_overlay_fits_two_body_lines_and_option_gap() {
+        let mut r = req(80, 24);
+        r.permission = true;
+        r.permission_body_lines = 2;
+        r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        let screen = allocate_screen(r);
+        let layout =
+            layout_permission_card(screen.card, 2, 2, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(
+            layout.body.height, 2,
+            "two-line summaries must not be squeezed to one row; card height={}",
+            screen.card.height
+        );
+        assert_eq!(layout.footer.height, 4);
+        assert_eq!(
+            layout.footer.y,
+            layout.body.bottom() + 1,
+            "gap before choices must stay when both body lines are visible"
+        );
+    }
+
+    #[test]
+    fn model_card_keeps_eight_list_rows_and_the_name_footer() {
+        let mut r = req(80, 24);
+        r.slash_rows = 20;
+        r.card_footer_rows = 2;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.card.height, 12);
+        let card = layout_card(screen.card, 0, 20, 2, 0);
+        assert_eq!(card.body.height, 8);
+        assert_eq!(card.footer.height, 2);
+    }
+
+    #[test]
+    fn short_card_keeps_a_list_row_before_the_model_name_gap() {
+        let tight = layout_card(area(40, 4), 0, 20, 2, 0);
+        assert_eq!(tight.body.height, 1);
+        assert_eq!(tight.footer.height, 1);
+
+        let roomy = layout_card(area(40, 5), 0, 1, 2, 0);
+        assert_eq!(roomy.body.height, 1);
+        assert_eq!(roomy.footer.height, 2);
+        assert_eq!(roomy.footer.y, roomy.body.bottom());
+    }
+
+    #[test]
+    fn layout_card_constraints_fit_area() {
+        for (w, h) in [
+            (20, 6),
+            (40, 10),
+            (80, 24),
+            (20, 3),
+            (12, 4),
+            (1, 1),
+            (8, 2),
+        ] {
+            let area = area(w, h);
+            let layout = layout_card(area, 1, 12, 2, 0);
+            assert_eq!(layout.outer, area);
+            let inner = layout
+                .header
+                .height
+                .saturating_add(layout.body.height)
+                .saturating_add(layout.footer.height);
+            assert!(
+                inner <= area.height,
+                "{w}x{h}: inner {inner} exceeds {}",
+                area.height
+            );
+            if layout.body.height > 8 {
+                panic!("body taller than 8 at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn screen_constraint_sum_never_exceeds_area() {
+        let sizes = [
+            (20, 6),
+            (40, 10),
+            (80, 24),
+            (20, 3),
+            (10, 5),
+            (1, 1),
+            (80, 12),
+            (80, 16),
+        ];
+        for (w, h) in sizes {
+            for permission in [false, true] {
+                for (slash, panels) in [(0usize, false), (8, false), (8, true)] {
+                    for confirmation in [false, true] {
+                        for cue in [false, true] {
+                            for toast in [false, true] {
+                                for status in [false, true] {
+                                    let mut r = req(w, h);
+                                    r.permission = permission;
+                                    r.permission_body_lines = if permission { 20 } else { 0 };
+                                    r.permission_footer_lines = if permission {
+                                        PERMISSION_CHOICES.len() as u16
+                                    } else {
+                                        1
+                                    };
+                                    r.slash_rows = if permission { 0 } else { slash };
+                                    if panels {
+                                        r.todo_list_rows = 3;
+                                        r.queue_list_rows = 4;
+                                    }
+                                    r.confirmation = confirmation;
+                                    r.cue = cue;
+                                    r.toast = toast;
+                                    r.status = status;
+                                    r.input_content_rows = 6;
+                                    let screen = allocate_screen(r);
+                                    assert!(
+                                        screen.heights_sum() <= h,
+                                        "{w}x{h} perm={permission} slash={slash} conf={confirmation} cue={cue} toast={toast} status={status}: sum {} > {h} mode={:?}",
+                                        screen.heights_sum(),
+                                        screen.mode
+                                    );
+                                    if screen.mode == LayoutMode::Normal
+                                        && screen.card.height > 0
+                                        && screen.transcript.height > 0
+                                    {
+                                        assert!(
+                                            screen.card.y >= screen.transcript.y
+                                                && screen.card.bottom()
+                                                    <= screen.transcript.bottom(),
+                                            "normal card must overlay the transcript at {w}x{h}"
+                                        );
+                                    }
+                                    let mut parts = vec![screen.header, screen.transcript];
+                                    if screen.mode != LayoutMode::Normal {
+                                        parts.push(screen.card);
+                                    }
+                                    parts.extend([
+                                        screen.confirmation,
+                                        screen.cue,
+                                        screen.toast,
+                                        screen.status,
+                                        screen.todo_list,
+                                        screen.queue_list,
+                                    ]);
+                                    parts.extend([screen.input, screen.footer]);
+                                    let vpad = if screen.mode == LayoutMode::Normal {
+                                        outer_vpad(h)
+                                    } else {
+                                        0
+                                    };
+                                    let mut y = vpad;
+                                    let mut after_header = false;
+                                    for part in parts {
+                                        if part.height == 0 {
+                                            continue;
+                                        }
+                                        if after_header
+                                            && screen.header.height > 0
+                                            && part.y == y.saturating_add(1)
+                                        {
+                                            y = y.saturating_add(1);
+                                        }
+                                        after_header = false;
+                                        assert_eq!(
+                                            part.y, y,
+                                            "stack gap/overlap at y={y} vs {}",
+                                            part.y
+                                        );
+                                        y = y.saturating_add(part.height);
+                                        if part.y == screen.header.y && screen.header.height > 0 {
+                                            after_header = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permission_fallback_is_tiny_while_completions_preserve_compact_layout() {
+        let mut perm = req(80, 16);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        perm.cue = true;
+        perm.toast = true;
+        perm.status = true;
+        perm.input_content_rows = 6;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert!(
+            screen.input.height >= 3,
+            "overlay fallback keeps the composer; it is not full-screen PermissionTiny"
+        );
+        assert!(
+            screen.card.height >= 5,
+            "useful permission chrome stays visible"
+        );
+        let first = [screen.header, screen.transcript, screen.card]
+            .into_iter()
+            .find(|part| part.height > 0)
+            .expect("tiny overlay has a first band");
+        assert_eq!(first.y, 0, "Tiny must not keep Normal outer_vpad");
+        let last = [
+            screen.header,
+            screen.transcript,
+            screen.card,
+            screen.confirmation,
+            screen.cue,
+            screen.toast,
+            screen.status,
+            screen.input,
+            screen.footer,
+        ]
+        .into_iter()
+        .rev()
+        .find(|part| part.height > 0)
+        .expect("tiny overlay has a last band");
+        assert_eq!(
+            last.bottom(),
+            16,
+            "recovered vpad rows must fill the screen, not sit empty"
+        );
+
+        let mut slash = req(80, 16);
+        slash.slash_rows = 8;
+        slash.cue = true;
+        slash.toast = true;
+        slash.status = true;
+        slash.input_content_rows = 6;
+        let mut closed = slash.clone();
+        closed.slash_rows = 0;
+        let before = allocate_screen(closed);
+        let mut screen = allocate_screen(slash);
+        assert!(screen.card.height > 0);
+        screen.card = before.card;
+        assert_eq!(screen, before, "popup must preserve the compact backdrop");
+    }
+
+    #[test]
+    fn tiny_modes_at_20x6() {
+        let mut perm = req(20, 6);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        perm.cue = true;
+        perm.toast = true;
+        perm.status = true;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.card.height, 6);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.transcript.height, 0);
+        assert_eq!(screen.status.height, 0);
+        assert_eq!(screen.input.height, 0);
+        assert_eq!(screen.footer.height, 0);
+        assert_eq!(screen.cue.height, 0);
+        assert_eq!(screen.toast.height, 0);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(card.header.height, 2);
+        assert_eq!(card.body.height, 0);
+        assert_eq!(card.footer.height, 4);
+
+        let mut slash = req(20, 6);
+        slash.slash_rows = 8;
+        slash.status = true;
+        let mut closed = slash.clone();
+        closed.slash_rows = 0;
+        let before = allocate_screen(closed);
+        let mut screen = allocate_screen(slash);
+        let card = layout_card(screen.card, 0, 8, 0, 0);
+        assert!(card.body.height > 0);
+        screen.card = before.card;
+        assert_eq!(screen, before);
+
+        let none = allocate_screen(req(20, 6));
+        assert_eq!(none.mode, LayoutMode::Normal);
+        assert_eq!(none.input.height, 3);
+        assert_eq!(none.transcript.height, 1);
+    }
+
+    #[test]
+    fn permission_tiny_before_cutting_useful_card() {
+        let mut perm = req(20, 8);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.card.height, 8);
+        assert_eq!(screen.input.height, 0);
+        assert_eq!(screen.transcript.height, 0);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.status.height, 0);
+        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        assert_eq!(card.header.height, 2);
+        assert!(
+            card.body.height >= 1,
+            "tool + one summary stay visible at 20x8"
+        );
+        assert_eq!(card.footer.height, 4);
+    }
+
+    #[test]
+    fn status_uses_single_row_when_scrollback_owns_spacing() {
+        let mut r = req(80, 24);
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.status.height, 1);
+        assert!(screen.transcript.height >= 1);
+
+        let mut tight = req(80, 7);
+        tight.status = true;
+        let screen = allocate_screen(tight);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.input.height, 3);
+        assert_eq!(screen.transcript.height, 1);
+    }
+
+    #[test]
+    fn toast_cut_before_cue_at_normal_height() {
+        let mut r = req(80, 24);
+        r.cue = true;
+        r.toast = true;
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.cue.height, 1);
+        assert_eq!(screen.toast.height, 1);
+        assert_eq!(screen.status.height, 1);
+
+        let mut tight = req(80, 7);
+        tight.cue = true;
+        tight.toast = true;
+        tight.status = true;
+        let screen = allocate_screen(tight);
+        assert_eq!(screen.toast.height, 0);
+        assert_eq!(screen.cue.height, 0);
+        assert_eq!(screen.status.height, 1);
+        assert_eq!(screen.input.height, 3);
+    }
+
+    #[test]
+    fn scrollbar_absent_when_eight_or_fewer() {
+        assert_eq!(scrollbar_thumb(0, 8, 8), None);
+        assert_eq!(scrollbar_thumb(0, 7, 8), None);
+    }
+
+    #[test]
+    fn scrollbar_present_when_nine() {
+        let (y, h) = scrollbar_thumb(0, 9, 8).unwrap();
+        assert_eq!(y, 0);
+        assert!(h >= 1);
+        let (y2, _) = scrollbar_thumb(8, 9, 8).unwrap();
+        assert!(y2 > y);
+    }
+
+    #[test]
+    fn cue_row_is_reserved_while_card_requested() {
+        let mut r = req(80, 24);
+        r.permission = true;
+        r.permission_body_lines = 2;
+        r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        r.cue = true;
+        r.status = true;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.cue.height, 1);
+        assert_eq!(screen.status.height, 1);
+        assert!(screen.card.height >= 5);
+        assert!(screen.card.y >= screen.transcript.y);
+        assert!(screen.card.bottom() <= screen.transcript.bottom());
+        assert!(screen.input.height >= 3);
+        assert!(screen.transcript.height >= 1);
+    }
+
+    #[test]
+    fn permission_header_tool_line_filters_empty_source_agent_path_before_id_fallback() {
+        let mut state = PermissionCardState::new("bash", "echo hi");
+        state.source_agent_path = Some(String::new());
+        state.source_agent_id = Some("sess-child-1".to_string());
+        assert_eq!(state.header_tool_line(), "Run · sess-child-1");
+
+        state.source_agent_path = Some("/root/worker".to_string());
+        assert_eq!(state.header_tool_line(), "Run · /root/worker");
+
+        state.source_agent_path = Some(String::new());
+        state.source_agent_id = Some(String::new());
+        assert_eq!(state.header_tool_line(), "Run");
+    }
+}

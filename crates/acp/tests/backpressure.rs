@@ -173,7 +173,7 @@ async fn paused_writer_releases_shared_content_after_flush() {
         "initialize",
         json!({
             "protocolVersion": 2,
-            "info": {"name": "nanobuild-client", "version": "0.1.0"},
+            "info": {"name": "tandrio-client", "version": "0.1.0"},
             "capabilities": {}
         }),
     );

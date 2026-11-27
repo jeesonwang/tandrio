@@ -75,7 +75,7 @@ fn write_skill(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 fn write_skill_meta(dir: &Path, name: &str, frontmatter: &str, body: &str) -> PathBuf {
-    let skill_dir = dir.join(".nanobuild").join("skills").join(name);
+    let skill_dir = dir.join(".tandrio").join("skills").join(name);
     fs::create_dir_all(&skill_dir).unwrap();
     let path = skill_dir.join("SKILL.md");
     fs::write(&path, format!("---\n{frontmatter}\n---\n{body}")).unwrap();
@@ -177,7 +177,10 @@ async fn invoke_through_permission(
     } else {
         permission.request("load_skill", "review", None).await
     };
-    if decision != PermissionDecision::Allow {
+    if !matches!(
+        decision,
+        PermissionDecision::Allow | PermissionDecision::AllowSession
+    ) {
         return (
             ToolRunResult::new(false, "permission denied", "permission denied"),
             permission.requests.load(Ordering::SeqCst),
@@ -302,7 +305,7 @@ async fn args_and_expansion_limits_fail() {
         .await;
     assert!(!over_args.ok);
 
-    let huge = tmp.path().join(".nanobuild").join("skills").join("huge");
+    let huge = tmp.path().join(".tandrio").join("skills").join("huge");
     fs::create_dir_all(&huge).unwrap();
     let body = "x".repeat(skills::MAX_SKILL_FILE_BYTES - 128);
     fs::write(
@@ -616,4 +619,37 @@ async fn remote_skill_load_distinguishes_cancel_from_io_and_never_publishes_body
         failures.is_empty(),
         "skill load must preserve outcome and withhold body: {failures:?}"
     );
+}
+
+#[tokio::test]
+async fn tool_scope_denies_load_skill_before_prepare_and_survives_refresh() {
+    use std::collections::BTreeSet;
+    use tools::ToolScope;
+
+    let (tmp, bridge, path) = loader_bridge();
+    chmod_file(&path, 0o000);
+    let scoped = bridge.with_tool_scope(ToolScope::AllowSet(BTreeSet::from(["read_file".into()])));
+    assert!(scoped.snapshot().get("load_skill").is_none());
+    assert!(!scoped
+        .tool_definitions()
+        .iter()
+        .any(|spec| spec.name == "load_skill"));
+
+    let res = scoped
+        .call(
+            test_ctx(tmp.path()),
+            "load_skill",
+            serde_json::json!({"name": "review"}),
+            "c-denied",
+        )
+        .await;
+    assert!(!res.ok);
+    assert!(res.prompt_text.contains("unknown tool"));
+
+    // Refreshing skill catalog under a restricted ToolScope must not panic and must stay hidden.
+    let catalog = Arc::new(catalog_at(tmp.path(), SkillsConfig::default()));
+    scoped.set_skill_loader(Some(catalog));
+    assert!(scoped.snapshot().get("load_skill").is_none());
+    assert!(!scoped.contains("load_skill"));
+    chmod_file(&path, 0o644);
 }

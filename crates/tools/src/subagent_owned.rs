@@ -116,7 +116,7 @@ impl KnownSubagentError {
     fn native(self) -> SubagentError {
         match self {
             Self::NotFound => SubagentError::NotFound,
-            Self::NotResumable => SubagentError::NotResumable,
+            Self::NotResumable => SubagentError::NotResumable(String::new()),
             Self::CapacityExceeded => SubagentError::CapacityExceeded,
             Self::Cancelled => SubagentError::Cancelled,
             Self::ShuttingDown => SubagentError::ShuttingDown,
@@ -133,7 +133,9 @@ impl OwnedSubagentError {
     pub fn from_native(error: SubagentError) -> Self {
         let known = match error {
             SubagentError::NotFound => KnownSubagentError::NotFound,
-            SubagentError::NotResumable => KnownSubagentError::NotResumable,
+            SubagentError::NotResumable(reason) if reason.is_empty() => {
+                KnownSubagentError::NotResumable
+            }
             SubagentError::CapacityExceeded => KnownSubagentError::CapacityExceeded,
             SubagentError::Cancelled => KnownSubagentError::Cancelled,
             SubagentError::ShuttingDown => KnownSubagentError::ShuttingDown,
@@ -355,8 +357,10 @@ impl fmt::Debug for OwnedSubagentError {
             Self::Native(error) => match &error.error {
                 SubagentError::InvalidArguments(_) => "invalid_arguments",
                 SubagentError::NotFound => "not_found",
-                SubagentError::NotResumable => "not_resumable",
+                SubagentError::NotResumable(_) => "not_resumable",
+                SubagentError::NameConflict(_) => "name_conflict",
                 SubagentError::CapacityExceeded => "capacity",
+                SubagentError::ResultTooLarge(_) => "result_too_large",
                 SubagentError::Cancelled => "cancelled",
                 SubagentError::ShuttingDown => "shutting_down",
                 SubagentError::Persistence(_) => "persistence",

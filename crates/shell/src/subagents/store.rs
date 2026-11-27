@@ -1,31 +1,54 @@
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tools::{SubagentError, SubagentSnapshot};
+use tools::{
+    open_snapshot_nofollow, AgentSnapshot, AgentStatus, ForkTurns, SnapshotOpen, SubagentError,
+};
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
+use super::taint::{TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState};
+
+pub const AGENT_RECORD_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentRecord {
+pub struct AgentRecord {
     /// Fork history is never admitted as a reloadable executor.
     #[serde(default)]
     pub history_only: bool,
     pub version: u32,
+    pub root_session_id: String,
+    pub session_id: String,
     pub parent_session_id: String,
-    pub depth: u32,
+    pub canonical_path: String,
+    pub task_name: String,
+    pub role_name: String,
+    pub fork_turns: ForkTurns,
+    pub last_turn_id: Option<String>,
+    pub turn_effects: Vec<TurnEffectRecord>,
+    pub status: AgentStatus,
+    pub resumable: bool,
+    pub reload_failure: Option<ReloadConfigError>,
+    pub creation_config: PersistedChildConfig,
+    pub snapshot: AgentSnapshot,
     pub created_at: String,
     pub updated_at: String,
-    pub resident: bool,
-    pub reloadable: bool,
-    pub creation_config: PersistedChildConfig,
-    pub reload_failure: Option<ReloadConfigError>,
-    pub snapshot: SubagentSnapshot,
+    pub last_used_seq: u64,
+    #[serde(default)]
+    pub persist_seq: u64,
+    #[serde(default)]
+    pub uninitialized_tombstone: bool,
+    #[serde(default)]
+    pub undelivered_result_reason: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct SubagentStore {
     directory: PathBuf,
+    session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl SubagentStore {
@@ -41,40 +64,111 @@ impl SubagentStore {
             .ok_or_else(|| {
                 SubagentError::Persistence("parent session path has no file stem".into())
             })?;
-        let directory = parent.join("subagents").join(stem);
+        let subagents = parent.join("subagents");
+        ensure_no_symlink_dir(&subagents)?;
+        let directory = subagents.join(stem);
+        ensure_no_symlink_dir(&directory)?;
+        chat::ensure_private_session_dir(&subagents)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
         chat::ensure_private_session_dir(&directory)
             .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn directory(&self) -> &Path {
         &self.directory
     }
 
-    pub(crate) fn write_record(&self, record: &SubagentRecord) -> Result<(), SubagentError> {
-        let path = self.meta_path(&record.snapshot.agent_id)?;
-        write_private_atomic(&path, record)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))
+    pub fn root_session_id(&self) -> Option<&str> {
+        self.directory.file_name().and_then(|name| name.to_str())
     }
 
-    pub(crate) fn read_record(&self, agent_id: &str) -> Result<SubagentRecord, SubagentError> {
-        let path = self.meta_path(agent_id)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SubagentError::NotFound);
+    pub fn write_record(&self, record: &AgentRecord) -> Result<(), SubagentError> {
+        if record.version != AGENT_RECORD_VERSION {
+            return Err(SubagentError::Persistence(format!(
+                "unsupported subagent metadata version {}",
+                record.version
+            )));
+        }
+        if !valid_session_id(&record.session_id) {
+            return Err(SubagentError::Persistence(format!(
+                "invalid subagent session_id '{}'",
+                record.session_id
+            )));
+        }
+        let lock = self.session_lock(&record.session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut to_write = record.clone();
+        // Preserve any accepted/provisional turn-effect marks already persisted on disk and
+        // reject stale non-Shutdown overwrites once a node has transitioned to Shutdown.
+        match self.read_record_unlocked(&record.session_id) {
+            Ok(existing) => {
+                if existing.status == AgentStatus::Shutdown
+                    && record.status != AgentStatus::Shutdown
+                {
+                    return Ok(());
+                }
+                if existing.persist_seq > 0
+                    && record.persist_seq > 0
+                    && record.persist_seq < existing.persist_seq
+                {
+                    return Ok(());
+                }
+                merge_persisted_turn_effects(&mut to_write.turn_effects, &existing.turn_effects);
             }
-            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
-        };
-        let record: SubagentRecord = serde_json::from_slice(&bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        if record.snapshot.agent_id != agent_id {
+            Err(SubagentError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        self.write_record_unlocked(&to_write)
+    }
+
+    pub fn read_record(&self, session_id: &str) -> Result<AgentRecord, SubagentError> {
+        if !valid_session_id(session_id) {
             return Err(SubagentError::NotFound);
         }
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.read_record_unlocked(session_id)
+    }
+
+    pub fn update_record<F>(
+        &self,
+        session_id: &str,
+        update: F,
+    ) -> Result<AgentRecord, SubagentError>
+    where
+        F: FnOnce(&mut AgentRecord) -> Result<(), SubagentError>,
+    {
+        if !valid_session_id(session_id) {
+            return Err(SubagentError::Persistence(format!(
+                "invalid subagent session_id '{session_id}'"
+            )));
+        }
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut record = self.read_record_unlocked(session_id)?;
+        update(&mut record)?;
+        if record.version != AGENT_RECORD_VERSION {
+            return Err(SubagentError::Persistence(format!(
+                "unsupported subagent metadata version {}",
+                record.version
+            )));
+        }
+        if record.session_id != session_id {
+            return Err(SubagentError::Persistence(
+                "subagent metadata session_id mismatch".into(),
+            ));
+        }
+        self.write_record_unlocked(&record)?;
         Ok(record)
     }
 
-    pub(crate) fn list_meta_paths(&self) -> Result<Vec<PathBuf>, SubagentError> {
+    pub fn list_meta_paths(&self) -> Result<Vec<PathBuf>, SubagentError> {
+        self.verify_store_dirs_no_symlinks_if_present()?;
         let entries = match std::fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -84,19 +178,45 @@ impl SubagentStore {
         for entry in entries {
             let entry = entry.map_err(|err| SubagentError::Persistence(err.to_string()))?;
             let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            if meta.file_type().is_symlink() {
+                return Err(SubagentError::Persistence(format!(
+                    "symlink found in subagents store: {}",
+                    path.display()
+                )));
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if name.as_bytes().ends_with(b".meta.json") {
+                        return Err(SubagentError::Persistence(
+                            "non-UTF-8 metadata filename in subagents store".into(),
+                        ));
+                    }
+                }
                 continue;
             };
             if name.ends_with(".meta.json") {
+                if !meta.is_file() {
+                    return Err(SubagentError::Persistence(format!(
+                        "metadata entry is not a regular file: {}",
+                        path.display()
+                    )));
+                }
                 paths.push(path);
             }
         }
         Ok(paths)
     }
 
-    pub(crate) fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
+    pub fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
         let path = self.meta_path(agent_id)?;
+        let lock = self.session_lock(agent_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.verify_store_dirs_no_symlinks_if_present()?;
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -104,23 +224,353 @@ impl SubagentStore {
         }
     }
 
-    fn meta_path(&self, agent_id: &str) -> Result<PathBuf, SubagentError> {
-        if !valid_agent_id(agent_id) {
+    pub fn checked_transcript_path(&self, path: impl AsRef<Path>) -> Result<PathBuf, SubagentError> {
+        checked_transcript_path_in_store(&self.directory, path.as_ref())
+    }
+
+    fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn verify_store_dirs_no_symlinks(&self) -> Result<(), SubagentError> {
+        let Some(subagents) = self.directory.parent() else {
+            return Err(SubagentError::Persistence(
+                "subagent store has no parent directory".into(),
+            ));
+        };
+        if subagents.as_os_str().is_empty() {
+            return Err(SubagentError::Persistence(
+                "subagent store parent directory is empty".into(),
+            ));
+        }
+        reject_symlink_dir(subagents, "subagents directory")?;
+        reject_symlink_dir(&self.directory, "subagents root directory")?;
+        Ok(())
+    }
+
+    fn verify_store_dirs_no_symlinks_if_present(&self) -> Result<(), SubagentError> {
+        let Some(subagents) = self.directory.parent() else {
+            return Err(SubagentError::Persistence(
+                "subagent store has no parent directory".into(),
+            ));
+        };
+        if subagents.as_os_str().is_empty() {
+            return Err(SubagentError::Persistence(
+                "subagent store parent directory is empty".into(),
+            ));
+        }
+        ensure_no_symlink_dir(subagents)?;
+        ensure_no_symlink_dir(&self.directory)?;
+        Ok(())
+    }
+
+    fn write_record_unlocked(&self, record: &AgentRecord) -> Result<(), SubagentError> {
+        self.verify_store_dirs_no_symlinks()?;
+        let path = self.meta_path(&record.session_id)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SubagentError::Persistence(format!(
+                    "subagent metadata path is a symlink or not a regular file: {}",
+                    path.display()
+                )));
+            }
+        }
+        let bytes = serde_json::to_vec(record)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        write_private_atomic(&path, &bytes)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))
+    }
+
+    fn read_record_unlocked(&self, session_id: &str) -> Result<AgentRecord, SubagentError> {
+        self.verify_store_dirs_no_symlinks()?;
+        let path = self.meta_path(session_id)?;
+        let bytes = read_file_nofollow(&self.directory, &path)?;
+        let record: AgentRecord = serde_json::from_slice(&bytes)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        if record.version != AGENT_RECORD_VERSION {
+            return Err(SubagentError::Persistence(format!(
+                "unsupported subagent metadata version {}",
+                record.version
+            )));
+        }
+        if record.session_id != session_id {
+            return Err(SubagentError::Persistence(
+                "subagent metadata session_id mismatch".into(),
+            ));
+        }
+        Ok(record)
+    }
+
+    fn meta_path(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
+        if !valid_session_id(session_id) {
             return Err(SubagentError::NotFound);
         }
-        Ok(self.directory.join(format!("{agent_id}.meta.json")))
+        Ok(self.directory.join(format!("{session_id}.meta.json")))
     }
 }
 
-pub(crate) fn valid_agent_id(id: &str) -> bool {
+#[async_trait]
+impl TurnEffectRecorder for SubagentStore {
+    async fn record_provisional(
+        &self,
+        key: &TurnEffectKey,
+        kind: TurnEffectKind,
+    ) -> Result<(), String> {
+        self.update_record(&key.session_id, |record| {
+            if let Some(existing) = record.turn_effects.iter_mut().find(|entry| {
+                entry.session_id == key.session_id
+                    && entry.turn_id == key.turn_id
+                    && entry.tool_call_id == key.tool_call_id
+            }) {
+                if existing.state != TurnEffectState::Accepted {
+                    existing.kind = kind;
+                    existing.state = TurnEffectState::Provisional;
+                }
+            } else {
+                record.turn_effects.push(TurnEffectRecord {
+                    session_id: key.session_id.clone(),
+                    turn_id: key.turn_id.clone(),
+                    tool_call_id: key.tool_call_id.clone(),
+                    kind,
+                    state: TurnEffectState::Provisional,
+                });
+            }
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    }
+
+    async fn finalize_accepted(
+        &self,
+        key: &TurnEffectKey,
+        kind: TurnEffectKind,
+    ) -> Result<(), String> {
+        self.update_record(&key.session_id, |record| {
+            if let Some(existing) = record.turn_effects.iter_mut().find(|entry| {
+                entry.session_id == key.session_id
+                    && entry.turn_id == key.turn_id
+                    && entry.tool_call_id == key.tool_call_id
+            }) {
+                existing.kind = kind;
+                existing.state = TurnEffectState::Accepted;
+            } else {
+                record.turn_effects.push(TurnEffectRecord {
+                    session_id: key.session_id.clone(),
+                    turn_id: key.turn_id.clone(),
+                    tool_call_id: key.tool_call_id.clone(),
+                    kind,
+                    state: TurnEffectState::Accepted,
+                });
+            }
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    }
+
+    async fn remove_provisional(&self, key: &TurnEffectKey) -> Result<(), String> {
+        if !valid_session_id(&key.session_id) {
+            return Err(format!("invalid subagent session_id '{}'", key.session_id));
+        }
+        let lock = self.session_lock(&key.session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut record = match self.read_record_unlocked(&key.session_id) {
+            Ok(record) => record,
+            Err(SubagentError::NotFound) => return Ok(()),
+            Err(err) => return Err(err.to_string()),
+        };
+        let before = record.turn_effects.len();
+        record.turn_effects.retain(|entry| {
+            !(entry.session_id == key.session_id
+                && entry.turn_id == key.turn_id
+                && entry.tool_call_id == key.tool_call_id
+                && entry.state == TurnEffectState::Provisional)
+        });
+        if record.turn_effects.len() != before {
+            self.write_record_unlocked(&record)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn merge_persisted_turn_effects(
+    target: &mut Vec<TurnEffectRecord>,
+    existing_on_disk: &[TurnEffectRecord],
+) {
+    for disk_entry in existing_on_disk {
+        if let Some(found) = target.iter_mut().find(|entry| {
+            entry.session_id == disk_entry.session_id
+                && entry.turn_id == disk_entry.turn_id
+                && entry.tool_call_id == disk_entry.tool_call_id
+        }) {
+            if disk_entry.state == TurnEffectState::Accepted {
+                found.kind = disk_entry.kind;
+                found.state = TurnEffectState::Accepted;
+            }
+        } else {
+            target.push(disk_entry.clone());
+        }
+    }
+}
+
+pub(crate) fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
+        && !id.starts_with('{')
+        && !id.starts_with("urn:")
         && id
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        && uuid::Uuid::try_parse(id).is_ok()
 }
 
-fn write_private_atomic(path: &Path, record: &SubagentRecord) -> std::io::Result<()> {
+pub(crate) fn checked_transcript_path_in_store(
+    store: &Path,
+    path: &Path,
+) -> Result<PathBuf, SubagentError> {
+    let Some(subagents) = store.parent() else {
+        return Err(transcript_unavailable());
+    };
+    if subagents.as_os_str().is_empty() {
+        return Err(transcript_unavailable());
+    }
+    reject_symlink_dir(subagents, "subagents directory")
+        .map_err(|_| transcript_unavailable())?;
+    reject_symlink_dir(store, "subagents root directory")
+        .map_err(|_| transcript_unavailable())?;
+    let below = components_inside_store(store, path)?;
+    let mut acc = store.to_path_buf();
+    for (index, part) in below.iter().enumerate() {
+        acc.push(part);
+        let meta = std::fs::symlink_metadata(&acc).map_err(|_| transcript_unavailable())?;
+        if meta.file_type().is_symlink() {
+            return Err(transcript_unavailable());
+        }
+        let last = index + 1 == below.len();
+        if last && !meta.is_file() {
+            return Err(transcript_unavailable());
+        }
+        if !last && !meta.is_dir() {
+            return Err(transcript_unavailable());
+        }
+    }
+    Ok(acc)
+}
+
+fn transcript_unavailable() -> SubagentError {
+    SubagentError::Persistence("transcript unavailable".into())
+}
+
+fn components_inside_store(
+    store: &Path,
+    path: &Path,
+) -> Result<Vec<std::ffi::OsString>, SubagentError> {
+    let mut store_parts = store.components();
+    let mut path_parts = path.components();
+    loop {
+        match (store_parts.next(), path_parts.next()) {
+            (Some(left), Some(right)) if left == right => {}
+            (None, Some(component)) => {
+                let mut below = Vec::new();
+                push_store_component(&mut below, component)?;
+                for component in path_parts {
+                    push_store_component(&mut below, component)?;
+                }
+                if below.is_empty() {
+                    return Err(transcript_unavailable());
+                }
+                return Ok(below);
+            }
+            _ => return Err(transcript_unavailable()),
+        }
+    }
+}
+
+fn push_store_component(
+    below: &mut Vec<std::ffi::OsString>,
+    component: std::path::Component<'_>,
+) -> Result<(), SubagentError> {
+    match component {
+        std::path::Component::Normal(part) => {
+            below.push(part.to_os_string());
+            Ok(())
+        }
+        _ => Err(transcript_unavailable()),
+    }
+}
+
+fn ensure_no_symlink_dir(path: &Path) -> Result<(), SubagentError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SubagentError::Persistence(format!(
+                    "subagent store path is a symlink or not a directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SubagentError::Persistence(err.to_string())),
+    }
+}
+
+fn reject_symlink_dir(path: &Path, label: &str) -> Result<(), SubagentError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| SubagentError::Persistence(format!("{label}: {err}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SubagentError::Persistence(format!(
+            "{label} is a symlink or not a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_file_nofollow(store_dir: &Path, path: &Path) -> Result<Vec<u8>, SubagentError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(SubagentError::Persistence(format!(
+                "subagent metadata path is a symlink or not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        match open_snapshot_nofollow(store_dir, path) {
+            Ok(SnapshotOpen::File(mut file)) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+                Ok(bytes)
+            }
+            Ok(SnapshotOpen::Absent) => Err(SubagentError::NotFound),
+            Ok(SnapshotOpen::Unsupported(reason)) => Err(SubagentError::Persistence(reason)),
+            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = store_dir;
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(SubagentError::NotFound),
+            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        }
+    }
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
     let tmp = path.with_file_name(name);
@@ -133,12 +583,17 @@ fn write_private_atomic(path: &Path, record: &SubagentRecord) -> std::io::Result
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        serde_json::to_writer(&mut file, record).map_err(std::io::Error::other)?;
+        file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
-        tighten_mode(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = file.metadata()?.permissions();
+            perms.set_mode(0o600);
+            file.set_permissions(perms)?;
+        }
         std::fs::rename(&tmp, path)?;
-        tighten_mode(path)?;
         sync_parent_dir(path)?;
         Ok(())
     })();
@@ -159,14 +614,312 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     dir.sync_all()
 }
 
-fn tighten_mode(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use agent::AgentDefinition;
+    use protocol::{ApiBackend, AuthScheme};
+    use sampler::EndpointUpdate;
+    use skills::{DiscoveryRoots, SkillsConfig};
+    use tools::{SessionPolicy, ToolScope, WaitBounds};
+
+    use super::*;
+    use crate::session::RouteSnapshot;
+    use crate::subagents::config::{
+        default_child_role, ConfigRef, ConfigSourceRef, PersistedAgentDefinition,
+        PersistedRouteSettings, PersistedSessionPolicy, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    };
+
+    fn sample_record(session_id: &str, store_dir: &Path) -> AgentRecord {
+        let endpoint = EndpointUpdate {
+            base_url: "https://test.example/v1".to_string(),
+            api_key: None,
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "test-model".to_string(),
+            context_window: 64_000,
+            max_completion_tokens: 1024,
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        };
+        let route = RouteSnapshot {
+            route_name: "test".to_string(),
+            model_id: "test-model".to_string(),
+            endpoint,
+            parallel_tool_calls: None,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        };
+        let definition = AgentDefinition::builtin();
+        let policy = SessionPolicy::default();
+        let role = default_child_role();
+        let creation_config = PersistedChildConfig {
+            version: AGENT_RECORD_VERSION,
+            cwd: store_dir.to_path_buf(),
+            definition: PersistedAgentDefinition::from_definition(&definition),
+            policy: PersistedSessionPolicy::from_policy(&policy),
+            skills: SkillsConfig::default(),
+            discovery_roots: DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 100,
+            route: PersistedRouteSettings::from_route(&route, None),
+            provider: ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: "test-model".to_string(),
+                revision: "rev-1".to_string(),
+            },
+            mcp: BTreeMap::new(),
+            credential_refs: Vec::new(),
+            role_name: role.name,
+            role_instructions: role.instructions,
+            effective_tool_scope: ToolScope::All,
+            can_delegate: true,
+            can_background_bash: true,
+            fork_turns: ForkTurns::All,
+            wait_bounds: WaitBounds::default(),
+            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+        };
+        let tx_path = store_dir.join(format!("{session_id}.jsonl"));
+        AgentRecord {
+            history_only: false,
+            version: AGENT_RECORD_VERSION,
+            root_session_id: "root-1".to_string(),
+            session_id: session_id.to_string(),
+            parent_session_id: "root-1".to_string(),
+            canonical_path: "/root/build".to_string(),
+            task_name: "build".to_string(),
+            role_name: "default".to_string(),
+            fork_turns: ForkTurns::All,
+            last_turn_id: Some("turn-1".to_string()),
+            turn_effects: Vec::new(),
+            status: AgentStatus::Running,
+            resumable: true,
+            reload_failure: None,
+            creation_config,
+            snapshot: AgentSnapshot {
+                root_session_id: "root-1".to_string(),
+                session_id: session_id.to_string(),
+                parent_session_id: "root-1".to_string(),
+                canonical_path: "/root/build".to_string(),
+                task_name: "build".to_string(),
+                role_name: "default".to_string(),
+                status: AgentStatus::Running,
+                resident: true,
+                resumable: true,
+                last_turn_id: Some("turn-1".to_string()),
+                message: None,
+                result_truncated: false,
+                session_path: Some(tx_path.display().to_string()),
+                reload_failure: None,
+                task_line: None,
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+            },
+            created_at: "2026-11-24T00:00:00.000Z".to_string(),
+            updated_at: "2026-11-24T00:00:00.000Z".to_string(),
+            last_used_seq: 1,
+            persist_seq: 0,
+            uninitialized_tombstone: false,
+            undelivered_result_reason: None,
+        }
     }
-    let _ = path;
-    Ok(())
+
+    #[test]
+    fn store_atomic_0600_roundtrip_and_nofollow_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000001";
+        let rec = sample_record(sid, store.directory());
+
+        store.write_record(&rec).unwrap();
+        let meta_path = store.directory().join(format!("{sid}.meta.json"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(store.read_record(sid).unwrap(), rec);
+
+        // checked_transcript_path checks subagents/, subagents/<root>/, and every component.
+        let tx = store.directory().join(format!("{sid}.jsonl"));
+        std::fs::write(&tx, "{\"schema_version\":4}\n").unwrap();
+        assert_eq!(store.checked_transcript_path(&tx).unwrap(), tx);
+
+        assert!(matches!(
+            store.checked_transcript_path(dir.path().join("outside.jsonl")),
+            Err(SubagentError::Persistence(_))
+        ));
+        assert!(matches!(
+            store.checked_transcript_path(store.directory().join("nested").join("..").join("x.jsonl")),
+            Err(SubagentError::Persistence(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let linked_tx = store.directory().join("linked.jsonl");
+            std::os::unix::fs::symlink(&tx, &linked_tx).unwrap();
+            assert!(matches!(
+                store.checked_transcript_path(&linked_tx),
+                Err(SubagentError::Persistence(_))
+            ));
+
+            let linked_sid = "0193a2b4-1234-7000-8000-000000000002";
+            let linked_meta = store.directory().join(format!("{linked_sid}.meta.json"));
+            std::os::unix::fs::symlink(&meta_path, &linked_meta).unwrap();
+            assert!(matches!(
+                store.read_record(linked_sid),
+                Err(SubagentError::Persistence(_))
+            ));
+        }
+
+        store.remove_record(sid).unwrap();
+        assert!(matches!(
+            store.read_record(sid),
+            Err(SubagentError::NotFound)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_turn_effect_recorder_serializes_concurrent_writes_and_preserves_accepted_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000099";
+        let initial = sample_record(sid, store.directory());
+        store.write_record(&initial).unwrap();
+
+        let key_accept = TurnEffectKey::new(sid, "wake-1", "call-accept");
+        let key_rollback = TurnEffectKey::new(sid, "wake-1", "call-rollback");
+
+        store
+            .record_provisional(&key_accept, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        store
+            .record_provisional(&key_rollback, TurnEffectKind::SendAgentMessage)
+            .await
+            .unwrap();
+
+        // Finalize call-accept and concurrently issue a stale full-record write + update_record.
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let store_c = store.clone();
+        let k_a = key_accept.clone();
+        let stale = initial.clone();
+
+        let (r1, r2, r3) = tokio::join!(
+            async move {
+                store_a
+                    .finalize_accepted(&k_a, TurnEffectKind::SpawnAgent)
+                    .await
+            },
+            tokio::task::spawn_blocking(move || store_b.update_record(sid, |rec| {
+                rec.status = AgentStatus::Completed;
+                rec.snapshot.status = AgentStatus::Completed;
+                Ok(())
+            })),
+            tokio::task::spawn_blocking(move || {
+                let mut late = stale;
+                late.status = AgentStatus::Completed;
+                late.snapshot.status = AgentStatus::Completed;
+                store_c.write_record(&late)
+            })
+        );
+        r1.unwrap();
+        r2.unwrap().unwrap();
+        r3.unwrap().unwrap();
+
+        // Removing a provisional mark for call-rollback does not affect call-accept;
+        // removing provisional on an already Accepted key is a no-op.
+        store.remove_provisional(&key_rollback).await.unwrap();
+        store.remove_provisional(&key_accept).await.unwrap();
+
+        let persisted = store.read_record(sid).unwrap();
+        assert_eq!(persisted.status, AgentStatus::Completed);
+        assert_eq!(persisted.turn_effects.len(), 1);
+        assert_eq!(persisted.turn_effects[0].tool_call_id, "call-accept");
+        assert_eq!(persisted.turn_effects[0].kind, TurnEffectKind::SpawnAgent);
+        assert_eq!(persisted.turn_effects[0].state, TurnEffectState::Accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_preserves_provisional_turn_effects_and_blocks_post_shutdown_stale_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000101";
+        let initial = sample_record(sid, store.directory());
+        store.write_record(&initial).unwrap();
+
+        let key_prov = TurnEffectKey::new(sid, "wake-prov", "call-prov");
+        store
+            .record_provisional(&key_prov, TurnEffectKind::InterruptAgent)
+            .await
+            .unwrap();
+
+        // A concurrent snapshot write (with empty turn_effects) must NOT erase in-flight Provisional marks!
+        let mut snapshot_write = initial.clone();
+        snapshot_write.status = AgentStatus::Completed;
+        snapshot_write.snapshot.status = AgentStatus::Completed;
+        store.write_record(&snapshot_write).unwrap();
+
+        let after_snap = store.read_record(sid).unwrap();
+        assert_eq!(after_snap.turn_effects.len(), 1);
+        assert_eq!(after_snap.turn_effects[0].tool_call_id, "call-prov");
+        assert_eq!(after_snap.turn_effects[0].state, TurnEffectState::Provisional);
+
+        // Once Shutdown is persisted, a stale non-Shutdown write must be ignored!
+        let mut shutdown_rec = after_snap.clone();
+        shutdown_rec.status = AgentStatus::Shutdown;
+        shutdown_rec.resumable = false;
+        shutdown_rec.snapshot.status = AgentStatus::Shutdown;
+        shutdown_rec.snapshot.resumable = false;
+        store.write_record(&shutdown_rec).unwrap();
+
+        store.write_record(&snapshot_write).unwrap();
+        let final_rec = store.read_record(sid).unwrap();
+        assert_eq!(final_rec.status, AgentStatus::Shutdown);
+        assert!(!final_rec.resumable);
+    }
+
+    #[test]
+    fn store_rejects_stale_lower_persist_seq_snapshot_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000102";
+
+        let mut newer = sample_record(sid, store.directory());
+        newer.persist_seq = 5;
+        newer.status = AgentStatus::Completed;
+        newer.snapshot.status = AgentStatus::Completed;
+        newer.snapshot.message = Some("newer-msg".into());
+        store.write_record(&newer).unwrap();
+
+        let mut stale = sample_record(sid, store.directory());
+        stale.persist_seq = 3;
+        stale.status = AgentStatus::Running;
+        stale.snapshot.status = AgentStatus::Running;
+        stale.snapshot.message = None;
+        store.write_record(&stale).unwrap();
+
+        let persisted = store.read_record(sid).unwrap();
+        assert_eq!(persisted.persist_seq, 5);
+        assert_eq!(persisted.status, AgentStatus::Completed);
+        assert_eq!(persisted.snapshot.message.as_deref(), Some("newer-msg"));
+    }
 }

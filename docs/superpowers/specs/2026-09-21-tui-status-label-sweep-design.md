@@ -3,7 +3,7 @@
 日期：2026-09-21  
 状态：已选定  
 范围：对话框上方那一行 `TurnStatus` 的 **活动文案着色**。布局、文案、转圈阶段色、右侧耗时 / token / `Ctrl+C stop` 都不动。  
-参考：今日 `crates/nanobuild/src/tui/turn_status.rs`（转圈按状态着色，文案整段 `DIM`；权限菱形 `pulse_color`；133ms `advance`）。  
+参考：今日 `crates/tandrio/src/tui/turn_status.rs`（转圈按状态着色，文案整段 `DIM`；权限菱形 `pulse_color`；133ms `advance`）。\
 姊妹 spec：`2026-08-26-tui-interaction-and-rendering-design.md` §3.3（优先级、文案、右侧信息、窄宽度丢弃顺序）。本文只覆盖 **文案怎么上色**；优先级和文案仍以姊妹文为准。
 
 不抄：彩虹色相轮转、两行 `Working` + `└` 结构、给转圈也加亮带、动画开关、`NO_COLOR` 分支、新的刷新定时器。
@@ -110,7 +110,7 @@ rgb    = blend(trough, accent, intensity) // intensity 0 → trough，1 → 满 
 
 ## 6. 架构
 
-只动 TUI 绘制，文件是 `crates/nanobuild/src/tui/turn_status.rs`。
+只动 TUI 绘制，文件是 `crates/tandrio/src/tui/turn_status.rs`。
 
 - `VisibleLine` 增加 `accent: (u8, u8, u8)`。
 - 新增 `sweep_spans(text, accent, tick) -> Vec<Span<'static>>`，`line()` 在转圈 span 之后 `extend` 它。

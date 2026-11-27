@@ -202,7 +202,7 @@ def run_sdk_scenario(agent: Path, client: Path, protocol: int, scenario: str, ou
             script.write_text(json.dumps(steps))
             with SDKFixture(arrival) as fixture:
                 config.write_text(_config(fixture.port))
-                config_dir = state / ".nanobuild"
+                config_dir = state / ".tandrio"
                 config_dir.mkdir()
                 (config_dir / "config.toml").write_text(config.read_text())
                 client_output = workspace / "client-report.json"

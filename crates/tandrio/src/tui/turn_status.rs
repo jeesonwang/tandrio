@@ -1,0 +1,1307 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use shell::{SessionEvent, SessionOperation};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::{fmt_tokens, theme_paint, ACCENT_PRIMARY, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use crate::config::ThemePreference;
+use crate::ui::UiOperation;
+
+pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
+const STATUS_SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const PULSE_STEPS: u64 = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActivityKind {
+    WaitingForResponse,
+    Thinking,
+    Responding,
+    WritingToolCall {
+        tool_index: u32,
+        name: Option<String>,
+    },
+    Retrying {
+        attempt: u32,
+    },
+}
+
+struct ActivityState {
+    kind: ActivityKind,
+    started_at: Instant,
+}
+
+struct RunningToolState {
+    call_id: String,
+    name: String,
+    summary: String,
+    started_at: Instant,
+}
+
+struct OperationState<T> {
+    kind: T,
+    started_at: Instant,
+}
+
+struct VisibleLine {
+    spinner: &'static str,
+    color: Color,
+    accent: (u8, u8, u8),
+    label: String,
+    started_at: Instant,
+    show_stop: bool,
+    operation: bool,
+}
+
+pub(crate) struct TurnStatus {
+    turn_started_at: Option<Instant>,
+    activity: Option<ActivityState>,
+    running_tools: Vec<RunningToolState>,
+    shell_operation: Option<OperationState<SessionOperation>>,
+    ui_operation: Option<OperationState<UiOperation>>,
+    writing_tool_names: HashMap<u32, String>,
+    cancelling_started_at: Option<Instant>,
+    permission_started_at: Option<Instant>,
+    animation_tick: u64,
+    last_animation_frame: Instant,
+}
+
+impl Default for TurnStatus {
+    fn default() -> Self {
+        Self {
+            turn_started_at: None,
+            activity: None,
+            running_tools: Vec::new(),
+            shell_operation: None,
+            ui_operation: None,
+            writing_tool_names: HashMap::new(),
+            cancelling_started_at: None,
+            permission_started_at: None,
+            animation_tick: 0,
+            last_animation_frame: Instant::now(),
+        }
+    }
+}
+
+impl TurnStatus {
+    pub(crate) fn begin_turn(&mut self, now: Instant) {
+        self.clear();
+        self.turn_started_at = Some(now);
+        self.set_activity(ActivityKind::WaitingForResponse, now);
+    }
+
+    pub(crate) fn apply_event(&mut self, event: &SessionEvent, now: Instant) {
+        match event {
+            SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. } => {
+                self.clear();
+                return;
+            }
+            SessionEvent::OperationStarted { operation } => {
+                self.start_shell_operation(*operation, now);
+                return;
+            }
+            SessionEvent::OperationFinished { operation } => {
+                self.finish_shell_operation(*operation);
+                return;
+            }
+            _ => {}
+        }
+        if self.cancelling_started_at.is_some() {
+            if let SessionEvent::ToolFinished { call_id, .. } = event {
+                self.remove_running_tool(call_id);
+            }
+            return;
+        }
+        match event {
+            // Configuration does not change the current turn's activity or timer.
+            SessionEvent::ConfigCommitted { .. } => {}
+            SessionEvent::StreamStarted => {
+                self.writing_tool_names.clear();
+                self.set_activity(ActivityKind::WaitingForResponse, now);
+            }
+            SessionEvent::ReasoningDelta { .. } => {
+                self.set_activity(ActivityKind::Thinking, now);
+            }
+            SessionEvent::TextDelta { .. } => {
+                self.set_activity(ActivityKind::Responding, now);
+            }
+            SessionEvent::ToolCallWriting { tool_index, name } => {
+                if let Some(name) = name {
+                    self.writing_tool_names.insert(*tool_index, name.clone());
+                }
+                let name = name
+                    .clone()
+                    .or_else(|| self.writing_tool_names.get(tool_index).cloned());
+                self.set_activity(
+                    ActivityKind::WritingToolCall {
+                        tool_index: *tool_index,
+                        name,
+                    },
+                    now,
+                );
+            }
+            SessionEvent::Retrying { attempt } => {
+                self.set_activity(ActivityKind::Retrying { attempt: *attempt }, now);
+            }
+            SessionEvent::ToolCallPrepared {
+                call_id,
+                name,
+                summary,
+                ..
+            }
+            | SessionEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+                ..
+            } => {
+                self.start_running_tool(call_id, name, summary, now);
+            }
+            SessionEvent::ToolFinished { call_id, .. } => {
+                if self.remove_running_tool(call_id) && self.running_tools.is_empty() {
+                    self.set_activity(ActivityKind::WaitingForResponse, now);
+                }
+            }
+            SessionEvent::Error { .. }
+            | SessionEvent::TurnEnded { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. } => unreachable!(),
+            SessionEvent::ToolOutputDelta { .. }
+            | SessionEvent::ToolOutputBytes { .. }
+            | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptStarted { .. }
+            | SessionEvent::PromptSteered { .. }
+            | SessionEvent::PromptCompletedBeforeStart { .. }
+            | SessionEvent::PromptQueueState { .. }
+            | SessionEvent::Usage { .. }
+            | SessionEvent::CompactionCompleted { .. }
+            | SessionEvent::ToolPhaseChanged { .. }
+            | SessionEvent::SkillInvocationUpdated { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentStatusChanged { .. }
+            | SessionEvent::SubagentTranscript { .. }
+            | SessionEvent::CommandsChanged { .. }
+            | SessionEvent::Notice { .. }
+            | SessionEvent::TodosUpdated { .. }
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::OutputBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::DisplayStarted { .. }
+            | SessionEvent::CompactionStarted { .. }
+            | SessionEvent::CompactionSummary { .. }
+            | SessionEvent::CompactionFinished { .. }
+            | SessionEvent::CommandTerminal { .. }
+            | SessionEvent::ToolTerminalAvailable { .. }
+            | SessionEvent::Stopped { .. }
+            | SessionEvent::InteractionOpened { .. }
+            | SessionEvent::InteractionClosed { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. } => {}
+            SessionEvent::BackgroundWakeStarted { .. } => {
+                self.begin_turn(now);
+            }
+        }
+    }
+
+    pub(crate) fn set_activity(&mut self, next: ActivityKind, now: Instant) {
+        if let Some(current) = &mut self.activity {
+            if let (
+                ActivityKind::WritingToolCall {
+                    tool_index: current_index,
+                    name: current_name,
+                },
+                ActivityKind::WritingToolCall {
+                    tool_index: next_index,
+                    name: next_name,
+                },
+            ) = (&mut current.kind, &next)
+            {
+                if current_index == next_index {
+                    if next_name.is_some() {
+                        *current_name = next_name.clone();
+                    }
+                    return;
+                }
+            }
+            if current.kind == next {
+                return;
+            }
+        }
+        self.activity = Some(ActivityState {
+            kind: next,
+            started_at: now,
+        });
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    pub(crate) fn set_cancelling(&mut self, now: Instant) {
+        self.cancelling_started_at = Some(now);
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    pub(crate) fn clear_cancelling(&mut self) {
+        self.cancelling_started_at = None;
+    }
+
+    pub(crate) fn set_ui_operation(&mut self, operation: Option<UiOperation>, now: Instant) {
+        self.ui_operation = operation.map(|kind| OperationState {
+            kind,
+            started_at: now,
+        });
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    pub(crate) fn set_permission_waiting(&mut self, waiting: bool, now: Instant) {
+        self.permission_started_at = waiting.then_some(now);
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.turn_started_at = None;
+        self.activity = None;
+        self.running_tools.clear();
+        self.writing_tool_names.clear();
+        self.shell_operation = None;
+        self.cancelling_started_at = None;
+        self.permission_started_at = None;
+    }
+
+    pub(crate) fn animation_active(&self) -> bool {
+        self.activity.is_some()
+            || !self.running_tools.is_empty()
+            || self.shell_operation.is_some()
+            || self.ui_operation.is_some()
+            || self.cancelling_started_at.is_some()
+            || self.permission_started_at.is_some()
+    }
+
+    pub(crate) fn animation_tick(&self) -> u64 {
+        self.animation_tick
+    }
+
+    pub(crate) fn streaming_reply_active(&self) -> bool {
+        if self.permission_started_at.is_some()
+            || self.cancelling_started_at.is_some()
+            || self.ui_operation.is_some()
+            || self.shell_operation.is_some()
+            || !self.running_tools.is_empty()
+        {
+            return false;
+        }
+        matches!(
+            self.activity.as_ref().map(|a| &a.kind),
+            Some(ActivityKind::Responding)
+        )
+    }
+
+    pub(crate) fn advance(&mut self, now: Instant) -> bool {
+        if !self.animation_active()
+            || now.saturating_duration_since(self.last_animation_frame) < STATUS_ANIMATION_INTERVAL
+        {
+            return false;
+        }
+        self.animation_tick = self.animation_tick.wrapping_add(1);
+        self.last_animation_frame = now;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn line(
+        &self,
+        now: Instant,
+        width: usize,
+        used_tokens: Option<u64>,
+    ) -> Option<Line<'static>> {
+        self.line_for_theme(now, width, used_tokens, ThemePreference::Oscura)
+    }
+
+    pub(crate) fn line_for_theme(
+        &self,
+        now: Instant,
+        width: usize,
+        used_tokens: Option<u64>,
+        theme: ThemePreference,
+    ) -> Option<Line<'static>> {
+        let visible = self.visible_line()?;
+        let elapsed_at = if visible.operation {
+            visible.started_at
+        } else {
+            self.turn_started_at.unwrap_or(visible.started_at)
+        };
+        let elapsed = format_elapsed(now.saturating_duration_since(elapsed_at));
+        let spinner_text = format!("{} ", visible.spinner);
+        let mut rights = vec![elapsed];
+        if let Some(used) = used_tokens {
+            rights.push(format!("⇣{}", fmt_tokens(used)));
+        }
+        if visible.show_stop {
+            rights.push("Ctrl+C stop".to_string());
+        }
+        while !rights.is_empty() && status_cols(&spinner_text, &visible.label, &rights) > width {
+            rights.pop();
+        }
+        let right = rights.join("  ");
+        let spinner_w = UnicodeWidthStr::width(spinner_text.as_str());
+        let right_w = UnicodeWidthStr::width(right.as_str());
+        let gap = usize::from(!right.is_empty());
+        let label_budget = width
+            .saturating_sub(spinner_w)
+            .saturating_sub(gap)
+            .saturating_sub(right_w);
+        let label = truncate_cols(&visible.label, label_budget);
+        let left_w = spinner_w + UnicodeWidthStr::width(label.as_str());
+        let pad = if right.is_empty() {
+            0
+        } else {
+            width.saturating_sub(left_w).saturating_sub(right_w)
+        };
+        let mut spans = vec![Span::styled(
+            spinner_text,
+            Style::default()
+                .fg(visible.color)
+                .add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(sweep_spans(
+            &label,
+            visible.accent,
+            self.animation_tick,
+            theme,
+        ));
+        if pad > 0 || !right.is_empty() {
+            spans.push(Span::styled(
+                format!("{}{right}", " ".repeat(pad)),
+                Style::default().fg(rgb(DIM)),
+            ));
+        }
+        Some(Line::from(spans))
+    }
+
+    fn visible_line(&self) -> Option<VisibleLine> {
+        let spinner =
+            STATUS_SPINNER_FRAMES[self.animation_tick as usize % STATUS_SPINNER_FRAMES.len()];
+        if let Some(started_at) = self.permission_started_at {
+            return Some(VisibleLine {
+                spinner: "◆",
+                color: pulse_color(self.animation_tick, ACCENT_PRIMARY),
+                accent: ACCENT_PRIMARY,
+                label: "Waiting for approval…".to_string(),
+                started_at,
+                show_stop: false,
+                operation: false,
+            });
+        }
+        if let Some(started_at) = self.cancelling_started_at {
+            return Some(VisibleLine {
+                spinner,
+                color: rgb(FAILED),
+                accent: FAILED,
+                label: "Cancelling…".to_string(),
+                started_at,
+                show_stop: false,
+                operation: false,
+            });
+        }
+        if let Some(op) = self.ui_operation.as_ref() {
+            let (color, label, show_stop) = ui_operation_style(op.kind);
+            return Some(VisibleLine {
+                spinner,
+                color: rgb(color),
+                accent: color,
+                label,
+                started_at: op.started_at,
+                show_stop,
+                operation: true,
+            });
+        }
+        if let Some(op) = self.shell_operation.as_ref() {
+            let (color, label, show_stop) = shell_operation_style(op.kind);
+            return Some(VisibleLine {
+                spinner,
+                color: rgb(color),
+                accent: color,
+                label,
+                started_at: op.started_at,
+                show_stop,
+                operation: true,
+            });
+        }
+        if let Some(tool) = self.running_tools.last() {
+            return Some(VisibleLine {
+                spinner,
+                color: rgb(OK),
+                accent: OK,
+                label: running_tool_label(tool),
+                started_at: tool.started_at,
+                show_stop: true,
+                operation: false,
+            });
+        }
+        let activity = self.activity.as_ref()?;
+        let (color, label) = activity_style_and_label(&activity.kind);
+        Some(VisibleLine {
+            spinner,
+            color: rgb(color),
+            accent: color,
+            label,
+            started_at: activity.started_at,
+            show_stop: true,
+            operation: false,
+        })
+    }
+
+    fn start_shell_operation(&mut self, operation: SessionOperation, now: Instant) {
+        self.shell_operation = Some(OperationState {
+            kind: operation,
+            started_at: now,
+        });
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    fn finish_shell_operation(&mut self, operation: SessionOperation) {
+        if self
+            .shell_operation
+            .as_ref()
+            .is_some_and(|current| current.kind == operation)
+        {
+            self.shell_operation = None;
+        }
+    }
+
+    fn start_running_tool(&mut self, call_id: &str, name: &str, summary: &str, now: Instant) {
+        self.running_tools.retain(|tool| tool.call_id != call_id);
+        self.running_tools.push(RunningToolState {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            summary: summary.to_string(),
+            started_at: now,
+        });
+        self.animation_tick = 0;
+        self.last_animation_frame = now;
+    }
+
+    fn remove_running_tool(&mut self, call_id: &str) -> bool {
+        let before = self.running_tools.len();
+        self.running_tools.retain(|tool| tool.call_id != call_id);
+        self.running_tools.len() != before
+    }
+}
+
+fn activity_style_and_label(kind: &ActivityKind) -> ((u8, u8, u8), String) {
+    match kind {
+        ActivityKind::WaitingForResponse => (DIM, "Waiting for response…".to_string()),
+        ActivityKind::Thinking => (ACCENT_PRIMARY, "Thinking…".to_string()),
+        ActivityKind::Responding => (RUNNING, "Responding…".to_string()),
+        ActivityKind::WritingToolCall { name, .. } => {
+            (WRITING, writing_tool_label(name.as_deref()))
+        }
+        ActivityKind::Retrying { attempt } => (RETRYING, format!("Retrying (attempt {attempt})…")),
+    }
+}
+
+fn running_tool_label(tool: &RunningToolState) -> String {
+    let subject = tool
+        .summary
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or(&tool.name);
+    format!("Running {subject}…")
+}
+
+fn writing_tool_label(name: Option<&str>) -> String {
+    match name {
+        Some("write_file" | "write") => "Writing file…".to_string(),
+        Some("search_replace" | "edit" | "apply_patch" | "hashline_edit") => {
+            "Writing edit…".to_string()
+        }
+        Some("bash" | "run_terminal_command" | "run_terminal_cmd") => {
+            "Writing command…".to_string()
+        }
+        Some("todo_write") => "Updating todos…".to_string(),
+        Some(name) => format!("Preparing {}…", name.replace('_', " ")),
+        None => "Preparing tool…".to_string(),
+    }
+}
+
+fn ui_operation_style(kind: UiOperation) -> ((u8, u8, u8), String, bool) {
+    match kind {
+        UiOperation::LoadingSession => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
+        UiOperation::ClearingSession => (WRITING, "Clearing session…".to_string(), false),
+    }
+}
+
+fn shell_operation_style(kind: SessionOperation) -> ((u8, u8, u8), String, bool) {
+    match kind {
+        SessionOperation::Compacting => (ACCENT_PRIMARY, "Compacting…".to_string(), true),
+        SessionOperation::Rewinding => (RETRYING, "Rewinding…".to_string(), false),
+    }
+}
+
+fn status_cols(spinner: &str, label: &str, rights: &[String]) -> usize {
+    let left = UnicodeWidthStr::width(spinner) + UnicodeWidthStr::width(label);
+    if rights.is_empty() {
+        return left;
+    }
+    left + 1 + UnicodeWidthStr::width(rights.join("  ").as_str())
+}
+
+fn truncate_cols(text: &str, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for c in text.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if cols.saturating_add(w) > max_cols {
+            break;
+        }
+        out.push(c);
+        cols = cols.saturating_add(w);
+    }
+    out
+}
+
+fn format_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs_f64();
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let total = duration.as_secs();
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
+fn pulse_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
+    let phase = animation_tick % PULSE_STEPS;
+    let half = PULSE_STEPS / 2;
+    let strength = if phase <= half {
+        phase
+    } else {
+        PULSE_STEPS - phase
+    };
+    Color::Rgb(
+        blend_channel(DIM.0, accent.0, strength, half),
+        blend_channel(DIM.1, accent.1, strength, half),
+        blend_channel(DIM.2, accent.2, strength, half),
+    )
+}
+
+fn blend_channel(from: u8, to: u8, numerator: u64, denominator: u64) -> u8 {
+    let from = u64::from(from);
+    let to = u64::from(to);
+    ((from * (denominator - numerator) + to * numerator) / denominator) as u8
+}
+
+const SWEEP_TICKS: u64 = 15;
+
+fn sweep_spans(
+    text: &str,
+    accent: (u8, u8, u8),
+    tick: u64,
+    theme: ThemePreference,
+) -> Vec<Span<'static>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let label_width = UnicodeWidthStr::width(text) as f64;
+    let half = (label_width * 0.1).max(3.0);
+    let period = label_width + 2.0 * half;
+    let t = (tick % SWEEP_TICKS) as f64 / SWEEP_TICKS as f64;
+    let pos = t * period;
+    let trough_rgb = theme_paint(theme).blend_bg;
+    let trough = (
+        blend_channel(accent.0, trough_rgb.0, 1, 2),
+        blend_channel(accent.1, trough_rgb.1, 1, 2),
+        blend_channel(accent.2, trough_rgb.2, 1, 2),
+    );
+    let mut col = 0.0;
+    let mut spans = Vec::new();
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0) as f64;
+        let center = col + w / 2.0;
+        let dist = ((center - pos).abs() / half).min(1.0);
+        let intensity = 0.5 * (1.0 + (std::f64::consts::PI * dist).cos());
+        let num = (intensity * 256.0).round() as u64;
+        let num = num.min(256);
+        let rgb = (
+            blend_channel(trough.0, accent.0, num, 256),
+            blend_channel(trough.1, accent.1, num, 256),
+            blend_channel(trough.2, accent.2, num, 256),
+        );
+        spans.push(Span::styled(
+            ch.to_string(),
+            Style::default().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)),
+        ));
+        col += w;
+    }
+    spans
+}
+
+fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paid_source_before_start_terminal_keeps_running_status() {
+        let started = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(started);
+        status.apply_event(
+            &SessionEvent::TextDelta {
+                text: "current".into(),
+            },
+            started,
+        );
+        status.apply_event(
+            &SessionEvent::PromptCompletedBeforeStart {
+                report_idle: false,
+                prompt_id: "queued".into(),
+                outcome: shell::TurnOutcome::Cancelled,
+            },
+            started,
+        );
+        assert_eq!(status.turn_started_at, Some(started));
+        assert_eq!(
+            status.activity.as_ref().unwrap().kind,
+            ActivityKind::Responding
+        );
+    }
+
+    use std::time::Duration;
+
+    use shell::{SessionEvent, SessionOperation, TurnOutcome};
+
+    use crate::ui::UiOperation;
+
+    use super::*;
+
+    fn line_text(
+        status: &TurnStatus,
+        now: Instant,
+        width: usize,
+        used_tokens: Option<u64>,
+    ) -> String {
+        status
+            .line(now, width, used_tokens)
+            .expect("status line")
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn operation_temporarily_masks_and_then_restores_activity() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        assert!(
+            line_text(&status, t0, 80, None).contains("Waiting for response…"),
+            "turn should start in waiting activity"
+        );
+
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            t0,
+        );
+        let compacting = line_text(&status, t0, 80, None);
+        assert!(
+            compacting.contains("Compacting…"),
+            "operation should mask activity: {compacting:?}"
+        );
+        assert!(
+            !compacting.contains("Waiting for response…"),
+            "activity must be masked, not shown beside operation: {compacting:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Compacting,
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let restored = line_text(&status, t0 + Duration::from_secs(1), 80, None);
+        assert!(
+            restored.contains("Waiting for response…"),
+            "matching finish should restore masked activity: {restored:?}"
+        );
+        assert!(
+            !restored.contains("Compacting…"),
+            "finished operation must leave the status line: {restored:?}"
+        );
+    }
+
+    #[test]
+    fn mismatched_or_duplicate_finish_is_noop() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            t0,
+        );
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Rewinding,
+            },
+            t0,
+        );
+        let still_compacting = line_text(&status, t0, 80, None);
+        assert!(
+            still_compacting.contains("Compacting…"),
+            "mismatched finish must be a no-op: {still_compacting:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Compacting,
+            },
+            t0,
+        );
+        let waiting = line_text(&status, t0, 80, None);
+        assert!(
+            waiting.contains("Waiting for response…"),
+            "matching finish should restore activity: {waiting:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Compacting,
+            },
+            t0,
+        );
+        let after_duplicate = line_text(&status, t0, 80, None);
+        assert!(
+            after_duplicate.contains("Waiting for response…"),
+            "duplicate finish must be a no-op: {after_duplicate:?}"
+        );
+        assert!(
+            !after_duplicate.contains("Compacting…"),
+            "duplicate finish must not resurrect the operation: {after_duplicate:?}"
+        );
+    }
+
+    #[test]
+    fn turn_end_keeps_ui_operation() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.set_ui_operation(Some(UiOperation::LoadingSession), t0);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            t0,
+        );
+        status.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            },
+            t0,
+        );
+
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Loading session…"),
+            "TurnEnded must keep the UI operation: {text:?}"
+        );
+        assert!(
+            !text.contains("Compacting…"),
+            "TurnEnded must clear shell operation: {text:?}"
+        );
+        assert!(
+            !text.contains("Waiting for response…"),
+            "TurnEnded must clear turn activity: {text:?}"
+        );
+        assert!(
+            !text.contains("Ctrl+C stop"),
+            "load must not show a stop hint: {text:?}"
+        );
+    }
+
+    #[test]
+    fn permission_precedes_cancelling() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.set_permission_waiting(true, t0);
+        status.set_cancelling(t0);
+
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Waiting for approval…"),
+            "permission must outrank cancelling: {text:?}"
+        );
+        assert!(
+            !text.contains("Cancelling…"),
+            "cancelling may only mask after permission is cleared: {text:?}"
+        );
+        assert!(
+            !text.contains("Ctrl+C stop"),
+            "permission must not show a stop hint: {text:?}"
+        );
+    }
+
+    #[test]
+    fn visible_operation_elapsed_ignores_turn_clock() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        let compact_at = t0 + Duration::from_secs(10);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            compact_at,
+        );
+
+        let text = line_text(&status, compact_at, 80, None);
+        assert!(
+            text.contains("Compacting…"),
+            "compact should be the visible state: {text:?}"
+        );
+        assert!(
+            text.contains("0.0s"),
+            "visible operation elapsed must start at operation start, not turn start: {text:?}"
+        );
+        assert!(
+            !text.contains("10.0s"),
+            "must not use the whole-turn clock while compact is visible: {text:?}"
+        );
+
+        let later = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
+        assert!(
+            later.contains("2.0s"),
+            "compact elapsed should advance from operation start: {later:?}"
+        );
+        assert!(
+            !later.contains("12.0s"),
+            "must not show turn elapsed during compact: {later:?}"
+        );
+    }
+
+    #[test]
+    fn compact_masks_thinking_restores_responding_and_turn_end_keeps_creating() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            t0,
+        );
+        assert!(
+            line_text(&status, t0, 80, None).contains("Thinking…"),
+            "live thought should be Thinking"
+        );
+
+        let compact_at = t0 + Duration::from_secs(10);
+        status.apply_event(
+            &SessionEvent::OperationStarted {
+                operation: SessionOperation::Compacting,
+            },
+            compact_at,
+        );
+        let compacting = line_text(&status, compact_at, 80, None);
+        assert!(
+            compacting.contains("Compacting…"),
+            "compact should mask Thinking: {compacting:?}"
+        );
+        assert!(
+            !compacting.contains("Thinking…"),
+            "Thinking must be masked, not shown beside compact: {compacting:?}"
+        );
+        assert!(
+            compacting.contains("0.0s"),
+            "compact elapsed is compact's clock: {compacting:?}"
+        );
+        assert!(
+            !compacting.contains("10.0s"),
+            "must not use the turn clock while compact is visible: {compacting:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::TextDelta {
+                text: "answer".into(),
+            },
+            compact_at + Duration::from_secs(1),
+        );
+        let still = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
+        assert!(
+            still.contains("Compacting…"),
+            "Responding during compact stays masked: {still:?}"
+        );
+        assert!(
+            still.contains("2.0s"),
+            "compact clock keeps advancing: {still:?}"
+        );
+        assert!(!still.contains("Responding…"), "{still:?}");
+
+        status.apply_event(
+            &SessionEvent::OperationFinished {
+                operation: SessionOperation::Compacting,
+            },
+            compact_at + Duration::from_secs(2),
+        );
+        let restored = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
+        assert!(
+            restored.contains("Responding…"),
+            "finish compact restores Responding: {restored:?}"
+        );
+        assert!(!restored.contains("Compacting…"), "{restored:?}");
+
+        status.set_ui_operation(Some(UiOperation::LoadingSession), compact_at);
+        status.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            },
+            compact_at,
+        );
+        let creating = line_text(&status, compact_at, 80, None);
+        assert!(
+            creating.contains("Loading session…"),
+            "TurnEnded must not clear UI Creating operation: {creating:?}"
+        );
+        assert!(
+            !creating.contains("Responding…"),
+            "TurnEnded still clears turn activity: {creating:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_registers_running_tool_like_started() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "cargo test".into(),
+                display: None,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Running cargo test…"),
+            "Prepared must register a running tool: {text:?}"
+        );
+    }
+
+    #[test]
+    fn phase_changed_does_not_clear_prepared_running_tool() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "cargo test".into(),
+                display: None,
+            },
+            t0,
+        );
+        status.apply_event(
+            &SessionEvent::ToolPhaseChanged {
+                call_id: "c1".into(),
+                phase: protocol::InvocationPhase::AwaitingPermission,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Running cargo test…"),
+            "PhaseChanged must not clear the running tool: {text:?}"
+        );
+
+        status.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                outcome: protocol::InvocationOutcome::Succeeded,
+                summary: "exit 0".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display: None,
+            },
+            t0,
+        );
+        let waiting = line_text(&status, t0, 80, None);
+        assert!(
+            waiting.contains("Waiting for response…"),
+            "Finished still clears the running tool: {waiting:?}"
+        );
+    }
+
+    #[test]
+    fn skill_invocation_updated_does_not_enter_running_set() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.apply_event(
+            &SessionEvent::SkillInvocationUpdated {
+                prompt_id: "p1".into(),
+                phase: Some(protocol::InvocationPhase::Running),
+                outcome: None,
+                display: None,
+                error: None,
+            },
+            t0,
+        );
+        let text = line_text(&status, t0, 80, None);
+        assert!(
+            text.contains("Waiting for response…"),
+            "Skill events must not enter the tool running set: {text:?}"
+        );
+        assert!(
+            !text.contains("Running "),
+            "Skill events must not look like a running tool: {text:?}"
+        );
+    }
+
+    fn span_rgb(span: &Span<'_>) -> (u8, u8, u8) {
+        match span.style.fg {
+            Some(Color::Rgb(r, g, b)) => (r, g, b),
+            other => panic!("expected rgb, got {other:?} in {span:?}"),
+        }
+    }
+
+    fn dist2(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+        let dr = i32::from(a.0) - i32::from(b.0);
+        let dg = i32::from(a.1) - i32::from(b.1);
+        let db = i32::from(a.2) - i32::from(b.2);
+        (dr * dr + dg * dg + db * db) as u32
+    }
+
+    fn trough(accent: (u8, u8, u8)) -> (u8, u8, u8) {
+        let bg = crate::tui::BACKGROUND;
+        (
+            blend_channel(accent.0, bg.0, 1, 2),
+            blend_channel(accent.1, bg.1, 1, 2),
+            blend_channel(accent.2, bg.2, 1, 2),
+        )
+    }
+
+    fn on_accent_segment(rgb: (u8, u8, u8), accent: (u8, u8, u8)) -> bool {
+        let t = trough(accent);
+        let channel = |p: u8, a: u8, b: u8| {
+            let lo = a.min(b).saturating_sub(1);
+            let hi = a.max(b).saturating_add(1);
+            p >= lo && p <= hi
+        };
+        channel(rgb.0, t.0, accent.0)
+            && channel(rgb.1, t.1, accent.1)
+            && channel(rgb.2, t.2, accent.2)
+    }
+
+    fn brightest_col(spans: &[Span<'_>], accent: (u8, u8, u8)) -> usize {
+        let mut col = 0usize;
+        let mut best_col = 0usize;
+        let mut best = u32::MAX;
+        for span in spans {
+            let d = dist2(span_rgb(span), accent);
+            if d < best {
+                best = d;
+                best_col = col;
+            }
+            col += UnicodeWidthStr::width(span.content.as_ref());
+        }
+        best_col
+    }
+
+    #[test]
+    fn sweep_spans_tick_zero_peaks_on_the_left() {
+        let spans = sweep_spans("Thinking…", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
+        assert!(!spans.is_empty());
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "Thinking…");
+        assert_eq!(spans.len(), "Thinking…".chars().count());
+        let first = span_rgb(&spans[0]);
+        let last = span_rgb(spans.last().expect("last"));
+        assert!(
+            dist2(first, ACCENT_PRIMARY) < dist2(last, ACCENT_PRIMARY),
+            "tick 0 must peak on the left: first={first:?} last={last:?}"
+        );
+        for span in &spans {
+            let rgb = span_rgb(span);
+            assert!(
+                on_accent_segment(rgb, ACCENT_PRIMARY),
+                "off-segment {rgb:?} for {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_spans_band_moves_right() {
+        let zero = sweep_spans("Thinking…", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
+        let half = sweep_spans("Thinking…", ACCENT_PRIMARY, 7, ThemePreference::Oscura);
+        let c0 = brightest_col(&zero, ACCENT_PRIMARY);
+        let c7 = brightest_col(&half, ACCENT_PRIMARY);
+        assert!(c7 > c0, "band must travel right: tick0={c0} tick7={c7}");
+    }
+
+    #[test]
+    fn sweep_spans_empty_is_empty() {
+        assert!(sweep_spans("", ACCENT_PRIMARY, 0, ThemePreference::Oscura).is_empty());
+    }
+
+    #[test]
+    fn sweep_spans_fullwidth_uses_column_centers() {
+        let spans = sweep_spans("中文", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
+        assert_eq!(spans.len(), 2);
+        let left = span_rgb(&spans[0]);
+        let right = span_rgb(&spans[1]);
+        assert!(
+            dist2(left, ACCENT_PRIMARY) < dist2(right, ACCENT_PRIMARY),
+            "tick 0 must light the left fullwidth char: left={left:?} right={right:?}"
+        );
+        assert!(on_accent_segment(left, ACCENT_PRIMARY));
+        assert!(on_accent_segment(right, ACCENT_PRIMARY));
+    }
+
+    fn is_right_chrome(span: &Span<'_>) -> bool {
+        span.style.fg == Some(rgb(DIM))
+            && (span.content.contains("Ctrl+C stop")
+                || span.content.contains("⇣")
+                || span.content.as_ref().trim_start().ends_with('s'))
+    }
+
+    fn label_spans<'a>(line: &'a Line<'_>) -> &'a [Span<'a>] {
+        let rest = line.spans.get(1..).unwrap_or(&[]);
+        match rest.split_last() {
+            Some((last, mid)) if is_right_chrome(last) => mid,
+            _ => rest,
+        }
+    }
+
+    #[test]
+    fn thinking_line_sweeps_primary_accent_keeps_spinner_and_stop_dim() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.set_activity(ActivityKind::Thinking, t0);
+        let line = status.line(t0, 80, None).expect("thinking");
+        let spinner = &line.spans[0];
+        assert_eq!(spinner.content.as_ref(), "⠋ ");
+        assert_eq!(spinner.style.fg, Some(rgb(ACCENT_PRIMARY)));
+        assert!(spinner.style.add_modifier.contains(Modifier::BOLD));
+        let stop = line
+            .spans
+            .iter()
+            .find(|s| s.content.contains("Ctrl+C stop"))
+            .expect("stop");
+        assert_eq!(stop.style.fg, Some(rgb(DIM)));
+        let labels = label_spans(&line);
+        assert!(!labels.is_empty());
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Thinking…"), "{joined:?}");
+        assert!(
+            labels.iter().any(|s| span_rgb(s) != DIM),
+            "label must not be a single DIM run: {labels:?}"
+        );
+        for span in labels {
+            assert!(
+                on_accent_segment(span_rgb(span), ACCENT_PRIMARY),
+                "thinking label off-segment {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_line_sweeps_failed() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.set_cancelling(t0);
+        let line = status.line(t0, 80, None).expect("cancel");
+        assert_eq!(line.spans[0].style.fg, Some(rgb(FAILED)));
+        let labels = label_spans(&line);
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Cancelling…"), "{joined:?}");
+        for span in labels {
+            assert!(
+                on_accent_segment(span_rgb(span), FAILED),
+                "cancel label off-segment {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_line_pulses_spinner_sweeps_unpulsed_primary_accent() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.set_permission_waiting(true, t0);
+        let line = status.line(t0, 80, None).expect("permission");
+        assert!(line.spans[0].content.as_ref().contains('◆'));
+        assert_eq!(
+            line.spans[0].style.fg,
+            Some(pulse_color(0, ACCENT_PRIMARY)),
+            "spinner stays pulse_color at tick 0"
+        );
+        let labels = label_spans(&line);
+        let joined: String = labels.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("Waiting for approval…"), "{joined:?}");
+        for span in labels {
+            let rgb = span_rgb(span);
+            assert!(
+                on_accent_segment(rgb, ACCENT_PRIMARY),
+                "approval label must use unpulsed ACCENT_PRIMARY, got {rgb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_label_is_swept_char_by_char() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+        status.set_activity(ActivityKind::Thinking, t0);
+        // spinner_text "⠋ " is 2 cols; width 6 drops the right side and budgets 4 cols.
+        let line = status.line(t0, 6, None).expect("narrow");
+        let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let expected = truncate_cols("Thinking…", 4);
+        assert!(
+            joined.contains(&expected),
+            "truncated text must match truncate_cols: joined={joined:?} expected={expected:?}"
+        );
+        let labels = label_spans(&line);
+        assert_eq!(
+            labels.len(),
+            expected.chars().count(),
+            "one span per visible label char: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn todo_write_arguments_say_updating_todos() {
+        assert_eq!(writing_tool_label(Some("todo_write")), "Updating todos…");
+    }
+}

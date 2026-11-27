@@ -677,7 +677,7 @@ impl SubagentProjection {
             match current {
                 SessionEvent::SubagentUpdated { snapshot } => {
                     return self
-                        .refresh_target(root, children, &parent, &snapshot.agent_id, false)
+                        .refresh_target(root, children, &parent, &snapshot.session_id, false)
                         .await;
                 }
                 SessionEvent::SubagentStatusChanged { patch } => {
@@ -956,6 +956,7 @@ impl SubagentProjection {
                 chat::projection_allocation_bound(
                     &(
                         &child.association.snapshot.task_line,
+                        &child.association.snapshot.message,
                         &child.wire,
                         &child.parent_wire,
                     ),
@@ -966,7 +967,11 @@ impl SubagentProjection {
             .map_err(|_| failure())?;
         let a = &child.association;
         let update = if self.native {
-            json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":a.snapshot.task_line,"capabilities":if a.cancellable {json!({"cancel":{}})}else{Value::Null},"state":{"state":if a.cancellable {"running"}else{"idle"}}})
+            let mut update = json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":a.snapshot.task_line,"capabilities":if a.cancellable {json!({"cancel":{}})}else{Value::Null},"state":{"state":if a.cancellable {"running"}else{"idle"}}});
+            if let Some(message) = &a.snapshot.message {
+                update["description"] = json!(message);
+            }
+            update
         } else if !child.announced {
             json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":a.snapshot.task_line.clone().unwrap_or_else(||"Subagent".into()),"status":"in_progress","kind":"other","content":[]})
         } else if let Some(title) = &a.snapshot.task_line {
@@ -1069,7 +1074,7 @@ impl SubagentProjection {
                 }
                 SessionEvent::SubagentUpdated { snapshot } => {
                     break (
-                        association_key(&parent_path, &snapshot.agent_id),
+                        association_key(&parent_path, &snapshot.session_id),
                         None,
                         Some(snapshot),
                     )
@@ -2267,11 +2272,11 @@ impl SubagentProjection {
         }) else {
             return Ok(false);
         };
-        let agent = child.association.agent_id.clone();
+        let target = child.association.snapshot.canonical_path.clone();
         drop(children);
         root.subagent_control()
             .ok_or_else(failure)?
-            .interrupt(&agent)
+            .cancel_agent(&target)
             .await
             .map_err(|_| failure())?;
         Ok(true)
@@ -2465,7 +2470,8 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
                 &(
                     &snapshot.activity_name,
                     &snapshot.activity_summary,
-                    &snapshot.follow_up,
+                    &snapshot.task_line,
+                    &snapshot.message,
                 ),
                 limit,
             ))
@@ -2524,7 +2530,12 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::ImagesOmitted
         | SessionEvent::TurnPreparing { .. }
-        | SessionEvent::Stopped { .. } => 0,
+        | SessionEvent::Stopped { .. }
+        | SessionEvent::TaskStarted { .. }
+        | SessionEvent::TaskCompleted { .. }
+        | SessionEvent::BackgroundWakeStarted { .. }
+        | SessionEvent::ForegroundBashSpawned { .. }
+        | SessionEvent::ForegroundBashCleared { .. } => 0,
     };
     dynamic.saturating_add(event_shape_bound::<B>(event, limit))
 }
@@ -2627,7 +2638,7 @@ fn status_update(
 ) -> Value {
     let running = matches!(
         patch.status,
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running
     );
     if native {
         let mut update = json!({"sessionUpdate":"subagent_update","sessionId":wire,
@@ -2639,7 +2650,7 @@ fn status_update(
         update
     } else {
         let mut update = json!({"sessionUpdate":if announced {"tool_call_update"}else{"tool_call"},
-            "toolCallId":wire,"status":if running {"in_progress"} else if matches!(patch.status, tools::SubagentStatus::Completed) {"completed"}else{"failed"}});
+            "toolCallId":wire,"status":if running {"in_progress"} else if matches!(patch.status, tools::AgentStatus::Completed) {"completed"}else{"failed"}});
         if !announced {
             update["title"] = json!("Subagent");
             update["kind"] = json!("other");
@@ -2784,10 +2795,22 @@ mod tests {
             "cancellable": false,
             "active_turn_id": null,
             "snapshot": {
-                "agent_id": "child", "submission_id": null, "status": "completed",
-                "resident": false, "reloadable": false, "message": null,
-                "result_truncated": false, "session_path": null, "reload_failure": null,
-                "task_line": "association storage", "segment_started_at": null
+                "root_session_id": root.session_id(),
+                "session_id": "child",
+                "parent_session_id": root.session_id(),
+                "canonical_path": "/root/child",
+                "task_name": "child",
+                "role_name": "worker",
+                "status": "completed",
+                "resident": false,
+                "resumable": false,
+                "last_turn_id": null,
+                "message": null,
+                "result_truncated": false,
+                "session_path": null,
+                "reload_failure": null,
+                "task_line": "association storage",
+                "segment_started_at": null
             }
         }))
         .unwrap()
@@ -3220,7 +3243,7 @@ mod tests {
         let mut grandchild = owned_association(&root);
         grandchild.parent_history_path = parent_path;
         grandchild.agent_id = "grandchild".into();
-        grandchild.snapshot.agent_id = "grandchild".into();
+        grandchild.snapshot.session_id = "grandchild".into();
         projection
             .merge_association_cached(&root, &mut children, grandchild, &mut cache)
             .await
@@ -3436,10 +3459,13 @@ mod tests {
                         models_inherit_request_config: false,
                         include_stream_options: false,
                         accepts_images: false,
+                        parallel_tool_calls: None,
+                        parallel_tool_calls_overridden: false,
                     },
                     reasoning: false,
                     startup_thinking: None,
                     thinking_map: Default::default(),
+                    parallel_tool_calls: None,
                 })
                 .with_sampler_factory(move || {
                     sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
@@ -3477,25 +3503,40 @@ mod tests {
             .await
             .unwrap();
         let control = root.subagent_control().unwrap();
-        let child = control
-            .spawn(
+        let spawned = control
+            .spawn_agent(
+                "worker",
                 "prepaid association".into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-prepaid",
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await
             .unwrap();
+        let child_session_id = control
+            .snapshots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.canonical_path == spawned.task_name)
+            .unwrap()
+            .session_id;
         let releaser = tokio::spawn(async move {
             loop {
                 release.notify_waiters();
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         });
-        let close = control.close_all();
+        let close = control.shutdown_descendants();
         tokio::pin!(close);
         let close = tokio::time::timeout(std::time::Duration::from_secs(12), async {
         loop {
             tokio::select! {
-                result = &mut close => break result.map_err(|_| "child fixture close failed"),
+                result = &mut close => break result.map(|_| ()).map_err(|_| "child fixture close failed"),
                 event = receiver.recv() => {
                     let Some(event) = event else { break Err("receiver closed during fixture teardown") };
                     let mut event = &event;
@@ -3531,7 +3572,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .find(|snapshot| snapshot.agent_id == child.agent_id)
+            .find(|snapshot| snapshot.session_id == child_session_id)
             .unwrap();
         snapshot.task_line = Some("shared-long-wire-marker".into());
         let budget = gateway.inner.content.clone();
@@ -3549,7 +3590,7 @@ mod tests {
                 &json!({
                     "acpChildAssociation": 1,
                     "parentPath": root.session_path(),
-                    "agentId": child.agent_id,
+                    "agentId": child_session_id,
                     "wireId": long_wire,
                     "padding": "p".repeat(8192),
                 }),
@@ -3625,7 +3666,7 @@ mod tests {
         drop(children);
         projection.retire().await;
         drop((entry, presentation, workspace, receiver));
-        root.shutdown_subagents_owned().await.unwrap();
+        root.shutdown_subagents().await.unwrap();
         root.shutdown().await.unwrap();
         root.shutdown_history().await.unwrap();
     }
@@ -3662,10 +3703,13 @@ mod tests {
                         models_inherit_request_config: false,
                         include_stream_options: false,
                         accepts_images: false,
+                        parallel_tool_calls: None,
+                        parallel_tool_calls_overridden: false,
                     },
                     reasoning: false,
                     startup_thinking: None,
                     thinking_map: Default::default(),
+                    parallel_tool_calls: None,
                 })
                 .with_sampler_factory(move || {
                     sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
@@ -3703,13 +3747,28 @@ mod tests {
             .await
             .unwrap();
         let control = root.subagent_control().unwrap();
-        let child = control
-            .spawn(
+        let spawned = control
+            .spawn_agent(
+                "worker",
                 "prepaid association".into(),
+                None,
+                tools::ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-prepaid-shared",
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await
             .unwrap();
+        let child_session_id = control
+            .snapshots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.canonical_path == spawned.task_name)
+            .unwrap()
+            .session_id;
         // Use a real manager-prepared source, retaining its actual receipt. No
         // receipt is confirmed by this association-only consumer.
         let (start_event, presentation, workspace) = tokio::time::timeout(
@@ -3718,7 +3777,7 @@ mod tests {
                 loop {
                     let event = receiver.recv().await.unwrap();
                     if matches!(&event, SessionEvent::SubagentTranscript { agent_id, event, .. }
-                        if agent_id == &child.agent_id && matches!(event.as_ref(), SessionEvent::PromptStarted { .. }))
+                        if agent_id == &child_session_id && matches!(event.as_ref(), SessionEvent::PromptStarted { .. }))
                     {
                         let token = receiver.last_write_token();
                         break (
@@ -3737,7 +3796,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .find(|snapshot| snapshot.agent_id == child.agent_id)
+            .find(|snapshot| snapshot.session_id == child_session_id)
             .unwrap();
         root.frozen_event_sender_for_test()
             .unwrap()
@@ -3748,7 +3807,7 @@ mod tests {
             async {
                 loop {
                     let event = receiver.recv().await.unwrap();
-                    if matches!(&event, SessionEvent::SubagentUpdated { snapshot } if snapshot.agent_id == child.agent_id) {
+                    if matches!(&event, SessionEvent::SubagentUpdated { snapshot } if snapshot.session_id == child_session_id) {
                         let token = receiver.last_write_token();
                         break (
                             receiver.processing_presentation(token).unwrap(),
@@ -3804,7 +3863,7 @@ mod tests {
         })
         .await
         .expect("the actual source already paid its Shared association storage");
-        let key = association_key(&entry.association.parent_history_path, &child.agent_id);
+        let key = association_key(&entry.association.parent_history_path, &child_session_id);
         let stored = &children[&key];
         assert!(
             matches!(&stored.association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &entry))
@@ -3878,7 +3937,7 @@ mod tests {
             start_event,
             receiver,
         ));
-        root.shutdown_subagents_owned().await.unwrap();
+        root.shutdown_subagents().await.unwrap();
         root.shutdown().await.unwrap();
         root.shutdown_history().await.unwrap();
         drop((control, root, runtime.journal, factory));

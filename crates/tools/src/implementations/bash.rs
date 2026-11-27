@@ -1,29 +1,42 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Notify;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::{
     combine_model_text, command_model_text, ByteStream, CommandBackend, CommandCompletion,
-    CommandExit, CommandHandle, CommandOutput, CommandSpec,
+    CommandExit, CommandHandle, CommandOutput, CommandSpec, NativeCommandBackend,
 };
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
-use crate::shell_state::ShellState;
-use crate::tasks::{finished_status, BackgroundTask, TaskRegistry, TaskStatus};
+use crate::process_group::{
+    pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
+    terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
+};
+use crate::shell_state::{private_state_file, ShellState};
+use crate::tasks::{
+    TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, SIGTERM_GRACE,
+    STOP_POST_KILL_DRAIN,
+};
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
 
+pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
+
+const OUTPUT_BUDGET: usize = 32 * 1024;
+const STREAM_FLUSH: usize = 512;
 fn schema_default_timeout_ms() -> Option<u64> {
     Some(120_000)
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct BashArgs {
     #[schemars(description = "The bash command to run.")]
     pub command: String,
@@ -34,25 +47,20 @@ pub struct BashArgs {
     #[schemars(
         with = "crate::schema::IntegerSchema",
         default = "schema_default_timeout_ms",
-        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 minutes), enforced for foreground commands only."
+        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min) for foreground commands; background tasks default to a 10 hour total runtime limit."
     )]
     pub timeout: Option<u64>,
     #[schemars(
         description = "One sentence explanation as to why this command needs to be run and how it contributes to the goal."
     )]
     pub description: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Set to true for long-running commands that should run in the background (e.g., dev servers, long builds). Returns a task id immediately while the command keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter."
-    )]
-    pub background: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait this long then background if still running. 0 is the same as background=true."
+        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check it later with get_task_output). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -62,6 +70,56 @@ pub struct BashTool {
     pub state: Arc<Mutex<ShellState>>,
     pub tasks: Arc<TaskRegistry>,
     pub backend: Arc<dyn CommandBackend>,
+    pub pipe_drain_timeout: Duration,
+    pub background_max_runtime: Duration,
+    pub can_background_bash: bool,
+}
+
+impl BashTool {
+    pub fn new(
+        registry: Arc<BashRegistry>,
+        state: Arc<Mutex<ShellState>>,
+        tasks: Arc<TaskRegistry>,
+    ) -> Self {
+        Self {
+            registry,
+            state,
+            tasks,
+            backend: Arc::new(NativeCommandBackend::new()),
+            pipe_drain_timeout: DEFAULT_PIPE_DRAIN,
+            background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+            can_background_bash: true,
+        }
+    }
+
+    pub fn with_backend(mut self, backend: Arc<dyn CommandBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
+        self.can_background_bash = enabled;
+        self
+    }
+
+    pub fn with_background_max_runtime(mut self, timeout: Duration) -> Self {
+        self.background_max_runtime = timeout;
+        self
+    }
+
+    fn timeout_message(&self, timeout_ms: Option<u64>) -> String {
+        let millis = timeout_ms.unwrap_or_else(|| {
+            self.background_max_runtime
+                .as_millis()
+                .min(u64::MAX as u128) as u64
+        });
+        format!("timeout after {millis}ms")
+    }
+
+    pub fn with_pipe_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.pipe_drain_timeout = timeout;
+        self
+    }
 }
 
 pub fn clamp_timeout(ms: Option<u64>) -> u64 {
@@ -86,6 +144,83 @@ pub fn truncate_head_tail(s: &str, max: usize) -> String {
     )
 }
 
+struct Capped {
+    text: String,
+}
+
+struct CappedAcc {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+    budget: usize,
+}
+
+impl CappedAcc {
+    fn new(budget: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+            budget,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let keep = self.budget / 2;
+        self.total += chunk.len();
+        if self.head.len() < keep {
+            let take = (keep - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                push_tail(&mut self.tail, keep, &chunk[take..]);
+            }
+        } else {
+            push_tail(&mut self.tail, keep, chunk);
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.total <= self.budget {
+            let mut all = self.head.clone();
+            all.extend_from_slice(&self.tail);
+            String::from_utf8_lossy(&all).into_owned()
+        } else {
+            let head_s = String::from_utf8_lossy(&self.head);
+            let tail_s = String::from_utf8_lossy(&self.tail);
+            format!(
+                "{head_s}\n\n[truncated {} bytes]\n\n{tail_s}",
+                self.total.saturating_sub(self.budget)
+            )
+        }
+    }
+}
+
+struct LiveParts {
+    stdout: String,
+    stderr: String,
+}
+
+struct LivePublish {
+    combined: Arc<Mutex<String>>,
+    parts: Arc<Mutex<LiveParts>>,
+    is_stderr: bool,
+}
+
+impl LivePublish {
+    fn set(&self, text: String) {
+        let formatted = {
+            let mut parts = self.parts.lock().expect("live parts");
+            if self.is_stderr {
+                parts.stderr = text;
+            } else {
+                parts.stdout = text;
+            }
+            combined_output(&parts.stdout, &parts.stderr)
+        };
+        *self.combined.lock().expect("task output") = formatted;
+    }
+}
+
 fn summary(args: &BashArgs) -> String {
     match args.description.as_deref() {
         Some(desc) if !desc.is_empty() => format!("{desc}\n$ {}", args.command),
@@ -98,8 +233,158 @@ fn prompt_text(stdout: String, stderr: String, outcome: String) -> String {
     if !body.is_empty() {
         body.push('\n');
     }
-    body.push_str(&outcome);
+    use std::fmt::Write;
+    let _ = write!(body, "{outcome}");
     body
+}
+
+fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
+    tail.extend_from_slice(data);
+    if tail.len() > keep {
+        let excess = tail.len() - keep;
+        tail.drain(..excess);
+    }
+}
+
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => match error.error_len() {
+                Some(invalid) => offset += error.valid_up_to() + invalid,
+                None => return offset + error.valid_up_to(),
+            },
+        }
+    }
+    bytes.len()
+}
+
+fn flush_stream(pending: &mut Vec<u8>, emit_len: usize, output: Option<&Sender<ToolOutputDelta>>) {
+    if emit_len == 0 {
+        return;
+    }
+    if let Some(tx) = output {
+        let text = String::from_utf8_lossy(&pending[..emit_len]).into_owned();
+        let _ = tx.try_send(ToolOutputDelta { text, bytes: None });
+    }
+    pending.drain(..emit_len);
+}
+
+fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolOutputDelta>>) {
+    if output.is_none() {
+        return;
+    }
+    let mut start = 0;
+    for (i, byte) in chunk.iter().copied().enumerate() {
+        if byte == b'\n' {
+            pending.extend_from_slice(&chunk[start..=i]);
+            let emit_len = pending.len();
+            flush_stream(pending, emit_len, output);
+            start = i + 1;
+        }
+    }
+    if start < chunk.len() {
+        pending.extend_from_slice(&chunk[start..]);
+    }
+    while pending.len() >= STREAM_FLUSH {
+        let emit_len = complete_utf8_prefix(&pending[..STREAM_FLUSH]);
+        if emit_len == 0 {
+            break;
+        }
+        flush_stream(pending, emit_len, output);
+    }
+}
+
+const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
+
+enum LogSink {
+    #[allow(dead_code)]
+    None,
+    Buffer {
+        bytes: Vec<u8>,
+        dropped: u64,
+    },
+    Attached(Arc<TaskRegistry>, String),
+}
+
+async fn read_pipe<R: AsyncRead + Unpin>(
+    mut reader: R,
+    budget: usize,
+    live: Option<LivePublish>,
+    output: Option<Sender<ToolOutputDelta>>,
+    log_sink: Arc<Mutex<LogSink>>,
+) -> Capped {
+    let mut acc = CappedAcc::new(budget);
+    let mut buf = vec![0u8; 8192];
+    let mut pending = Vec::new();
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                acc.push(chunk);
+                if let Some(ref live) = live {
+                    live.set(acc.text());
+                }
+                push_stream(&mut pending, chunk, output.as_ref());
+                let mut sink = log_sink.lock().unwrap();
+                match &mut *sink {
+                    LogSink::None => {}
+                    LogSink::Buffer { bytes, dropped } => {
+                        let take = MAX_PRE_PROMOTE_LOG_BUF
+                            .saturating_sub(bytes.len())
+                            .min(chunk.len());
+                        bytes.extend_from_slice(&chunk[..take]);
+                        *dropped += (chunk.len() - take) as u64;
+                    }
+                    LogSink::Attached(registry, id) => {
+                        registry.append_log_chunk(id, chunk);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let emit_len = pending.len();
+    flush_stream(&mut pending, emit_len, output.as_ref());
+
+    let text = acc.text();
+    if let Some(ref live) = live {
+        live.set(text.clone());
+    }
+    Capped { text }
+}
+
+fn combined_output(stdout: &str, stderr: &str) -> String {
+    let mut body = String::new();
+    if !stdout.is_empty() {
+        body.push_str(stdout);
+        if !stdout.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(stderr);
+        if !stderr.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    body
+}
+
+fn prompt_text_from_combined(mut combined: String, outcome: impl std::fmt::Display) -> String {
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    use std::fmt::Write;
+    let _ = write!(combined, "{outcome}");
+    combined
 }
 
 fn background_prompt(output: &str, id: &str) -> String {
@@ -143,8 +428,165 @@ fn backend_failure(summary: String, phase: &str, err: crate::BackendError) -> To
     )
 }
 
-fn spawn_failed(summary: String, err: crate::BackendError) -> ToolRunResult {
+fn backend_spawn_failed(summary: String, err: crate::BackendError) -> ToolRunResult {
     backend_failure(summary, "spawn", err)
+}
+
+fn split_live(live: Option<Arc<Mutex<String>>>) -> (Option<LivePublish>, Option<LivePublish>) {
+    let combined = match live {
+        Some(combined) => combined,
+        None => return (None, None),
+    };
+    let parts = Arc::new(Mutex::new(LiveParts {
+        stdout: String::new(),
+        stderr: String::new(),
+    }));
+    (
+        Some(LivePublish {
+            combined: combined.clone(),
+            parts: parts.clone(),
+            is_stderr: false,
+        }),
+        Some(LivePublish {
+            combined,
+            parts,
+            is_stderr: true,
+        }),
+    )
+}
+
+fn take_pipes(
+    rx_stdout: tokio::net::unix::pipe::Receiver,
+    rx_stderr: tokio::net::unix::pipe::Receiver,
+    live: Option<Arc<Mutex<String>>>,
+    output: Option<Sender<ToolOutputDelta>>,
+    log_sink: Arc<Mutex<LogSink>>,
+) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
+    let (stdout_live, stderr_live) = split_live(live);
+    let stdout_output = output.clone();
+    let stderr_output = output;
+    let stdout_sink = log_sink.clone();
+    let stderr_sink = log_sink;
+
+    let stdout_task = tokio::spawn(read_pipe(
+        rx_stdout,
+        OUTPUT_BUDGET / 2,
+        stdout_live,
+        stdout_output,
+        stdout_sink,
+    ));
+    let stderr_task = tokio::spawn(read_pipe(
+        rx_stderr,
+        OUTPUT_BUDGET / 2,
+        stderr_live,
+        stderr_output,
+        stderr_sink,
+    ));
+    (stdout_task, stderr_task)
+}
+
+async fn drain_pipes_bounded(
+    stdout_task: JoinHandle<Capped>,
+    stderr_task: JoinHandle<Capped>,
+    drain_timeout: Duration,
+) -> (bool, Option<String>, Option<String>) {
+    let mut stdout_handle = stdout_task;
+    let mut stderr_handle = stderr_task;
+
+    let drain_fut = async {
+        let (out_res, err_res) = tokio::join!(&mut stdout_handle, &mut stderr_handle);
+        (out_res.ok().map(|c| c.text), err_res.ok().map(|c| c.text))
+    };
+
+    match tokio::time::timeout(drain_timeout, drain_fut).await {
+        Ok((out, err)) => (false, out, err),
+        Err(_) => {
+            stdout_handle.abort();
+            stderr_handle.abort();
+            (true, None, None)
+        }
+    }
+}
+
+async fn drain_background_pipes(
+    mut stdout: JoinHandle<Capped>,
+    mut stderr: JoinHandle<Capped>,
+    timeout: Duration,
+    stop: Option<&tokio::sync::Notify>,
+) -> (bool, Option<String>, Option<String>, bool) {
+    let (result, stopped) = {
+        let drain = async {
+            let (out, err) = tokio::join!(&mut stdout, &mut stderr);
+            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+        };
+        tokio::select! {
+            biased;
+            result = drain => (Some(result), false),
+            _ = async {
+                match stop {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => (None, true),
+            _ = tokio::time::sleep(timeout) => (None, false),
+        }
+    };
+    match result {
+        Some((out, err)) => (false, out, err, false),
+        None => {
+            stdout.abort();
+            stderr.abort();
+            (true, None, None, stopped)
+        }
+    }
+}
+
+async fn drain_foreground_pipes(
+    mut stdout: JoinHandle<Capped>,
+    mut stderr: JoinHandle<Capped>,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (bool, Option<String>, Option<String>, bool) {
+    let (result, cancelled) = {
+        let drain = async {
+            let (out, err) = tokio::join!(&mut stdout, &mut stderr);
+            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (None, true),
+            result = drain => (Some(result), false),
+            _ = tokio::time::sleep(timeout) => (None, false),
+        }
+    };
+    match result {
+        Some((out, err)) => (false, out, err, false),
+        None => {
+            stdout.abort();
+            stderr.abort();
+            (true, None, None, cancelled)
+        }
+    }
+}
+
+async fn cleanup_with_deadline(
+    guard: &mut ChildOwnershipGuard,
+    deadline: Option<tokio::time::Instant>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (crate::process_group::PgidCleanupOutcome, bool, bool) {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => (terminate_controlled_pgid(guard, true).await, false, true),
+        outcome = terminate_controlled_pgid(guard, false) => (outcome, false, false),
+        _ = async {
+            if let Some(at) = deadline { tokio::time::sleep_until(at).await }
+            else { std::future::pending().await }
+        } => (terminate_controlled_pgid(guard, true).await, true, false),
+    }
+}
+
+fn spawn_failed(summary: String, err: impl std::fmt::Display) -> ToolRunResult {
+    ToolRunResult::new(false, format!("failed to spawn command: {err}"), summary)
 }
 
 fn execute_display(
@@ -191,6 +633,13 @@ fn apply_snapshot(state: &Mutex<ShellState>, snapshot: &crate::ShellStateSnapsho
     guard.exports = snapshot.exports.clone();
 }
 
+fn apply_state_dump(state: &Mutex<ShellState>, path: &Path) {
+    if let Ok(bytes) = std::fs::read(path) {
+        let mut guard = state.lock().expect("shell state");
+        let _ = guard.apply_dump(&bytes);
+    }
+}
+
 fn fg_result(exit: &CommandExit) -> (bool, String) {
     if exit.timed_out {
         return (false, String::new());
@@ -235,16 +684,52 @@ impl Drop for ForegroundGuard {
     }
 }
 
-fn spawn_waiter(
+fn spawn_external_waiter(
+    id: String,
     handle: Arc<dyn CommandHandle>,
     output: Arc<Mutex<String>>,
-    status: Arc<Mutex<TaskStatus>>,
-    notify: Arc<Notify>,
-    completed_seq: Arc<AtomicU64>,
+    deadline_at: Option<tokio::time::Instant>,
     tasks: Arc<TaskRegistry>,
+    pump_handle: Option<JoinHandle<()>>,
+    out_tx: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
 ) -> JoinHandle<()> {
+    let stop_notify = tasks.stop_notify(&id);
     tokio::spawn(async move {
-        let completion = match handle.wait_completion().await {
+        enum WaiterOutcome {
+            Completed(Result<CommandCompletion, crate::BackendError>),
+            Stopped,
+            TimedOut,
+        }
+        let waited = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(ref notify) = stop_notify {
+                    notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => WaiterOutcome::Stopped,
+            _ = async {
+                if let Some(at) = deadline_at {
+                    tokio::time::sleep_until(at).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => WaiterOutcome::TimedOut,
+            res = handle.wait_completion() => WaiterOutcome::Completed(res),
+        };
+        let (completion, stopped, timed_out) = match waited {
+            WaiterOutcome::Completed(res) => (res, false, false),
+            WaiterOutcome::Stopped => {
+                handle.request_kill();
+                (handle.wait_completion().await, true, false)
+            }
+            WaiterOutcome::TimedOut => {
+                handle.request_kill();
+                (handle.wait_completion().await, false, true)
+            }
+        };
+        let completion = match completion {
             Ok(completion) => completion,
             Err(_) => {
                 let mut text = output.lock().expect("task output");
@@ -253,30 +738,13 @@ fn spawn_waiter(
                 }
                 text.push_str("command completion unconfirmed");
                 drop(text);
-                let mut slot = status.lock().expect("task status");
-                if slot.is_running() {
-                    *slot = TaskStatus::Unconfirmed;
-                }
-                drop(slot);
-                notify.notify_waiters();
+                drop(out_tx);
+                tasks.mark_external_unconfirmed(&id);
                 return;
             }
         };
-        {
-            let mut slot = status.lock().expect("task status");
-            if slot.is_running() {
-                let exit = &completion.exit;
-                *slot = TaskStatus::CleanupPending {
-                    code: exit.code,
-                    signal: exit.signal,
-                    timed_out: exit.timed_out,
-                    cancelled: exit.cancelled,
-                    output_failed: completion.output_failed,
-                };
-            }
-        }
         let mut text = match handle.output(None).await {
-            Ok(output) => command_model_text(&output),
+            Ok(out) => command_model_text(&out),
             Err(_) => String::new(),
         };
         if completion.output_failed {
@@ -286,43 +754,61 @@ fn spawn_waiter(
             text.push_str("command output delivery failed");
         }
         *output.lock().expect("task output") = text;
-        if handle.release().await.is_err() {
+        let cleanup_unconfirmed = handle.release().await.is_err();
+        if cleanup_unconfirmed {
             let mut text = output.lock().expect("task output");
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str("command cleanup unconfirmed");
             drop(text);
-            let mut slot = status.lock().expect("task status");
-            if slot.is_running() {
-                let exit = &completion.exit;
-                *slot = TaskStatus::CleanupUnconfirmed {
-                    code: exit.code,
-                    signal: exit.signal,
-                    timed_out: exit.timed_out,
-                    cancelled: exit.cancelled,
+            drop(out_tx);
+            tasks.mark_external_cleanup_unconfirmed(
+                &id,
+                TaskStatus::CleanupUnconfirmed {
+                    code: completion.exit.code,
+                    signal: completion.exit.signal,
+                    timed_out: timed_out || completion.exit.timed_out,
+                    cancelled: completion.exit.cancelled,
                     output_failed: completion.output_failed,
-                };
-            }
-            drop(slot);
-            notify.notify_waiters();
+                },
+            );
             return;
         }
-        {
-            let mut slot = status.lock().expect("task status");
-            if slot.is_running() {
-                let exit = &completion.exit;
-                *slot = finished_status(
-                    exit.code,
-                    exit.signal,
-                    exit.timed_out,
-                    exit.cancelled,
-                    completion.output_failed,
-                );
-            }
+        let reason = if stopped {
+            tasks.stop_reason(&id).unwrap_or(TerminationReason::UserStopped)
+        } else if timed_out || completion.exit.timed_out {
+            TerminationReason::TimedOut
+        } else if completion.exit.cancelled {
+            TerminationReason::ModelStopped
+        } else if let Some(sig) = completion.exit.signal {
+            TerminationReason::Signaled(sig)
+        } else if let Some(code) = completion.exit.code {
+            TerminationReason::Exited(code)
+        } else {
+            TerminationReason::Unknown
+        };
+        let status_override = completion.output_failed.then(|| {
+            crate::tasks::finished_status(
+                completion.exit.code,
+                completion.exit.signal,
+                timed_out || completion.exit.timed_out,
+                completion.exit.cancelled,
+                true,
+            )
+        });
+        drop(out_tx);
+        if let Some(pump) = pump_handle {
+            let _ = pump.await;
         }
-        notify.notify_waiters();
-        tasks.mark_completed(&completed_seq);
+        tasks.commit_terminal_with_status(
+            &id,
+            reason,
+            status_override,
+            false,
+            completion.output_failed,
+            None,
+        );
     })
 }
 
@@ -344,17 +830,8 @@ impl BashTool {
         command: &str,
         status: TaskStatus,
     ) -> String {
-        self.tasks.insert(BackgroundTask {
-            command: command.to_string(),
-            handle,
-            output,
-            status: Arc::new(Mutex::new(status)),
-            notify: Arc::new(Notify::new()),
-            waiter: Mutex::new(None),
-            pump: Mutex::new(None),
-            completed_seq: Arc::new(AtomicU64::new(0)),
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-        })
+        self.tasks
+            .retain_external_task(command.to_string(), handle, output, status)
     }
 
     fn retain_unconfirmed(
@@ -381,39 +858,46 @@ impl BashTool {
         result
     }
 
-    fn register_background(
+    #[allow(clippy::too_many_arguments)]
+    fn register_external_background(
         &self,
-        command: &str,
+        reservation: crate::tasks::TaskReservation,
+        ctx: &ToolContext,
+        args: &BashArgs,
         summary: String,
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
+        timeout_ms: Option<u64>,
     ) -> ToolRunResult {
-        let status = Arc::new(Mutex::new(TaskStatus::Running));
-        let notify = Arc::new(Notify::new());
-        let completed_seq = Arc::new(AtomicU64::new(0));
         let terminal_id = handle.terminal_label();
-        let waiter = spawn_waiter(
+        let deadline_at = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let id = self.tasks.register_external_reserved(
+            reservation,
+            args.command.clone(),
             Arc::clone(&handle),
             output.clone(),
-            status.clone(),
-            notify.clone(),
-            completed_seq.clone(),
-            self.tasks.clone(),
+            args.description.clone(),
+            ctx.call_id.clone(),
+            Some(ctx.cwd.to_string_lossy().to_string()),
         );
-        let id = self.tasks.insert(BackgroundTask {
-            command: command.to_string(),
+        let pump_handle = ctx
+            .output_pump_slot
+            .as_ref()
+            .and_then(|slot| slot.lock().ok()?.take());
+        let out_tx = ctx.output.clone();
+        let waiter = spawn_external_waiter(
+            id.clone(),
             handle,
-            output: output.clone(),
-            status,
-            notify,
-            waiter: Mutex::new(Some(waiter)),
-            pump: Mutex::new(None),
-            completed_seq,
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-        });
+            output.clone(),
+            deadline_at,
+            self.tasks.clone(),
+            pump_handle,
+            out_tx,
+        );
+        self.tasks.attach_waiter(&id, waiter);
         let existing = output.lock().expect("task output").clone();
         ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-            .with_display(execute_display(command, Some(id), terminal_id))
+            .with_display(execute_display(&args.command, Some(id), terminal_id))
     }
 
     async fn finish_foreground(
@@ -495,39 +979,35 @@ impl BashTool {
         }
         result
     }
-}
 
-#[async_trait]
-impl Tool for BashTool {
-    type Args = BashArgs;
-    type Output = ToolRunResult;
-
-    fn id(&self) -> &'static str {
-        "bash"
-    }
-
-    fn description(&self) -> &'static str {
-        "Run a bash command and return its output.\n\n\
-         Usage notes:\n\
-         - You can specify an optional timeout in milliseconds (up to 300000ms). If not specified, foreground commands will timeout after 120000ms. Background tasks are not bounded by the default: with timeout omitted or 0 they run until they exit or are killed; a positive timeout still applies.\n\
-         - Timeout enforcement: when the timeout fires, the wrapper kills the child process group (SIGTERM, escalated to SIGKILL after a ~200ms grace period). Descendants that did not detach via `setsid` / `nohup` will also be killed. `timeout: 0` in `background: true` mode disables the wrapper timeout entirely; the child's lifetime is owned by the model via kill_task.\n\
-         - If the output exceeds 32768 bytes, the middle is truncated (you keep the beginning and end).\n\
-         - You can use the background parameter to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter.\n\
-         - block_until_ms waits this long then backgrounds the command if it is still running. 0 is the same as background=true."
-    }
-
-    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let summary = summary(&args);
-        let immediate_bg = args.background == Some(true) || args.block_until_ms == Some(0);
-        let block_ms = args.block_until_ms.filter(|ms| *ms > 0);
-        let timeout_ms = match (immediate_bg, args.timeout.unwrap_or(0)) {
-            (true, 0) => None,
-            (_, 0) => Some(120_000),
-            (_, n) => Some(n.min(300_000)),
-        };
-        let snapshot = snapshot_state(&self.state, ctx);
+    #[allow(clippy::too_many_arguments)]
+    async fn run_external(
+        &self,
+        ctx: &ToolContext,
+        args: &BashArgs,
+        summary: String,
+        immediate_bg: bool,
+        has_wait: bool,
+        timeout_ms: Option<u64>,
+        snapshot: ShellState,
+    ) -> ToolRunResult {
+        let block_ms = args.block_until_ms.filter(|&ms| ms > 0);
         let live = if immediate_bg || block_ms.is_some() {
             Some(Arc::new(Mutex::new(String::new())))
+        } else {
+            None
+        };
+        let reservation = if immediate_bg || has_wait {
+            match self.tasks.reserve_capacity() {
+                Ok(res) => Some(res),
+                Err(err) => {
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to reserve background task capacity: {err}"),
+                        summary,
+                    );
+                }
+            }
         } else {
             None
         };
@@ -555,9 +1035,7 @@ impl Tool for BashTool {
         spec.output_observer = ctx.output_observer.clone();
         spec.live_output = live.clone();
 
-        let cancel = if immediate_bg {
-            CancellationToken::new()
-        } else {
+        if !immediate_bg {
             let (generation, bash_cancel) = self.registry.arm();
             let parent = ctx.cancel.clone();
             let linked = bash_cancel.clone();
@@ -574,17 +1052,23 @@ impl Tool for BashTool {
             };
             let spawned = match self.backend.spawn(spec, bash_cancel).await {
                 Ok(handle) => handle,
-                Err(err) => return spawn_failed(summary, err),
+                Err(err) => {
+                    if let Some(res) = reservation {
+                        res.release_start_failed();
+                    }
+                    return backend_spawn_failed(summary, err);
+                }
             };
             if let Err(err) = announce_terminal(ctx, &spawned) {
                 spawned.request_kill();
                 let _ = spawned.kill().await;
                 let _ = spawned.release().await;
-                return spawn_failed(summary, *err);
+                if let Some(res) = reservation {
+                    res.release_start_failed();
+                }
+                return backend_spawn_failed(summary, *err);
             }
             if let Some(block_ms) = block_ms {
-                // Grace keeps wait() pending after cancel or timeout; those arms
-                // stay ahead of block_until.
                 let deadline_at =
                     timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
                 let step = tokio::select! {
@@ -611,25 +1095,33 @@ impl Tool for BashTool {
                     BlockStep::Deadline => spawned.wait_completion().await,
                     BlockStep::Background => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
-                        return self.register_background(&args.command, summary, spawned, output);
-                    }
-                };
-                match exit_result {
-                    Ok(exit) => {
-                        return self
-                            .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
-                            .await;
-                    }
-                    Err(err) => {
-                        return self.retain_unconfirmed(
-                            spawned,
-                            live.clone(),
-                            &args.command,
+                        return self.register_external_background(
+                            reservation.expect("block_ms reserves capacity"),
+                            ctx,
+                            args,
                             summary,
-                            err,
+                            spawned,
+                            output,
+                            timeout_ms,
                         );
                     }
+                };
+                if let Some(res) = reservation {
+                    res.release_foreground_completed();
                 }
+                return match exit_result {
+                    Ok(exit) => {
+                        self.finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
+                            .await
+                    }
+                    Err(err) => self.retain_unconfirmed(
+                        spawned,
+                        live.clone(),
+                        &args.command,
+                        summary,
+                        err,
+                    ),
+                };
             }
             let exit = match spawned.wait_completion().await {
                 Ok(exit) => exit,
@@ -646,20 +1138,1109 @@ impl Tool for BashTool {
             return self
                 .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
                 .await;
-        };
+        }
 
-        let handle = match self.backend.spawn(spec, cancel).await {
+        let handle = match self.backend.spawn(spec, CancellationToken::new()).await {
             Ok(handle) => handle,
-            Err(err) => return spawn_failed(summary, err),
+            Err(err) => {
+                if let Some(res) = reservation {
+                    res.release_start_failed();
+                }
+                return backend_spawn_failed(summary, err);
+            }
         };
         if let Err(err) = announce_terminal(ctx, &handle) {
             handle.request_kill();
             let _ = handle.kill().await;
             let _ = handle.release().await;
-            return spawn_failed(summary, *err);
+            if let Some(res) = reservation {
+                res.release_start_failed();
+            }
+            return backend_spawn_failed(summary, *err);
         }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
-        self.register_background(&args.command, summary, handle, output)
+        self.register_external_background(
+            reservation.expect("immediate_bg reserves capacity"),
+            ctx,
+            args,
+            summary,
+            handle,
+            output,
+            timeout_ms,
+        )
+    }
+}
+
+enum ForegroundExit {
+    Leader(LeaderExit),
+    TimedOut,
+    Cancelled,
+}
+
+enum WaitHandoff {
+    Leader(LeaderExit),
+    TimedOut,
+    Cancelled,
+    Background,
+}
+
+async fn run_background_waiter(
+    id: String,
+    mut guard: ChildOwnershipGuard,
+    stdout_task: JoinHandle<Capped>,
+    stderr_task: JoinHandle<Capped>,
+    output: Arc<Mutex<String>>,
+    deadline_at: Option<tokio::time::Instant>,
+    tasks: Arc<TaskRegistry>,
+    pipe_drain_timeout: Duration,
+    pump_handle: Option<tokio::task::JoinHandle<()>>,
+    out_tx: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
+    state_file: Option<tempfile::NamedTempFile>,
+) {
+    let stop_notify = tasks.stop_notify(&id);
+    let pgid = guard.pgid();
+
+    enum WaiterExit {
+        Leader(LeaderExit),
+        TimedOut,
+        Stopped,
+    }
+
+    let mut exit = tokio::select! {
+        biased;
+        _ = async {
+            if let Some(ref notify) = stop_notify {
+                notify.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => WaiterExit::Stopped,
+        _ = async {
+            if let Some(at) = deadline_at {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => WaiterExit::TimedOut,
+        res = wait_leader_unreaped(&mut guard, None) => WaiterExit::Leader(res),
+    };
+
+    // A stop or deadline can arrive after the leader has already exited but
+    // before this waiter was scheduled. Preserve its natural result when no
+    // output or controlled descendants remain to be interrupted.
+    if matches!(exit, WaiterExit::Stopped | WaiterExit::TimedOut) {
+        if let Some(natural @ (LeaderExit::Exited(_) | LeaderExit::Signaled(_))) =
+            poll_leader_unreaped(&mut guard)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if stdout_task.is_finished()
+                && stderr_task.is_finished()
+                && matches!(pgid_has_live_members(pgid, guard.leader_pid()), Ok(false))
+            {
+                exit = WaiterExit::Leader(natural);
+            }
+        }
+    }
+
+    let (candidate_reason, grace_already_elapsed, drain_cap) = match exit {
+        WaiterExit::Leader(LeaderExit::Exited(c)) => {
+            let remaining = deadline_at
+                .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(pipe_drain_timeout);
+            (
+                TerminationReason::Exited(c),
+                false,
+                pipe_drain_timeout.min(remaining),
+            )
+        }
+        WaiterExit::Leader(LeaderExit::Signaled(s)) => {
+            let remaining = deadline_at
+                .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(pipe_drain_timeout);
+            (
+                TerminationReason::Signaled(s),
+                false,
+                pipe_drain_timeout.min(remaining),
+            )
+        }
+        WaiterExit::Leader(LeaderExit::OwnershipLost) => {
+            (TerminationReason::Unknown, false, STOP_POST_KILL_DRAIN)
+        }
+        WaiterExit::Leader(LeaderExit::WaitError(e)) => {
+            (TerminationReason::WaitError(e), false, STOP_POST_KILL_DRAIN)
+        }
+        WaiterExit::TimedOut => {
+            tasks.transition_to_draining(&id, TerminationReason::TimedOut);
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+            tokio::pin!(term_wait);
+            tokio::select! {
+                _ = wait_leader_unreaped(&mut guard, None) => {}
+                _ = &mut term_wait => {
+                    unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                    let _ = wait_leader_unreaped(&mut guard, None).await;
+                }
+            }
+            (TerminationReason::TimedOut, true, STOP_POST_KILL_DRAIN)
+        }
+        WaiterExit::Stopped => {
+            let candidate = tasks
+                .stop_reason(&id)
+                .unwrap_or(TerminationReason::UserStopped);
+            tasks.transition_to_draining(&id, candidate.clone());
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+            tokio::pin!(term_wait);
+            tokio::select! {
+                _ = wait_leader_unreaped(&mut guard, None) => {}
+                _ = &mut term_wait => {
+                    unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                    let _ = wait_leader_unreaped(&mut guard, None).await;
+                }
+            }
+            (candidate, true, STOP_POST_KILL_DRAIN)
+        }
+    };
+
+    tasks.transition_to_draining(&id, candidate_reason.clone());
+
+    // Bounded pipe drain
+    let (output_drain_incomplete, stdout_opt, stderr_opt, stopped_during_drain) =
+        drain_background_pipes(stdout_task, stderr_task, drain_cap, stop_notify.as_deref()).await;
+
+    // Cleanup controlled pgid
+    let mut reason = if stopped_during_drain {
+        tasks.stop_reason(&id).unwrap_or(candidate_reason.clone())
+    } else {
+        candidate_reason.clone()
+    };
+    let cleanup_outcome = if stopped_during_drain {
+        terminate_controlled_pgid(&mut guard, true).await
+    } else {
+        tokio::select! {
+            biased;
+            outcome = terminate_controlled_pgid(&mut guard, grace_already_elapsed) => outcome,
+            _ = async { if let Some(notify) = &stop_notify { notify.notified().await } else { std::future::pending().await } } => {
+                reason = tasks.stop_reason(&id).unwrap_or(reason);
+                terminate_controlled_pgid(&mut guard, true).await
+            }
+            _ = async { if let Some(at) = deadline_at { tokio::time::sleep_until(at).await } else { std::future::pending().await } } => {
+                reason = TerminationReason::TimedOut;
+                terminate_controlled_pgid(&mut guard, true).await
+            }
+        }
+    };
+
+    // Reap leader
+    let _ = reap_leader(&mut guard);
+
+    if let (Some(stdout), Some(stderr)) = (stdout_opt, stderr_opt) {
+        *output.lock().expect("task output") = combined_output(&stdout, &stderr);
+    }
+
+    // Drop out_tx so stream channel closes, then await output pump task
+    drop(out_tx);
+    if let Some(pump) = pump_handle {
+        let _ = pump.await;
+    }
+
+    // Observe asynchronous writer failures before publishing the completion event.
+    if let Some(store) = tasks.log_store() {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+            Ok(Ok(()))
+        ) {
+            store.mark_incomplete(&id, "writer_flush_unconfirmed");
+        }
+    }
+
+    let timed_out_during_drain = !stopped_during_drain
+        && output_drain_incomplete
+        && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
+    let final_candidate = if timed_out_during_drain {
+        TerminationReason::TimedOut
+    } else {
+        reason
+    };
+
+    // Single converge/commit terminal point
+    tasks.commit_terminal(
+        &id,
+        final_candidate,
+        cleanup_outcome.cleanup_unconfirmed,
+        output_drain_incomplete,
+        None,
+    );
+
+    drop(state_file);
+}
+
+#[async_trait]
+impl Tool for BashTool {
+    type Args = BashArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "bash"
+    }
+
+    fn description(&self) -> &'static str {
+        if self.can_background_bash {
+            "Run a bash command and return its output.\n\n\
+             Usage notes:\n\
+             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks default to a 10 hour total runtime limit; explicit positive timeout applies end-to-end.\n\
+             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
+             - Output exceeding 32768 bytes is truncated in the middle.\n\
+             - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
+             - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
+        } else {
+            "Run a bash command and return its output.\n\n\
+             Usage notes:\n\
+             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms.\n\
+             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
+             - Output exceeding 32768 bytes is truncated in the middle."
+        }
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        let mut schema = crate::schema::generate_schema::<Self::Args>();
+        if !self.can_background_bash {
+            if let Some(props) = schema
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                props.remove("block_until_ms");
+                if let Some(timeout) = props
+                    .get_mut("timeout")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    timeout.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(
+                            "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min)."
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+            if let Some(required) = schema
+                .get_mut("required")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                required.retain(|item| item.as_str() != Some("block_until_ms"));
+            }
+        }
+        schema
+    }
+
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        let summary = summary(&args);
+        if !self.can_background_bash && args.block_until_ms.is_some() {
+            return ToolRunResult::new(
+                false,
+                "background bash is disabled for this role",
+                summary,
+            );
+        }
+        let immediate_bg = args.block_until_ms == Some(0);
+        let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
+        let timeout_ms = match args.timeout {
+            Some(t) if t > 0 => Some(t.min(300_000)),
+            _ if !immediate_bg && !has_wait => Some(120_000),
+            _ => None,
+        };
+        let snapshot = snapshot_state(&self.state, ctx);
+        if !self.backend.is_native()
+            || ctx.output_observer.is_some()
+            || ctx.terminal_observer.is_some()
+            || ctx.sandbox == crate::SandboxRequirement::Required
+        {
+            return self
+                .run_external(
+                    ctx,
+                    &args,
+                    summary,
+                    immediate_bg,
+                    has_wait,
+                    timeout_ms,
+                    snapshot,
+                )
+                .await;
+        }
+
+        let reservation = if immediate_bg || has_wait {
+            match self.tasks.reserve_capacity() {
+                Ok(res) => Some(res),
+                Err(err) => {
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to reserve background task capacity: {err}"),
+                        summary,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        if immediate_bg {
+            let reservation = reservation.unwrap();
+            let wrapped = snapshot.wrap_restore_only(&args.command);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-lc")
+                .arg(&wrapped)
+                .current_dir(&ctx.cwd)
+                .stdin(Stdio::null());
+            let (guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    reservation.release_start_failed();
+                    return spawn_failed(summary, err);
+                }
+            };
+
+            let pgid = guard.pgid();
+            let spawned_at = tokio::time::Instant::now();
+            let deadline_at = Some(
+                spawned_at
+                    + timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(self.background_max_runtime),
+            );
+            let output = Arc::new(Mutex::new(String::new()));
+            let pump_handle = ctx
+                .output_pump_slot
+                .as_ref()
+                .and_then(|slot| slot.lock().ok()?.take());
+            let id = self.tasks.register_reserved_full(
+                reservation,
+                args.command.clone(),
+                pgid,
+                output.clone(),
+                args.description.clone(),
+                ctx.call_id.clone(),
+                Some(ctx.cwd.to_string_lossy().to_string()),
+            );
+            let log_sink = Arc::new(Mutex::new(LogSink::Attached(
+                self.tasks.clone(),
+                id.clone(),
+            )));
+            let (stdout_task, stderr_task) = take_pipes(
+                rx_stdout,
+                rx_stderr,
+                Some(output.clone()),
+                ctx.output.clone(),
+                log_sink,
+            );
+
+            let tasks_clone = self.tasks.clone();
+            let pipe_drain_timeout = self.pipe_drain_timeout;
+            let out_tx = ctx.output.clone();
+            let waiter_id = id.clone();
+            let waiter_output = output.clone();
+            tokio::spawn(async move {
+                run_background_waiter(
+                    waiter_id,
+                    guard,
+                    stdout_task,
+                    stderr_task,
+                    waiter_output,
+                    deadline_at,
+                    tasks_clone,
+                    pipe_drain_timeout,
+                    pump_handle,
+                    out_tx,
+                    None,
+                )
+                .await;
+            });
+
+            let existing = output.lock().expect("task output").clone();
+            return ToolRunResult::new(true, background_prompt(&existing, &id), summary)
+                .with_display(execute_display(&args.command, Some(id), None));
+        }
+
+        let state_file = match private_state_file() {
+            Ok(file) => file,
+            Err(err) => {
+                if let Some(res) = reservation {
+                    res.release_start_failed();
+                }
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to create shell state file: {err}"),
+                    summary,
+                );
+            }
+        };
+        let state_path = state_file.path().to_path_buf();
+        let wrapped = snapshot.wrap_command(&args.command, &state_path);
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-lc")
+            .arg(&wrapped)
+            .current_dir(&ctx.cwd)
+            .stdin(Stdio::null());
+        let (mut guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(res) = reservation {
+                    res.release_start_failed();
+                }
+                return spawn_failed(summary, err);
+            }
+        };
+
+        let pgid = guard.pgid();
+        let call_id = ctx
+            .call_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let (mut transfer_rx, mut foreground_guard) =
+            self.registry.register_foreground(call_id.clone(), pgid);
+
+        let spawned_at = tokio::time::Instant::now();
+        let deadline_at = Some(
+            spawned_at
+                + timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(self.background_max_runtime),
+        );
+        let output = Arc::new(Mutex::new(String::new()));
+        let log_sink = Arc::new(Mutex::new(LogSink::Buffer {
+            bytes: Vec::new(),
+            dropped: 0,
+        }));
+        let (stdout_task, stderr_task) = take_pipes(
+            rx_stdout,
+            rx_stderr,
+            Some(output.clone()),
+            ctx.output.clone(),
+            log_sink.clone(),
+        );
+
+        let deadline_sleep = async {
+            if let Some(at) = deadline_at {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(deadline_sleep);
+
+        if has_wait {
+            let reservation = reservation.unwrap();
+            let block_dur = Duration::from_millis(args.block_until_ms.unwrap());
+            let mut transfer_rx_active = true;
+            let wait = loop {
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => {
+                        self.registry.mark_finishing(&call_id);
+                        break WaitHandoff::Cancelled;
+                    }
+                    _ = &mut deadline_sleep => {
+                        self.registry.mark_finishing(&call_id);
+                        break WaitHandoff::TimedOut;
+                    }
+                    req = &mut transfer_rx, if transfer_rx_active => {
+                        match req {
+                            Ok(req) => {
+                                self.registry.mark_transferred(&call_id);
+                                foreground_guard.mark_transferred();
+
+                                let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
+                                let explicit_deadline = if has_explicit_timeout {
+                                    deadline_at
+                                } else {
+                                    Some(spawned_at + self.background_max_runtime)
+                                };
+
+                                let pump_handle = ctx
+                                    .output_pump_slot
+                                    .as_ref()
+                                    .and_then(|slot| slot.lock().ok()?.take());
+                                let id = self.tasks.register_reserved_full(
+                                    reservation,
+                                    args.command.clone(),
+                                    pgid,
+                                    output.clone(),
+                                    args.description.clone(),
+                                    ctx.call_id.clone(),
+                                    Some(ctx.cwd.to_string_lossy().to_string()),
+                                );
+                                {
+                                    let mut sink = log_sink.lock().unwrap();
+                                    if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
+                                        &mut *sink,
+                                        LogSink::Attached(self.tasks.clone(), id.clone()),
+                                    ) {
+                                        if !bytes.is_empty() {
+                                            self.tasks.append_log_chunk(&id, &bytes);
+                                        }
+                                        if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
+                                    }
+                                }
+                                let existing = output.lock().expect("task output").clone();
+
+                                let tasks_clone = self.tasks.clone();
+                                let pipe_drain_timeout = self.pipe_drain_timeout;
+                                let out_tx = ctx.output.clone();
+                                let waiter_id = id.clone();
+                                let waiter_output = output.clone();
+                                tokio::spawn(async move {
+                                    run_background_waiter(
+                                        waiter_id,
+                                        guard,
+                                        stdout_task,
+                                        stderr_task,
+                                        waiter_output,
+                                        explicit_deadline,
+                                        tasks_clone,
+                                        pipe_drain_timeout,
+                                        pump_handle,
+                                        out_tx,
+                                        Some(state_file),
+                                    )
+                                    .await;
+                                });
+
+                                let _ = req.reply_to.send(Ok(id.clone()));
+                                return ToolRunResult::new(
+                                    true,
+                                    background_prompt(&existing, &id),
+                                    summary,
+                                )
+                                .with_display(execute_display(&args.command, Some(id), None));
+                            }
+                            Err(_) => {
+                                transfer_rx_active = false;
+                            }
+                        }
+                    }
+                    res = wait_leader_unreaped(&mut guard, None) => {
+                        self.registry.mark_finishing(&call_id);
+                        break WaitHandoff::Leader(res);
+                    }
+                    _ = tokio::time::sleep(block_dur) => {
+                        break WaitHandoff::Background;
+                    }
+                }
+            };
+
+            match wait {
+                WaitHandoff::Leader(leader_exit) => {
+                    reservation.release_foreground_completed();
+
+                    let drain_cap = self.pipe_drain_timeout;
+                    let remaining = deadline_at
+                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+                        .unwrap_or(drain_cap);
+                    let drain_timeout = drain_cap.min(remaining);
+                    let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
+                        drain_foreground_pipes(
+                            stdout_task,
+                            stderr_task,
+                            drain_timeout,
+                            &ctx.cancel,
+                        )
+                        .await;
+
+                    let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
+                        (
+                            terminate_controlled_pgid(&mut guard, true).await,
+                            false,
+                            true,
+                        )
+                    } else {
+                        cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                    };
+                    let _ = reap_leader(&mut guard);
+
+                    let mut combined = match (stdout_opt, stderr_opt) {
+                        (Some(out), Some(err)) => combined_output(&out, &err),
+                        _ => output.lock().expect("task output").clone(),
+                    };
+                    if drain_incomplete {
+                        combined.push_str("\noutput_drain_incomplete: output may be missing");
+                    }
+                    if cleanup.cleanup_unconfirmed {
+                        combined.push_str(
+                            "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                        );
+                    }
+
+                    if cleanup_cancelled {
+                        drop(state_file);
+                        return ToolRunResult::from_outcome(
+                            protocol::InvocationOutcome::Cancelled,
+                            prompt_text_from_combined(combined, "cancelled"),
+                            summary,
+                        );
+                    }
+
+                    let timed_out_during_drain = cleanup_timed_out
+                        || drain_incomplete
+                            && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
+
+                    if timed_out_during_drain {
+                        drop(state_file);
+                        return ToolRunResult::new(
+                            false,
+                            prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
+                            summary,
+                        );
+                    }
+
+                    match leader_exit {
+                        LeaderExit::Exited(0) => {
+                            apply_state_dump(&self.state, &state_path);
+                            drop(state_file);
+                            return foreground_result(
+                                !cleanup.cleanup_unconfirmed,
+                                prompt_text_from_combined(combined, "exit: 0"),
+                                summary,
+                                &args.command,
+                                None,
+                            );
+                        }
+                        LeaderExit::Exited(code) => {
+                            apply_state_dump(&self.state, &state_path);
+                            drop(state_file);
+                            return foreground_result(
+                                false,
+                                prompt_text_from_combined(combined, format!("exit: {code}")),
+                                summary,
+                                &args.command,
+                                None,
+                            );
+                        }
+                        LeaderExit::Signaled(sig) => {
+                            apply_state_dump(&self.state, &state_path);
+                            drop(state_file);
+                            return foreground_result(
+                                false,
+                                prompt_text_from_combined(combined, format!("signal: {sig}")),
+                                summary,
+                                &args.command,
+                                None,
+                            );
+                        }
+                        LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => {
+                            drop(state_file);
+                            return ToolRunResult::new(
+                                false,
+                                prompt_text_from_combined(combined, "exit: error"),
+                                summary,
+                            );
+                        }
+                    }
+                }
+                WaitHandoff::TimedOut => {
+                    reservation.release_foreground_completed();
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGTERM);
+                    }
+                    let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+                    tokio::pin!(term_wait);
+                    tokio::select! {
+                        _ = wait_leader_unreaped(&mut guard, None) => {}
+                        _ = &mut term_wait => {
+                            unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                            let _ = wait_leader_unreaped(&mut guard, None).await;
+                        }
+                    }
+
+                    let (_drain_incomplete, stdout_opt, stderr_opt) =
+                        drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
+
+                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
+                    let _ = reap_leader(&mut guard);
+
+                    drop(state_file);
+
+                    let combined = match (stdout_opt, stderr_opt) {
+                        (Some(out), Some(err)) => combined_output(&out, &err),
+                        _ => output.lock().expect("task output").clone(),
+                    };
+
+                    return ToolRunResult::new(
+                        false,
+                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
+                        summary,
+                    );
+                }
+                WaitHandoff::Cancelled => {
+                    reservation.release_foreground_completed();
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGTERM);
+                    }
+                    let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+                    tokio::pin!(term_wait);
+                    tokio::select! {
+                        _ = wait_leader_unreaped(&mut guard, None) => {}
+                        _ = &mut term_wait => {
+                            unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                            let _ = wait_leader_unreaped(&mut guard, None).await;
+                        }
+                    }
+
+                    let (_drain_incomplete, stdout_opt, stderr_opt) =
+                        drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
+
+                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
+                    let _ = reap_leader(&mut guard);
+
+                    drop(state_file);
+
+                    let combined = match (stdout_opt, stderr_opt) {
+                        (Some(out), Some(err)) => combined_output(&out, &err),
+                        _ => output.lock().expect("task output").clone(),
+                    };
+
+                    return ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
+                        prompt_text_from_combined(combined, "cancelled"),
+                        summary,
+                    );
+                }
+                WaitHandoff::Background => {
+                    self.registry.mark_transferred(&call_id);
+                    foreground_guard.mark_transferred();
+                    let pump_handle = ctx
+                        .output_pump_slot
+                        .as_ref()
+                        .and_then(|slot| slot.lock().ok()?.take());
+                    let id = self.tasks.register_reserved_full(
+                        reservation,
+                        args.command.clone(),
+                        pgid,
+                        output.clone(),
+                        args.description.clone(),
+                        ctx.call_id.clone(),
+                        Some(ctx.cwd.to_string_lossy().to_string()),
+                    );
+                    {
+                        let mut sink = log_sink.lock().unwrap();
+                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
+                            &mut *sink,
+                            LogSink::Attached(self.tasks.clone(), id.clone()),
+                        ) {
+                            if !bytes.is_empty() {
+                                self.tasks.append_log_chunk(&id, &bytes);
+                            }
+                            if dropped > 0 {
+                                self.tasks.mark_log_truncated(&id, dropped);
+                            }
+                        }
+                    }
+                    let existing = output.lock().expect("task output").clone();
+
+                    let tasks_clone = self.tasks.clone();
+                    let pipe_drain_timeout = self.pipe_drain_timeout;
+                    let out_tx = ctx.output.clone();
+                    let waiter_id = id.clone();
+                    let waiter_output = output.clone();
+                    tokio::spawn(async move {
+                        run_background_waiter(
+                            waiter_id,
+                            guard,
+                            stdout_task,
+                            stderr_task,
+                            waiter_output,
+                            deadline_at,
+                            tasks_clone,
+                            pipe_drain_timeout,
+                            pump_handle,
+                            out_tx,
+                            Some(state_file),
+                        )
+                        .await;
+                    });
+
+                    return ToolRunResult::new(true, background_prompt(&existing, &id), summary)
+                        .with_display(execute_display(&args.command, Some(id), None));
+                }
+            }
+        }
+
+        let mut transfer_rx_active = true;
+        let exit = loop {
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    self.registry.mark_finishing(&call_id);
+                    break ForegroundExit::Cancelled;
+                }
+                _ = &mut deadline_sleep => {
+                    self.registry.mark_finishing(&call_id);
+                    break ForegroundExit::TimedOut;
+                }
+                req = &mut transfer_rx, if transfer_rx_active => {
+                    match req {
+                        Ok(req) => {
+                            match self.tasks.reserve_capacity() {
+                                Ok(reservation) => {
+                                    self.registry.mark_transferred(&call_id);
+                                    foreground_guard.mark_transferred();
+
+                                    let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
+                                    let explicit_deadline = if has_explicit_timeout {
+                                        deadline_at
+                                    } else {
+                                        Some(spawned_at + self.background_max_runtime)
+                                    };
+
+                                    let pump_handle = ctx
+                                        .output_pump_slot
+                                        .as_ref()
+                                        .and_then(|slot| slot.lock().ok()?.take());
+                                    let id = self.tasks.register_reserved_full(
+                                        reservation,
+                                        args.command.clone(),
+                                        pgid,
+                                        output.clone(),
+                                        args.description.clone(),
+                                        ctx.call_id.clone(),
+                                        Some(ctx.cwd.to_string_lossy().to_string()),
+                                    );
+                                    {
+                                        let mut sink = log_sink.lock().unwrap();
+                                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
+                                            &mut *sink,
+                                            LogSink::Attached(self.tasks.clone(), id.clone()),
+                                        ) {
+                                            if !bytes.is_empty() {
+                                                self.tasks.append_log_chunk(&id, &bytes);
+                                            }
+                                            if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
+                                        }
+                                    }
+                                    let existing = output.lock().expect("task output").clone();
+
+                                    let tasks_clone = self.tasks.clone();
+                                    let pipe_drain_timeout = self.pipe_drain_timeout;
+                                    let out_tx = ctx.output.clone();
+                                    let waiter_id = id.clone();
+                                    let waiter_output = output.clone();
+                                    tokio::spawn(async move {
+                                        run_background_waiter(
+                                            waiter_id,
+                                            guard,
+                                            stdout_task,
+                                            stderr_task,
+                                            waiter_output,
+                                            explicit_deadline,
+                                            tasks_clone,
+                                            pipe_drain_timeout,
+                                            pump_handle,
+                                            out_tx,
+                                            Some(state_file),
+                                        )
+                                        .await;
+                                    });
+
+                                    let _ = req.reply_to.send(Ok(id.clone()));
+                                    return ToolRunResult::new(
+                                        true,
+                                        background_prompt(&existing, &id),
+                                        summary,
+                                    )
+                                    .with_display(execute_display(&args.command, Some(id), None));
+                                }
+                                Err(cap_err) => {
+                                    let (new_tx, new_rx) = tokio::sync::oneshot::channel();
+                                    transfer_rx = new_rx;
+                                    transfer_rx_active = true;
+                                    self.registry.rollback_transfer(&call_id, pgid, new_tx);
+                                    let _ = req.reply_to.send(Err(crate::bridge::TransferError::CapacityFull(cap_err.to_string())));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            transfer_rx_active = false;
+                        }
+                    }
+                }
+                res = wait_leader_unreaped(&mut guard, None) => {
+                    self.registry.mark_finishing(&call_id);
+                    break ForegroundExit::Leader(res);
+                }
+            }
+        };
+
+        match exit {
+            ForegroundExit::Leader(leader_exit) => {
+                let drain_cap = self.pipe_drain_timeout;
+                let remaining = deadline_at
+                    .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+                    .unwrap_or(drain_cap);
+                let drain_timeout = drain_cap.min(remaining);
+                let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
+                    drain_foreground_pipes(stdout_task, stderr_task, drain_timeout, &ctx.cancel)
+                        .await;
+
+                let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
+                    (
+                        terminate_controlled_pgid(&mut guard, true).await,
+                        false,
+                        true,
+                    )
+                } else {
+                    cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                };
+                let _ = reap_leader(&mut guard);
+
+                let mut combined = match (stdout_opt, stderr_opt) {
+                    (Some(out), Some(err)) => combined_output(&out, &err),
+                    _ => output.lock().expect("task output").clone(),
+                };
+                if drain_incomplete {
+                    combined.push_str("\noutput_drain_incomplete: output may be missing");
+                }
+                if cleanup.cleanup_unconfirmed {
+                    combined.push_str(
+                        "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                    );
+                }
+
+                if cleanup_cancelled {
+                    drop(state_file);
+                    return ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
+                        prompt_text_from_combined(combined, "cancelled"),
+                        summary,
+                    );
+                }
+
+                let timed_out_during_drain = cleanup_timed_out
+                    || drain_incomplete
+                        && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
+
+                if timed_out_during_drain {
+                    drop(state_file);
+                    return ToolRunResult::new(
+                        false,
+                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
+                        summary,
+                    );
+                }
+
+                match leader_exit {
+                    LeaderExit::Exited(0) => {
+                        apply_state_dump(&self.state, &state_path);
+                        drop(state_file);
+                        foreground_result(
+                            !cleanup.cleanup_unconfirmed,
+                            prompt_text_from_combined(combined, "exit: 0"),
+                            summary,
+                            &args.command,
+                            None,
+                        )
+                    }
+                    LeaderExit::Exited(code) => {
+                        apply_state_dump(&self.state, &state_path);
+                        drop(state_file);
+                        foreground_result(
+                            false,
+                            prompt_text_from_combined(combined, format!("exit: {code}")),
+                            summary,
+                            &args.command,
+                            None,
+                        )
+                    }
+                    LeaderExit::Signaled(sig) => {
+                        apply_state_dump(&self.state, &state_path);
+                        drop(state_file);
+                        foreground_result(
+                            false,
+                            prompt_text_from_combined(combined, format!("signal: {sig}")),
+                            summary,
+                            &args.command,
+                            None,
+                        )
+                    }
+                    LeaderExit::OwnershipLost | LeaderExit::WaitError(_) => {
+                        drop(state_file);
+                        ToolRunResult::new(
+                            false,
+                            prompt_text_from_combined(combined, "exit: error"),
+                            summary,
+                        )
+                    }
+                }
+            }
+            ForegroundExit::TimedOut => {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+                tokio::pin!(term_wait);
+                tokio::select! {
+                    _ = wait_leader_unreaped(&mut guard, None) => {}
+                    _ = &mut term_wait => {
+                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                        let _ = wait_leader_unreaped(&mut guard, None).await;
+                    }
+                }
+
+                let (_drain_incomplete, stdout_opt, stderr_opt) =
+                    drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
+
+                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
+                let _ = reap_leader(&mut guard);
+
+                drop(state_file);
+
+                let combined = match (stdout_opt, stderr_opt) {
+                    (Some(out), Some(err)) => combined_output(&out, &err),
+                    _ => output.lock().expect("task output").clone(),
+                };
+
+                ToolRunResult::new(
+                    false,
+                    prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
+                    summary,
+                )
+            }
+            ForegroundExit::Cancelled => {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                let term_wait = tokio::time::sleep(SIGTERM_GRACE);
+                tokio::pin!(term_wait);
+                tokio::select! {
+                    _ = wait_leader_unreaped(&mut guard, None) => {}
+                    _ = &mut term_wait => {
+                        unsafe { libc::kill(-pgid, libc::SIGKILL); }
+                        let _ = wait_leader_unreaped(&mut guard, None).await;
+                    }
+                }
+
+                let (_drain_incomplete, stdout_opt, stderr_opt) =
+                    drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
+
+                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
+                let _ = reap_leader(&mut guard);
+
+                drop(state_file);
+
+                let combined = match (stdout_opt, stderr_opt) {
+                    (Some(out), Some(err)) => combined_output(&out, &err),
+                    _ => output.lock().expect("task output").clone(),
+                };
+
+                ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    prompt_text_from_combined(combined, "cancelled"),
+                    summary,
+                )
+            }
+        }
     }
 }
 

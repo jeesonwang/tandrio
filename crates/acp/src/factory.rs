@@ -538,7 +538,7 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
     SamplerConfig {
         base_url,
         api_key: None,
-        model: "nanobuild".into(),
+        model: "tandrio".into(),
         api_backend,
         auth_scheme: AuthScheme::None,
         headers,
@@ -553,8 +553,10 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: start.context.auth_generation,
-        provider_scope: protocol::ProviderScope::new(api_backend, "local", "nanobuild"),
+        provider_scope: protocol::ProviderScope::new(api_backend, "local", "tandrio"),
     }
 }
 
@@ -604,6 +606,8 @@ fn sampler_config_from_route_fallback(config: &ChildSessionConfig) -> SamplerCon
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: protocol::ProviderScope::new(backend, provider, model),
     }
@@ -628,7 +632,7 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
         .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
     Ok(RouteSnapshot {
         route_name: name.to_string(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: EndpointUpdate {
             base_url: overlay.base_url.clone(),
             api_key: None,
@@ -636,7 +640,7 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
             context_window_overridden: false,
@@ -646,8 +650,11 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::<ThinkingLevel, String>::new(),
     })

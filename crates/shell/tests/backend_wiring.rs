@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use protocol::{ExecutionOwner, WorkspaceIdentity};
 use sampler::{scripted_handle, EndpointUpdate};
 use shell::{
-    definition_fingerprint, AgentHost, ChildSessionConfig, ChildSessionFactory, ConfigRef,
-    ConfigSourceRef, EventDeliveryPolicy, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, RouteSnapshot, SessionCommand,
-    SessionInheritance, SessionWiring, ToolBackends,
+    default_child_role, definition_fingerprint, AgentHost, ChildSessionConfig, ChildSessionFactory,
+    ConfigRef, ConfigSourceRef, EventDeliveryPolicy, PersistedAgentDefinition,
+    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ReloadRequest,
+    RouteSnapshot, SessionCommand, SessionInheritance, SessionWiring, SpawnRequest, ToolBackends,
+    DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, watch, Notify};
@@ -18,10 +19,10 @@ use tokio_util::sync::CancellationToken;
 use tools::{
     workspace_mutations, BackendError, BackendErrorKind, BackendOperationContext, DiffLineKind,
     DirectoryEntry, DirectoryEntryKind, EditKind, FileBackend, FileChangeCall, FileIntent,
-    NativeCommandBackend, PathIdentity, PermissionPolicy, PermissionPreview, PermissionRule,
-    ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, TextRevision, TextSnapshot,
-    Tool, ToolContext, ToolDisplayData, WriteGuarantee, WritePathGuard, WritePrecondition,
-    WriteReceipt,
+    ForkTurns, NativeCommandBackend, PathIdentity, PermissionPolicy, PermissionPreview,
+    PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy,
+    TextRevision, TextSnapshot, Tool, ToolContext, ToolDisplayData, ToolScope, WaitBounds,
+    WriteGuarantee, WritePathGuard, WritePrecondition, WriteReceipt,
 };
 
 const EDITOR_TEXT: &str = "editor-body";
@@ -483,6 +484,8 @@ fn sampler_config() -> sampler::SamplerConfig {
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
@@ -512,7 +515,7 @@ async fn preview_commit_and_ledger_share_authority() {
     let agents = cwd.join("AGENTS.md");
     discovery.insert(agents.clone(), "REMOTE-AGENTS-MARKER\n");
     let skill = cwd
-        .join(".nanobuild")
+        .join(".tandrio")
         .join("skills")
         .join("remote-skill")
         .join("SKILL.md");
@@ -648,7 +651,7 @@ async fn preview_commit_and_ledger_share_authority() {
     let parent_shell_state_owner = handle.shell_state_owner().unwrap();
     let child_shell_state_owner = child.shell_state_owner().unwrap();
     assert_ne!(parent_shell_state_owner, child_shell_state_owner);
-    assert!(tools::FileOpLock::ptr_eq(
+    assert!(!tools::FileOpLock::ptr_eq(
         &handle.file_op_lock().unwrap(),
         &child.file_op_lock().unwrap()
     ));
@@ -728,20 +731,62 @@ fn workspace_of(cwd: &Path) -> WorkspaceIdentity {
 
 async fn child_of(parent: &shell::SessionHandle, cwd: &Path) -> shell::SessionHandle {
     let inherited: SessionInheritance = parent.inheritance().expect("inheritance");
-    let factory = ChildSessionFactory::new(
-        parent.permission(),
-        parent.file_op_lock().unwrap(),
-        cwd.join("children"),
-    )
-    .with_inherited(inherited)
-    .with_delivery(EventDeliveryPolicy::Reliable(protocol::ContentBudget::new(
-        8, 1024,
-    )))
-    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(parent.permission(), cwd.join("children"))
+        .with_inherited(inherited)
+        .with_delivery(EventDeliveryPolicy::Reliable(protocol::ContentBudget::new(
+            8, 1024,
+        )))
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
     factory
-        .create(child_config(cwd.to_path_buf()))
+        .create(child_spawn_req(child_config(cwd.to_path_buf())))
         .await
         .expect("child")
+        .0
+}
+
+fn child_spawn_req(config: ChildSessionConfig) -> SpawnRequest {
+    let cwd = config.cwd.clone();
+    SpawnRequest {
+        parent_config: config,
+        parent_origins: Default::default(),
+        parent_items: Vec::new(),
+        parent_is_mid_turn: false,
+        parent_session_path: cwd.join("parent.jsonl"),
+        parent_session_id: "root-session".into(),
+        parent_path: "/root".into(),
+        root_session_id: "root-session".into(),
+        agent_path: "/root/child".into(),
+        initial_task: String::new(),
+        agent_type: None,
+        fork_turns: ForkTurns::None,
+        model: None,
+        reasoning_effort: None,
+        role_catalog: agent::RoleCatalog::builtin(),
+        default_thinking_level: protocol::ThinkingLevel::Medium,
+        live_root_policy: None,
+        caller_taint: None,
+        inbox_drainer: None,
+        waiting_counter: None,
+        child_control_slot: None,
+    }
+}
+
+fn child_reload_req(config: ChildSessionConfig, session_path: PathBuf) -> ReloadRequest {
+    ReloadRequest {
+        config,
+        origins: Default::default(),
+        session_path,
+        root_session_id: "root-session".into(),
+        parent_session_id: "root-session".into(),
+        session_id: "child-session".into(),
+        agent_path: "/root/child".into(),
+        role_catalog: agent::RoleCatalog::builtin(),
+        live_root_policy: None,
+        caller_taint: None,
+        inbox_drainer: None,
+        waiting_counter: None,
+        child_control_slot: None,
+    }
 }
 
 fn child_config(cwd: PathBuf) -> ChildSessionConfig {
@@ -757,6 +802,8 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         max_completion_tokens: 512,
         context_window_overridden: true,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
@@ -770,6 +817,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         reasoning: false,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
+        parallel_tool_calls: None,
     };
     let definition = agent::AgentDefinition::builtin();
     let policy = SessionPolicy::default();
@@ -778,6 +826,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         cwd: cwd.clone(),
         ..DiscoveryRoots::default()
     };
+    let role = default_child_role();
     let reload_spec = PersistedChildConfig {
         version: 1,
         cwd: cwd.clone(),
@@ -795,10 +844,19 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         },
         mcp: BTreeMap::new(),
         credential_refs: Vec::new(),
+        role_name: role.name.clone(),
+        role_instructions: role.instructions.clone(),
+        effective_tool_scope: ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: ForkTurns::None,
+        wait_bounds: WaitBounds::default(),
+        max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
     ChildSessionConfig {
         cwd,
         definition,
+        routes: vec![route.clone()],
         route,
         thinking_level: None,
         policy,
@@ -807,6 +865,10 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         discovery_roots,
         auto_compact_threshold_percent: 85,
         max_turns: 4,
+        role,
+        effective_tool_scope: ToolScope::All,
+        can_background_bash: true,
+        initial_items: None,
         reload_spec,
     }
 }
@@ -956,7 +1018,7 @@ async fn remote_discovery_session() -> (
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let discovery = MemFile::new("remote-discovery");
     let skill = cwd
-        .join(".nanobuild")
+        .join(".tandrio")
         .join("skills")
         .join("remote-skill")
         .join("SKILL.md");
@@ -1071,18 +1133,14 @@ async fn child_explicit_discovery_does_not_keep_disk_skills() {
     let (dir, cwd, discovery, parent) = remote_discovery_session().await;
     let gate = discovery.arm_list_gate();
     let inherited = parent.inheritance().expect("inheritance");
-    let factory = ChildSessionFactory::new(
-        parent.permission(),
-        parent.file_op_lock().unwrap(),
-        cwd.join("children"),
-    )
-    .with_inherited(inherited)
-    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(parent.permission(), cwd.join("children"))
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let finished = Arc::new(AtomicBool::new(false));
     let finished_flag = Arc::clone(&finished);
     let child_cwd = cwd.clone();
     let create = tokio::spawn(async move {
-        let result = factory.create(child_config(child_cwd)).await;
+        let result = factory.create(child_spawn_req(child_config(child_cwd))).await;
         finished_flag.store(true, Ordering::SeqCst);
         result
     });
@@ -1093,7 +1151,7 @@ async fn child_explicit_discovery_does_not_keep_disk_skills() {
         "disk skills must not be published before discovery finishes"
     );
     gate.release();
-    let child = tokio::time::timeout(std::time::Duration::from_secs(2), create)
+    let (child, _) = tokio::time::timeout(std::time::Duration::from_secs(2), create)
         .await
         .expect("woken child discovery")
         .expect("child task")
@@ -1117,14 +1175,13 @@ async fn child_explicit_discovery_does_not_keep_disk_skills() {
     failing.reload_spec.skills = failing.skills.clone();
     let failed = ChildSessionFactory::new(
         parent.permission(),
-        parent.file_op_lock().unwrap(),
         dir.path().join("failed-children"),
     )
     .with_inherited(parent.inheritance().expect("inheritance"))
     .with_sampler_factory(|_| scripted_handle(vec![]).0)
-    .create(failing)
+    .create(child_spawn_req(failing))
     .await;
-    if let Ok(handle) = failed {
+    if let Ok((handle, _)) = failed {
         let names: Vec<_> = handle
             .skills_status()
             .iter()
@@ -1797,17 +1854,16 @@ async fn remote_git_ancestor_discovery_stays_in_authorized_roots_and_keeps_order
         .map(|item| format!("{item:?}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let factory = ChildSessionFactory::new(
-        handle.permission(),
-        handle.file_op_lock().unwrap(),
-        parent.join("child-sessions"),
-    )
-    .with_inherited(handle.inheritance().unwrap())
-    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(handle.permission(), parent.join("child-sessions"))
+        .with_inherited(handle.inheritance().unwrap())
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let mut config = child_config(cwd.clone());
     config.discovery_roots.git_root = Some(parent.clone());
     config.reload_spec.discovery_roots.git_root = Some(parent.clone());
-    let child = factory.create(config.clone()).await.unwrap();
+    let (child, _) = factory
+        .create(child_spawn_req(config.clone()))
+        .await
+        .unwrap();
     assert_eq!(
         child.extensions().discovery_roots().git_root.as_deref(),
         Some(repo.as_path()),
@@ -1831,7 +1887,10 @@ async fn remote_git_ancestor_discovery_stays_in_authorized_roots_and_keeps_order
     })
     .await
     .expect("child history writer stopped before reload");
-    let reloaded = factory.reload(config, child_path).await.unwrap();
+    let reloaded = factory
+        .reload(child_reload_req(config, child_path))
+        .await
+        .unwrap();
     assert_eq!(
         reloaded.extensions().discovery_roots().git_root.as_deref(),
         Some(repo.as_path()),
@@ -1873,7 +1932,7 @@ async fn remote_skill_prompt_session(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
-    let skill = cwd.join(".nanobuild/skills/remote-skill/SKILL.md");
+    let skill = cwd.join(".tandrio/skills/remote-skill/SKILL.md");
     let discovery = MemFile::new("remote-skill-prompt").insert(
         skill.clone(),
         "---\nname: remote-skill\ndescription: remote skill\n---\nREMOTE-SKILL-CONTENT\n",
@@ -2272,18 +2331,17 @@ async fn workspace_scope_child_outside_is_rejected_before_remote_discovery() {
     };
     let factory = ChildSessionFactory::new(
         Arc::new(tools::AtomicPermission::allow_all()),
-        workspace_mutations().lock_for(&"editor".to_string()),
         root.join("children"),
     )
     .with_inherited(inherited)
     .with_sampler_factory(|_| scripted_handle(vec![]).0);
-    let result = factory.create(child_config(outside)).await;
+    let result = factory.create(child_spawn_req(child_config(outside))).await;
     match result {
-        Ok(child) => {
+        Ok((child, _)) => {
             child.shutdown().await.unwrap();
             panic!("child outside scope was accepted");
         }
-        Err(error) => assert!(error.to_string().contains("workspace"), "{error}"),
+        Err(error) => assert!(format!("{error:?}").contains("workspace"), "{error:?}"),
     }
     assert_eq!(
         files.read_attempts.load(Ordering::SeqCst),
@@ -2324,14 +2382,10 @@ async fn workspace_scope_handles_session_preserves_distinct_child_discovery_back
         wiring().with_backends(workspace, backends),
     );
     let inherited = parent.inheritance().unwrap();
-    let factory = ChildSessionFactory::new(
-        parent.permission(),
-        parent.file_op_lock().unwrap(),
-        root.join("children"),
-    )
-    .with_inherited(inherited)
-    .with_sampler_factory(|_| scripted_handle(vec![]).0);
-    let child = factory.create(child_config(cwd)).await.unwrap();
+    let factory = ChildSessionFactory::new(parent.permission(), root.join("children"))
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let (child, _) = factory.create(child_spawn_req(child_config(cwd))).await.unwrap();
     let history = child.items().await.unwrap();
     let text = history
         .iter()
@@ -2478,15 +2532,14 @@ async fn workspace_scope_reaches_root_child_and_reloaded_child_tools() {
     let root_seen = observe_workspace_scope(&parent).await;
     let inherited = parent.inheritance().unwrap();
     assert_eq!(inherited.authorized_workspace, Some(workspace.clone()));
-    let factory = ChildSessionFactory::new(
-        parent.permission(),
-        parent.file_op_lock().unwrap(),
-        root.join("children"),
-    )
-    .with_inherited(inherited)
-    .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let factory = ChildSessionFactory::new(parent.permission(), root.join("children"))
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
     let config = child_config(cwd);
-    let child = factory.create(config.clone()).await.unwrap();
+    let (child, _) = factory
+        .create(child_spawn_req(config.clone()))
+        .await
+        .unwrap();
     let child_seen = observe_workspace_scope(&child).await;
     let child_inherited = child.inheritance().unwrap();
     assert_eq!(
@@ -2508,7 +2561,10 @@ async fn workspace_scope_reaches_root_child_and_reloaded_child_tools() {
     })
     .await
     .expect("child writer stopped before reload");
-    let reloaded = factory.reload(config, child_path).await.unwrap();
+    let reloaded = factory
+        .reload(child_reload_req(config, child_path))
+        .await
+        .unwrap();
     let reloaded_seen = observe_workspace_scope(&reloaded).await;
     reloaded.shutdown().await.unwrap();
     parent.shutdown().await.unwrap();
@@ -2542,26 +2598,27 @@ async fn workspace_scope_synthetic_never_becomes_authorized_in_descendants() {
     };
     let factory = ChildSessionFactory::new(
         Arc::new(tools::AtomicPermission::allow_all()),
-        lock,
         root.join("children"),
     )
     .with_inherited(inherited)
     .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
-    let child = factory.create(child_config(root.clone())).await.unwrap();
+    let (child, _) = factory
+        .create(child_spawn_req(child_config(root.clone())))
+        .await
+        .unwrap();
     let child_seen = observe_workspace_scope(&child).await;
     let inherited = child.inheritance().unwrap();
     assert_eq!(
         inherited.authorized_workspace, None,
         "legacy fallback must remain unknown"
     );
-    let grandchild_factory = ChildSessionFactory::new(
-        child.permission(),
-        child.file_op_lock().unwrap(),
-        root.join("grandchildren"),
-    )
-    .with_inherited(inherited)
-    .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
-    let grandchild = grandchild_factory.create(child_config(root)).await.unwrap();
+    let grandchild_factory = ChildSessionFactory::new(child.permission(), root.join("grandchildren"))
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let (grandchild, _) = grandchild_factory
+        .create(child_spawn_req(child_config(root)))
+        .await
+        .unwrap();
     let grandchild_seen = observe_workspace_scope(&grandchild).await;
     assert_eq!(grandchild.inheritance().unwrap().authorized_workspace, None);
     grandchild.shutdown().await.unwrap();
@@ -2590,18 +2647,17 @@ async fn workspace_scope_synthetic_cannot_authorize_remote_child_discovery() {
     };
     let factory = ChildSessionFactory::new(
         Arc::new(tools::AtomicPermission::allow_all()),
-        workspace_mutations().lock_for(&"editor".to_string()),
         root.join("children"),
     )
     .with_inherited(inherited)
     .with_sampler_factory(|_| scripted_handle(vec![]).0);
-    let result = factory.create(child_config(root)).await;
+    let result = factory.create(child_spawn_req(child_config(root))).await;
     match result {
-        Ok(child) => {
+        Ok((child, _)) => {
             child.shutdown().await.unwrap();
             panic!("unknown workspace authorized remote discovery");
         }
-        Err(error) => assert!(error.to_string().contains("workspace"), "{error}"),
+        Err(error) => assert!(format!("{error:?}").contains("workspace"), "{error:?}"),
     }
     assert_eq!(
         files.read_attempts.load(Ordering::SeqCst),

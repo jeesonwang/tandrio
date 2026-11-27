@@ -48,6 +48,22 @@ pub enum CheckpointTaint {
     },
 }
 
+impl CheckpointTaint {
+    pub fn is_blocking(&self) -> bool {
+        match self {
+            Self::BackgroundTask | Self::BashExecuted => false,
+            Self::IncompleteCheckpoint { .. }
+            | Self::UnsupportedFile { .. }
+            | Self::SnapshotIo { .. }
+            | Self::Subagent { .. } => true,
+        }
+    }
+}
+
+pub fn blocking_taints(taints: &[CheckpointTaint]) -> Vec<CheckpointTaint> {
+    taints.iter().filter(|t| t.is_blocking()).cloned().collect()
+}
+
 #[derive(Debug)]
 pub enum SnapshotOutcome {
     Captured(FileSnapshot),
@@ -275,6 +291,47 @@ pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<(
     file.write_all(&line).await?;
     file.flush().await?;
     file.sync_data().await
+}
+
+/// Merges a checkpoint's taints/snapshots into an existing point with the same `prompt_index`
+/// (e.g. a synthetic `BackgroundWake` anchored to an already-finalized user prompt), or appends
+/// cleanly if not yet present.
+pub async fn merge_or_append_point(path: &Path, point: &RewindPoint) -> std::io::Result<()> {
+    let mut points = match scan_points(path).await {
+        Ok(loaded) => loaded.points,
+        Err(RewindLoadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Vec::new()
+        }
+        Err(error) => return Err(std::io::Error::other(error.to_string())),
+    };
+    if let Some(existing) = points
+        .iter_mut()
+        .find(|p| p.prompt_index == point.prompt_index)
+    {
+        for (p, snap) in &point.before {
+            existing
+                .before
+                .entry(p.clone())
+                .or_insert_with(|| snap.clone());
+        }
+        for (p, snap) in &point.after {
+            existing.after.insert(p.clone(), snap.clone());
+        }
+        for taint in &point.taints {
+            existing.mark_taint(taint.clone());
+        }
+        return rewrite_points_atomic(path, &points).await;
+    }
+    if points
+        .last()
+        .is_some_and(|last| last.prompt_index > point.prompt_index)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rewind prompt index is not strictly increasing",
+        ));
+    }
+    append_point(path, point).await
 }
 
 pub async fn write_points_file(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
@@ -1095,6 +1152,69 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), original);
     }
 
+    #[tokio::test]
+    async fn rewind_transaction_allows_background_task_taint_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "now").unwrap();
+
+        let mut point = RewindPoint::new(1);
+        point.mark_taint(CheckpointTaint::BackgroundTask);
+        point.add_before(captured(dir.path(), &file));
+        point.set_after(captured(dir.path(), &file));
+
+        let taints = range_taints(std::slice::from_ref(&point), 1);
+        assert_eq!(taints, vec![CheckpointTaint::BackgroundTask]);
+        assert_eq!(blocking_taints(&taints), Vec::<CheckpointTaint>::new());
+
+        let plans = plan_rewind(std::slice::from_ref(&point), 1);
+        let txn_res = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-bg-taint".into(),
+            1,
+            &plans,
+            &[],
+            sidecar_suffix(&session, ".dummy-conv"),
+            sidecar_suffix(&session, ".dummy-meta"),
+            sidecar_suffix(&session, ".dummy-hist"),
+            &taints,
+            None,
+        )
+        .await;
+        assert!(txn_res.is_ok(), "prepare_rewind_transaction failed: {:?}", txn_res.err());
+
+        // Verify mixed [BackgroundTask, Subagent] still blocks on Subagent
+        let mut mixed_point = RewindPoint::new(1);
+        mixed_point.mark_taint(CheckpointTaint::BackgroundTask);
+        mixed_point.mark_taint(CheckpointTaint::Subagent {
+            reason: "subagent active".into(),
+        });
+        let mixed_taints = range_taints(std::slice::from_ref(&mixed_point), 1);
+        let blocking = blocking_taints(&mixed_taints);
+        assert_eq!(blocking.len(), 1);
+        assert!(matches!(blocking[0], CheckpointTaint::Subagent { .. }));
+
+        let mixed_err = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-mixed-taint".into(),
+            1,
+            &plans,
+            &[],
+            sidecar_suffix(&session, ".dummy-conv2"),
+            sidecar_suffix(&session, ".dummy-meta2"),
+            sidecar_suffix(&session, ".dummy-hist2"),
+            &mixed_taints,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(mixed_err, PrepareError::Taints(_)));
+    }
+
     async fn two_file_session() -> (
         tempfile::TempDir,
         PathBuf,
@@ -1649,6 +1769,131 @@ mod tests {
         assert_eq!(std::fs::read(&a).unwrap(), b"a-new");
         assert_eq!(std::fs::read(&b).unwrap(), b"b-new");
         let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn transaction_rolls_back_when_points_rename_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
+        crate::rewind_txn::txn_fault::fail_points_rename();
+        let err = txn.apply_points().await.unwrap_err();
+        assert_error_hides_payloads(&err);
+        guard.abort().await.unwrap();
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&chat.items().await.unwrap(), 2));
+        chat.push_indexed_user_message("after-points-failure".into(), 3)
+            .await
+            .unwrap();
+        assert!(jsonl_has_content(&session, "after-points-failure"));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn transaction_rollback_removes_new_points_after_post_rename_failure() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let points_path = rewind_points_path(&session);
+        assert!(!points_path.exists());
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        // Loading repairs missing checkpoints; model an external removal after load.
+        std::fs::remove_file(&points_path).unwrap();
+        assert!(!points_path.exists());
+        let jsonl_before = std::fs::read(&session).unwrap();
+        let meta_path = crate::usage::meta_path_for(&session);
+        let meta_before = std::fs::read(&meta_path).unwrap();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-new-points".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-new-points".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        txn.apply_files().await.unwrap();
+        crate::rewind_txn::txn_fault::fail_after_points_rename();
+        let err = txn.apply_points().await.unwrap_err();
+        assert_error_hides_payloads(&err);
+        guard.abort().await.unwrap();
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta_before);
+        assert_eq!(std::fs::read(&a).unwrap(), b"a-new");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b-new");
+        assert!(
+            !points_path.exists(),
+            "failed rewind must restore the original absence of a points sidecar"
+        );
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&chat.items().await.unwrap(), 2));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_removes_new_points_after_post_rename_failure() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let original = b"{\"type\":\"system\",\"content\":\"sys\"}\n";
+        std::fs::write(&session, original).unwrap();
+        let points_path = rewind_points_path(&session);
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-new-points-crash".into(),
+            1,
+            &[],
+            &[],
+            dir.path().join("conversation.tmp"),
+            dir.path().join("meta.tmp"),
+            PathBuf::new(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        crate::rewind_txn::txn_fault::fail_after_points_rename();
+        assert!(txn.apply_points().await.is_err());
+        drop(txn);
+
+        assert!(recover_incomplete_rewind(&session).await.unwrap().recovered);
+        assert_eq!(std::fs::read(&session).unwrap(), original);
+        assert!(
+            !points_path.exists(),
+            "crash recovery must restore the original absence of a points sidecar"
+        );
+        assert!(!rewind_txn_path(&session).exists());
     }
 
     #[tokio::test]

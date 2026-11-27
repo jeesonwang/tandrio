@@ -648,7 +648,7 @@ async fn background_output_releases_content(start_next_turn: bool) {
             vec![tool(
                 "bash-bg",
                 "bash",
-                &format!(r#"{{"command":"{command}","background":true}}"#),
+                &format!(r#"{{"command":"{command}","block_until_ms":0}}"#),
             )],
         ),
         finish(
@@ -1862,8 +1862,8 @@ async fn v2_get_task_output_waits_for_background_output_to_be_written() {
 
     let args = json!({
         "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
-        "background": true,
-        "timeout": 30_000,
+        "block_until_ms": 0,
+        "timeout_ms": 30_000,
     });
     let started = Arc::new(Notify::new());
     let (events_tx, events_rx) = oneshot::channel();

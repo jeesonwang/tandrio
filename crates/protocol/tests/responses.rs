@@ -13,7 +13,7 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
     ConversationRequest::new(
         scope(ApiBackend::Responses, "test", "grok-4"),
         vec![
-            ConversationItem::system("you are nanobuild"),
+            ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
                 assistant_text,
@@ -129,6 +129,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -182,6 +183,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -214,6 +216,7 @@ fn empty_id_only_reasoning_is_skipped() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -589,4 +592,19 @@ fn function_call_does_not_reuse_reasoning_from_a_previous_response() {
         assert_eq!(calls[1]["call_id"], "c2");
         assert!(calls[1].get("id").is_none(), "{}", calls[1]);
     }
+}
+
+#[test]
+fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
+    let mut req = sample_req("{}", "").with_parallel_tool_calls(true);
+    let body = encode_responses(&req).unwrap();
+    assert_eq!(body["parallel_tool_calls"], serde_json::json!(true));
+
+    req.parallel_tool_calls = Some(false);
+    let body = encode_responses(&req).unwrap();
+    assert_eq!(body["parallel_tool_calls"], serde_json::json!(false));
+
+    req.tool_choice = ToolChoice::None;
+    let body = encode_responses(&req).unwrap();
+    assert!(body.get("parallel_tool_calls").is_none());
 }

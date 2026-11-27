@@ -1,6 +1,6 @@
 # Task4 stdio budget evidence and unfinished lifecycle work
 
-This private auxiliary target calls the actual `Gateway::serve_stdio`, original connection ContentBudget and real process stdin/stdout. It is separate from the actual nanobuild CLI target in `crates/nanobuild/tests/stdio_cleanup.rs`.
+This private auxiliary target calls the actual `Gateway::serve_stdio`, original connection ContentBudget and real process stdin/stdout. It is separate from the actual tandrio CLI target in `crates/tandrio/tests/stdio_cleanup.rs`.
 
 The isolated child allocator observes actual successful 8 MiB/alignment1 piper allocations and deallocations. During each allocation it reads the same existing ledger; no fixture creates a substitute ledger, manually reserves pipe credit, swaps budgets, reduces the 128 MiB frame limit, or allocates dummy 8 MiB blocks. Parent wire payloads remain outside the observed child. For blocked-output cases, a test-only Python helper fills the real stdout OS pipe with whitespace while the parent delays reading; the original descriptor flags are restored before the Gateway writes. The tests require the affected response ticket to remain unflushed until the parent drains the pipe.
 
@@ -16,7 +16,7 @@ Evidence, commands, failures and exact source/log hashes are under `.superpowers
 
 ```sh
 /private/tmp/acp-cargo-low-disk test --offline --locked -p acp --test stdio_budget_accounting -- --nocapture
-/private/tmp/acp-cargo-low-disk test --offline --locked -p nanobuild --test stdio_cleanup -- --nocapture
+/private/tmp/acp-cargo-low-disk test --offline --locked -p tandrio --test stdio_cleanup -- --nocapture
 ```
 
 The latter target contains an actual default5s/30s CLI case, but that default case has NOT been run at this handoff. The short 50ms/200ms CLI case passed, correctly reported the still-unconfirmed actual stdin and retirement thread, and exited1. Its empty connection does not prove in-flight session/helper total deadlines. Additional normal-EOF and physically confirmed stdout-error cases remain OPEN.

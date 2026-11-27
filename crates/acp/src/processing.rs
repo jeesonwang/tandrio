@@ -479,6 +479,14 @@ mod background_source_tests {
                 for index in 0..depth {
                     event = SessionEvent::SubagentTranscript {
                         agent_id: format!("child-{index}"),
+                        correlation: shell::AgentEventCorrelation {
+                            root_session_id: String::new(),
+                            parent_session_id: None,
+                            session_id: format!("child-{index}"),
+                            agent_path: format!("/root/child-{index}"),
+                            turn_id: None,
+                            tool_call_id: None,
+                        },
                         event: Box::new(event),
                         source: None,
                         generation: 1,

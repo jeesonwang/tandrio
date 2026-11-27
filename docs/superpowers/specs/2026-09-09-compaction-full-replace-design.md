@@ -1,4 +1,4 @@
-# nanobuild 压缩改为 full-replace
+# Tandrio 压缩改为 full-replace
 
 日期：2026-09-09
 状态：已审阅，已实现。Layer 1 闸门 / suppress（「每 Prompt 一次成功 compact」「本轮 auto_compact_suppressed bool」）已由 [2026-09-18-compaction-strategy-design.md](./2026-09-18-compaction-strategy-design.md) 取代；Layer 2 结构化 verbatim / fitted / lossy 阶梯已落地（见本文「输入降级」与 2026-09-18 §2 / §5 / §8）。本文骨架、working tail、摘要阶梯与跨压 rewind sidecar 仍有效。  
@@ -16,7 +16,7 @@
 - 一轮里再长的工具输出也不算可压内容
 - `/compact` 在「1 轮很长的编码会话」上对用户表现为空操作
 
-grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的模型上下文里 **不保留 assistant / tool 原文**。grok-build 留下 system + 最后一条真用户问题 + continuation 摘要；Codex local 留下截断后的用户原文列表 + 摘要。nanobuild 窗口更小、本地/兼容模型更常见，采用 grok-build 的骨架（只留最后一条 User），不采用 Codex 的「最多 20k tokens 用户原文」。
+grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的模型上下文里 **不保留 assistant / tool 原文**。grok-build 留下 system + 最后一条真用户问题 + continuation 摘要；Codex local 留下截断后的用户原文列表 + 摘要。Tandrio 窗口更小、本地/兼容模型更常见，采用 grok-build 的骨架（只留最后一条 User），不采用 Codex 的「最多 20k tokens 用户原文」。
 
 ## 目标
 
@@ -40,8 +40,8 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 替换策略 | full-replace，丢掉全部 assistant / tool / reasoning / 旧 User | grok-build 与 Codex 都丢掉 tool 原文；nanobuild 的痛点是单轮 tool dump，留 tail 压不下去 |
-| 骨架 | `[System, last User, ≤16k working tail, continuation, 可选 AGENTS/runtime reminder]` | grok-build 的 last_user + summary；nanobuild 另留本轮 working tail，并把 AGENTS/runtime 写进骨架（启动链 AGENTS 仍在 System） |
+| 替换策略 | full-replace，丢掉全部 assistant / tool / reasoning / 旧 User | grok-build 与 Codex 都丢掉 tool 原文；Tandrio 的痛点是单轮 tool dump，留 tail 压不下去 |
+| 骨架 | `[System, last User, ≤16k working tail, continuation, 可选 AGENTS/runtime reminder]` | grok-build 的 last_user + summary；Tandrio 另留本轮 working tail，并把 AGENTS/runtime 写进骨架（启动链 AGENTS 仍在 System） |
 | 摘要载体 | 继续 `SystemReminder`，加 continuation 前缀 | 不学 Codex 把摘要伪装成 user；与 stationarity nudge 同一 item 类型 |
 | 可压判定 | 存在 droppable item，而不是 User 条数 ≥ 3 | 一轮 tool 会话必须能压；已是骨架则 `nothing to compact` |
 | Droppable | 非最后一条的 `User`，以及任何 `Assistant` / `ToolResult` / `Reasoning` / `BackendToolCall` | 单独的旧摘要 / AGENTS / stationarity reminder 不构成「有东西可压」，避免对骨架反复摘要 |
@@ -59,7 +59,7 @@ grok-build 与 Codex 都是 **full-replace**：摘要整段对话，替换后的
 
 ### 可压判定
 
-纯函数，放在 `nanobuild-chat`（取代 `split_for_compact`）：
+纯函数，放在 `tandrio-chat`（取代 `split_for_compact`）：
 
 ```rust
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
@@ -232,19 +232,19 @@ Incorporate this context into the relevant sections.
 
 | 文件 | 变化 |
 | --- | --- |
-| `crates/nanobuild-chat/src/compact.rs` | 删除 `split_for_compact` / `CompactSplit`；新增 `is_compactable`、`last_user_index`、`assemble_compacted_history` |
-| `crates/nanobuild-chat/src/lib.rs` | 导出新符号，去掉旧导出 |
-| `crates/nanobuild-shell/src/session/compact.rs` | full-replace 编排、结构化 prompt、清洗、阶梯、去掉 `COMPACT_KEEP_USER_TURNS` 与 `COMPACT_STUB`；`compact_chat` 接受 `focus: Option<&str>` |
-| `crates/nanobuild-shell/src/session/commands.rs` | `Compact { focus: Option<String>, respond_to }` |
-| `crates/nanobuild-shell/src/session/actor.rs` | 传入 focus；busy 时第二次 Compact 仍拒 |
-| `crates/nanobuild-shell/src/session/turn.rs` | auto/overflow 调 `compact_chat(..., None)`；闸门与 suppress 见 2026-09-18 |
-| `crates/nanobuild/src/input.rs` | `SlashCommand::Compact { focus: Option<String> }` |
-| `crates/nanobuild/src/session_ui.rs` | 把 focus 送进 command |
-| `crates/nanobuild/src/tui/slash.rs` | help 文案 |
+| `crates/tandrio-chat/src/compact.rs` | 删除 `split_for_compact` / `CompactSplit`；新增 `is_compactable`、`last_user_index`、`assemble_compacted_history` |
+| `crates/tandrio-chat/src/lib.rs` | 导出新符号，去掉旧导出 |
+| `crates/tandrio-shell/src/session/compact.rs` | full-replace 编排、结构化 prompt、清洗、阶梯、去掉 `COMPACT_KEEP_USER_TURNS` 与 `COMPACT_STUB`；`compact_chat` 接受 `focus: Option<&str>` |
+| `crates/tandrio-shell/src/session/commands.rs` | `Compact { focus: Option<String>, respond_to }` |
+| `crates/tandrio-shell/src/session/actor.rs` | 传入 focus；busy 时第二次 Compact 仍拒 |
+| `crates/tandrio-shell/src/session/turn.rs` | auto/overflow 调 `compact_chat(..., None)`；闸门与 suppress 见 2026-09-18 |
+| `crates/tandrio/src/input.rs` | `SlashCommand::Compact { focus: Option<String> }` |
+| `crates/tandrio/src/session_ui.rs` | 把 focus 送进 command |
+| `crates/tandrio/src/tui/slash.rs` | help 文案 |
 | README / README.zh-CN | `/compact` 语义改为 full-replace，可带焦点 |
 | 上表所列测试 | 按新骨架改断言 |
 
-`nanobuild-chat` 保持纯函数、无 I/O。LLM 调用仍只在 shell `compact.rs`。
+`tandrio-chat` 保持纯函数、无 I/O。LLM 调用仍只在 shell `compact.rs`。
 
 ## 测试合同
 

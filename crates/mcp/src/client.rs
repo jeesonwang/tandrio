@@ -76,7 +76,7 @@ impl ClientHandler for SessionHandler {
         );
         ClientInfo::new(
             capabilities,
-            Implementation::new("nanobuild", env!("CARGO_PKG_VERSION")),
+            Implementation::new("tandrio", env!("CARGO_PKG_VERSION")),
         )
     }
 

@@ -783,7 +783,7 @@ fn bash_background(command: &str) -> ScriptedResponse {
             vec![ToolCall {
                 id: "terminal-bash".into(),
                 name: "bash".into(),
-                arguments: json!({"command":command,"background":true}).to_string(),
+                arguments: json!({"command":command,"block_until_ms":0}).to_string(),
             }],
         ),
     }])
@@ -1057,8 +1057,11 @@ fn route() -> shell::RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: Default::default(),
     }
@@ -1506,7 +1509,17 @@ pub async fn child_terminal_process() {
     let handle = cell.handle().clone();
     let control = handle.subagent_control().expect("real child manager");
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mut spawning = Box::pin(control.spawn("child terminal task".into(), &cancel));
+    let mut spawning = Box::pin(control.spawn_agent(
+        "worker",
+        "child terminal task".into(),
+        None,
+        tools::ForkTurns::None,
+        None,
+        None,
+        None,
+        "call-term-1",
+        &cancel,
+    ));
     let spawned = tokio::time::timeout(WAIT, async {
         loop {
             tokio::select! {
@@ -1522,8 +1535,8 @@ pub async fn child_terminal_process() {
     tokio::time::timeout(WAIT, async {
         loop {
             let completed = control.snapshots().await.unwrap().iter().any(|child| {
-                child.agent_id == spawned.agent_id
-                    && child.status == tools::SubagentStatus::Completed
+                child.canonical_path == spawned.task_name
+                    && child.status == tools::AgentStatus::Completed
             });
             if completed
                 && scene.active.is_empty()
@@ -1656,7 +1669,17 @@ pub async fn close_root_with_running_child_terminal() {
     let handle = cell.handle().clone();
     let control = handle.subagent_control().expect("real child manager");
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mut spawning = Box::pin(control.spawn("child terminal close".into(), &cancel));
+    let mut spawning = Box::pin(control.spawn_agent(
+        "worker",
+        "child terminal close".into(),
+        None,
+        tools::ForkTurns::None,
+        None,
+        None,
+        None,
+        "call-term-close",
+        &cancel,
+    ));
     tokio::time::timeout(WAIT, async {
         loop {
             tokio::select! {
@@ -1756,7 +1779,17 @@ pub async fn generic_child_terminal_process() {
     let handle = cell.handle().clone();
     let control = handle.subagent_control().expect("real child manager");
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mut spawning = Box::pin(control.spawn("generic child terminal".into(), &cancel));
+    let mut spawning = Box::pin(control.spawn_agent(
+        "worker",
+        "generic child terminal".into(),
+        None,
+        tools::ForkTurns::None,
+        None,
+        None,
+        None,
+        "call-term-gen",
+        &cancel,
+    ));
     let spawned = tokio::time::timeout(WAIT, async {
         loop {
             tokio::select! {
@@ -1772,8 +1805,8 @@ pub async fn generic_child_terminal_process() {
     tokio::time::timeout(WAIT, async {
         loop {
             let completed = control.snapshots().await.unwrap().iter().any(|child| {
-                child.agent_id == spawned.agent_id
-                    && child.status == tools::SubagentStatus::Completed
+                child.canonical_path == spawned.task_name
+                    && child.status == tools::AgentStatus::Completed
             });
             if completed
                 && scene.active.is_empty()

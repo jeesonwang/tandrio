@@ -1843,9 +1843,9 @@ fn prepare_job(root: &Path, spec: &CommandSpec) -> Result<JobPaths, String> {
 }
 
 pub(crate) fn private_terminal_root(cwd: &Path) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("nanobuild-terminals-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("tandrio-terminals-{}", std::process::id()));
     if base.starts_with(cwd) {
-        std::env::temp_dir().join(format!("nanobuild-terminals-out-{}", std::process::id()))
+        std::env::temp_dir().join(format!("tandrio-terminals-out-{}", std::process::id()))
     } else {
         base
     }

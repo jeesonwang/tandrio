@@ -1,18 +1,73 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
-use crate::backends::{CommandCompletion, CommandHandle};
+use crate::backends::CommandHandle;
 use crate::presentation::ToolDisplayStatus;
+use crate::task_logs::TaskLogStore;
 
-const REAP_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_COMPLETED_TASKS: usize = 64;
+pub const MAX_ACTIVE_TASKS: usize = 32;
+pub const MAX_UNDELIVERED_TASKS: usize = 256;
+pub const MAX_COMPLETED_TASKS: usize = 64;
+pub const SIGTERM_GRACE: Duration = Duration::from_millis(200);
+pub const DEFAULT_PIPE_DRAIN: Duration = Duration::from_millis(2000);
+pub const STOP_POST_KILL_DRAIN: Duration = Duration::from_millis(200);
+pub const REAP_TIMEOUT: Duration = Duration::from_millis(500);
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_millis(3000);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    Starting,
+    Running,
+    Draining,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOrigin {
+    Model,
+    User,
+    SessionClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationReason {
+    Exited(i32),
+    Signaled(i32),
+    TimedOut,
+    UserStopped,
+    ModelStopped,
+    SessionClosed,
+    InterruptedOnRestart,
+    WaitError(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogAvailability {
+    Available,
+    Unavailable,
+    Incomplete(String),
+    Evicted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputDrainState {
+    Complete,
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskStatus {
     Running,
     Terminating,
@@ -50,109 +105,113 @@ pub enum KillOutcome {
     NotFound,
 }
 
-struct KillTarget {
-    handle: Arc<dyn CommandHandle>,
-    status: Arc<Mutex<TaskStatus>>,
-    output: Arc<Mutex<String>>,
-    completed_seq: Arc<AtomicU64>,
-    notify: Arc<Notify>,
-    has_waiter: bool,
-    cleanup: Option<TaskStatus>,
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CapacityError {
+    #[error("Maximum active background tasks ({0}) reached")]
+    TooManyActive(usize),
+    #[error("Maximum undelivered background tasks ({0}) reached")]
+    TooManyUndelivered(usize),
+    #[error("Task registry is shutting down")]
+    ShuttingDown,
 }
 
-struct KillTargets {
-    running: bool,
-    handles: Vec<KillTarget>,
-    pumps: Vec<JoinHandle<()>>,
-    notifies: Vec<Arc<Notify>>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecordSnapshot {
+    pub id: String,
+    pub tool_call_id: Option<String>,
+    pub owner_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_path: Option<String>,
+    pub command: String,
+    pub description: Option<String>,
+    pub cwd: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub phase: TaskPhase,
+    pub termination: Option<TerminationReason>,
+    pub cleanup_unconfirmed: bool,
+    pub output_drain_incomplete: bool,
+    pub log_availability: LogAvailability,
+    pub output_bytes: u64,
+    pub tail_preview: String,
+    #[serde(default)]
+    pub needs_model_delivery: bool,
+    #[serde(default = "default_true")]
+    pub origin_branch_active: bool,
 }
 
-struct CleanupAttempt {
-    status: Arc<Mutex<TaskStatus>>,
-    notify: Arc<Notify>,
-    pending: TaskStatus,
-    unconfirmed: TaskStatus,
-    armed: bool,
+fn default_true() -> bool {
+    true
 }
 
-impl Drop for CleanupAttempt {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut status = self.status.lock().expect("task status");
-            if *status == self.pending {
-                *status = self.unconfirmed;
-            }
-            drop(status);
-            self.notify.notify_waiters();
-        }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStartEvent {
+    pub id: String,
+    pub command: String,
+    pub description: Option<String>,
+    pub cwd: Option<String>,
+    pub started_at_ms: u64,
+    pub tool_call_id: Option<String>,
+    pub owner_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCompleteEvent {
+    pub id: String,
+    pub snapshot: TaskRecordSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLifecycleEvent {
+    Started(TaskStartEvent),
+    Completed(TaskCompleteEvent),
+    ForegroundSpawned { call_id: String },
+    ForegroundCleared { call_id: String },
+}
+
+#[derive(Clone)]
+pub struct TaskEventSink {
+    sender: tokio::sync::mpsc::UnboundedSender<TaskLifecycleEvent>,
+}
+
+impl TaskEventSink {
+    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<TaskLifecycleEvent>) -> Self {
+        Self { sender }
+    }
+
+    pub fn channel() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<TaskLifecycleEvent>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self::new(tx), rx)
+    }
+
+    pub fn emit_started(&self, event: TaskStartEvent) {
+        let _ = self.sender.send(TaskLifecycleEvent::Started(event));
+    }
+
+    pub fn emit_completed(&self, event: TaskCompleteEvent) {
+        let _ = self.sender.send(TaskLifecycleEvent::Completed(event));
+    }
+
+    pub fn emit_foreground_spawned(&self, call_id: String) {
+        let _ = self
+            .sender
+            .send(TaskLifecycleEvent::ForegroundSpawned { call_id });
+    }
+
+    pub fn emit_foreground_cleared(&self, call_id: String) {
+        let _ = self
+            .sender
+            .send(TaskLifecycleEvent::ForegroundCleared { call_id });
     }
 }
 
-fn cleanup_states(status: TaskStatus) -> Option<(TaskStatus, TaskStatus, TaskStatus)> {
-    let (code, signal, timed_out, cancelled, output_failed) = match status {
-        TaskStatus::CleanupPending {
-            code,
-            signal,
-            timed_out,
-            cancelled,
-            output_failed,
-        }
-        | TaskStatus::CleanupUnconfirmed {
-            code,
-            signal,
-            timed_out,
-            cancelled,
-            output_failed,
-        } => (code, signal, timed_out, cancelled, output_failed),
-        _ => return None,
-    };
-    Some((
-        TaskStatus::CleanupPending {
-            code,
-            signal,
-            timed_out,
-            cancelled,
-            output_failed,
-        },
-        TaskStatus::CleanupUnconfirmed {
-            code,
-            signal,
-            timed_out,
-            cancelled,
-            output_failed,
-        },
-        finished_status(code, signal, timed_out, cancelled, output_failed),
-    ))
-}
-
-fn completion_cleanup(completion: &CommandCompletion) -> TaskStatus {
-    TaskStatus::CleanupUnconfirmed {
-        code: completion.exit.code,
-        signal: completion.exit.signal,
-        timed_out: completion.exit.timed_out,
-        cancelled: completion.exit.cancelled,
-        output_failed: completion.output_failed,
-    }
-}
-
-async fn wait_for_settled(target: &KillTarget, deadline: tokio::time::Instant) -> bool {
-    tokio::time::timeout_at(deadline, async {
-        loop {
-            let notified = target.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let status = *target.status.lock().expect("task status");
-            if !matches!(
-                status,
-                TaskStatus::Running | TaskStatus::Terminating | TaskStatus::CleanupPending { .. }
-            ) {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .is_ok()
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShutdownCleanupReport {
+    pub cleanup_unconfirmed_task_ids: Vec<String>,
+    pub timed_out: bool,
 }
 
 impl TaskStatus {
@@ -265,7 +324,14 @@ pub struct RunningTaskSnapshot {
 
 pub struct BackgroundTask {
     pub command: String,
-    pub handle: Arc<dyn CommandHandle>,
+    pub handle: Option<Arc<dyn CommandHandle>>,
+    pub description: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub owner_session_id: Option<String>,
+    pub cwd: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Mutex<Option<u64>>,
+    pub pgid: i32,
     pub output: Arc<Mutex<String>>,
     pub status: Arc<Mutex<TaskStatus>>,
     pub notify: Arc<Notify>,
@@ -273,17 +339,384 @@ pub struct BackgroundTask {
     pub pump: Mutex<Option<JoinHandle<()>>>,
     pub completed_seq: Arc<AtomicU64>,
     pub active_waiters: Arc<AtomicUsize>,
+    pub phase: Mutex<TaskPhase>,
+    pub provisional_exit: Mutex<Option<TerminationReason>>,
+    pub final_termination: Mutex<Option<TerminationReason>>,
+    pub stop_intent: Mutex<Option<StopOrigin>>,
+    pub stop_notify: Arc<Notify>,
+    pub terminal_tx: watch::Sender<Option<TaskRecordSnapshot>>,
+    pub terminal_rx: watch::Receiver<Option<TaskRecordSnapshot>>,
+    pub cleanup_unconfirmed: Arc<AtomicBool>,
+    pub output_drain_incomplete: Arc<AtomicBool>,
+    pub log_availability: Mutex<LogAvailability>,
+    pub needs_model_delivery: Arc<AtomicBool>,
+    pub origin_branch_active: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Default)]
+impl BackgroundTask {
+    pub fn new_test(
+        command: String,
+        pgid: i32,
+        output: Arc<Mutex<String>>,
+        status: TaskStatus,
+    ) -> Self {
+        let (terminal_tx, terminal_rx) = watch::channel(None);
+        let phase = if status.is_running() {
+            TaskPhase::Running
+        } else {
+            TaskPhase::Terminal
+        };
+        let final_termination = match status {
+            TaskStatus::Exited(c) => Some(TerminationReason::Exited(c)),
+            TaskStatus::Signaled(s) => Some(TerminationReason::Signaled(s)),
+            TaskStatus::Killed => Some(TerminationReason::UserStopped),
+            TaskStatus::Running
+            | TaskStatus::Terminating
+            | TaskStatus::Unconfirmed
+            | TaskStatus::CleanupPending { .. }
+            | TaskStatus::CleanupUnconfirmed { .. }
+            | TaskStatus::OutputFailed { .. } => None,
+        };
+        Self {
+            command,
+            handle: None,
+            description: None,
+            tool_call_id: None,
+            owner_session_id: None,
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: Mutex::new(None),
+            pgid,
+            output,
+            status: Arc::new(Mutex::new(status)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(phase),
+            provisional_exit: Mutex::new(None),
+            final_termination: Mutex::new(final_termination),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(false)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn new_with_handles(
+        command: String,
+        pgid: i32,
+        output: Arc<Mutex<String>>,
+        status: Arc<Mutex<TaskStatus>>,
+        notify: Arc<Notify>,
+        waiter: Option<JoinHandle<()>>,
+        pump: Option<JoinHandle<()>>,
+        completed_seq: Arc<AtomicU64>,
+    ) -> Self {
+        let (terminal_tx, terminal_rx) = watch::channel(None);
+        Self {
+            command,
+            handle: None,
+            description: None,
+            tool_call_id: None,
+            owner_session_id: None,
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: Mutex::new(None),
+            pgid,
+            output,
+            status,
+            notify,
+            waiter: Mutex::new(waiter),
+            pump: Mutex::new(pump),
+            completed_seq,
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(TaskPhase::Running),
+            provisional_exit: Mutex::new(None),
+            final_termination: Mutex::new(None),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(true)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+pub struct TaskReservation {
+    registry: TaskRegistry,
+    active_reserved: bool,
+    undelivered_reserved: bool,
+}
+
+impl TaskReservation {
+    pub fn release_foreground_completed(mut self) {
+        self.release_internal();
+    }
+
+    pub fn release_start_failed(mut self) {
+        self.release_internal();
+    }
+
+    fn release_internal(&mut self) {
+        if self.active_reserved || self.undelivered_reserved {
+            let mut inner = self.registry.inner.lock().expect("task registry");
+            if self.active_reserved {
+                inner.active_count = inner.active_count.saturating_sub(1);
+                self.active_reserved = false;
+            }
+            if self.undelivered_reserved {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+                self.undelivered_reserved = false;
+            }
+        }
+    }
+}
+
+impl Drop for TaskReservation {
+    fn drop(&mut self) {
+        self.release_internal();
+    }
+}
+
+struct RegistryInner {
+    tasks: HashMap<String, BackgroundTask>,
+    active_count: usize,
+    undelivered_count: usize,
+    shutting_down: bool,
+    event_sink: Option<TaskEventSink>,
+    log_store: Option<Arc<TaskLogStore>>,
+    owner_session_id: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct TaskRegistry {
-    inner: Arc<Mutex<HashMap<String, BackgroundTask>>>,
+    inner: Arc<Mutex<RegistryInner>>,
     completion_counter: Arc<AtomicU64>,
+}
+
+impl Default for TaskRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TaskRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(Mutex::new(RegistryInner {
+                tasks: HashMap::new(),
+                active_count: 0,
+                undelivered_count: 0,
+                shutting_down: false,
+                event_sink: None,
+                log_store: None,
+                owner_session_id: None,
+            })),
+            completion_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn with_event_sink(sink: TaskEventSink) -> Self {
+        let registry = Self::new();
+        registry.inner.lock().expect("task registry").event_sink = Some(sink);
+        registry
+    }
+
+    pub fn set_event_sink(&self, sink: TaskEventSink) {
+        self.inner.lock().expect("task registry").event_sink = Some(sink);
+    }
+
+    pub fn set_owner_session_id(&self, session_id: impl Into<String>) {
+        self.inner.lock().expect("task registry").owner_session_id = Some(session_id.into());
+    }
+
+    pub fn owner_session_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("task registry")
+            .owner_session_id
+            .clone()
+    }
+
+    pub fn with_log_store(self, store: Arc<TaskLogStore>) -> Self {
+        self.set_log_store(store);
+        self
+    }
+
+    pub fn set_log_store(&self, store: Arc<TaskLogStore>) {
+        let recovered_pending = store
+            .record_snapshots()
+            .iter()
+            .filter(|s| s.needs_model_delivery && s.origin_branch_active)
+            .count();
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.undelivered_count += recovered_pending;
+        inner.log_store = Some(store);
+    }
+
+    pub fn log_store(&self) -> Option<Arc<TaskLogStore>> {
+        self.inner.lock().expect("task registry").log_store.clone()
+    }
+
+    pub fn read_task_log_page(
+        &self,
+        task_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<crate::task_logs::TaskLogPage, String> {
+        let store = self.log_store().ok_or_else(|| {
+            format!("task log unavailable for {task_id} (no log storage configured)")
+        })?;
+        store
+            .read_log_page(task_id, offset, length)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
+        let store = {
+            let inner = self.inner.lock().expect("task registry");
+            inner.log_store.clone()
+        };
+        if let Some(s) = store {
+            s.append_chunk(id, chunk);
+        }
+    }
+
+    pub fn mark_log_truncated(&self, id: &str, dropped: u64) {
+        if let Some(store) = self.log_store() {
+            store.mark_pre_promotion_loss(id, dropped);
+        }
+    }
+
+    pub fn reserve_capacity(&self) -> Result<TaskReservation, CapacityError> {
+        let mut inner = self.inner.lock().expect("task registry");
+        if inner.shutting_down {
+            return Err(CapacityError::ShuttingDown);
+        }
+        if inner.active_count >= MAX_ACTIVE_TASKS {
+            return Err(CapacityError::TooManyActive(MAX_ACTIVE_TASKS));
+        }
+        if inner.undelivered_count >= MAX_UNDELIVERED_TASKS {
+            return Err(CapacityError::TooManyUndelivered(MAX_UNDELIVERED_TASKS));
+        }
+        inner.active_count += 1;
+        inner.undelivered_count += 1;
+        Ok(TaskReservation {
+            registry: self.clone(),
+            active_reserved: true,
+            undelivered_reserved: true,
+        })
+    }
+
+    pub fn register_reserved(
+        &self,
+        reservation: TaskReservation,
+        command: String,
+        pgid: i32,
+        output: Arc<Mutex<String>>,
+        description: Option<String>,
+    ) -> String {
+        self.register_reserved_full(reservation, command, pgid, output, description, None, None)
+    }
+
+    pub fn register_reserved_full(
+        &self,
+        mut reservation: TaskReservation,
+        command: String,
+        pgid: i32,
+        output: Arc<Mutex<String>>,
+        description: Option<String>,
+        tool_call_id: Option<String>,
+        cwd: Option<String>,
+    ) -> String {
+        reservation.active_reserved = false;
+        reservation.undelivered_reserved = false;
+
+        let id = format!("b-{}", uuid::Uuid::now_v7());
+        let (terminal_tx, terminal_rx) = watch::channel(None);
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let owner_session_id = self
+            .inner
+            .lock()
+            .expect("task registry")
+            .owner_session_id
+            .clone();
+
+        let task = BackgroundTask {
+            command: command.clone(),
+            handle: None,
+            description: description.clone(),
+            tool_call_id: tool_call_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            cwd: cwd.clone(),
+            started_at_ms,
+            finished_at_ms: Mutex::new(None),
+            pgid,
+            output,
+            status: Arc::new(Mutex::new(TaskStatus::Running)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(TaskPhase::Running),
+            provisional_exit: Mutex::new(None),
+            final_termination: Mutex::new(None),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(true)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
+        };
+
+        let start_event = TaskStartEvent {
+            id: id.clone(),
+            command,
+            description,
+            cwd,
+            started_at_ms,
+            tool_call_id,
+            owner_session_id,
+        };
+
+        {
+            let mut inner = self.inner.lock().expect("task registry");
+            let snap = self.record_snapshot_locked(&id, &task);
+            inner.tasks.insert(id.clone(), task);
+            prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.clone() {
+                store.register_task(&id, snap);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
+            }
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_started(start_event);
+            }
+        }
+
+        id
     }
 
     pub fn completed_limit(&self) -> usize {
@@ -292,29 +725,401 @@ impl TaskRegistry {
 
     pub fn insert(&self, task: BackgroundTask) -> String {
         let id = format!("b-{}", uuid::Uuid::now_v7());
-        let mut inner = self.inner.lock().expect("task registry");
-        inner.insert(id.clone(), task);
-        prune_completed(&mut inner);
+        let is_running = task.status.lock().expect("status").is_running();
+        let start_event = TaskStartEvent {
+            id: id.clone(),
+            command: task.command.clone(),
+            description: task.description.clone(),
+            cwd: task.cwd.clone(),
+            started_at_ms: task.started_at_ms,
+            tool_call_id: task.tool_call_id.clone(),
+            owner_session_id: task.owner_session_id.clone(),
+        };
+
+        {
+            let mut inner = self.inner.lock().expect("task registry");
+            if is_running {
+                inner.active_count += 1;
+            }
+            if task.needs_model_delivery.load(Ordering::Acquire) {
+                inner.undelivered_count += 1;
+            }
+            let snap = self.record_snapshot_locked(&id, &task);
+            inner.tasks.insert(id.clone(), task);
+            prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.clone() {
+                store.register_task(&id, snap);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
+            }
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_started(start_event);
+            }
+        }
+
         id
+    }
+
+    pub fn insert_test_task(
+        &self,
+        command: &str,
+        output: Arc<Mutex<String>>,
+        status: TaskStatus,
+    ) -> String {
+        let task = BackgroundTask::new_test(command.to_string(), 1, output, status);
+        self.insert(task)
+    }
+
+    pub fn transition_to_draining(
+        &self,
+        id: &str,
+        candidate_natural_exit: TerminationReason,
+    ) -> bool {
+        let inner = self.inner.lock().expect("task registry");
+        let Some(task) = inner.tasks.get(id) else {
+            return false;
+        };
+        let mut phase = task.phase.lock().expect("task phase");
+        if *phase == TaskPhase::Starting || *phase == TaskPhase::Running {
+            *phase = TaskPhase::Draining;
+            *task.provisional_exit.lock().expect("provisional exit") = Some(candidate_natural_exit);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn commit_terminal(
+        &self,
+        id: &str,
+        candidate_reason: TerminationReason,
+        cleanup_unconfirmed: bool,
+        output_drain_incomplete: bool,
+        log_avail: Option<LogAvailability>,
+    ) -> Option<TaskRecordSnapshot> {
+        self.commit_terminal_with_status(
+            id,
+            candidate_reason,
+            None,
+            cleanup_unconfirmed,
+            output_drain_incomplete,
+            log_avail,
+        )
+    }
+
+    pub(crate) fn commit_terminal_with_status(
+        &self,
+        id: &str,
+        candidate_reason: TerminationReason,
+        legacy_status_override: Option<TaskStatus>,
+        cleanup_unconfirmed: bool,
+        output_drain_incomplete: bool,
+        log_avail: Option<LogAvailability>,
+    ) -> Option<TaskRecordSnapshot> {
+        let (snapshot, notify) = {
+            let mut inner = self.inner.lock().expect("task registry");
+            let (snap, complete_event, notify) = {
+                let task = inner.tasks.get(id)?;
+                let mut phase = task.phase.lock().expect("task phase");
+                if *phase == TaskPhase::Terminal {
+                    drop(phase);
+                    return self.record_snapshot_locked(id, task);
+                }
+
+                let final_reason = candidate_reason;
+
+                *phase = TaskPhase::Terminal;
+                drop(phase);
+
+                *task.final_termination.lock().expect("final termination") =
+                    Some(final_reason.clone());
+                let finished_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                *task.finished_at_ms.lock().expect("finished at") = Some(finished_at_ms);
+
+                let legacy_status = legacy_status_override.unwrap_or_else(|| match &final_reason {
+                    TerminationReason::Exited(c) => TaskStatus::Exited(*c),
+                    TerminationReason::Signaled(s) => TaskStatus::Signaled(*s),
+                    TerminationReason::TimedOut
+                    | TerminationReason::UserStopped
+                    | TerminationReason::ModelStopped
+                    | TerminationReason::SessionClosed
+                    | TerminationReason::InterruptedOnRestart
+                    | TerminationReason::WaitError(_)
+                    | TerminationReason::Unknown => TaskStatus::Killed,
+                });
+                *task.status.lock().expect("task status") = legacy_status;
+
+                let seq = self.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task.completed_seq.store(seq, Ordering::Release);
+
+                task.cleanup_unconfirmed
+                    .store(cleanup_unconfirmed, Ordering::Release);
+                task.output_drain_incomplete
+                    .store(output_drain_incomplete, Ordering::Release);
+                if let Some(la) = log_avail {
+                    *task.log_availability.lock().expect("log availability") = la;
+                }
+
+                let mut snap = self.record_snapshot_locked(id, task)?;
+                if let Some(log) = inner.log_store.as_ref().and_then(|s| s.record_snapshot(id)) {
+                    snap.log_availability = log.log_availability;
+                    snap.output_bytes = log.output_bytes;
+                }
+                let _ = task.terminal_tx.send(Some(snap.clone()));
+
+                let complete_event = TaskCompleteEvent {
+                    id: id.to_string(),
+                    snapshot: snap.clone(),
+                };
+
+                (snap, complete_event, task.notify.clone())
+            };
+
+            inner.active_count = inner.active_count.saturating_sub(1);
+            prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.clone() {
+                store.mark_terminal_with_snapshot(id, snap.clone());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
+            }
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_completed(complete_event);
+            }
+
+            (snap, notify)
+        };
+
+        notify.notify_waiters();
+
+        Some(snapshot)
+    }
+
+    pub fn mark_cleanup_unconfirmed(&self, id: &str) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            task.cleanup_unconfirmed.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn stop_notify(&self, id: &str) -> Option<Arc<Notify>> {
+        let inner = self.inner.lock().expect("task registry");
+        let task = inner.tasks.get(id)?;
+        Some(task.stop_notify.clone())
+    }
+
+    pub fn stop_reason(&self, id: &str) -> Option<TerminationReason> {
+        let inner = self.inner.lock().expect("task registry");
+        let task = inner.tasks.get(id)?;
+        let origin = *task.stop_intent.lock().expect("stop intent");
+        origin.map(|origin| match origin {
+            StopOrigin::User => TerminationReason::UserStopped,
+            StopOrigin::Model => TerminationReason::ModelStopped,
+            StopOrigin::SessionClosed => TerminationReason::SessionClosed,
+        })
+    }
+
+    pub fn mark_delivered(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("task registry");
+        let mut decremented = false;
+        if let Some(task) = inner.tasks.get(id) {
+            if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+                decremented = true;
+            }
+        }
+        if let Some(store) = inner.log_store.clone() {
+            if store.mark_delivered(id) && !decremented {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = store.sync_meta().await;
+                });
+            }
+        }
+        prune_completed_locked(&mut inner);
     }
 
     pub fn mark_completed(&self, completed_seq: &AtomicU64) {
         let seq = self.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
         completed_seq.store(seq, Ordering::Release);
-        prune_completed(&mut self.inner.lock().expect("task registry"));
+        prune_completed_locked(&mut self.inner.lock().expect("task registry"));
     }
 
     pub fn attach_pump(&self, id: &str, pump: JoinHandle<()>) {
         let inner = self.inner.lock().expect("task registry");
-        if let Some(task) = inner.get(id) {
+        if let Some(task) = inner.tasks.get(id) {
             *task.pump.lock().expect("task pump") = Some(pump);
         }
     }
 
+    pub fn attach_waiter(&self, id: &str, waiter: JoinHandle<()>) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            *task.waiter.lock().expect("task waiter") = Some(waiter);
+        }
+    }
+
+    pub fn register_external_reserved(
+        &self,
+        mut reservation: TaskReservation,
+        command: String,
+        handle: Arc<dyn CommandHandle>,
+        output: Arc<Mutex<String>>,
+        description: Option<String>,
+        tool_call_id: Option<String>,
+        cwd: Option<String>,
+    ) -> String {
+        reservation.active_reserved = false;
+        reservation.undelivered_reserved = false;
+
+        let id = format!("b-{}", uuid::Uuid::now_v7());
+        let (terminal_tx, terminal_rx) = watch::channel(None);
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let owner_session_id = self
+            .inner
+            .lock()
+            .expect("task registry")
+            .owner_session_id
+            .clone();
+
+        let task = BackgroundTask {
+            command: command.clone(),
+            handle: Some(handle),
+            description: description.clone(),
+            tool_call_id: tool_call_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            cwd: cwd.clone(),
+            started_at_ms,
+            finished_at_ms: Mutex::new(None),
+            pgid: 0,
+            output,
+            status: Arc::new(Mutex::new(TaskStatus::Running)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(TaskPhase::Running),
+            provisional_exit: Mutex::new(None),
+            final_termination: Mutex::new(None),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(true)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
+        };
+
+        let start_event = TaskStartEvent {
+            id: id.clone(),
+            command,
+            description,
+            cwd,
+            started_at_ms,
+            tool_call_id,
+            owner_session_id,
+        };
+
+        {
+            let mut inner = self.inner.lock().expect("task registry");
+            let snap = self.record_snapshot_locked(&id, &task);
+            inner.tasks.insert(id.clone(), task);
+            prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.clone() {
+                store.register_task(&id, snap);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
+            }
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_started(start_event);
+            }
+        }
+
+        id
+    }
+
+    pub fn retain_external_task(
+        &self,
+        command: String,
+        handle: Arc<dyn CommandHandle>,
+        output: Arc<Mutex<String>>,
+        status: TaskStatus,
+    ) -> String {
+        let (terminal_tx, terminal_rx) = watch::channel(None);
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let owner_session_id = self
+            .inner
+            .lock()
+            .expect("task registry")
+            .owner_session_id
+            .clone();
+        let cleanup_unconfirmed = matches!(
+            status,
+            TaskStatus::Unconfirmed | TaskStatus::CleanupUnconfirmed { .. }
+        );
+        self.insert(BackgroundTask {
+            command,
+            handle: Some(handle),
+            description: None,
+            tool_call_id: None,
+            owner_session_id,
+            cwd: None,
+            started_at_ms,
+            finished_at_ms: Mutex::new(None),
+            pgid: 0,
+            output,
+            status: Arc::new(Mutex::new(status)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(TaskPhase::Running),
+            provisional_exit: Mutex::new(None),
+            final_termination: Mutex::new(None),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(cleanup_unconfirmed)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(false)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
     pub fn known_ids(&self) -> Vec<String> {
         let inner = self.inner.lock().expect("task registry");
-        let mut ids: Vec<String> = inner.keys().cloned().collect();
+        let mut ids: Vec<String> = inner.tasks.keys().cloned().collect();
+        if let Some(store) = &inner.log_store {
+            ids.extend(store.record_snapshots().into_iter().map(|s| s.id));
+        }
         ids.sort();
+        ids.dedup();
         ids
     }
 
@@ -329,7 +1134,7 @@ impl TaskRegistry {
     pub fn running_snapshots(&self) -> Vec<RunningTaskSnapshot> {
         let inner = self.inner.lock().expect("task registry");
         let mut rows = Vec::new();
-        for (id, task) in inner.iter() {
+        for (id, task) in inner.tasks.iter() {
             let status = *task.status.lock().expect("task status");
             if !status.is_running() {
                 continue;
@@ -362,7 +1167,20 @@ impl TaskRegistry {
 
     pub fn snapshot(&self, id: &str) -> Option<TaskSnapshot> {
         let inner = self.inner.lock().expect("task registry");
-        let task = inner.get(id)?;
+        let Some(task) = inner.tasks.get(id) else {
+            let saved = inner.log_store.as_ref()?.record_snapshot(id)?;
+            let status = match saved.termination {
+                Some(TerminationReason::Exited(code)) => TaskStatus::Exited(code),
+                Some(TerminationReason::Signaled(signal)) => TaskStatus::Signaled(signal),
+                _ => TaskStatus::Killed,
+            };
+            return Some(TaskSnapshot {
+                id: saved.id,
+                command: saved.command,
+                status,
+                output: saved.tail_preview,
+            });
+        };
         let status = *task.status.lock().expect("task status");
         let output = task.output.lock().expect("task output").clone();
         Some(TaskSnapshot {
@@ -373,10 +1191,160 @@ impl TaskRegistry {
         })
     }
 
+    fn record_snapshot_locked(
+        &self,
+        id: &str,
+        task: &BackgroundTask,
+    ) -> Option<TaskRecordSnapshot> {
+        let output = task.output.lock().expect("task output");
+        let output_bytes = output.len() as u64;
+        let tail_preview = if output.len() > 500 {
+            let mut start = output.len() - 500;
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            output[start..].to_string()
+        } else {
+            output.clone()
+        };
+        Some(TaskRecordSnapshot {
+            id: id.to_string(),
+            tool_call_id: task.tool_call_id.clone(),
+            owner_session_id: task.owner_session_id.clone(),
+            owner_agent_path: None,
+            command: task.command.clone(),
+            description: task.description.clone(),
+            cwd: task.cwd.clone(),
+            started_at_ms: task.started_at_ms,
+            finished_at_ms: *task.finished_at_ms.lock().expect("finished at"),
+            phase: *task.phase.lock().expect("task phase"),
+            termination: task
+                .final_termination
+                .lock()
+                .expect("final termination")
+                .clone(),
+            cleanup_unconfirmed: task.cleanup_unconfirmed.load(Ordering::Acquire),
+            output_drain_incomplete: task.output_drain_incomplete.load(Ordering::Acquire),
+            log_availability: task
+                .log_availability
+                .lock()
+                .expect("log availability")
+                .clone(),
+            output_bytes,
+            tail_preview,
+            needs_model_delivery: task.needs_model_delivery.load(Ordering::Acquire),
+            origin_branch_active: task.origin_branch_active.load(Ordering::Acquire),
+        })
+    }
+
+    pub fn set_origin_branch_active(&self, id: &str, active: bool) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            task.origin_branch_active.store(active, Ordering::Release);
+        }
+        if let Some(store) = &inner.log_store {
+            store.set_origin_branch_active(id, active);
+        }
+    }
+
+    pub fn record_snapshot(&self, id: &str) -> Option<TaskRecordSnapshot> {
+        let inner = self.inner.lock().expect("task registry");
+        let stored = inner
+            .log_store
+            .as_ref()
+            .and_then(|store| store.record_snapshot(id));
+        let Some(task) = inner.tasks.get(id) else {
+            return stored;
+        };
+        let mut snapshot = self.record_snapshot_locked(id, task)?;
+        if let Some(log) = stored {
+            snapshot.log_availability = log.log_availability;
+            snapshot.output_bytes = log.output_bytes;
+        }
+        Some(snapshot)
+    }
+
+    pub fn record_snapshots(&self) -> Vec<TaskRecordSnapshot> {
+        let inner = self.inner.lock().expect("task registry");
+        let mut records: HashMap<String, TaskRecordSnapshot> = inner
+            .log_store
+            .as_ref()
+            .map(|s| {
+                s.record_snapshots()
+                    .into_iter()
+                    .map(|s| (s.id.clone(), s))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, task) in &inner.tasks {
+            if let Some(mut snap) = self.record_snapshot_locked(id, task) {
+                if let Some(log) = records.get(id) {
+                    snap.log_availability = log.log_availability.clone();
+                    snap.output_bytes = log.output_bytes;
+                }
+                records.insert(id.clone(), snap);
+            }
+        }
+        let mut records: Vec<_> = records.into_values().collect();
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        records
+    }
+
+    pub fn close_admissions(&self) {
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.shutting_down = true;
+    }
+
+    pub fn force_reclaim_undelivered_slot(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            if !task.needs_model_delivery.swap(true, Ordering::AcqRel) {
+                inner.undelivered_count += 1;
+            }
+        } else {
+            if inner.log_store.as_ref().map_or(true, |s| {
+                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, true)
+            }) {
+                inner.undelivered_count += 1;
+            }
+        }
+        if let Some(store) = &inner.log_store {
+            store.set_delivery_pending(id, true);
+        }
+    }
+
+    pub fn release_undelivered_slot(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
+        } else {
+            if inner.log_store.as_ref().map_or(true, |s| {
+                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, false)
+            }) {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
+        }
+        if let Some(store) = &inner.log_store {
+            store.set_delivery_pending(id, false);
+        }
+    }
+
+    pub fn undelivered_count(&self) -> usize {
+        let inner = self.inner.lock().expect("task registry");
+        inner.undelivered_count
+    }
+
     pub async fn wait(&self, id: &str, timeout_ms: u64) -> Option<TaskSnapshot> {
+        if let Some(snapshot) = self.snapshot(id) {
+            if !snapshot.status.is_running() {
+                return Some(snapshot);
+            }
+        }
         let (notify, active_waiters) = {
             let inner = self.inner.lock().expect("task registry");
-            let task = inner.get(id)?;
+            let task = inner.tasks.get(id)?;
             task.active_waiters.fetch_add(1, Ordering::AcqRel);
             (task.notify.clone(), task.active_waiters.clone())
         };
@@ -432,201 +1400,420 @@ impl TaskRegistry {
         }
     }
 
+    pub(crate) fn mark_external_unconfirmed(&self, id: &str) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            *task.status.lock().expect("task status") = TaskStatus::Unconfirmed;
+            task.cleanup_unconfirmed.store(true, Ordering::Release);
+            task.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn mark_external_cleanup_unconfirmed(&self, id: &str, status: TaskStatus) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            *task.status.lock().expect("task status") = status;
+            task.cleanup_unconfirmed.store(true, Ordering::Release);
+            task.notify.notify_waiters();
+        }
+    }
+
     pub async fn kill(&self, id: &str) -> KillOutcome {
-        let Some(targets) = self.take_for_kill(Some(id)) else {
-            return KillOutcome::NotFound;
+        self.kill_with_origin(id, StopOrigin::User).await
+    }
+
+    pub async fn kill_with_origin(&self, id: &str, origin: StopOrigin) -> KillOutcome {
+        let (mut terminal_rx, stop_notify, standalone_handle, cleanup_retry, needs_waiter_signal) = {
+            let inner = self.inner.lock().expect("task registry");
+            let Some(task) = inner.tasks.get(id) else {
+                return if inner
+                    .log_store
+                    .as_ref()
+                    .and_then(|s| s.record_snapshot(id))
+                    .is_some()
+                {
+                    KillOutcome::AlreadyExited
+                } else {
+                    KillOutcome::NotFound
+                };
+            };
+            if *task.phase.lock().expect("task phase") == TaskPhase::Terminal {
+                return KillOutcome::AlreadyExited;
+            }
+            let current_status = *task.status.lock().expect("task status");
+            let cleanup_retry = if matches!(
+                current_status,
+                TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
+            ) {
+                task.handle.clone().map(|handle| {
+                    (
+                        handle,
+                        Arc::clone(&task.status),
+                        Arc::clone(&task.output),
+                        Arc::clone(&task.notify),
+                    )
+                })
+            } else {
+                None
+            };
+            if cleanup_retry.is_none() {
+                let mut intent = task.stop_intent.lock().expect("stop intent");
+                if intent.is_none() {
+                    *intent = Some(origin);
+                }
+            }
+            let has_live_waiter = task
+                .waiter
+                .lock()
+                .expect("task waiter")
+                .as_ref()
+                .is_some_and(|w| !w.is_finished());
+            let is_cleanup_retry = cleanup_retry.is_some();
+            (
+                task.terminal_rx.clone(),
+                task.stop_notify.clone(),
+                if !is_cleanup_retry && !has_live_waiter {
+                    task.handle.clone()
+                } else {
+                    None
+                },
+                cleanup_retry,
+                !is_cleanup_retry && (has_live_waiter || task.handle.is_none()),
+            )
         };
-        let running = targets.running;
-        let confirmed = terminate_groups(targets, self).await;
-        if !confirmed {
-            KillOutcome::Unconfirmed
-        } else if running {
-            KillOutcome::Killed
-        } else {
+
+        if let Some((handle, status_arc, output_arc, notify_arc)) = cleanup_retry {
+            return self
+                .retry_external_cleanup(id, &handle, &status_arc, &output_arc, &notify_arc)
+                .await;
+        }
+
+        if let Some(handle) = standalone_handle {
+            let reason = self.stop_reason(id).unwrap_or(TerminationReason::UserStopped);
+            return match terminate_external_handle(&handle, SHUTDOWN_BUDGET).await {
+                Ok(()) => {
+                    self.commit_terminal(id, reason, false, false, None);
+                    KillOutcome::Killed
+                }
+                Err(()) => KillOutcome::Unconfirmed,
+            };
+        }
+
+        // Only the waiter holding the unreaped Child may signal its process group.
+        // notify_one retains a permit if the waiter has not reached its select yet.
+        if needs_waiter_signal {
+            stop_notify.notify_one();
+        }
+        match wait_for_terminal(&mut terminal_rx, SHUTDOWN_BUDGET).await {
+            Some(snap) => match snap.termination {
+                Some(
+                    TerminationReason::UserStopped
+                    | TerminationReason::ModelStopped
+                    | TerminationReason::SessionClosed
+                    | TerminationReason::TimedOut,
+                ) => KillOutcome::Killed,
+                _ => KillOutcome::AlreadyExited,
+            },
+            None => KillOutcome::Unconfirmed,
+        }
+    }
+
+    async fn retry_external_cleanup(
+        &self,
+        id: &str,
+        handle: &Arc<dyn CommandHandle>,
+        status_arc: &Arc<Mutex<TaskStatus>>,
+        output_arc: &Arc<Mutex<String>>,
+        notify_arc: &Arc<Notify>,
+    ) -> KillOutcome {
+        let Some((pending, unconfirmed, resolved, owner, original)) = ({
+            let mut status = status_arc.lock().expect("task status");
+            if !status.is_running() {
+                return KillOutcome::AlreadyExited;
+            }
+            let orig = *status;
+            cleanup_states(orig).map(|(pending, unconfirmed, resolved)| {
+                let owner = !matches!(orig, TaskStatus::CleanupPending { .. });
+                if owner {
+                    *status = pending;
+                }
+                (pending, unconfirmed, resolved, owner, orig)
+            })
+        }) else {
+            return KillOutcome::AlreadyExited;
+        };
+
+        if !owner {
+            let settled = tokio::time::timeout(SHUTDOWN_BUDGET, async {
+                loop {
+                    let notified = notify_arc.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let status = *status_arc.lock().expect("task status");
+                    if !matches!(status, TaskStatus::CleanupPending { .. }) {
+                        break status;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+            return match settled {
+                Ok(status) if !status.is_running() => KillOutcome::AlreadyExited,
+                _ => KillOutcome::Unconfirmed,
+            };
+        }
+
+        let mut attempt = CleanupAttempt {
+            status: Arc::clone(status_arc),
+            notify: Arc::clone(notify_arc),
+            pending,
+            unconfirmed,
+            armed: true,
+        };
+        if handle.release().await.is_ok() {
+            {
+                let mut output = output_arc.lock().expect("task output");
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str("command cleanup confirmed");
+            }
+            attempt.armed = false;
+            let (reason, output_failed) = cleanup_termination(original);
+            self.commit_terminal_with_status(
+                id,
+                reason,
+                Some(resolved),
+                false,
+                output_failed,
+                None,
+            );
+            notify_arc.notify_waiters();
             KillOutcome::AlreadyExited
+        } else {
+            drop(attempt);
+            KillOutcome::Unconfirmed
         }
     }
 
     pub async fn kill_all(&self) {
-        let Some(targets) = self.take_for_kill(None) else {
-            return;
-        };
-        let _ = terminate_groups(targets, self).await;
+        self.shutdown_all_bounded(SHUTDOWN_BUDGET).await;
     }
 
-    fn take_for_kill(&self, id: Option<&str>) -> Option<KillTargets> {
-        let inner = self.inner.lock().expect("task registry");
-        if let Some(id) = id {
-            if !inner.contains_key(id) {
-                return None;
+    pub async fn shutdown_all_bounded(&self, budget: Duration) -> ShutdownCleanupReport {
+        let (mut pending, standalone_external) = {
+            let mut inner = self.inner.lock().expect("task registry");
+            inner.shutting_down = true;
+            let mut pending = Vec::new();
+            let mut external = Vec::new();
+            for (id, task) in &inner.tasks {
+                if *task.phase.lock().expect("task phase") == TaskPhase::Terminal {
+                    continue;
+                }
+                let mut intent = task.stop_intent.lock().expect("stop intent");
+                if intent.is_none() {
+                    *intent = Some(StopOrigin::SessionClosed);
+                }
+                let has_live_waiter = task
+                    .waiter
+                    .lock()
+                    .expect("task waiter")
+                    .as_ref()
+                    .is_some_and(|w| !w.is_finished());
+                if !has_live_waiter {
+                    if let Some(handle) = task.handle.clone() {
+                        external.push((id.clone(), handle, task.terminal_rx.clone()));
+                        continue;
+                    }
+                }
+                task.stop_notify.notify_one();
+                pending.push((id.clone(), task.terminal_rx.clone()));
+            }
+            (pending, external)
+        };
+        let deadline = tokio::time::Instant::now() + budget;
+        for (_, handle, _) in &standalone_external {
+            handle.request_kill();
+        }
+        let mut joins = Vec::with_capacity(standalone_external.len());
+        for (id, handle, rx) in standalone_external {
+            let registry = self.clone();
+            joins.push(tokio::spawn(async move {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero()
+                    && terminate_external_handle(&handle, remaining).await.is_ok()
+                {
+                    registry.commit_terminal(
+                        &id,
+                        TerminationReason::SessionClosed,
+                        false,
+                        false,
+                        None,
+                    );
+                }
+                (id, rx)
+            }));
+        }
+        for join in joins {
+            if let Ok(item) = join.await {
+                pending.push(item);
             }
         }
-        let mut command_handles = Vec::new();
-        let mut pumps = Vec::new();
-        let mut notifies = Vec::new();
-        let mut running = false;
-        let tasks = match id {
-            Some(id) => inner.get(id).into_iter().collect::<Vec<_>>(),
-            None => inner.values().collect(),
-        };
-        for task in tasks {
-            {
-                let mut status = task.status.lock().expect("task status");
-                if status.is_running() {
-                    let cleanup = matches!(
-                        *status,
-                        TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
-                    )
-                    .then_some(*status);
-                    if cleanup.is_none() {
-                        *status = TaskStatus::Terminating;
-                        running = true;
-                    }
-                    command_handles.push(KillTarget {
-                        handle: Arc::clone(&task.handle),
-                        status: Arc::clone(&task.status),
-                        output: Arc::clone(&task.output),
-                        completed_seq: Arc::clone(&task.completed_seq),
-                        notify: Arc::clone(&task.notify),
-                        has_waiter: task.waiter.lock().expect("task waiter").is_some(),
-                        cleanup,
-                    });
+        for (_, rx) in &mut pending {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = wait_for_terminal(rx, remaining).await;
+        }
+        let mut unconfirmed = Vec::new();
+        let mut timed_out = false;
+        for (id, rx) in pending {
+            match rx.borrow().as_ref() {
+                Some(snap) if !snap.cleanup_unconfirmed => {}
+                Some(_) => unconfirmed.push(id),
+                None => {
+                    timed_out = true;
+                    unconfirmed.push(id);
                 }
             }
-            notifies.push(task.notify.clone());
-            if let Some(handle) = task.pump.lock().expect("task pump").take() {
-                pumps.push(handle);
-            }
         }
-        Some(KillTargets {
-            running,
-            handles: command_handles,
-            pumps,
-            notifies,
-        })
+        ShutdownCleanupReport {
+            timed_out,
+            cleanup_unconfirmed_task_ids: unconfirmed,
+        }
     }
 }
 
-async fn terminate_groups(targets: KillTargets, registry: &TaskRegistry) -> bool {
-    let KillTargets {
-        handles,
-        pumps,
-        notifies,
-        ..
-    } = targets;
-    // Cancel every kill token before joining waits so SIGTERM grace periods overlap.
-    for target in &handles {
-        if target.cleanup.is_none() {
-            target.handle.request_kill();
+struct CleanupAttempt {
+    status: Arc<Mutex<TaskStatus>>,
+    notify: Arc<Notify>,
+    pending: TaskStatus,
+    unconfirmed: TaskStatus,
+    armed: bool,
+}
+
+impl Drop for CleanupAttempt {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut status = self.status.lock().expect("task status");
+            if *status == self.pending {
+                *status = self.unconfirmed;
+            }
+            drop(status);
+            self.notify.notify_waiters();
         }
     }
-    let mut exits = Vec::with_capacity(handles.len());
-    for target in &handles {
-        exits.push(if target.cleanup.is_some() {
-            Ok(None)
-        } else {
-            target.handle.wait_completion().await.map(Some)
-        });
-    }
-    let deadline = tokio::time::Instant::now() + REAP_TIMEOUT;
-    let mut settled = Vec::with_capacity(handles.len());
-    for target in &handles {
-        let done = if target.has_waiter {
-            wait_for_settled(target, deadline).await
-        } else {
-            true
-        };
-        settled.push(done);
-    }
-    let pumps_joined = if !pumps.is_empty() {
-        tokio::time::timeout(REAP_TIMEOUT, async {
-            for handle in pumps {
-                let _ = handle.await;
-            }
-        })
-        .await
-        .is_ok()
-    } else {
-        true
+}
+
+fn cleanup_states(status: TaskStatus) -> Option<(TaskStatus, TaskStatus, TaskStatus)> {
+    let (code, signal, timed_out, cancelled, output_failed) = match status {
+        TaskStatus::CleanupPending {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        }
+        | TaskStatus::CleanupUnconfirmed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        } => (code, signal, timed_out, cancelled, output_failed),
+        _ => return None,
     };
-    let mut confirmed = true;
-    for ((target, exit), waiter_settled) in handles.iter().zip(exits).zip(settled) {
-        let current = *target.status.lock().expect("task status");
-        let pending = current.is_running();
-        if !pending {
-            continue;
+    Some((
+        TaskStatus::CleanupPending {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        },
+        TaskStatus::CleanupUnconfirmed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        },
+        finished_status(code, signal, timed_out, cancelled, output_failed),
+    ))
+}
+
+fn cleanup_termination(status: TaskStatus) -> (TerminationReason, bool) {
+    match status {
+        TaskStatus::CleanupPending {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
         }
-        let cleanup = match current {
-            TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. } => {
-                Some(current)
-            }
-            _ => target.cleanup,
+        | TaskStatus::CleanupUnconfirmed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        } => {
+            let reason = if timed_out {
+                TerminationReason::TimedOut
+            } else if cancelled {
+                TerminationReason::ModelStopped
+            } else if let Some(sig) = signal {
+                TerminationReason::Signaled(sig)
+            } else if let Some(code) = code {
+                TerminationReason::Exited(code)
+            } else {
+                TerminationReason::Unknown
+            };
+            (reason, output_failed)
         }
-        .or_else(|| {
-            exit.as_ref()
-                .ok()
-                .and_then(|completion| completion.as_ref())
-                .map(completion_cleanup)
-        });
-        if cleanup.is_none() || !waiter_settled || !pumps_joined {
-            if cleanup.is_none() {
-                let mut status = target.status.lock().expect("task status");
-                if matches!(
-                    *status,
-                    TaskStatus::Running | TaskStatus::Terminating | TaskStatus::Unconfirmed
-                ) {
-                    *status = TaskStatus::Unconfirmed;
+        _ => (TerminationReason::Unknown, false),
+    }
+}
+
+async fn terminate_external_handle(
+    handle: &Arc<dyn CommandHandle>,
+    budget: Duration,
+) -> Result<(), ()> {
+    handle.request_kill();
+    tokio::time::timeout(budget, async {
+        handle.wait_completion().await.map_err(|_| ())?;
+        handle.release().await.map_err(|_| ())
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+async fn wait_for_terminal(
+    rx: &mut watch::Receiver<Option<TaskRecordSnapshot>>,
+    timeout: Duration,
+) -> Option<TaskRecordSnapshot> {
+    if let Some(snap) = rx.borrow().as_ref() {
+        return Some(snap.clone());
+    }
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            res = rx.changed() => {
+                if res.is_ok() {
+                    if let Some(snap) = rx.borrow().as_ref() {
+                        return Some(snap.clone());
+                    }
+                } else {
+                    return None;
                 }
             }
-            confirmed = false;
-            continue;
-        }
-        let (pending_cleanup, unconfirmed_cleanup, resolved) =
-            cleanup_states(cleanup.unwrap()).unwrap();
-        let owner = {
-            let mut status = target.status.lock().expect("task status");
-            if matches!(*status, TaskStatus::CleanupPending { .. }) || !status.is_running() {
-                false
-            } else {
-                *status = pending_cleanup;
-                true
+            _ = &mut sleep => {
+                return None;
             }
-        };
-        if !owner {
-            if !wait_for_settled(target, deadline).await
-                || target.status.lock().expect("task status").is_running()
-            {
-                confirmed = false;
-            }
-            continue;
-        }
-        let mut attempt = CleanupAttempt {
-            status: target.status.clone(),
-            notify: target.notify.clone(),
-            pending: pending_cleanup,
-            unconfirmed: unconfirmed_cleanup,
-            armed: true,
-        };
-        if target.handle.release().await.is_ok() {
-            let mut output = target.output.lock().expect("task output");
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str("command cleanup confirmed");
-            drop(output);
-            *target.status.lock().expect("task status") = resolved;
-            attempt.armed = false;
-            target.notify.notify_waiters();
-            registry.mark_completed(&target.completed_seq);
-        } else {
-            confirmed = false;
         }
     }
-    // Notify after reap so blocked waiters do not return during SIGTERM grace.
-    for notify in notifies {
-        notify.notify_waiters();
-    }
-    confirmed
 }
 
 struct ActiveWaiter {
@@ -637,41 +1824,101 @@ struct ActiveWaiter {
 impl Drop for ActiveWaiter {
     fn drop(&mut self) {
         self.active_waiters.fetch_sub(1, Ordering::AcqRel);
-        prune_completed(&mut self.tasks.inner.lock().expect("task registry"));
+        prune_completed_locked(&mut self.tasks.inner.lock().expect("task registry"));
     }
 }
 
-fn prune_completed(tasks: &mut HashMap<String, BackgroundTask>) {
-    let mut completed = tasks
+fn prune_completed_locked(inner: &mut RegistryInner) {
+    let mut eligible = inner
+        .tasks
         .iter()
         .filter_map(|(id, task)| {
+            let phase = *task.phase.lock().expect("task phase");
+            let needs_delivery = task.needs_model_delivery.load(Ordering::Acquire);
+            let active_waiters = task.active_waiters.load(Ordering::Acquire);
             let seq = task.completed_seq.load(Ordering::Acquire);
-            (seq > 0 && task.active_waiters.load(Ordering::Acquire) == 0).then(|| (id.clone(), seq))
+            if phase == TaskPhase::Terminal && !needs_delivery && active_waiters == 0 && seq > 0 {
+                Some((id.clone(), seq))
+            } else {
+                None
+            }
         })
         .collect::<Vec<_>>();
-    if completed.len() <= MAX_COMPLETED_TASKS {
+
+    if eligible.len() <= MAX_COMPLETED_TASKS {
         return;
     }
-    completed.sort_unstable_by_key(|(_, seq)| *seq);
-    let remove = completed.len() - MAX_COMPLETED_TASKS;
-    for (id, _) in completed.into_iter().take(remove) {
-        tasks.remove(&id);
+    eligible.sort_unstable_by_key(|(_, seq)| *seq);
+    let remove_count = eligible.len().saturating_sub(MAX_COMPLETED_TASKS);
+    for (id, _) in eligible.into_iter().take(remove_count) {
+        inner.tasks.remove(&id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_group::{
+        reap_leader, terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard,
+    };
     use crate::IdleCommandHandle;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
 
     fn idle_handle() -> Arc<dyn CommandHandle> {
         Arc::new(IdleCommandHandle)
     }
 
+    #[tokio::test]
+    async fn pruned_memory_record_remains_queryable_from_log_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            TaskLogStore::new_persistent(
+                dir.path().join("session.jsonl"),
+                crate::task_logs::TaskLogConfig::default(),
+            )
+            .unwrap(),
+        );
+        let tasks = TaskRegistry::new().with_log_store(store.clone());
+        let mut oldest = String::new();
+        for n in 0..=MAX_COMPLETED_TASKS {
+            let id = tasks.insert_test_task(
+                "done",
+                Arc::new(Mutex::new(String::new())),
+                TaskStatus::Running,
+            );
+            if n == 0 {
+                oldest = id.clone();
+                tasks.append_log_chunk(&id, b"old output");
+            }
+            tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+            tasks.mark_delivered(&id);
+        }
+        assert!(!tasks.inner.lock().unwrap().tasks.contains_key(&oldest));
+        store.flush().await.unwrap();
+        assert_eq!(
+            tasks.read_task_log_page(&oldest, 0, 100).unwrap().content,
+            "old output"
+        );
+        assert_eq!(
+            tasks.record_snapshot(&oldest).unwrap().termination,
+            Some(TerminationReason::Exited(0))
+        );
+        store.quiesce_for_delete().await;
+    }
+
     fn completed_task(seq: u64) -> BackgroundTask {
+        let (terminal_tx, terminal_rx) = watch::channel(None);
         BackgroundTask {
             command: format!("command-{seq}"),
-            handle: idle_handle(),
+            handle: Some(idle_handle()),
+            description: None,
+            tool_call_id: None,
+            owner_session_id: None,
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: Mutex::new(Some(0)),
+            pgid: 1,
             output: Arc::new(Mutex::new(String::new())),
             status: Arc::new(Mutex::new(TaskStatus::Exited(0))),
             notify: Arc::new(Notify::new()),
@@ -679,25 +1926,48 @@ mod tests {
             pump: Mutex::new(None),
             completed_seq: Arc::new(AtomicU64::new(seq)),
             active_waiters: Arc::new(AtomicUsize::new(0)),
+            phase: Mutex::new(TaskPhase::Terminal),
+            provisional_exit: Mutex::new(Some(TerminationReason::Exited(0))),
+            final_termination: Mutex::new(Some(TerminationReason::Exited(0))),
+            stop_intent: Mutex::new(None),
+            stop_notify: Arc::new(Notify::new()),
+            terminal_tx,
+            terminal_rx,
+            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
+            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
+            log_availability: Mutex::new(LogAvailability::Available),
+            needs_model_delivery: Arc::new(AtomicBool::new(false)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
         }
     }
 
     #[test]
     fn completed_task_retention_is_bounded() {
-        let mut tasks = HashMap::new();
-        for seq in 1..=(MAX_COMPLETED_TASKS as u64 + 5) {
-            tasks.insert(format!("task-{seq}"), completed_task(seq));
-        }
-        tasks["task-1"].active_waiters.store(1, Ordering::Release);
-        prune_completed(&mut tasks);
-        assert_eq!(tasks.len(), MAX_COMPLETED_TASKS + 1);
-        assert!(tasks.contains_key("task-1"));
-        assert!(tasks.contains_key(&format!("task-{}", MAX_COMPLETED_TASKS + 5)));
+        let registry = TaskRegistry::new();
+        {
+            let mut inner = registry.inner.lock().expect("registry");
+            for seq in 1..=(MAX_COMPLETED_TASKS as u64 + 5) {
+                inner
+                    .tasks
+                    .insert(format!("task-{seq}"), completed_task(seq));
+            }
+            inner.tasks["task-1"]
+                .active_waiters
+                .store(1, Ordering::Release);
+            prune_completed_locked(&mut inner);
+            assert_eq!(inner.tasks.len(), MAX_COMPLETED_TASKS + 1);
+            assert!(inner.tasks.contains_key("task-1"));
+            assert!(inner
+                .tasks
+                .contains_key(&format!("task-{}", MAX_COMPLETED_TASKS + 5)));
 
-        tasks["task-1"].active_waiters.store(0, Ordering::Release);
-        prune_completed(&mut tasks);
-        assert_eq!(tasks.len(), MAX_COMPLETED_TASKS);
-        assert!(!tasks.contains_key("task-1"));
+            inner.tasks["task-1"]
+                .active_waiters
+                .store(0, Ordering::Release);
+            prune_completed_locked(&mut inner);
+            assert_eq!(inner.tasks.len(), MAX_COMPLETED_TASKS);
+            assert!(!inner.tasks.contains_key("task-1"));
+        }
     }
 
     #[tokio::test]
@@ -735,17 +2005,7 @@ mod tests {
         output: Arc<Mutex<String>>,
         status: TaskStatus,
     ) -> BackgroundTask {
-        BackgroundTask {
-            command: command.to_string(),
-            handle: idle_handle(),
-            output,
-            status: Arc::new(Mutex::new(status)),
-            notify: Arc::new(Notify::new()),
-            waiter: Mutex::new(None),
-            pump: Mutex::new(None),
-            completed_seq: Arc::new(AtomicU64::new(0)),
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-        }
+        BackgroundTask::new_test(command.to_string(), 1, output, status)
     }
 
     fn snapshot_bytes(snaps: &[RunningTaskSnapshot]) -> usize {
@@ -795,5 +2055,288 @@ mod tests {
         assert_eq!(snapshot_bytes(&after), before);
         assert!(before < 1_000);
         assert!(!format!("{after:?}").contains("xxxxx"));
+    }
+
+    #[tokio::test]
+    async fn single_convergence_natural_exit_and_draining_stop_arbitration() {
+        let tasks = TaskRegistry::new();
+        let reservation = tasks.reserve_capacity().expect("reservation");
+        let id = tasks.register_reserved(
+            reservation,
+            "test-cmd".into(),
+            1,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+
+        let ok = tasks.transition_to_draining(&id, TerminationReason::Exited(0));
+        assert!(ok);
+
+        let snapshot = tasks
+            .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+            .expect("terminal snapshot");
+        assert_eq!(snapshot.termination, Some(TerminationReason::Exited(0)));
+
+        let outcome = tasks.kill_with_origin(&id, StopOrigin::Model).await;
+        assert_eq!(outcome, KillOutcome::AlreadyExited);
+        let final_snap = tasks.snapshot(&id).expect("snapshot");
+        assert_eq!(final_snap.status, TaskStatus::Exited(0));
+
+        let reservation2 = tasks.reserve_capacity().expect("reservation");
+        let id2 = tasks.register_reserved(
+            reservation2,
+            "test-cmd-2".into(),
+            1,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        tasks.transition_to_draining(&id2, TerminationReason::Exited(0));
+
+        let stop_notify2 = tasks.stop_notify(&id2).unwrap();
+        let tasks2 = tasks.clone();
+        let id2_c = id2.clone();
+        tokio::spawn(async move {
+            stop_notify2.notified().await;
+            tasks2.commit_terminal(&id2_c, TerminationReason::UserStopped, false, false, None);
+        });
+
+        let outcome2 = tasks.kill_with_origin(&id2, StopOrigin::User).await;
+        assert_eq!(outcome2, KillOutcome::Killed);
+        let final_snap2 = tasks.snapshot(&id2).expect("snapshot");
+        assert_eq!(final_snap2.status, TaskStatus::Killed);
+    }
+
+    #[test]
+    fn capacity_32_active_and_256_undelivered_and_pruning_preserves_pending() {
+        let tasks = TaskRegistry::new();
+        let mut active_reservations = Vec::new();
+        for _ in 0..MAX_ACTIVE_TASKS {
+            active_reservations.push(tasks.reserve_capacity().expect("active reservation"));
+        }
+        assert!(tasks.reserve_capacity().is_err());
+
+        let res = active_reservations.pop().unwrap();
+        res.release_foreground_completed();
+
+        let res2 = tasks.reserve_capacity().expect("reserve after release");
+        res2.release_start_failed();
+
+        let prune_tasks = TaskRegistry::new();
+        let mut unprunable_ids = Vec::new();
+        for i in 0..100 {
+            let res = prune_tasks.reserve_capacity().expect("res");
+            let id = prune_tasks.register_reserved(
+                res,
+                format!("cmd-{i}"),
+                1,
+                Arc::new(Mutex::new(String::new())),
+                None,
+            );
+            prune_tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+            if i < 10 {
+                unprunable_ids.push(id);
+            } else {
+                prune_tasks.mark_delivered(&id);
+            }
+        }
+
+        let wait_res = prune_tasks.reserve_capacity().expect("res");
+        let wait_id = prune_tasks.register_reserved(
+            wait_res,
+            "wait-cmd".into(),
+            1,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        prune_tasks.commit_terminal(&wait_id, TerminationReason::Exited(0), false, false, None);
+        prune_tasks.mark_delivered(&wait_id);
+        {
+            let inner = prune_tasks.inner.lock().expect("task registry");
+            let t = inner.tasks.get(&wait_id).unwrap();
+            t.active_waiters.fetch_add(1, Ordering::SeqCst);
+        }
+        unprunable_ids.push(wait_id.clone());
+
+        let known = prune_tasks.known_ids();
+        for id in &unprunable_ids {
+            assert!(known.contains(id), "unprunable id {id} must not be evicted");
+        }
+    }
+
+    #[tokio::test]
+    async fn task_started_always_emits_before_task_completed_and_concurrent_shutdown_is_bounded() {
+        let (sink, mut rx) = TaskEventSink::channel();
+        let tasks = TaskRegistry::with_event_sink(sink);
+
+        let res = tasks.reserve_capacity().expect("reserve");
+        let id = tasks.register_reserved(
+            res,
+            "fast-cmd".into(),
+            1,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+
+        let ev1 = rx.recv().await.expect("event 1");
+        assert!(matches!(ev1, TaskLifecycleEvent::Started(_)));
+        let ev2 = rx.recv().await.expect("event 2");
+        assert!(matches!(ev2, TaskLifecycleEvent::Completed(_)));
+
+        let shutdown_tasks = TaskRegistry::new();
+        for i in 0..10 {
+            let res = shutdown_tasks.reserve_capacity().expect("reserve");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg("trap '' TERM; sleep 60");
+            cmd.process_group(0);
+            let child = cmd.spawn().expect("spawn sleep");
+            let pgid = child.id() as i32;
+            let id = shutdown_tasks.register_reserved(
+                res,
+                format!("trapped-{i}"),
+                pgid,
+                Arc::new(Mutex::new(String::new())),
+                None,
+            );
+            let guard = ChildOwnershipGuard::new(child);
+            let st = shutdown_tasks.clone();
+            tokio::spawn(async move {
+                let mut guard = guard;
+                st.stop_notify(&id).unwrap().notified().await;
+                // The owner, not the registry, sends the signal.
+                unsafe {
+                    libc::kill(-guard.pgid(), libc::SIGKILL);
+                }
+                let _ = wait_leader_unreaped(&mut guard, None).await;
+                let _ = terminate_controlled_pgid(&mut guard, false).await;
+                let _ = reap_leader(&mut guard);
+                st.commit_terminal(&id, TerminationReason::SessionClosed, false, false, None);
+            });
+        }
+
+        let start = std::time::Instant::now();
+        let report = shutdown_tasks.shutdown_all_bounded(SHUTDOWN_BUDGET).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(3000),
+            "shutdown took {elapsed:?}, expected < 3s"
+        );
+        assert!(!report.timed_out);
+    }
+
+    #[tokio::test]
+    async fn task_started_strictly_precedes_completed_under_concurrent_load() {
+        let (sink, mut rx) = TaskEventSink::channel();
+        let tasks = TaskRegistry::with_event_sink(sink);
+
+        let collector = tokio::spawn(async move {
+            let mut started = std::collections::HashSet::new();
+            let mut completed_count = 0;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    TaskLifecycleEvent::Started(ev) => {
+                        assert!(!started.contains(&ev.id), "duplicate Started for {}", ev.id);
+                        started.insert(ev.id);
+                    }
+                    TaskLifecycleEvent::Completed(ev) => {
+                        assert!(
+                            started.contains(&ev.id),
+                            "Completed({}) received before Started",
+                            ev.id
+                        );
+                        completed_count += 1;
+                        if completed_count == 200 {
+                            break;
+                        }
+                    }
+                    TaskLifecycleEvent::ForegroundSpawned { .. }
+                    | TaskLifecycleEvent::ForegroundCleared { .. } => {}
+                }
+            }
+            completed_count
+        });
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for worker_idx in 0..8 {
+            let tasks = tasks.clone();
+            join_set.spawn(async move {
+                for i in 0..25 {
+                    let res = tasks.reserve_capacity().expect("reservation");
+                    let id = tasks.register_reserved(
+                        res,
+                        format!("cmd-{worker_idx}-{i}"),
+                        1,
+                        Arc::new(Mutex::new(String::new())),
+                        None,
+                    );
+                    tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+                    tasks.mark_delivered(&id);
+                }
+            });
+        }
+
+        while join_set.join_next().await.is_some() {}
+        let completed = collector.await.expect("collector finished");
+        assert_eq!(completed, 200);
+    }
+
+    #[tokio::test]
+    async fn lost_ownership_prevents_signals_in_kill_with_origin_and_shutdown_all() {
+        let tasks = TaskRegistry::new();
+
+        // 1. Test kill_with_origin skips signaling when cleanup_unconfirmed == true
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 60");
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pgid = child.id() as i32;
+
+        let res = tasks.reserve_capacity().expect("reserve");
+        let id = tasks.register_reserved(
+            res,
+            "sleep-cmd".into(),
+            pgid,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        tasks.mark_cleanup_unconfirmed(&id);
+
+        let outcome = tasks.kill_with_origin(&id, StopOrigin::User).await;
+        assert_eq!(outcome, KillOutcome::Unconfirmed);
+        assert_ne!(
+            tasks.record_snapshot(&id).unwrap().phase,
+            TaskPhase::Terminal
+        );
+        // Verify child process was NOT signaled and is still alive
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // 2. Test shutdown_all_bounded skips signaling when cleanup_unconfirmed == true
+        let shutdown_tasks = TaskRegistry::new();
+        let mut cmd2 = Command::new("sh");
+        cmd2.arg("-c").arg("sleep 60");
+        cmd2.process_group(0);
+        let mut child2 = cmd2.spawn().expect("spawn sleep 2");
+        let pgid2 = child2.id() as i32;
+
+        let res2 = shutdown_tasks.reserve_capacity().expect("reserve 2");
+        let id2 = shutdown_tasks.register_reserved(
+            res2,
+            "sleep-cmd-2".into(),
+            pgid2,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        shutdown_tasks.mark_cleanup_unconfirmed(&id2);
+
+        let report = shutdown_tasks
+            .shutdown_all_bounded(Duration::from_millis(500))
+            .await;
+        assert!(report.cleanup_unconfirmed_task_ids.contains(&id2));
+        // Verify child2 process was NOT signaled and is still alive
+        assert!(child2.try_wait().unwrap().is_none());
+        let _ = child2.kill();
+        let _ = child2.wait();
     }
 }

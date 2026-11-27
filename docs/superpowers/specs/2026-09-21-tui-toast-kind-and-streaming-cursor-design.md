@@ -3,7 +3,7 @@
 日期：2026-09-21  
 状态：已选定  
 范围：两件彼此独立的绘制改动。（1）toast 按调用点 kind 整行上色，并改权限开关文案。（2）Responding 时在活着的 Assistant 正文末尾画一格呼吸块光标。  
-参考：今日 `TuiView::draw_at` 把 toast 画成整行 `DIM`；`SessionView::toast(text, duration)`；`permission_toggle_notice` / `permission_cycle_notice` 在 `crates/nanobuild/src/tui/render.rs`；`paint_entry_line` 用 `TuiView.animation_tick` 给工具行做波。  
+参考：今日 `TuiView::draw_at` 把 toast 画成整行 `DIM`；`SessionView::toast(text, duration)`；`permission_toggle_notice` / `permission_cycle_notice` 在 `crates/tandrio/src/tui/render.rs`；`paint_entry_line` 用 `TuiView.animation_tick` 给工具行做波。\
 姊妹 spec：`2026-08-23-session-tui-design.md`（footer 权限词、斜杠 toggle）；`2026-08-26-tui-interaction-and-rendering-design.md`（toast 槽位 / TTL、Assistant 绘制、状态行优先级）；`2026-09-21-tui-footer-permission-color-design.md`（footer 权限词颜色，本文不改 footer）。
 
 不抄：空输入占位、顶栏 token 用量条、彩虹、第二套扫光、新色值、`NO_COLOR`、composer 光标、Thought 行光标、给 toast 加竖条或短词、按文案猜 kind、为光标多长一行。
@@ -47,7 +47,7 @@ Toast 不再整行灰：普通紫、失败红、权限金。文案和 TTL 仍由
 
 ## 3. 颜色
 
-`ToastKind` 与 `SystemKind` 放在一起（`crates/nanobuild/src/ui/snapshots.rs`），`Clone + Copy + Eq`。
+`ToastKind` 与 `SystemKind` 放在一起（`crates/tandrio/src/ui/snapshots.rs`），`Clone + Copy + Eq`。
 
 | kind | 前景 |
 | --- | --- |

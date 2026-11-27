@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use super::RewindRecheckHold;
 
 use chat::rewind::{
-    append_point, load_points, rewind_points_path, snapshot_file, snapshot_root_for,
-    snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint, SnapshotOutcome,
+    append_point, load_points, merge_or_append_point, rewind_points_path, snapshot_file,
+    snapshot_root_for, snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint,
+    SnapshotOutcome,
 };
 use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
@@ -22,11 +23,38 @@ pub(crate) struct RewindAdmission {
     pub cancel_uncommitted: CancellationHook,
 }
 
+#[derive(Default)]
+struct SubagentTaintMeta {
+    prompt_index: u64,
+    permanent: bool,
+    last_marked_epoch: u64,
+    next_epoch: u64,
+}
+
+impl SubagentTaintMeta {
+    fn sync_prompt(&mut self, prompt_index: u64) {
+        if self.prompt_index != prompt_index {
+            self.prompt_index = prompt_index;
+            self.permanent = false;
+            self.last_marked_epoch = 0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveRewind {
+    current: Option<RewindPoint>,
+    background_wake_anchor: Option<u64>,
+    opened_for_background_wake: bool,
+}
+
 pub struct RewindState {
     session_path: PathBuf,
     extra_roots: Vec<PathBuf>,
     snapshot_cwd: Mutex<Option<PathBuf>>,
-    current: Mutex<Option<RewindPoint>>,
+    active: Mutex<ActiveRewind>,
+    persist_lock: tokio::sync::Mutex<()>,
+    subagent_meta: Mutex<SubagentTaintMeta>,
     open_agents: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
     admission: Mutex<Option<RewindAdmission>>,
     recheck_hold: Mutex<Option<RewindRecheckHold>>,
@@ -38,7 +66,9 @@ impl RewindState {
             session_path,
             extra_roots: Vec::new(),
             snapshot_cwd: Mutex::new(None),
-            current: Mutex::new(None),
+            active: Mutex::new(ActiveRewind::default()),
+            persist_lock: tokio::sync::Mutex::new(()),
+            subagent_meta: Mutex::new(SubagentTaintMeta::default()),
             open_agents: Mutex::new(Arc::new(|| false)),
             admission: Mutex::new(None),
             recheck_hold: Mutex::new(None),
@@ -78,9 +108,10 @@ impl RewindState {
         if points.iter().any(|point| subagent_in_point(point, target)) {
             return true;
         }
-        self.current
+        self.active
             .lock()
             .expect("rewind point")
+            .current
             .as_ref()
             .is_some_and(|point| subagent_in_point(point, target))
     }
@@ -90,8 +121,39 @@ impl RewindState {
         self
     }
 
+    fn open_prompt_locked(&self, current: &mut Option<RewindPoint>, index: u64) {
+        *current = Some(RewindPoint::new(index));
+        let mut meta = self.subagent_meta.lock().expect("subagent meta");
+        meta.sync_prompt(index);
+        meta.permanent = false;
+        meta.last_marked_epoch = 0;
+    }
+
+    pub fn set_background_wake_anchor(&self, anchor: Option<u64>) {
+        let mut active = self.active.lock().expect("rewind point");
+        active.background_wake_anchor = anchor;
+        active.opened_for_background_wake = false;
+    }
+
     pub fn begin_prompt(&self, index: u64) {
-        *self.current.lock().expect("rewind point") = Some(RewindPoint::new(index));
+        let mut active = self.active.lock().expect("rewind point");
+        active.background_wake_anchor = None;
+        active.opened_for_background_wake = false;
+        self.open_prompt_locked(&mut active.current, index);
+    }
+
+    pub fn ensure_prompt_open(&self, index: u64) {
+        let mut active = self.active.lock().expect("rewind point");
+        active.background_wake_anchor = None;
+        active.opened_for_background_wake = false;
+        if active
+            .current
+            .as_ref()
+            .is_some_and(|point| point.prompt_index == index)
+        {
+            return;
+        }
+        self.open_prompt_locked(&mut active.current, index);
     }
 
     pub fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
@@ -103,8 +165,8 @@ impl RewindState {
     }
 
     fn capture(&self, cwd: &Path, raw_path: &str, taint_on_failure: bool) -> CaptureStatus {
-        let mut current = self.current.lock().expect("rewind point");
-        let Some(point) = current.as_mut() else {
+        let mut active = self.active.lock().expect("rewind point");
+        let Some(point) = active.current.as_mut() else {
             return CaptureStatus::Tainted;
         };
         let resolved = resolve_path(cwd, raw_path);
@@ -181,48 +243,102 @@ impl RewindState {
     }
 
     pub fn mark_taint(&self, taint: CheckpointTaint) {
-        let mut current = self.current.lock().expect("rewind point");
-        if let Some(point) = current.as_mut() {
+        let mut active = self.active.lock().expect("rewind point");
+        if let Some(point) = active.current.as_mut() {
+            if matches!(taint, CheckpointTaint::Subagent { .. }) {
+                let mut meta = self.subagent_meta.lock().expect("subagent meta");
+                meta.sync_prompt(point.prompt_index);
+                meta.permanent = true;
+            }
             point.mark_taint(taint);
         }
     }
 
-    /// Marks the open parent checkpoint and returns its id. Does not create a checkpoint.
-    pub fn mark_open_subagent(&self, reason: &str) -> Result<u64, String> {
-        let mut current = self.current.lock().expect("rewind point");
-        let Some(point) = current.as_mut() else {
+    /// Marks the open parent checkpoint and returns `(checkpoint_id, taint_epoch)`.
+    pub fn mark_open_subagent_with_epoch(&self, reason: &str) -> Result<(u64, u64), String> {
+        let mut active = self.active.lock().expect("rewind point");
+        if active.current.is_none() {
+            if let Some(anchor) = active.background_wake_anchor {
+                self.open_prompt_locked(&mut active.current, anchor);
+                active.opened_for_background_wake = true;
+            }
+        }
+        let Some(point) = active.current.as_mut() else {
             return Err("no open parent checkpoint".into());
         };
         let checkpoint_id = point.prompt_index;
+        let epoch = {
+            let mut meta = self.subagent_meta.lock().expect("subagent meta");
+            meta.sync_prompt(checkpoint_id);
+            meta.next_epoch = meta.next_epoch.saturating_add(1);
+            meta.last_marked_epoch = meta.next_epoch;
+            meta.last_marked_epoch
+        };
         point.mark_taint(CheckpointTaint::Subagent {
             reason: reason.to_string(),
         });
-        Ok(checkpoint_id)
+        Ok((checkpoint_id, epoch))
+    }
+
+    /// Marks the open parent checkpoint and returns its id. Does not create a checkpoint.
+    pub fn mark_open_subagent(&self, reason: &str) -> Result<u64, String> {
+        self.mark_open_subagent_with_epoch(reason)
+            .map(|(id, _)| id)
     }
 
     /// Drops subagent marks from the open checkpoint. A missing checkpoint is success.
     pub fn clear_open_subagent_taint(&self) {
-        self.clear_open_subagent_taint_unless(None);
+        self.clear_open_subagent_taint_unless_epoch(None, None, None);
     }
 
     /// Clears the open subagent mark unless that checkpoint is `preserve`.
     pub fn clear_open_subagent_taint_unless(&self, preserve: Option<u64>) {
-        let mut current = self.current.lock().expect("rewind point");
-        let Some(point) = current.as_mut() else {
+        self.clear_open_subagent_taint_unless_epoch(None, preserve, None);
+    }
+
+    /// Clears the open subagent mark unless preserved, targeting a different checkpoint, permanently tainted, or superseded by a newer epoch.
+    pub fn clear_open_subagent_taint_unless_epoch(
+        &self,
+        target: Option<u64>,
+        preserve: Option<u64>,
+        max_epoch: Option<u64>,
+    ) {
+        let mut active = self.active.lock().expect("rewind point");
+        let opened_wake = active.opened_for_background_wake;
+        let Some(point) = active.current.as_mut() else {
             return;
         };
+        if target.is_some_and(|t| t != point.prompt_index) {
+            return;
+        }
         if preserve == Some(point.prompt_index) {
             return;
+        }
+        {
+            let mut meta = self.subagent_meta.lock().expect("subagent meta");
+            meta.sync_prompt(point.prompt_index);
+            if meta.permanent || max_epoch.is_some_and(|max_e| meta.last_marked_epoch > max_e) {
+                return;
+            }
         }
         point
             .taints
             .retain(|taint| !matches!(taint, CheckpointTaint::Subagent { .. }));
+        if opened_wake
+            && point.before.is_empty()
+            && point.after.is_empty()
+            && point.taints.is_empty()
+        {
+            active.current = None;
+            active.opened_for_background_wake = false;
+        }
     }
 
     pub fn open_taints(&self) -> Option<Vec<CheckpointTaint>> {
-        self.current
+        self.active
             .lock()
             .expect("rewind point")
+            .current
             .as_ref()
             .map(|point| point.taints.clone())
     }
@@ -232,8 +348,8 @@ impl RewindState {
     }
 
     pub fn current_touched_paths(&self) -> Vec<PathBuf> {
-        let current = self.current.lock().expect("rewind point");
-        let Some(point) = current.as_ref() else {
+        let active = self.active.lock().expect("rewind point");
+        let Some(point) = active.current.as_ref() else {
             return Vec::new();
         };
         let mut paths: Vec<PathBuf> = point
@@ -265,8 +381,44 @@ impl RewindState {
         paths.into_iter().collect()
     }
 
+    pub async fn persist_accepted_background_wake_taint(
+        &self,
+        checkpoint_id: u64,
+    ) -> Result<(), RewindPersistError> {
+        let point = {
+            let active = self.active.lock().expect("rewind point");
+            if !active.opened_for_background_wake {
+                return Ok(());
+            }
+            let Some(point) = active
+                .current
+                .as_ref()
+                .filter(|point| point.prompt_index == checkpoint_id)
+            else {
+                return Ok(());
+            };
+            if !point
+                .taints
+                .iter()
+                .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
+            {
+                return Ok(());
+            }
+            point.clone()
+        };
+        let _persist = self.persist_lock.lock().await;
+        merge_or_append_point(&self.points_path(), &point).await?;
+        Ok(())
+    }
+
     pub async fn finalize(&self) -> Result<(), RewindPersistError> {
-        let point = self.current.lock().expect("rewind point").take();
+        let (merge_existing, point) = {
+            let mut active = self.active.lock().expect("rewind point");
+            let merge_existing = std::mem::take(&mut active.opened_for_background_wake);
+            active.background_wake_anchor = None;
+            let point = active.current.take();
+            (merge_existing, point)
+        };
         let Some(mut point) = point else {
             return Ok(());
         };
@@ -293,7 +445,12 @@ impl RewindState {
                 }
             }
         }
-        append_point(&self.points_path(), &point).await?;
+        let _persist = self.persist_lock.lock().await;
+        if merge_existing {
+            merge_or_append_point(&self.points_path(), &point).await?;
+        } else {
+            append_point(&self.points_path(), &point).await?;
+        }
         Ok(())
     }
 }
@@ -393,7 +550,13 @@ mod tests {
 
         let status = state.capture_before(dir.path(), "nested/file.txt");
         assert_eq!(status, CaptureStatus::Tainted);
-        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        let point = state
+            .active
+            .lock()
+            .expect("rewind point")
+            .current
+            .clone()
+            .unwrap();
         assert!(
             point
                 .before
@@ -449,7 +612,13 @@ mod tests {
             state.capture_before(dir.path(), "note.txt"),
             CaptureStatus::AlreadyCaptured { existed: true }
         );
-        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        let point = state
+            .active
+            .lock()
+            .expect("rewind point")
+            .current
+            .clone()
+            .unwrap();
         let snap = point.before.values().next().expect("before snapshot");
         assert_eq!(snap.content.as_deref(), Some("v1"));
         assert!(point.taints.is_empty(), "{:?}", point.taints);
@@ -470,8 +639,92 @@ mod tests {
             state.capture_read(dir.path(), "big.txt"),
             CaptureStatus::Tainted
         );
-        let point = state.current.lock().expect("rewind point").clone().unwrap();
+        let point = state
+            .active
+            .lock()
+            .expect("rewind point")
+            .current
+            .clone()
+            .unwrap();
         assert!(point.taints.is_empty(), "{:?}", point.taints);
         assert!(point.before.is_empty(), "{:?}", point.before);
+    }
+
+    #[test]
+    fn open_agents_permanent_taint_survives_pre_accept_subagent_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(7);
+        state.mark_taint(CheckpointTaint::Subagent {
+            reason: "subagents remained open".into(),
+        });
+        let cp = state.mark_open_subagent("v2").unwrap();
+        assert_eq!(cp, 7);
+        state.clear_open_subagent_taint_unless(None);
+        let point = state
+            .active
+            .lock()
+            .expect("rewind point")
+            .current
+            .clone()
+            .unwrap();
+        assert!(
+            point
+                .taints
+                .iter()
+                .any(|t| matches!(t, CheckpointTaint::Subagent { .. })),
+            "pre-existing agents_are_open() taint must survive a failed pre-accept rollback: {:?}",
+            point.taints
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_accepted_background_wake_taint_writes_immediately_without_closing_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+        state.finalize().await.unwrap();
+
+        state.set_background_wake_anchor(Some(1));
+        let (cp, _epoch) = state.mark_open_subagent_with_epoch("wake-spawn").unwrap();
+        assert_eq!(cp, 1);
+
+        // Accepting a subagent effect persists taint onto prompt 1 immediately while keeping current open.
+        state
+            .persist_accepted_background_wake_taint(1)
+            .await
+            .unwrap();
+        assert!(state.active.lock().unwrap().current.is_some());
+
+        let loaded = load_points(&state.points_path()).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0]
+            .taints
+            .iter()
+            .any(|t| matches!(t, CheckpointTaint::Subagent { reason } if reason == "wake-spawn")));
+
+        // Subsequent finalize remains monotonic and merges cleanly.
+        state.finalize().await.unwrap();
+        let loaded_after = load_points(&state.points_path()).await.unwrap();
+        assert_eq!(loaded_after.len(), 1);
+        assert_eq!(loaded_after[0].prompt_index, 1);
+    }
+
+    #[tokio::test]
+    async fn atomic_background_wake_finalize_keeps_merge_existing_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let state = RewindState::new(session);
+        state.begin_prompt(1);
+        state.finalize().await.unwrap();
+
+        state.set_background_wake_anchor(Some(1));
+        state.finalize().await.unwrap();
+        // After finalize clears background_wake_anchor atomically, late mark_open_subagent fails instead of opening an unmerged point.
+        assert!(state.mark_open_subagent_with_epoch("late").is_err());
+        let loaded = load_points(&state.points_path()).await.unwrap();
+        assert_eq!(loaded.len(), 1);
     }
 }

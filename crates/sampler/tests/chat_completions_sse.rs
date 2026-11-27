@@ -42,6 +42,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,
@@ -1526,3 +1528,41 @@ async fn empty_done_stream_completes_with_no_items() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn emits_tool_done_when_next_tool_index_starts_and_on_finish_reason() {
+    let mut acc = sampler::ChatCompletionsAccumulator::new(
+        ProviderScope::new(ApiBackend::ChatCompletions, "openai", "gpt-4o"),
+    );
+    let d0 = acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"target_file\":\"a\"}"}}]}}]
+    }));
+    assert!(d0.iter().all(|d| !matches!(d, sampler::Delta::ToolDone { .. })));
+
+    let d1 = acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "read_file", "arguments": "{\"target_file\":\"b\"}"}}]}}]
+    }));
+    assert!(d1.iter().any(|d| matches!(d, sampler::Delta::ToolDone { index: 0, call } if call.id == "c1")));
+
+    let d2 = acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {}, "finish_reason": "tool_calls"}]
+    }));
+    assert!(d2.iter().any(|d| matches!(d, sampler::Delta::ToolDone { index: 1, call } if call.id == "c2")));
+}
+
+#[test]
+fn emits_tool_done_on_stop_or_end_finish_reason() {
+    for reason in ["stop", "end"] {
+        let mut acc = sampler::ChatCompletionsAccumulator::new(
+            ProviderScope::new(ApiBackend::ChatCompletions, "openai", "gpt-4o"),
+        );
+        let _ = acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]}}]
+        }));
+        let finish = acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {}, "finish_reason": reason}]
+        }));
+        assert!(finish.iter().any(|d| matches!(d, sampler::Delta::ToolDone { index: 0, call } if call.id == "c1")));
+    }
+}
+

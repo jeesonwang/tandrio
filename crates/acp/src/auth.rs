@@ -759,6 +759,8 @@ fn discovered_credentials(
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             generation: 0,
             provider_scope: protocol::ProviderScope::new(api_backend, provider, model.id),
         });

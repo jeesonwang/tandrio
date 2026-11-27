@@ -611,6 +611,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let listed = ListDirTool
             .run(
@@ -672,6 +675,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
 
         let listed = ListDirTool

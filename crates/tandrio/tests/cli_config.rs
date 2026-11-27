@@ -1,0 +1,2438 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use clap::Parser;
+use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
+use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
+use shell::{
+    definition_fingerprint, AgentHost, ConfigSourceRef, CredentialRef, FollowUpRoute,
+    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+    ReloadConfigError, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome,
+};
+use tandrio::{
+    config_path, handle_clear, launch_plan, load_config, load_model_catalog, load_startup_config,
+    lookup_resume_path, resolve_resume_path, run, session_policy_from_app_config,
+    session_wiring_from_app_config, write_config_atomic, write_skills_disabled, ApiBackend,
+    AuthScheme, Cli, ConfigError, EnvSnapshot, FollowUpBehavior, ModelCatalogEntry, ResumeError,
+    SkillsDisabledError,
+};
+use tokio::sync::oneshot;
+use tokio::time::{timeout, Duration};
+use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
+
+fn empty_cli() -> Cli {
+    Cli::try_parse_from(["tandrio"]).unwrap()
+}
+
+fn key_env() -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    }
+}
+
+fn tempfile_home() -> PathBuf {
+    tempfile::tempdir().unwrap().path().to_path_buf()
+}
+
+async fn run_with(cli: Cli, env: EnvSnapshot, home: PathBuf) -> i32 {
+    run(cli, env, Some(home)).await
+}
+
+#[test]
+fn cli_parses_print_bypass_resume_api() {
+    let c = Cli::try_parse_from([
+        "tandrio", "-p", "--bypass", "--resume", "--api", "messages", "hello",
+    ])
+    .unwrap();
+    assert!(c.print && c.bypass);
+    assert_eq!(c.resume, Some(None));
+    assert_eq!(c.api.as_deref(), Some("messages"));
+    assert_eq!(c.prompt.as_deref(), Some("hello"));
+}
+
+#[test]
+fn cli_bypass_aliases() {
+    for flag in ["--bypass", "--yolo", "--always-approve"] {
+        let c = Cli::try_parse_from(["tandrio", flag]).unwrap();
+        assert!(c.bypass, "{flag} should enable bypass");
+    }
+    assert!(Cli::try_parse_from(["tandrio", "--yes"]).is_err());
+}
+
+#[test]
+fn cli_resume_replaces_continue() {
+    let c = Cli::try_parse_from(["tandrio", "--resume"]).unwrap();
+    assert_eq!(c.resume, Some(None));
+    assert!(Cli::try_parse_from(["tandrio", "--continue"]).is_err());
+}
+
+#[test]
+fn cli_parses_resume_id() {
+    let c = Cli::try_parse_from(["tandrio", "--resume", "abc123"]).unwrap();
+    assert_eq!(c.resume, Some(Some("abc123".into())));
+    assert_eq!(c.prompt, None);
+
+    let c = Cli::try_parse_from(["tandrio", "--resume", "-p", "hello"]).unwrap();
+    assert_eq!(c.resume, Some(None));
+    assert!(c.print);
+    assert_eq!(c.prompt.as_deref(), Some("hello"));
+}
+
+#[test]
+fn cli_parses_accept_edits() {
+    let cli = Cli::try_parse_from(["tandrio", "--accept-edits"]).unwrap();
+    assert!(cli.accept_edits);
+}
+
+#[test]
+fn cli_parses_max_turns() {
+    let c = Cli::try_parse_from(["tandrio", "-p", "--max-turns", "3", "hello"]).unwrap();
+    assert_eq!(c.max_turns, Some(3));
+    assert!(Cli::try_parse_from(["tandrio", "--max-turns", "0"]).is_err());
+}
+
+#[test]
+fn context_budget_config_respects_cli_env_file_precedence() {
+    let file = r#"
+api_key = "k"
+context_window = 100000
+max_completion_tokens = 2048
+auto_compact_threshold_percent = 70
+"#;
+    let env = EnvSnapshot {
+        context_window: Some(200_000),
+        max_completion_tokens: Some(4_096),
+        auto_compact_threshold_percent: Some(75),
+        ..key_env()
+    };
+    let mut cli = empty_cli();
+    cli.context_window = Some(300_000);
+    cli.max_completion_tokens = Some(8_192);
+    cli.auto_compact_threshold_percent = Some(80);
+    let cfg = load_config(&cli, &env, Some(file)).unwrap();
+    assert_eq!(cfg.context_window, 300_000);
+    assert!(cfg.context_window_overridden);
+    assert_eq!(cfg.max_completion_tokens, 8_192);
+    assert!(cfg.max_completion_tokens_overridden);
+    assert_eq!(cfg.auto_compact_threshold_percent, 80);
+    assert!(Cli::try_parse_from(["tandrio", "--auto-compact-threshold", "0"]).is_err());
+}
+
+#[test]
+fn missing_key_is_config_error() {
+    let err = load_config(&empty_cli(), &EnvSnapshot::default(), None).unwrap_err();
+    assert!(matches!(err, ConfigError::MissingApiKey));
+}
+
+#[test]
+fn env_overrides_file_and_cli_overrides_env() {
+    let file = r#"
+api = "responses"
+base_url = "https://file.example/v1"
+api_key = "file-key"
+model = "file-model"
+"#;
+    let env = EnvSnapshot {
+        api_key: Some("env-key".into()),
+        base_url: Some("https://env.example/v1".into()),
+        model: Some("env-model".into()),
+        ..Default::default()
+    };
+    let mut cli = empty_cli();
+    cli.model = Some("cli-model".into());
+    let cfg = load_config(&cli, &env, Some(file)).unwrap();
+    assert_eq!(cfg.api, ApiBackend::Responses);
+    assert_eq!(cfg.api_key.as_deref(), Some("env-key"));
+    assert_eq!(cfg.base_url, "https://env.example/v1");
+    assert_eq!(cfg.model, "cli-model");
+    assert_eq!(cfg.auth, AuthScheme::Bearer);
+    assert!(!cfg.context_window_overridden);
+    assert!(!cfg.max_completion_tokens_overridden);
+}
+
+#[test]
+fn messages_defaults_x_api_key() {
+    let mut cli = empty_cli();
+    cli.api = Some("messages".into());
+    let cfg = load_config(
+        &cli,
+        &EnvSnapshot {
+            api_key: Some("k".into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg.auth, AuthScheme::XApiKey);
+}
+
+#[test]
+fn bad_api_and_bad_base_url() {
+    let mut cli = empty_cli();
+    cli.api = Some("nope".into());
+    assert!(matches!(
+        load_config(&cli, &key_env(), None),
+        Err(ConfigError::BadApi(_))
+    ));
+    cli = empty_cli();
+    cli.base_url = Some("ftp://x".into());
+    assert!(matches!(
+        load_config(&cli, &key_env(), None),
+        Err(ConfigError::BadBaseUrl(_))
+    ));
+}
+
+#[test]
+fn write_config_with_key_is_0600() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    write_config_atomic(&path, "api_key = \"x\"\n", true).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn write_skills_disabled_preserves_comments_and_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# keep me\napi_key = \"x\"\n\n[skills]\n# paths stay\npaths = [\"~/extra\"]\n",
+    )
+    .unwrap();
+    write_skills_disabled(&path, "review", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep me"), "{text}");
+    assert!(text.contains("paths = [\"~/extra\"]"), "{text}");
+    assert!(text.contains("review"), "{text}");
+    write_skills_disabled(&path, "review", true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("disabled"), "{text}");
+    assert!(!text.contains("\"review\""), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn write_skills_disabled_rejects_non_array_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[skills]\ndisabled = \"review\"\n").unwrap();
+    let err = write_skills_disabled(&path, "other", false).unwrap_err();
+    assert!(matches!(err, SkillsDisabledError::DisabledNotArray));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[skills]\ndisabled = \"review\"\n"
+    );
+}
+
+#[test]
+fn write_skills_disabled_creates_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".tandrio").join("config.toml");
+    write_skills_disabled(&path, "review", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[skills]"), "{text}");
+    assert!(text.contains("review"), "{text}");
+}
+
+#[test]
+fn write_skills_disabled_normalizes_and_matches_title_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[skills]\ndisabled = [\"Presentations\"]\n").unwrap();
+    write_skills_disabled(&path, "presentations", true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("Presentations"), "{text}");
+    write_skills_disabled(&path, "Presentations", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"presentations\""), "{text}");
+    assert!(!text.contains("\"Presentations\""), "{text}");
+
+    std::fs::write(&path, "[skills]\ndisabled = [\"Presentations\"]\n").unwrap();
+    write_skills_disabled(&path, "presentations", false).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"presentations\""), "{text}");
+    assert!(!text.contains("\"Presentations\""), "{text}");
+}
+
+#[test]
+fn auth_scheme_none_allows_missing_api_key() {
+    let file = r#"
+auth_scheme = "none"
+base_url = "http://192.168.1.107:7225/v1"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.auth, AuthScheme::None);
+    assert_eq!(cfg.api_key, None);
+}
+
+#[test]
+fn bearer_and_x_api_key_still_require_api_key() {
+    for scheme in ["bearer", "x_api_key"] {
+        let file = format!("auth_scheme = \"{scheme}\"\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap_err();
+        assert!(matches!(err, ConfigError::MissingApiKey), "{scheme}: {err}");
+    }
+}
+
+#[test]
+fn messages_backend_can_use_bearer_auth() {
+    let file = "api = \"messages\"\nauth_scheme = \"bearer\"\napi_key = \"k\"\n";
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.api, ApiBackend::Messages);
+    assert_eq!(cfg.auth, AuthScheme::Bearer);
+    assert!(cfg.headers.is_empty());
+}
+
+#[test]
+fn unknown_auth_scheme_is_config_error() {
+    let file = "auth_scheme = \"magic\"\napi_key = \"k\"\n";
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::BadAuthScheme(_))
+    ));
+}
+
+#[test]
+fn messages_does_not_inject_anthropic_version_header() {
+    let mut cli = empty_cli();
+    cli.api = Some("messages".into());
+    let cfg = load_config(&cli, &key_env(), None).unwrap();
+    assert!(cfg.headers.is_empty());
+}
+
+#[test]
+fn explicit_anthropic_version_is_preserved() {
+    let file = r#"
+api = "messages"
+api_key = "k"
+extra_headers = { "anthropic-version" = "2025-01-01" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("anthropic-version".to_string(), "2025-01-01".to_string())]
+    );
+}
+
+#[test]
+fn extra_headers_and_query_params_are_parsed() {
+    let file = r#"
+api_key = "k"
+extra_headers = { "x-tenant" = "acme" }
+query_params = { "api-version" = "2024-05-01" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("x-tenant".to_string(), "acme".to_string())]
+    );
+    assert_eq!(
+        cfg.query_params,
+        vec![("api-version".to_string(), "2024-05-01".to_string())]
+    );
+}
+
+#[test]
+fn env_http_headers_resolves_from_environment() {
+    std::env::set_var("TANDRIO_TEST_TENANT_TOKEN", "secret-token");
+    let file = r#"
+api_key = "k"
+extra_headers = { "X-Tenant-Token" = "stale-token" }
+env_http_headers = { "x-tenant-token" = "TANDRIO_TEST_TENANT_TOKEN" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("x-tenant-token".to_string(), "secret-token".to_string())]
+    );
+    std::env::remove_var("TANDRIO_TEST_TENANT_TOKEN");
+}
+
+#[test]
+fn env_http_headers_missing_env_var_is_config_error() {
+    std::env::remove_var("TANDRIO_TEST_MISSING_TOKEN");
+    let file = r#"
+api_key = "k"
+env_http_headers = { "x-token" = "TANDRIO_TEST_MISSING_TOKEN" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::MissingEnvVar { .. })
+    ));
+}
+
+#[test]
+fn env_http_headers_empty_env_var_is_config_error() {
+    std::env::set_var("TANDRIO_TEST_EMPTY_TOKEN", "  ");
+    let file = r#"
+api_key = "k"
+env_http_headers = { "x-token" = "TANDRIO_TEST_EMPTY_TOKEN" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::MissingEnvVar { .. })
+    ));
+    std::env::remove_var("TANDRIO_TEST_EMPTY_TOKEN");
+}
+
+#[test]
+fn invalid_header_name_is_config_error() {
+    let file = r#"
+api_key = "k"
+extra_headers = { "bad name" = "v" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
+        Err(ConfigError::BadHeader(_))
+    ));
+}
+
+#[test]
+fn discovery_and_stream_options_are_configurable() {
+    let file = r#"
+api_key = "k"
+model_discovery = false
+models_url = "https://catalog.example/v1/models"
+models_inherit_request_config = true
+include_stream_options = false
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert!(!cfg.model_discovery);
+    assert_eq!(
+        cfg.models_url.as_deref(),
+        Some("https://catalog.example/v1/models")
+    );
+    assert!(cfg.models_inherit_request_config);
+    assert!(!cfg.include_stream_options);
+
+    let cfg = load_config(&empty_cli(), &key_env(), None).unwrap();
+    assert!(cfg.model_discovery);
+    assert_eq!(cfg.models_url, None);
+    assert!(!cfg.models_inherit_request_config);
+    assert!(cfg.include_stream_options);
+}
+
+#[test]
+fn bad_models_url_is_config_error() {
+    for url in ["ftp://x", "https://["] {
+        let file = format!("api_key = \"k\"\nmodels_url = \"{url}\"\n");
+        assert!(matches!(
+            load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)),
+            Err(ConfigError::BadModelsUrl(_))
+        ));
+    }
+}
+
+#[test]
+fn load_model_catalog_reads_entries_and_last_duplicate_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+model = "startup-model"
+
+[[models]]
+id = "grok-4"
+name = "Grok 4"
+context_window = 256000
+max_completion_tokens = 8192
+
+[[models]]
+id = "grok-3"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[models]]
+id = " grok-4 "
+name = "Grok 4 last"
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_model_catalog(&path, "current").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![
+            ModelCatalogEntry {
+                id: "grok-4".into(),
+                name: "Grok 4 last".into(),
+                context_window: None,
+                max_completion_tokens: None,
+                parallel_tool_calls: None,
+            },
+            ModelCatalogEntry {
+                id: "grok-3".into(),
+                name: "grok-3".into(),
+                context_window: Some(128000),
+                max_completion_tokens: Some(4096),
+                parallel_tool_calls: None,
+            },
+        ]
+    );
+    assert_eq!(
+        loaded.warnings,
+        vec!["duplicate model id: grok-4".to_string()]
+    );
+
+    let cfg = load_config(
+        &empty_cli(),
+        &key_env(),
+        Some(&std::fs::read_to_string(&path).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(cfg.model, "startup-model");
+}
+
+#[test]
+fn load_model_catalog_missing_file_returns_current_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let loaded = load_model_catalog(&path, "grok-4").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![ModelCatalogEntry {
+            id: "grok-4".into(),
+            name: "grok-4".into(),
+            context_window: None,
+            max_completion_tokens: None,
+            parallel_tool_calls: None,
+        }]
+    );
+    assert!(loaded.warnings.is_empty());
+}
+
+#[test]
+fn load_model_catalog_invalid_toml_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[[[ not toml").unwrap();
+    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    assert_eq!(err, "invalid TOML");
+}
+
+#[test]
+fn load_model_catalog_all_empty_ids_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[[models]]
+id = "  "
+
+[[models]]
+id = ""
+"#,
+    )
+    .unwrap();
+    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    assert_eq!(err, "no valid model ids");
+}
+
+#[test]
+fn load_model_catalog_without_models_section_returns_current_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"file-model\"\napi_key = \"k\"\n").unwrap();
+    let loaded = load_model_catalog(&path, "current").unwrap();
+    assert_eq!(
+        loaded.entries,
+        vec![ModelCatalogEntry {
+            id: "current".into(),
+            name: "current".into(),
+            context_window: None,
+            max_completion_tokens: None,
+            parallel_tool_calls: None,
+        }]
+    );
+    assert!(loaded.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn run_missing_key_exits_2() {
+    assert_eq!(
+        run_with(empty_cli(), EnvSnapshot::default(), tempfile_home()).await,
+        2
+    );
+}
+
+#[test]
+fn resolve_resume_path_none_when_flag_off() {
+    assert_eq!(
+        resolve_resume_path(false, Some(PathBuf::from("/tmp/a.jsonl"))).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn resolve_resume_path_errors_when_flag_on_and_missing() {
+    assert!(matches!(
+        resolve_resume_path(true, None),
+        Err(ResumeError::NotFound)
+    ));
+}
+
+#[test]
+fn resolve_resume_path_returns_latest_when_flag_on() {
+    let p = PathBuf::from("/tmp/a.jsonl");
+    assert_eq!(resolve_resume_path(true, Some(p.clone())).unwrap(), Some(p));
+}
+
+#[test]
+fn launch_plan_resume_without_print_still_sets_resume_path() {
+    let mut cli = empty_cli();
+    cli.resume = Some(None);
+    cli.print = false;
+    let p = PathBuf::from("/tmp/sess.jsonl");
+    let plan = launch_plan(&cli, Some(p.clone())).unwrap();
+    assert!(!plan.print);
+    assert_eq!(plan.resume_path, Some(p));
+}
+
+#[test]
+fn launch_plan_resume_with_print_shares_same_resume_path() {
+    let mut cli = empty_cli();
+    cli.resume = Some(None);
+    cli.print = true;
+    let p = PathBuf::from("/tmp/sess.jsonl");
+    let plan = launch_plan(&cli, Some(p.clone())).unwrap();
+    assert!(plan.print);
+    assert_eq!(plan.resume_path, Some(p));
+}
+
+#[test]
+fn lookup_resume_path_by_id_not_latest() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let older = dir.join(format!("{older_id}.jsonl"));
+    let newer = dir.join(format!("{newer_id}.jsonl"));
+    std::fs::write(&older, "").unwrap();
+    let listed = loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&newer, "").unwrap();
+        let listed = chat::list_session_paths(&dir).unwrap();
+        if listed.first() == Some(&newer) {
+            break listed;
+        }
+    };
+    assert_eq!(listed, vec![newer.clone(), older.clone()]);
+
+    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap_err();
+    assert!(matches!(latest, ResumeError::NotFound));
+
+    let by_id =
+        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some(older_id.into()))).unwrap();
+    assert_eq!(by_id, Some(older));
+
+    let err =
+        lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some("zzz".into()))).unwrap_err();
+    assert!(matches!(err, ResumeError::Lookup(msg) if msg.contains("no session to resume: zzz")));
+}
+
+#[test]
+fn lookup_resume_path_latest_skips_empty_newer_session() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let older_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let newer_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let older = dir.join(format!("{older_id}.jsonl"));
+    let newer = dir.join(format!("{newer_id}.jsonl"));
+    std::fs::write(
+        &older,
+        "{\"schema_version\":2}\n{\"type\":\"user\",\"content\":\"keep me\"}\n",
+    )
+    .unwrap();
+    let listed = loop {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&newer, "{\"schema_version\":2}\n").unwrap();
+        let listed = chat::list_session_paths(&dir).unwrap();
+        if listed.first() == Some(&newer) {
+            break listed;
+        }
+    };
+    assert_eq!(listed, vec![newer, older.clone()]);
+    let latest = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap();
+    assert_eq!(latest, Some(older));
+}
+
+fn empty_cfg() -> tandrio::AppConfig {
+    load_config(&empty_cli(), &key_env(), None).unwrap()
+}
+
+#[test]
+fn empty_config_defaults_sensitive_deny_and_write_boundary() {
+    let cfg = empty_cfg();
+    assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+    assert!(!cfg.disable_default_deny);
+    assert!(cfg.enforce_workspace_boundary);
+    assert!(!cfg.bash_requires_sandbox);
+    let cwd = tempfile::tempdir().unwrap();
+    let policy = session_policy_from_app_config(&cfg, cwd.path()).unwrap();
+    assert!(policy.enforce_workspace_boundary);
+    assert!(policy.bash_verdict().is_none());
+    assert!(policy
+        .policy
+        .evaluate(&ToolAccess::Bash("echo hi".into()), cwd.path())
+        .is_none());
+    assert!(matches!(
+        policy
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.path().join(".env"))), cwd.path()),
+        Some(PolicyVerdict::Deny(_))
+    ));
+    assert!(!tools::within_write_boundary(
+        std::path::Path::new("/etc/passwd"),
+        cwd.path(),
+        &policy.writable_roots
+    ));
+}
+
+fn unused_sampler_config() -> SamplerConfig {
+    SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: Some("k".into()),
+        model: "grok-4".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        context_window: 256_000,
+        context_window_overridden: true,
+        max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
+        accepts_images: true,
+        generation: 0,
+        provider_scope: derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "grok-4",
+            "https://example.invalid/v1",
+        )
+        .unwrap(),
+    }
+}
+
+fn write_resume_jsonl(path: &Path) {
+    std::fs::write(path, "{\"type\":\"system\",\"content\":\"sys\"}\n").unwrap();
+}
+
+fn empty_config_wiring(cwd: &Path) -> SessionWiring {
+    let policy = session_policy_from_app_config(&empty_cfg(), cwd).unwrap();
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "caller-scope",
+        "grok-4",
+    ))
+    .with_policy(policy)
+}
+
+fn assert_empty_config_session_policy(policy: &SessionPolicy, cwd: &Path) {
+    assert!(policy.enforce_workspace_boundary);
+    assert!(policy.bash_verdict().is_none());
+    assert!(
+        policy
+            .policy
+            .evaluate(&ToolAccess::Bash("echo hi".into()), cwd)
+            .is_none(),
+        "empty-config bash echo hi must not be denied by bash_verdict/policy"
+    );
+    assert!(matches!(
+        policy
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.join(".env"))), cwd),
+        Some(PolicyVerdict::Deny(_))
+    ));
+}
+
+async fn spawn_empty_config_host(cwd: PathBuf) -> shell::SessionHandle {
+    let resume = cwd.join("session.jsonl");
+    write_resume_jsonl(&resume);
+    let wiring = empty_config_wiring(&cwd);
+    AgentHost::new_session_with_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        unused_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(resume),
+        None,
+        wiring,
+    )
+    .await
+    .expect("new_session_with_max_turns should spawn without sampling")
+}
+
+#[tokio::test]
+async fn empty_config_policy_survives_wiring_clone_used_by_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
+    let next_cwd = handle.cwd();
+    let next_resume = next_cwd.join("cleared.jsonl");
+    write_resume_jsonl(&next_resume);
+    let wiring = empty_config_wiring(&next_cwd);
+    let (new_handle, _events) = handle_clear(&handle, false, move || {
+        AgentHost::new_session_with_max_turns(
+            next_cwd,
+            AgentDefinition::builtin(),
+            unused_sampler_config(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(next_resume),
+            None,
+            wiring,
+        )
+    })
+    .await
+    .expect("handle_clear should rebuild via new_session_with_max_turns");
+    assert_empty_config_session_policy(new_handle.policy(), &new_handle.cwd());
+    let outside = tempfile::tempdir().unwrap();
+    assert!(!tools::within_write_boundary(
+        &outside.path().join("escaped.txt"),
+        &new_handle.cwd(),
+        &new_handle.policy().writable_roots
+    ));
+    new_handle.send(SessionCommand::Shutdown);
+}
+
+#[test]
+fn invalid_permission_glob_is_config_error() {
+    let file = r#"
+api_key = "k"
+[[permission.rules]]
+action = "deny"
+tool = "read"
+pattern = "["
+"#;
+    let cfg = load_config(&empty_cli(), &key_env(), Some(file)).unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let err = session_policy_from_app_config(&cfg, cwd.path()).unwrap_err();
+    assert!(matches!(err, ConfigError::BadPermissionRule(_)));
+}
+
+#[test]
+fn workspace_file_config_empty_enforces_boundary() {
+    let file = "api_key = \"k\"\n";
+    let cfg = load_config(&empty_cli(), &key_env(), Some(file)).unwrap();
+    assert!(cfg.enforce_workspace_boundary);
+    assert!(!cfg.bash_requires_sandbox);
+}
+
+#[tokio::test]
+async fn empty_config_allows_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
+    let handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
+    assert_empty_config_session_policy(handle.policy(), &handle.cwd());
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn empty_config_enforces_write_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escaped.txt");
+    let handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
+    assert!(handle.policy().enforce_workspace_boundary);
+    assert!(!tools::within_write_boundary(
+        &target,
+        &handle.cwd(),
+        &handle.policy().writable_roots
+    ));
+    assert!(!target.exists());
+    handle.send(SessionCommand::Shutdown);
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(content, tool_calls),
+    }])
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+async fn prompt_and_wait(
+    handle: &shell::SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> TurnOutcome {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+        image_spans: Vec::new(),
+    });
+    timeout(Duration::from_secs(8), rx)
+        .await
+        .expect("prompt oneshot timed out")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "TANDRIO_TEST_MARKER=1").unwrap();
+    let wiring_handle = spawn_empty_config_host(dir.path().to_path_buf()).await;
+    assert_empty_config_session_policy(wiring_handle.policy(), &wiring_handle.cwd());
+    wiring_handle.send(SessionCommand::Shutdown);
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escaped.txt");
+    let write_args = format!(r#"{{"path":"{}","content":"escaped"}}"#, target.display());
+    let cwd = dir.path().to_path_buf();
+    let policy = session_policy_from_app_config(&empty_cfg(), &cwd).unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("empty-exec.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![
+                tool_call("c1", "bash", r#"{"command":"echo hi"}"#),
+                tool_call("c2", "read_file", r#"{"target_file":".env"}"#),
+                tool_call("c3", "write_file", &write_args),
+            ],
+        ),
+        completed_text("done"),
+    ]);
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_config_wiring(&cwd),
+        None,
+    );
+    assert_empty_config_session_policy(handle.policy(), &handle.cwd());
+    assert!(handle.policy().bash_verdict().is_none());
+    assert!(policy.bash_verdict().is_none());
+    let outcome = prompt_and_wait(&handle, "p1", "probe defaults").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    let results: Vec<String> = chat
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        results.iter().any(|content| content.contains("hi")),
+        "empty-config bash echo hi must run: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|content| content.starts_with("permission denied")
+                && (content.contains(".env") || content.contains("denied"))),
+        "read .env must Deny: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|content| content.contains("permission denied")
+                && (content.contains("writable")
+                    || content.contains("outside")
+                    || content.contains("denied"))),
+        "cwd-outside write_file must Deny: {results:?}"
+    );
+    assert!(
+        !target.exists(),
+        "denied write_file must not create the file"
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+const TASK6_KEY: &str = "TANDRIO_TASK6_KEY";
+const ENV_V1: &str = "env-secret-v1";
+const ENV_V2: &str = "env-secret-v2";
+const INLINE_KEY: &str = "inline-api-key-secret";
+const HEADER_SECRET: &str = "header-secret-value";
+const QUERY_SECRET: &str = "query-secret-value";
+const MCP_ARG: &str = "mcp-arg-secret";
+const MCP_ENV: &str = "mcp-env-secret";
+const MCP_HEADER: &str = "mcp-header-secret";
+const MCP_URL_SECRET: &str = "mcp-url-secret";
+
+const SOURCE_FIXTURE: &str = r#"
+[[providers]]
+id = "envy"
+api = "chat_completions"
+base_url = "https://envy.example/v1"
+api_key_env = "TANDRIO_TASK6_KEY"
+extra_headers = { "x-tenant" = "header-secret-value" }
+query_params = { "token" = "query-secret-value" }
+
+[[providers.models]]
+id = "env-model"
+context_window = 111111
+max_completion_tokens = 2222
+
+[[providers]]
+id = "filed"
+api = "chat_completions"
+base_url = "https://filed.example/v1"
+api_key = "inline-api-key-secret"
+
+[[providers.models]]
+id = "filed-model"
+context_window = 333333
+max_completion_tokens = 4444
+
+[mcp_servers.docs]
+command = "docs-bin"
+args = ["--token", "mcp-arg-secret"]
+env = { DOCS_TOKEN = "mcp-env-secret" }
+startup_timeout_sec = 1
+tool_timeout_sec = 1
+
+[mcp_servers.web]
+url = "http://127.0.0.1:9/mcp-url-secret"
+headers = { Authorization = "Bearer mcp-header-secret" }
+startup_timeout_sec = 1
+tool_timeout_sec = 1
+"#;
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+fn blank_env() -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: None,
+        base_url: None,
+        model: None,
+        context_window: None,
+        max_completion_tokens: None,
+        auto_compact_threshold_percent: None,
+    }
+}
+
+fn source_cli() -> Cli {
+    let mut cli = empty_cli();
+    cli.model = Some("envy/env-model".into());
+    cli
+}
+
+fn is_fingerprint(revision: &str) -> bool {
+    revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn assert_no_secret_text(label: &str, blob: &str) {
+    for secret in [
+        ENV_V1,
+        ENV_V2,
+        INLINE_KEY,
+        HEADER_SECRET,
+        QUERY_SECRET,
+        MCP_ARG,
+        MCP_ENV,
+        MCP_HEADER,
+        MCP_URL_SECRET,
+        "test-key",
+        "sk-test-secret",
+        "file-key-not-used",
+        "hdr-secret-v1",
+        "hdr-secret-v2",
+    ] {
+        assert!(
+            !blob.contains(secret),
+            "{label} contains secret {secret}: {blob}"
+        );
+    }
+}
+
+fn file_source(source: &ConfigSourceRef, path: &Path) -> bool {
+    matches!(source, ConfigSourceRef::File { path: saved } if saved == path)
+}
+
+fn saved_route(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    context_window: u64,
+) -> PersistedRouteSettings {
+    PersistedRouteSettings {
+        provider_id: provider.into(),
+        model_id: model.into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        base_url: base_url.into(),
+        context_window,
+        max_completion_tokens: 8_192,
+        context_window_overridden: true,
+        max_completion_tokens_overridden: false,
+        parallel_tool_calls: None,
+        accepts_images: true,
+        reasoning: false,
+        thinking_level: None,
+        thinking_map: std::collections::BTreeMap::new(),
+        model_discovery: true,
+        include_stream_options: true,
+    }
+}
+
+fn saved_child(
+    cwd: &Path,
+    route: PersistedRouteSettings,
+    provider: shell::ConfigRef,
+    mcp: std::collections::BTreeMap<String, shell::ConfigRef>,
+    credential_refs: Vec<CredentialRef>,
+) -> PersistedChildConfig {
+    let mut skills = tandrio::SkillsConfig::default();
+    skills.disabled.push("kept-skill".into());
+    let role = shell::default_child_role();
+    PersistedChildConfig {
+        version: shell::AGENT_RECORD_VERSION,
+        cwd: cwd.to_path_buf(),
+        definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
+        policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),
+        skills,
+        discovery_roots: skills::DiscoveryRoots {
+            cwd: cwd.to_path_buf(),
+            ..skills::DiscoveryRoots::default()
+        },
+        auto_compact_threshold_percent: 61,
+        max_turns: 77,
+        route,
+        provider,
+        mcp,
+        credential_refs,
+        role_name: role.name,
+        role_instructions: role.instructions,
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    }
+}
+
+fn write_startup_file(home: &Path, text: &str) -> PathBuf {
+    let path = config_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn startup_cli(model: &str) -> Cli {
+    let mut cli = empty_cli();
+    cli.model = Some(model.into());
+    cli
+}
+
+fn env_snapshot_key(value: &str) -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: Some(value.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn subagent_config_sources() {
+    let _guard = EnvGuard::set(TASK6_KEY, ENV_V1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_startup_file(dir.path(), SOURCE_FIXTURE);
+    let cfg = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_eq!(cfg.api_key.as_deref(), Some(ENV_V1));
+    assert_eq!(cfg.model, "env-model");
+    assert_eq!(cfg.route_name, "envy");
+    assert!(cfg.mcp_diagnostics.is_empty(), "{:?}", cfg.mcp_diagnostics);
+    let filed = cfg
+        .catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == "filed")
+        .unwrap();
+    assert_eq!(filed.api_key.as_deref(), Some(INLINE_KEY));
+
+    let envy = cfg
+        .subagent_origins()
+        .providers
+        .get("envy")
+        .cloned()
+        .expect("envy origin");
+    let filed_origin = cfg
+        .subagent_origins()
+        .providers
+        .get("filed")
+        .cloned()
+        .expect("filed origin");
+    let docs_ref = cfg
+        .subagent_origins()
+        .mcp
+        .get("docs")
+        .cloned()
+        .expect("docs origin");
+    let web_ref = cfg
+        .subagent_origins()
+        .mcp
+        .get("web")
+        .cloned()
+        .expect("web origin");
+    assert!(file_source(&envy.config_ref.source, &path));
+    assert_eq!(envy.config_ref.selector, "provider:envy");
+    assert!(is_fingerprint(&envy.config_ref.revision));
+    assert!(envy.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::Env { name } if name == TASK6_KEY
+    )));
+    assert!(file_source(&filed_origin.config_ref.source, &path));
+    assert_eq!(filed_origin.config_ref.selector, "provider:filed");
+    assert!(is_fingerprint(&filed_origin.config_ref.revision));
+    assert!(filed_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(source, &path)
+                && selector == "provider:filed"
+                && revision == &filed_origin.config_ref.revision
+    )));
+    assert_eq!(docs_ref.selector, "mcp:docs");
+    assert_eq!(web_ref.selector, "mcp:web");
+    assert!(file_source(&docs_ref.source, &path));
+    assert!(file_source(&web_ref.source, &path));
+    assert!(is_fingerprint(&docs_ref.revision));
+    assert!(is_fingerprint(&web_ref.revision));
+    let again = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_eq!(
+        again
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        again.subagent_origins().mcp.get("docs").unwrap().revision,
+        docs_ref.revision
+    );
+    let origin_blob = format!("{:?}", cfg.subagent_origins());
+    assert_no_secret_text("origins", &origin_blob);
+    assert!(origin_blob.contains(TASK6_KEY));
+
+    let wiring = session_wiring_from_app_config(
+        &cfg,
+        dir.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap();
+    assert_eq!(wiring.subagent_origins(), cfg.subagent_origins());
+    let resolver = wiring.child_config_resolver().expect("resolver");
+    let mut docs_only = std::collections::BTreeMap::new();
+    docs_only.insert("docs".into(), docs_ref.clone());
+    let envy_saved = saved_child(
+        dir.path(),
+        saved_route("envy", "env-model", "https://envy.example/v1", 424242),
+        envy.config_ref.clone(),
+        docs_only,
+        envy.credential_refs.clone(),
+    );
+    let saved_json = serde_json::to_string(&envy_saved).unwrap();
+    assert_no_secret_text("persisted child", &saved_json);
+    let resolved = resolver.resolve(&envy_saved).await.expect("resolve envy");
+    assert_eq!(resolved.route.model_id, "env-model");
+    assert_eq!(resolved.route.route_name, "envy");
+    assert_eq!(resolved.route.endpoint.model, "env-model");
+    assert_eq!(resolved.route.endpoint.context_window, 424242);
+    assert_ne!(resolved.route.endpoint.context_window, 111111);
+    assert_eq!(resolved.route.endpoint.api_key.as_deref(), Some(ENV_V1));
+    assert_eq!(resolved.route.endpoint.base_url, "https://envy.example/v1");
+    assert!(resolved
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-tenant" && value == HEADER_SECRET));
+    assert!(resolved
+        .route
+        .endpoint
+        .query_params
+        .iter()
+        .any(|(name, value)| name == "token" && value == QUERY_SECRET));
+    assert_eq!(resolved.max_turns, 77);
+    assert_eq!(resolved.auto_compact_threshold_percent, 61);
+    assert!(resolved
+        .skills
+        .disabled
+        .iter()
+        .any(|name| name == "kept-skill"));
+    assert_eq!(
+        resolved.mcp_servers.keys().collect::<Vec<_>>(),
+        vec!["docs"]
+    );
+    let docs = resolved.mcp_servers.get("docs").unwrap();
+    assert_eq!(docs.command.as_deref(), Some("docs-bin"));
+    assert!(docs.args.iter().any(|arg| arg == MCP_ARG));
+    assert_eq!(
+        docs.env.get("DOCS_TOKEN").map(String::as_str),
+        Some(MCP_ENV)
+    );
+    assert!(docs.url.is_none());
+
+    let filed_saved = saved_child(
+        dir.path(),
+        saved_route("filed", "filed-model", "https://filed.example/v1", 515151),
+        filed_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        filed_origin.credential_refs.clone(),
+    );
+    let filed_resolved = resolver.resolve(&filed_saved).await.expect("resolve filed");
+    assert_eq!(filed_resolved.route.model_id, "filed-model");
+    assert_eq!(filed_resolved.route.endpoint.context_window, 515151);
+    assert_ne!(filed_resolved.route.endpoint.context_window, 333333);
+    assert_eq!(
+        filed_resolved.route.endpoint.api_key.as_deref(),
+        Some(INLINE_KEY)
+    );
+    assert_ne!(
+        filed_resolved.route.endpoint.api_key.as_deref(),
+        Some(ENV_V1)
+    );
+
+    let mut both = std::collections::BTreeMap::new();
+    both.insert("docs".into(), docs_ref.clone());
+    both.insert("web".into(), web_ref.clone());
+    let both_saved = saved_child(
+        dir.path(),
+        saved_route("envy", "env-model", "https://envy.example/v1", 424242),
+        envy.config_ref.clone(),
+        both,
+        envy.credential_refs.clone(),
+    );
+    let both_resolved = resolver
+        .resolve(&both_saved)
+        .await
+        .expect("resolve both mcp");
+    let web = both_resolved.mcp_servers.get("web").unwrap();
+    assert!(web.url.as_deref().unwrap().contains(MCP_URL_SECRET));
+    assert_eq!(
+        web.headers.get("Authorization").map(String::as_str),
+        Some(&format!("Bearer {MCP_HEADER}")[..])
+    );
+    assert_eq!(
+        both_resolved
+            .mcp_servers
+            .get("docs")
+            .unwrap()
+            .command
+            .as_deref(),
+        Some("docs-bin")
+    );
+
+    std::env::set_var(TASK6_KEY, ENV_V2);
+    let rotated = resolver.resolve(&envy_saved).await.expect("rotated env");
+    assert_eq!(rotated.route.endpoint.api_key.as_deref(), Some(ENV_V2));
+    assert_eq!(rotated.route.endpoint.context_window, 424242);
+    let rotated_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_eq!(
+        rotated_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+
+    std::env::remove_var(TASK6_KEY);
+    let missing = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(missing, ReloadConfigError::CredentialMissing);
+    assert_eq!(missing.to_string(), "credential_missing");
+    assert_no_secret_text("credential error", &missing.to_string());
+
+    std::env::set_var(TASK6_KEY, ENV_V1);
+    let spaced = SOURCE_FIXTURE.replace(
+        "base_url = \"https://envy.example/v1\"",
+        "base_url  =  \"https://envy.example/v1\"",
+    );
+    std::fs::write(&path, &spaced).unwrap();
+    let spaced_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_ne!(
+        spaced_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .mcp
+            .get("web")
+            .unwrap()
+            .revision,
+        web_ref.revision
+    );
+    let model_only = SOURCE_FIXTURE.replace("context_window = 111111", "context_window = 111112");
+    std::fs::write(&path, &model_only).unwrap();
+    let model_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_ne!(
+        model_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        model_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        model_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
+    let rewritten = SOURCE_FIXTURE.replace("https://envy.example/v1", "https://envy.example/v2");
+    std::fs::write(&path, rewritten).unwrap();
+    let changed = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(changed, ReloadConfigError::ConfigChanged);
+    assert_eq!(changed.to_string(), "config_changed");
+    assert_no_secret_text("changed error", &changed.to_string());
+    let changed_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_ne!(
+        changed_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .mcp
+            .get("web")
+            .unwrap()
+            .revision,
+        web_ref.revision
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    let gone = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(gone, ReloadConfigError::SourceMissing);
+    assert_eq!(gone.to_string(), "source_missing");
+
+    let mut cli = empty_cli();
+    cli.base_url = Some("https://cli.example/v1".into());
+    cli.model = Some("cli-only-model".into());
+    let ephemeral = load_startup_config(&cli, &key_env(), None).unwrap();
+    assert_eq!(ephemeral.route_name, "default");
+    assert_eq!(ephemeral.model, "cli-only-model");
+    let ephemeral_origin = ephemeral
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("ephemeral origin");
+    assert!(matches!(
+        ephemeral_origin.config_ref.source,
+        ConfigSourceRef::Ephemeral
+    ));
+    assert_no_secret_text(
+        "ephemeral origins",
+        &format!("{:?}", ephemeral.subagent_origins()),
+    );
+    let ephemeral_saved = saved_child(
+        dir.path(),
+        saved_route(
+            "default",
+            "cli-only-model",
+            "https://cli.example/v1",
+            424242,
+        ),
+        ephemeral_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        ephemeral_origin.credential_refs.clone(),
+    );
+    let ephemeral_wiring = session_wiring_from_app_config(
+        &ephemeral,
+        dir.path(),
+        ProviderScope::new(
+            ephemeral.api,
+            ephemeral.route_name.clone(),
+            ephemeral.model.clone(),
+        ),
+    )
+    .unwrap();
+    let ephemeral_resolver = ephemeral_wiring
+        .child_config_resolver()
+        .expect("ephemeral resolver");
+    let ephemeral_err = ephemeral_resolver
+        .resolve(&ephemeral_saved)
+        .await
+        .unwrap_err();
+    assert_eq!(ephemeral_err, ReloadConfigError::EphemeralConfig);
+    assert_eq!(ephemeral_err.to_string(), "ephemeral_config");
+    let missing_home = tempfile::tempdir().unwrap();
+    let missing = load_startup_config(&cli, &key_env(), Some(missing_home.path())).unwrap();
+    assert!(matches!(
+        missing
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .source,
+        ConfigSourceRef::Ephemeral
+    ));
+
+    let _header = EnvGuard::set("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
+    let top_home = tempfile::tempdir().unwrap();
+    let top_text = r#"
+api = "chat_completions"
+base_url = "https://top.example/v1"
+api_key = "sk-test-secret"
+model = "top-model"
+env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
+"#;
+    let top_path = write_startup_file(top_home.path(), top_text);
+    let top = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_eq!(top.route_name, "default");
+    assert_eq!(top.model, "top-model");
+    assert_eq!(top.api_key.as_deref(), Some("sk-test-secret"));
+    let top_origin = top
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("default origin");
+    assert!(file_source(&top_origin.config_ref.source, &top_path));
+    assert_eq!(top_origin.config_ref.selector, "provider:default");
+    assert!(is_fingerprint(&top_origin.config_ref.revision));
+    assert_ne!(top_origin.config_ref.revision, definition_fingerprint(""));
+    assert!(top_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(source, &top_path)
+                && selector == "provider:default"
+                && revision == &top_origin.config_ref.revision
+    )));
+    assert!(!top_origin
+        .credential_refs
+        .iter()
+        .any(|cred| matches!(cred, CredentialRef::Unavailable)));
+    let top_blob = format!("{:?}", top.subagent_origins());
+    assert_no_secret_text("top origins", &top_blob);
+    assert_no_secret_text("top revision", &top_origin.config_ref.revision);
+    let top_wiring = session_wiring_from_app_config(
+        &top,
+        top_home.path(),
+        ProviderScope::new(top.api, top.route_name.clone(), top.model.clone()),
+    )
+    .unwrap();
+    assert_eq!(top_wiring.subagent_origins(), top.subagent_origins());
+    let top_resolver = top_wiring.child_config_resolver().expect("top resolver");
+    let top_saved = saved_child(
+        top_home.path(),
+        saved_route("default", "top-model", "https://top.example/v1", 424242),
+        top_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        top_origin.credential_refs.clone(),
+    );
+    let top_json = serde_json::to_string(&top_saved).unwrap();
+    assert_no_secret_text("top child", &top_json);
+    assert_no_secret_text("top child revision", &top_saved.provider.revision);
+    let top_resolved = top_resolver.resolve(&top_saved).await.expect("resolve top");
+    assert_eq!(
+        top_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    assert!(top_resolved
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "hdr-secret-v1"));
+    std::env::set_var("TANDRIO_TASK6_HEADER", "hdr-secret-v2");
+    let top_rotated = top_resolver
+        .resolve(&top_saved)
+        .await
+        .expect("rotated header");
+    assert!(top_rotated
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "hdr-secret-v2"));
+    let top_again = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_eq!(
+        top_again
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        top_origin.config_ref.revision
+    );
+    std::env::remove_var("TANDRIO_TASK6_HEADER");
+    let top_missing = top_resolver.resolve(&top_saved).await.unwrap_err();
+    assert_eq!(top_missing, ReloadConfigError::CredentialMissing);
+    std::env::set_var("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
+    let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
+    std::fs::write(&top_path, top_model).unwrap();
+    let top_changed =
+        load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_ne!(
+        top_changed
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        top_origin.config_ref.revision
+    );
+    assert_eq!(
+        top_resolver.resolve(&top_saved).await.unwrap_err(),
+        ReloadConfigError::ConfigChanged
+    );
+
+    let _process_key = EnvGuard::set("TANDRIO_API_KEY", "sk-test-secret");
+    let env_home = tempfile::tempdir().unwrap();
+    let env_text = r#"
+base_url = "https://envdefault.example/v1"
+model = "envkey-model"
+"#;
+    let env_path = write_startup_file(env_home.path(), env_text);
+    let env_cfg = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(env_home.path()),
+    )
+    .unwrap();
+    assert_eq!(env_cfg.api_key.as_deref(), Some("sk-test-secret"));
+    let env_origin = env_cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("env default");
+    assert!(file_source(&env_origin.config_ref.source, &env_path));
+    assert_ne!(env_origin.config_ref.revision, definition_fingerprint(""));
+    assert_eq!(
+        env_origin.credential_refs,
+        vec![CredentialRef::Env {
+            name: "TANDRIO_API_KEY".into(),
+        }]
+    );
+    assert_no_secret_text("env origins", &format!("{:?}", env_cfg.subagent_origins()));
+    assert_no_secret_text("env revision", &env_origin.config_ref.revision);
+    let env_wiring = session_wiring_from_app_config(
+        &env_cfg,
+        env_home.path(),
+        ProviderScope::new(
+            env_cfg.api,
+            env_cfg.route_name.clone(),
+            env_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(env_wiring.subagent_origins(), env_cfg.subagent_origins());
+    let env_saved = saved_child(
+        env_home.path(),
+        saved_route(
+            "default",
+            "envkey-model",
+            "https://envdefault.example/v1",
+            424242,
+        ),
+        env_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        env_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text("env child", &serde_json::to_string(&env_saved).unwrap());
+    let env_resolver = env_wiring.child_config_resolver().expect("env resolver");
+    let env_resolved = env_resolver.resolve(&env_saved).await.expect("resolve env");
+    assert_eq!(
+        env_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    std::env::set_var("TANDRIO_API_KEY", "rotated-env-key");
+    let env_rotated = env_resolver.resolve(&env_saved).await.expect("rotate env");
+    assert_eq!(
+        env_rotated.route.endpoint.api_key.as_deref(),
+        Some("rotated-env-key")
+    );
+    let env_again = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(env_home.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        env_again
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        env_origin.config_ref.revision
+    );
+    std::env::remove_var("TANDRIO_API_KEY");
+    assert_eq!(
+        env_resolver.resolve(&env_saved).await.unwrap_err(),
+        ReloadConfigError::CredentialMissing
+    );
+    std::env::set_var("TANDRIO_API_KEY", "sk-test-secret");
+
+    let both_home = tempfile::tempdir().unwrap();
+    let both_text = r#"
+base_url = "https://both.example/v1"
+api_key = "file-key-not-used"
+model = "both-model"
+"#;
+    let both_path = write_startup_file(both_home.path(), both_text);
+    let both_cfg = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(both_home.path()),
+    )
+    .unwrap();
+    assert_eq!(both_cfg.api_key.as_deref(), Some("sk-test-secret"));
+    let both_origin = both_cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("both origin");
+    assert!(file_source(&both_origin.config_ref.source, &both_path));
+    assert_eq!(
+        both_origin.credential_refs,
+        vec![CredentialRef::Env {
+            name: "TANDRIO_API_KEY".into(),
+        }]
+    );
+    assert_no_secret_text(
+        "both origins",
+        &format!("{:?}", both_cfg.subagent_origins()),
+    );
+    assert_no_secret_text("both revision", &both_origin.config_ref.revision);
+    let both_wiring = session_wiring_from_app_config(
+        &both_cfg,
+        both_home.path(),
+        ProviderScope::new(
+            both_cfg.api,
+            both_cfg.route_name.clone(),
+            both_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(both_wiring.subagent_origins(), both_cfg.subagent_origins());
+    let both_saved = saved_child(
+        both_home.path(),
+        saved_route("default", "both-model", "https://both.example/v1", 424242),
+        both_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        both_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text("both child", &serde_json::to_string(&both_saved).unwrap());
+    let both_resolved = both_wiring
+        .child_config_resolver()
+        .expect("both resolver")
+        .resolve(&both_saved)
+        .await
+        .expect("resolve both");
+    assert_eq!(
+        both_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    assert_ne!(
+        both_resolved.route.endpoint.api_key.as_deref(),
+        Some("file-key-not-used")
+    );
+
+    let open_home = tempfile::tempdir().unwrap();
+    let open_text = r#"
+[[providers]]
+id = "open"
+api = "chat_completions"
+base_url = "https://open.example/v1"
+auth_scheme = "none"
+
+[[providers.models]]
+id = "open-model"
+"#;
+    let open_path = write_startup_file(open_home.path(), open_text);
+    let open_cfg = load_startup_config(
+        &startup_cli("open/open-model"),
+        &blank_env(),
+        Some(open_home.path()),
+    )
+    .unwrap();
+    assert_eq!(open_cfg.route_name, "open");
+    assert!(open_cfg.api_key.is_none());
+    let open_origin = open_cfg
+        .subagent_origins()
+        .providers
+        .get("open")
+        .cloned()
+        .expect("open origin");
+    assert!(file_source(&open_origin.config_ref.source, &open_path));
+    assert!(open_origin.credential_refs.is_empty());
+    assert_ne!(open_origin.config_ref.revision, definition_fingerprint(""));
+    let mut open_route = saved_route("open", "open-model", "https://open.example/v1", 424242);
+    open_route.auth_scheme = AuthScheme::None;
+    let open_saved = saved_child(
+        open_home.path(),
+        open_route,
+        open_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        open_origin.credential_refs.clone(),
+    );
+    let open_wiring = session_wiring_from_app_config(
+        &open_cfg,
+        open_home.path(),
+        ProviderScope::new(
+            open_cfg.api,
+            open_cfg.route_name.clone(),
+            open_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(open_wiring.subagent_origins(), open_cfg.subagent_origins());
+    let open_resolved = open_wiring
+        .child_config_resolver()
+        .expect("open resolver")
+        .resolve(&open_saved)
+        .await
+        .expect("resolve open");
+    assert!(open_resolved.route.endpoint.api_key.is_none());
+    assert_eq!(open_resolved.route.endpoint.auth_scheme, AuthScheme::None);
+
+    let inline_home = tempfile::tempdir().unwrap();
+    let inline_text = r#"
+providers = [
+  { id = "inline", api = "chat_completions", base_url = "https://inline.example/v1", api_key = "sk-test-secret", models = [ { id = "inline-model" } ] }
+]
+"#;
+    let inline_path = write_startup_file(inline_home.path(), inline_text);
+    let inline_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    let inline_origin = inline_cfg
+        .subagent_origins()
+        .providers
+        .get("inline")
+        .cloned()
+        .expect("inline origin");
+    assert!(file_source(&inline_origin.config_ref.source, &inline_path));
+    assert!(inline_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(source, &inline_path)
+                && selector == "provider:inline"
+                && revision == &inline_origin.config_ref.revision
+    )));
+    assert_no_secret_text(
+        "inline origins",
+        &format!("{:?}", inline_cfg.subagent_origins()),
+    );
+    assert_no_secret_text("inline revision", &inline_origin.config_ref.revision);
+    let inline_wiring = session_wiring_from_app_config(
+        &inline_cfg,
+        inline_home.path(),
+        ProviderScope::new(
+            inline_cfg.api,
+            inline_cfg.route_name.clone(),
+            inline_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        inline_wiring.subagent_origins(),
+        inline_cfg.subagent_origins()
+    );
+    let inline_saved = saved_child(
+        inline_home.path(),
+        saved_route(
+            "inline",
+            "inline-model",
+            "https://inline.example/v1",
+            424242,
+        ),
+        inline_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        inline_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text(
+        "inline child",
+        &serde_json::to_string(&inline_saved).unwrap(),
+    );
+    let inline_resolver = inline_wiring
+        .child_config_resolver()
+        .expect("inline resolver");
+    let inline_resolved = inline_resolver
+        .resolve(&inline_saved)
+        .await
+        .expect("resolve inline");
+    assert_eq!(
+        inline_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    let inline_spaced = inline_text.replace(
+        "base_url = \"https://inline.example/v1\"",
+        "base_url  =  \"https://inline.example/v1\"",
+    );
+    std::fs::write(&inline_path, &inline_spaced).unwrap();
+    let inline_spaced_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    assert_ne!(
+        inline_spaced_cfg
+            .subagent_origins()
+            .providers
+            .get("inline")
+            .unwrap()
+            .config_ref
+            .revision,
+        inline_origin.config_ref.revision
+    );
+    let inline_changed =
+        inline_text.replace("https://inline.example/v1", "https://inline.example/v2");
+    std::fs::write(&inline_path, inline_changed).unwrap();
+    let inline_changed_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    assert_ne!(
+        inline_changed_cfg
+            .subagent_origins()
+            .providers
+            .get("inline")
+            .unwrap()
+            .config_ref
+            .revision,
+        inline_origin.config_ref.revision
+    );
+    assert_eq!(
+        inline_resolver.resolve(&inline_saved).await.unwrap_err(),
+        ReloadConfigError::ConfigChanged
+    );
+}
+
+#[tokio::test]
+async fn process_base_url_override_is_not_reloadable() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "override-model"
+
+[[providers]]
+id = "kept"
+api = "chat_completions"
+base_url = "https://kept.example/v1"
+api_key = "file-key"
+
+[[providers.models]]
+id = "kept-model"
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("override-model".into());
+    cli.base_url = Some("https://process-b.example/v1".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(cfg.base_url, "https://process-b.example/v1");
+    let origin = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default origin");
+    assert!(matches!(
+        origin.config_ref.source,
+        ConfigSourceRef::Ephemeral
+    ));
+    assert!(file_source(
+        &cfg.subagent_origins()
+            .providers
+            .get("kept")
+            .expect("named provider")
+            .config_ref
+            .source,
+        &path
+    ));
+    let saved = saved_child(
+        home.path(),
+        saved_route(
+            "default",
+            "override-model",
+            "https://process-b.example/v1",
+            32_000,
+        ),
+        origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        origin.credential_refs.clone(),
+    );
+    let mut cleared_cli = empty_cli();
+    cleared_cli.model = Some("override-model".into());
+    let cleared = load_startup_config(&cleared_cli, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(cleared.base_url, "https://file-a.example/v1");
+    let err = cleared
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect_err("override is not reloadable");
+    assert_eq!(err, ReloadConfigError::EphemeralConfig);
+
+    let mut same = empty_cli();
+    same.model = Some("override-model".into());
+    same.base_url = Some("https://file-a.example/v1".into());
+    let matched = load_startup_config(&same, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(matched.base_url, "https://file-a.example/v1");
+    assert!(matches!(
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .expect("matched default")
+            .config_ref
+            .source,
+        ConfigSourceRef::Ephemeral
+    ));
+    let matched_saved = saved_child(
+        home.path(),
+        saved_route(
+            "default",
+            "override-model",
+            "https://file-a.example/v1",
+            32_000,
+        ),
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .clone(),
+        std::collections::BTreeMap::new(),
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .credential_refs
+            .clone(),
+    );
+    let matched_err = cleared
+        .child_config_resolver()
+        .resolve(&matched_saved)
+        .await
+        .expect_err("matching override is still ephemeral");
+    assert_eq!(matched_err, ReloadConfigError::EphemeralConfig);
+}
+
+#[tokio::test]
+async fn reload_mcp_keeps_inline_tables_and_absolute_cwd() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "mcp-model"
+
+[mcp_servers]
+docs = { command = "docs-bin", args = ["--stdio"], cwd = "rel" }
+
+[mcp_servers.tabled]
+command = "docs-bin"
+args = ["--stdio"]
+cwd = "rel"
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("mcp-model".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    let expected_cwd = path.parent().unwrap().join("rel");
+    for name in ["docs", "tabled"] {
+        let server = cfg
+            .mcp_servers
+            .get(name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(server.command.as_deref(), Some("docs-bin"));
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+        assert_eq!(server.cwd.as_deref(), Some(expected_cwd.as_path()));
+    }
+    let mut mcp = std::collections::BTreeMap::new();
+    mcp.insert(
+        "docs".into(),
+        cfg.subagent_origins().mcp.get("docs").unwrap().clone(),
+    );
+    mcp.insert(
+        "tabled".into(),
+        cfg.subagent_origins().mcp.get("tabled").unwrap().clone(),
+    );
+    let origin = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default");
+    let saved = saved_child(
+        home.path(),
+        saved_route("default", "mcp-model", cfg.base_url.as_str(), 32_000),
+        origin.config_ref.clone(),
+        mcp,
+        origin.credential_refs.clone(),
+    );
+    let resolved = cfg
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect("reload mcp");
+    for name in ["docs", "tabled"] {
+        let server = resolved
+            .mcp_servers
+            .get(name)
+            .unwrap_or_else(|| panic!("reloaded {name}"));
+        assert_eq!(server.command.as_deref(), Some("docs-bin"));
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+        assert_eq!(server.cwd.as_deref(), Some(expected_cwd.as_path()));
+    }
+}
+
+#[tokio::test]
+async fn reload_mcp_keeps_an_outer_inline_table() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "mcp-model"
+mcp_servers = { docs = { command = "docs-bin", args = ["--stdio"], cwd = "rel" } }
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("mcp-model".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    let server = cfg.mcp_servers.get("docs").expect("docs loaded");
+    assert_eq!(server.command.as_deref(), Some("docs-bin"));
+    let origin = cfg.subagent_origins().mcp.get("docs").expect("docs origin");
+    assert!(
+        file_source(&origin.source, &path),
+        "outer inline mcp was marked ephemeral: {origin:?}"
+    );
+    let provider = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default");
+    let mut mcp = std::collections::BTreeMap::new();
+    mcp.insert("docs".into(), origin.clone());
+    let saved = saved_child(
+        home.path(),
+        saved_route("default", "mcp-model", cfg.base_url.as_str(), 32_000),
+        provider.config_ref.clone(),
+        mcp,
+        provider.credential_refs.clone(),
+    );
+    let resolved = cfg
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect("reload outer inline mcp");
+    let reloaded = resolved.mcp_servers.get("docs").expect("reloaded docs");
+    assert_eq!(reloaded.command.as_deref(), Some("docs-bin"));
+    assert_eq!(reloaded.args, vec!["--stdio".to_string()]);
+    assert_eq!(
+        reloaded.cwd.as_deref(),
+        Some(path.parent().unwrap().join("rel").as_path())
+    );
+}
+
+#[test]
+fn config_rejects_invalid_wait_bounds_and_allows_zero_max_resident_with_custom_roles() {
+    let valid_toml = r#"
+api_key = "test-key"
+
+[subagents]
+max_resident = 0
+wait_min_ms = 5000
+wait_default_ms = 15000
+wait_max_ms = 120000
+
+[subagents.roles.reviewer]
+description = "Code review specialist"
+instructions = "Inspect diffs without modifying files."
+allowed_tools = ["read_file", "grep"]
+can_delegate = false
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(valid_toml)).unwrap();
+    assert_eq!(cfg.max_resident_subagents, 0);
+    assert_eq!(
+        cfg.wait_bounds,
+        tools::WaitBounds {
+            min_ms: 5_000,
+            default_ms: 15_000,
+            max_ms: 120_000,
+        }
+    );
+    let reviewer = cfg
+        .role_catalog
+        .get("reviewer")
+        .expect("custom reviewer role");
+    assert_eq!(reviewer.description, "Code review specialist");
+    assert_eq!(
+        reviewer.instructions,
+        "Inspect diffs without modifying files."
+    );
+    assert_eq!(
+        reviewer.allowed_tools.as_deref(),
+        Some(["read_file", "grep"].map(str::to_string).as_slice())
+    );
+    assert!(!reviewer.can_delegate);
+    assert!(!reviewer.can_background_bash);
+    assert!(cfg.role_catalog.get("default").is_some());
+    assert!(cfg.role_catalog.get("explorer").is_some());
+    assert!(cfg.role_catalog.get("worker").is_some());
+
+    for invalid_subagents in [
+        "wait_min_ms = 0",
+        "wait_min_ms = 20000\nwait_default_ms = 10000",
+        "wait_default_ms = 4000000\nwait_max_ms = 3600000",
+    ] {
+        let bad = format!("api_key = \"test-key\"\n\n[subagents]\n{invalid_subagents}\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&bad)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadSubagentConfig(_)),
+            "expected BadSubagentConfig for {invalid_subagents}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
+    let default_cfg = empty_cfg();
+    assert_eq!(default_cfg.max_resident_subagents, 4);
+    assert_eq!(default_cfg.wait_bounds, tools::WaitBounds::DEFAULT);
+    assert_eq!(default_cfg.role_catalog.roles().len(), 3);
+
+    let custom_toml = r#"
+api_key = "test-key"
+
+[subagents]
+max_resident = 2
+wait_min_ms = 2000
+wait_default_ms = 10000
+wait_max_ms = 60000
+
+[subagents.roles.auditor]
+description = "Security auditor"
+instructions = "Check invariants."
+allowed_tools = ["read_file", "bash"]
+default_model = "grok-4"
+default_reasoning_effort = "high"
+can_delegate = true
+
+[subagents.roles.fg_runner]
+allowed_tools = ["bash"]
+can_background_bash = false
+
+[subagents.roles.open_worker]
+description = "Unrestricted tools"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(custom_toml)).unwrap();
+    assert_eq!(cfg.max_resident_subagents, 2);
+    assert_eq!(
+        cfg.wait_bounds,
+        tools::WaitBounds {
+            min_ms: 2_000,
+            default_ms: 10_000,
+            max_ms: 60_000,
+        }
+    );
+    let auditor = cfg.role_catalog.get("auditor").unwrap();
+    assert_eq!(auditor.default_model.as_deref(), Some("grok-4"));
+    assert_eq!(
+        auditor.default_reasoning_effort,
+        Some(protocol::ThinkingLevel::High)
+    );
+    assert!(auditor.can_delegate);
+    assert!(
+        auditor.can_background_bash,
+        "omitted can_background_bash defaults to true when bash is allowed"
+    );
+
+    let fg = cfg.role_catalog.get("fg_runner").unwrap();
+    assert!(!fg.can_background_bash);
+
+    let open = cfg.role_catalog.get("open_worker").unwrap();
+    assert!(open.allowed_tools.is_none());
+    assert!(open.can_background_bash);
+
+    let cwd = tempfile::tempdir().unwrap();
+    let wiring = session_wiring_from_app_config(
+        &cfg,
+        cwd.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap();
+    assert_eq!(wiring.max_resident_subagents, 2);
+    assert_eq!(wiring.wait_bounds, cfg.wait_bounds);
+    assert!(wiring.role_catalog.get("auditor").is_some());
+
+    for invalid_role in [
+        "[subagents.roles.\"\"]\ndescription = \"empty\"",
+        "[subagents.roles.\" padded \"]\ndescription = \"ws\"",
+        "[subagents.roles.explorer]\ndescription = \"duplicate builtin\"",
+        "[subagents.roles.bad_effort]\ndefault_reasoning_effort = \"x-high\"",
+        "[subagents.roles.padded_name]\nname = \" padded_name \"\ndescription = \"padded explicit name\"",
+    ] {
+        let toml = format!("api_key = \"test-key\"\n\n{invalid_role}\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadSubagentConfig(_)),
+            "expected BadSubagentConfig for {invalid_role}, got {err:?}"
+        );
+    }
+
+    for unknown_key_toml in [
+        "api_key = \"test-key\"\n\n[subagents]\nunknown_setting = 1\n",
+        "api_key = \"test-key\"\n\n[subagents.roles.reviewer]\ndescription = \"ok\"\nunknown_role_field = true\n",
+    ] {
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(unknown_key_toml))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error for {unknown_key_toml:?}, got {err:?}"
+        );
+    }
+}

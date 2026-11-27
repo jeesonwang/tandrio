@@ -17,9 +17,9 @@
 - 折行仍 grapheme 切；不整颗芯片换行。
 - `Style::fg(rgb(...))`；不设 `bg`；不加 `Modifier::DIM`。`DIM` 是 RGB。
 - 不上色 `foo@bar`。输入框聚焦描边仍 `INPUT_FOCUS`。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 - 每个任务单独提交；不要 `git add .`（工作区有无关 TUI WIP）。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 
 ---
 
@@ -27,10 +27,10 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/text_element.rs` | `InputElementKind`、`InputElement`、平移 / 吸附 / 删除并集 |
-| `crates/nanobuild/src/tui/input_box.rs` | 持有 `elements`；complete / 增长 / 原子删 / 光标跳过 / undo |
-| `crates/nanobuild/src/tui/mod.rs` | `mod text_element` |
-| `crates/nanobuild/src/tui/app.rs` | `layout_input` 只画 FileRef 区间 |
+| `crates/tandrio/src/tui/text_element.rs` | `InputElementKind`、`InputElement`、平移 / 吸附 / 删除并集 |
+| `crates/tandrio/src/tui/input_box.rs` | 持有 `elements`；complete / 增长 / 原子删 / 光标跳过 / undo |
+| `crates/tandrio/src/tui/mod.rs` | `mod text_element` |
+| `crates/tandrio/src/tui/app.rs` | `layout_input` 只画 FileRef 区间 |
 
 `mention_chip_parts` **不要改**。`mention_chip_ranges` 绘制不再调用。
 
@@ -41,8 +41,8 @@
 ### Task 1: `text_element` 几何
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/text_element.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`mod activity;` 附近加 `mod text_element;`）
+- Create: `crates/tandrio/src/tui/text_element.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`（`mod activity;` 附近加 `mod text_element;`）
 
 **Interfaces:**
 - Consumes: 无
@@ -149,7 +149,7 @@ fn on_cursor_prefers_next_element_at_shared_boundary() {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline snap_and_on_cursor_use_inclusive_end -- --nocapture
+cargo test -p tandrio --lib --offline snap_and_on_cursor_use_inclusive_end -- --nocapture
 ```
 
 Expected: 编译失败（没有 `text_element` 模块或没有这些函数）。
@@ -274,7 +274,7 @@ pub(crate) fn expand_range_to_elements(
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- snap_and_on_cursor shift_insert shift_delete expand_range on_cursor_prefers --nocapture
+cargo test -p tandrio --lib --offline -- snap_and_on_cursor shift_insert shift_delete expand_range on_cursor_prefers --nocapture
 ```
 
 Expected: PASS。
@@ -282,7 +282,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/text_element.rs crates/nanobuild/src/tui/mod.rs
+git add crates/tandrio/src/tui/text_element.rs crates/tandrio/src/tui/mod.rs
 git commit -m "feat(tui): add atomic input element geometry helpers"
 ```
 
@@ -291,7 +291,7 @@ git commit -m "feat(tui): add atomic input element geometry helpers"
 ### Task 2: `InputBox` 持有 FileRef 并在选中时登记
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`
+- Modify: `crates/tandrio/src/tui/input_box.rs`
 
 **Interfaces:**
 - Consumes: T1 的 `InputElement` / `InputElementKind::FileRef` / `shift_elements_*` / `element_on_cursor`
@@ -344,7 +344,7 @@ git commit -m "feat(tui): add atomic input element geometry helpers"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline complete_mention_registers_file_ref_that_survives_space -- --nocapture
+cargo test -p tandrio --lib --offline complete_mention_registers_file_ref_that_survives_space -- --nocapture
 ```
 
 Expected: 编译失败 `cannot find method \`file_ref_ranges\``。
@@ -467,7 +467,7 @@ Expected: 编译失败 `cannot find method \`file_ref_ranges\``。
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- complete_mention_registers_file_ref undo_restores_file_ref complete_mention_then_backspace delete_on_dismissed_chip dismiss_mention_leaves mention_enter_inserts appending_range_after_complete complete_mention_keeps --nocapture
+cargo test -p tandrio --lib --offline -- complete_mention_registers_file_ref undo_restores_file_ref complete_mention_then_backspace delete_on_dismissed_chip dismiss_mention_leaves mention_enter_inserts appending_range_after_complete complete_mention_keeps --nocapture
 ```
 
 Expected: PASS。`appending_range_after_complete` 必须过（T2 已含 `:range` 拉长）。旧「选中后 Backspace 整颗删」仍过。
@@ -475,7 +475,7 @@ Expected: PASS。`appending_range_after_complete` 必须过（T2 已含 `:range`
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "feat(tui): register FileRef elements when completing @ mentions"
 ```
 
@@ -484,7 +484,7 @@ git commit -m "feat(tui): register FileRef elements when completing @ mentions"
 ### Task 3: 光标整颗跳过
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`（`move_left` / `move_right` / `move_home` / `move_end` / `move_word_*` / `move_visual_vertical`）
+- Modify: `crates/tandrio/src/tui/input_box.rs`（`move_left` / `move_right` / `move_home` / `move_end` / `move_word_*` / `move_visual_vertical`）
 
 **Interfaces:**
 - Consumes: T1 `snap_cursor_left` / `snap_cursor_right`；T2 `elements`
@@ -532,7 +532,7 @@ git commit -m "feat(tui): register FileRef elements when completing @ mentions"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline cursor_skips_whole_file_ref -- --nocapture
+cargo test -p tandrio --lib --offline cursor_skips_whole_file_ref -- --nocapture
 ```
 
 Expected: FAIL。现在 `move_left` 只退一 grapheme，`cursor` 变成 `end-1`，落在内部。
@@ -598,7 +598,7 @@ Expected: FAIL。现在 `move_left` 只退一 grapheme，`cursor` 变成 `end-1`
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- cursor_skips_whole_file_ref complete_mention_registers mention_enter_inserts --nocapture
+cargo test -p tandrio --lib --offline -- cursor_skips_whole_file_ref complete_mention_registers mention_enter_inserts --nocapture
 ```
 
 Expected: PASS。
@@ -606,7 +606,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "feat(tui): skip FileRef chips atomically when moving the caret"
 ```
 
@@ -615,7 +615,7 @@ git commit -m "feat(tui): skip FileRef chips atomically when moving the caret"
 ### Task 4: kill / 按词删吞整颗；芯片后普通字不拉长
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`（`delete_word_*` / `kill_to_line_*`；回归 `insert` 不拉长普通字）
+- Modify: `crates/tandrio/src/tui/input_box.rs`（`delete_word_*` / `kill_to_line_*`；回归 `insert` 不拉长普通字）
 
 **Interfaces:**
 - Consumes: T1 `expand_range_to_elements`、`shift_elements_delete`；T2 的 `file_ref_grows_with_insert`（已处理 `:range`）
@@ -672,7 +672,7 @@ git commit -m "feat(tui): skip FileRef chips atomically when moving the caret"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- kill_to_line_start_swallows_file_ref typing_after_file_ref --nocapture
+cargo test -p tandrio --lib --offline -- kill_to_line_start_swallows_file_ref typing_after_file_ref --nocapture
 ```
 
 Expected: `kill_to_line_start_swallows_file_ref` FAIL（kill 只删到光标，可能留下半截路径或留下 element）。`typing_after_file_ref` 在 T2 平移正确时可能已过。
@@ -710,7 +710,7 @@ Expected: `kill_to_line_start_swallows_file_ref` FAIL（kill 只删到光标，�
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- mention_chip_stays_atomic typing_after_file_ref kill_to_line_start_swallows appending_range_after_complete complete_mention_keeps complete_mention_then_backspace cursor_skips --nocapture
+cargo test -p tandrio --lib --offline -- mention_chip_stays_atomic typing_after_file_ref kill_to_line_start_swallows appending_range_after_complete complete_mention_keeps complete_mention_then_backspace cursor_skips --nocapture
 ```
 
 Expected: PASS。
@@ -718,7 +718,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "feat(tui): grow FileRef chips for :range and swallow them in kills"
 ```
 
@@ -727,7 +727,7 @@ git commit -m "feat(tui): grow FileRef chips for :range and swallow them in kill
 ### Task 5: 只给 FileRef 上色
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`layout_input` 签名、两处生产调用、绘制测试）
+- Modify: `crates/tandrio/src/tui/app.rs`（`layout_input` 签名、两处生产调用、绘制测试）
 
 **Interfaces:**
 - Consumes: T2 `file_ref_ranges()`；现有 `mention_part_at` / `mention_chip_parts`
@@ -792,7 +792,7 @@ range / partial / wrap：整段 token 作为单一 ref。
 
 `input_layout_does_not_paint_embedded_at` 仍 `&[]`。
 
-生产调用目前有 **三处**（`rg 'layout_input\(' crates/nanobuild/src/tui/app.rs'`，含 permission 高度估算、layout 估算、draw）。都改成传 `&self.input.file_ref_ranges()`。漏一处仍会把未选中 `@token` 画绿。
+生产调用目前有 **三处**（`rg 'layout_input\(' crates/tandrio/src/tui/app.rs'`，含 permission 高度估算、layout 估算、draw）。都改成传 `&self.input.file_ref_ranges()`。漏一处仍会把未选中 `@token` 画绿。
 
 加一条走 `InputBox` 的绘制测，避免只测假 refs、没接到 `file_ref_ranges`：
 
@@ -830,7 +830,7 @@ range / partial / wrap：整段 token 作为单一 ref。
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline input_layout_does_not_paint_unselected -- --nocapture
+cargo test -p tandrio --lib --offline input_layout_does_not_paint_unselected -- --nocapture
 ```
 
 Expected: 编译失败（少参数）或旧绘制仍给所有 `@token` 上色导致断言失败。
@@ -850,7 +850,7 @@ Expected: 编译失败（少参数）或旧绘制仍给所有 `@token` 上色导
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline -- input_layout_paints_mention input_layout_keeps_mention input_layout_keeps_partial input_layout_does_not_paint mention_chip_parts mention_backspace_deletes_whole_chip mention_enter_inserts_at_rel_path cursor_skips complete_mention_registers typing_after_file_ref --nocapture
+cargo test -p tandrio --lib --offline -- input_layout_paints_mention input_layout_keeps_mention input_layout_keeps_partial input_layout_does_not_paint mention_chip_parts mention_backspace_deletes_whole_chip mention_enter_inserts_at_rel_path cursor_skips complete_mention_registers typing_after_file_ref --nocapture
 ```
 
 Expected: PASS。无 FileRef 的 `@对吧` 不上绿；选中路径仍 DIM/TOOL_PATH/无紫底。
@@ -858,7 +858,7 @@ Expected: PASS。无 FileRef 的 `@对吧` 不上绿；选中路径仍 DIM/TOOL_
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): paint only completed FileRef mention chips"
 ```
 

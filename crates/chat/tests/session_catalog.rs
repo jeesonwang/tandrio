@@ -141,14 +141,14 @@ fn native_directory_stays_sessions_dir_and_injection_skips_home() {
     assert_eq!(
         injected,
         home.path()
-            .join(".nanobuild")
+            .join(".tandrio")
             .join("sessions")
             .join(cwd_hash(&cwd).unwrap())
     );
     if let Some(process_home) = &home_before {
         assert_ne!(
             injected,
-            PathBuf::from(process_home).join(".nanobuild/sessions")
+            PathBuf::from(process_home).join(".tandrio/sessions")
         );
     }
     assert_eq!(std::env::var_os("HOME"), home_before);
@@ -229,7 +229,7 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
 
     let hash = "0123456789abcdef";
     assert_ne!(hash, cwd_hash(&cwd).unwrap());
-    let mystery = layout.root.join(".nanobuild").join("sessions").join(hash);
+    let mystery = layout.root.join(".tandrio").join("sessions").join(hash);
     let mystery_id = Uuid::from_u128(9).to_string();
     write_transcript(
         &mystery.join(format!("{mystery_id}.jsonl")),

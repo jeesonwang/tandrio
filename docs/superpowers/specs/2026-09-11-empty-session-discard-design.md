@@ -3,7 +3,7 @@
 日期：2026-09-11  
 状态：已实现  
 范围：启动产生的无 User 会话在放弃时删除；`/resume` picker 与 `--resume`（无 id）不展示/不选中这类会话。历史 Untitled 文件只藏不删。  
-参考：Codex resume listing `preview <> ''`；Grok welcome-first + dashboard 藏 untitled idle。nanobuild 无 welcome，启动即建 JSONL。  
+参考：Codex resume listing `preview <> ''`；Grok welcome-first + dashboard 藏 untitled idle。Tandrio 无 welcome，启动即建 JSONL。\
 修订：`images` 的元素类型见 `2026-09-24-image-input-design.md`。非空文本或 `images` 非空仍算有效 User，空会话的删除范围仍以本文为准。  
 修订：`route` 条目不使会话变为非空。见 `2026-09-28-providers-and-effort-design.md`。
 
@@ -14,7 +14,7 @@
 - 「空」= 内存 items 里已有 System，且没有有效 User 回合（`content` 去空白后非空，或 `images` 非空）。仅 schema 头 + System（及空白 User）算空。空 item 列表不算（测试假 actor / 加载失败不得被丢掉）。
 - 当前会话为空时：`/resume` 成功切走后删除当前 JSONL 与 sidecar；`/new`/`/clear` 不建第二份文件；`/exit`、EOF、输入通道关闭时删除当前文件。
 - `/resume` picker 不列出没有有效 User 的文件（含已经堆在磁盘上的 Untitled）。
-- `nanobuild --resume`（无 id）跳过空文件，取最新一份有 User 的会话。`--resume <id>` 仍可按 id 打开空文件。
+- `tandrio --resume`（无 id）跳过空文件，取最新一份有 User 的会话。`--resume <id>` 仍可按 id 打开空文件。
 
 ### 非目标
 

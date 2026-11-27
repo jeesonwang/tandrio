@@ -1,7 +1,7 @@
 {
   "model": "grok-4",
   "stream": true,
-  "instructions": "you are nanobuild",
+  "instructions": "you are tandrio",
   "input": [
     {
       "type": "message",

@@ -251,7 +251,7 @@ async fn start(flavor: ProtocolFlavor) -> AcpTestRig {
     let home = tempfile::tempdir().unwrap();
     let route = shell::RouteSnapshot {
         route_name: "local".into(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: sampler::EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -259,7 +259,7 @@ async fn start(flavor: ProtocolFlavor) -> AcpTestRig {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             query_params: vec![],
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window: 64000,
             max_completion_tokens: 4096,
             context_window_overridden: true,
@@ -269,8 +269,11 @@ async fn start(flavor: ProtocolFlavor) -> AcpTestRig {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: Default::default(),
     };

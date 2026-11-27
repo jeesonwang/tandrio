@@ -819,7 +819,7 @@ impl SessionCell {
         self.inner.turn_cancel.lock().expect("turn cancel").cancel();
         self.inner
             .handle
-            .shutdown_subagents_owned()
+            .shutdown_subagents()
             .await
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
         self.inner
@@ -972,7 +972,7 @@ impl SessionCell {
     async fn close_until_stopped(&self) -> AcpResult<crate::CleanupReport> {
         self.inner
             .handle
-            .shutdown_subagents_owned()
+            .shutdown_subagents()
             .await
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
         self.inner

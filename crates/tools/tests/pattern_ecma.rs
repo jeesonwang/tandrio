@@ -10,7 +10,7 @@ use tools::interaction::{set_pattern_worker, FormSchema, InteractionError};
 fn pattern_executor_failure_is_not_an_answer_mismatch() {
     // The worker override is process-global. Test the unavailable-worker
     // branch in its own process so concurrent tests keep their real worker.
-    const CHILD: &str = "NANOBUILD_PATTERN_FAILURE_TEST_CHILD";
+    const CHILD: &str = "TANDRIO_PATTERN_FAILURE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([

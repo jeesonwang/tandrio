@@ -18,16 +18,16 @@
 - The suffix is the helper's `" {detail}"` immediately after the preview. One leading space. Do not right-align, pad, or insert extra spaces. The wide gaps in the spec's §3 examples are comment alignment.
 - `Style.fg` is `Option<Color>`. Compare with `span.style.fg == Some(rgb(FG))` (and the same for `DIM`, `WRITING`, `SLASH_SEL` on `bg`). Do not compare a `Style` field to the `(u8, u8, u8)` constant.
 - Selected row: keep the existing loop `span.style = span.style.bg(rgb(SLASH_SEL))`. That preserves fg and italic. Do not rebuild the style with `Style::default().bg(...)`.
-- Do not edit `crates/nanobuild/src/tui/card.rs`. Do not change `QueuedKind`, actor Skill execution, Send now, layout, keys, footer, or theme tokens.
-- One cargo invocation per step, one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. `cargo test -p nanobuild --lib`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
-- If cargo reports a stale `shell` rlib or a wrong type from another worktree, touch `crates/nanobuild/src/tui/overlays/queue.rs` and rerun the same command. Do not commit a whitespace-only touch.
+- Do not edit `crates/tandrio/src/tui/card.rs`. Do not change `QueuedKind`, actor Skill execution, Send now, layout, keys, footer, or theme tokens.
+- One cargo invocation per step, one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. `cargo test -p tandrio --lib`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
+- If cargo reports a stale `shell` rlib or a wrong type from another worktree, touch `crates/tandrio/src/tui/overlays/queue.rs` and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
 ## File map
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/overlays/queue.rs` | `row_detail` drops `skill`; `render_list` overwrites preview / suffix colors; unit tests |
+| `crates/tandrio/src/tui/overlays/queue.rs` | `row_detail` drops `skill`; `render_list` overwrites preview / suffix colors; unit tests |
 
 Do not modify `card.rs`, `theme.rs`, shell, or session UI.
 
@@ -36,7 +36,7 @@ Do not modify `card.rs`, `theme.rs`, shell, or session UI.
 ### Task 1: Preview FG, status suffix WRITING, no skill badge
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs` (`row_detail` ~101, `render_list` body loop ~158, tests ~298)
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs` (`row_detail` ~101, `render_list` body loop ~158, tests ~298)
 - Test: same file, `mod tests`
 
 **Interfaces:**
@@ -247,7 +247,7 @@ Insert the five new tests immediately after `render_list_editing_suffix_covers_s
 - [ ] **Step 2: Run the new preview test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- render_list_preview_uses_fg_italic
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- render_list_preview_uses_fg_italic
 ```
 
 Expected: FAIL. Preview fg is still `DIM`:
@@ -313,7 +313,7 @@ Do not edit `card.rs`. Do not reserve width so a long preview keeps its suffix; 
 - [ ] **Step 4: Run the queue overlay tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- overlays::queue::tests
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- overlays::queue::tests
 ```
 
 Expected: `ok`. 16 passed (11 existing + 5 new). That includes the untouched `render_list_editing_suffix_covers_skill`, `render_list_steer_suffix_is_not_italic`, and the two retargeted badge tests.
@@ -321,7 +321,7 @@ Expected: `ok`. 16 passed (11 existing + 5 new). That includes the untouched `re
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/queue.rs
+git add crates/tandrio/src/tui/overlays/queue.rs
 git commit -m "feat(tui): color queue preview and status suffixes"
 ```
 

@@ -1,4 +1,4 @@
-# nanobuild 会话体验对齐（1–7）
+# Tandrio 会话体验对齐（1–7）
 
 > 日期：2026-08-19
 > 状态：待用户审阅
@@ -65,7 +65,7 @@ pub struct ShellState {
 
 1. 用 `tempfile::NamedTempFile` 预创建仅当前用户可读写（Unix mode `0600`）的状态文件，并在整个子进程运行期间保留其 RAII guard；禁止先拼出 `/tmp` 路径再让 shell 创建文件。包一层 `/bin/sh -lc` 脚本：先 `cd` 到 `ShellState.cwd`，再 `eval` `exports`，再跑用户命令，最后把 `pwd` 与 `export -p` 写进该文件，以用户命令的退出码退出。
 2. 命令结束后读 dump。第一行是新 cwd（必须是绝对路径且存在），其余是 `export -p`。
-3. 丢掉这些变量后再保存：`_`、`SHLVL`、`PPID`、`PWD`、`OLDPWD`、`PS1`、`PS2`，以及以 `NANOBUILD_` 开头的内部变量。
+3. 丢掉这些变量后再保存：`_`、`SHLVL`、`PPID`、`PWD`、`OLDPWD`、`PS1`、`PS2`，以及以 `TANDRIO_` 开头的内部变量。
 4. dump 缺失或 cwd 已不存在：保留上一份 `ShellState`，tool result 照常返回命令输出。guard 离开作用域即删除文件，所有成功、错误、timeout、Cancel 路径都不得遗留 dump。
 
 后台任务**启动时**复制当时的 cwd/exports，wrapper 只恢复这份快照，不创建状态 dump，也**不写回** `ShellState`。
@@ -146,7 +146,7 @@ ConversationItem::SystemReminder(SystemReminderItem { content: String })
 
 ### 3.5 Compact
 
-`nanobuild-chat` 提供纯函数 `split_for_compact(items, keep_user_turns=2) -> Option<CompactSplit>`：
+`tandrio-chat` 提供纯函数 `split_for_compact(items, keep_user_turns=2) -> Option<CompactSplit>`：
 
 - 第一条 `System` 必须留下
 - 从末尾数 2 个 `User`（`SystemReminder` 不算 user turn），从较早那个 User 一直留到结尾；中间的 assistant/tool 整段带走，禁止拆开一对 tool_call / tool_result
@@ -154,7 +154,7 @@ ConversationItem::SystemReminder(SystemReminderItem { content: String })
 
 `ChatStateHandle::replace_items(items)`：rewrite JSONL（已有 `rewrite` 路径）。
 
-`nanobuild-shell/src/session/compact.rs`：
+`tandrio-shell/src/session/compact.rs`：
 
 1. `split_for_compact`
 2. 把 prefix（不含第一条 System）格式化成文本，单条 item 最多 2000 字符，整段最多 80_000
@@ -184,7 +184,7 @@ ConversationItem::SystemReminder(SystemReminderItem { content: String })
 ### 3.7 流式输出
 
 ```rust
-// nanobuild-tools
+// tandrio-tools
 pub struct ToolOutputDelta { pub text: String }
 
 pub struct ToolContext {
@@ -193,7 +193,7 @@ pub struct ToolContext {
     pub output: Option<mpsc::UnboundedSender<ToolOutputDelta>>,
 }
 
-// nanobuild-shell
+// tandrio-shell
 SessionEvent::ToolOutputDelta { name: String, text: String }
 ```
 
@@ -204,25 +204,25 @@ SessionEvent::ToolOutputDelta { name: String, text: String }
 ## 4. 模块与类型
 
 ```text
-nanobuild-types    ConversationItem::SystemReminder；三套 encoder 增加一臂
-nanobuild-chat     push_system_reminder / replace_items / split_for_compact
-nanobuild-tools    shell_state.rs, tasks.rs, await_bash.rs
+tandrio-types    ConversationItem::SystemReminder；三套 encoder 增加一臂
+tandrio-chat     push_system_reminder / replace_items / split_for_compact
+tandrio-tools    shell_state.rs, tasks.rs, await_bash.rs
                    BashArgs.{background,block_until_ms}
                    PermissionGrant + PermissionHandle 新方法
                    ToolContext.output
                    is_auto_allow 含 await_bash
                    is_edit_tool(name)
-nanobuild-agent    PermissionMode::AcceptEdits
+tandrio-agent    PermissionMode::AcceptEdits
                    builtin tools 加上 await_bash
                    短 prompt 补一句后台 / compact
-nanobuild-shell    session/compact.rs
+tandrio-shell    session/compact.rs
                    SessionCommand::Compact
                    SessionEvent::{PromptQueued, PromptQueueState, ToolOutputDelta}
                    TurnEnded 携带 prompt_id
                    actor 队列；turn 里 ContextOverflow → compact once
                    stationarity 改 push_system_reminder
                    execute_tool_calls 走 grant / accept_edits / 输出转发
-nanobuild          --accept-edits
+tandrio          --accept-edits
                    /compact /accept-edits
                    权限提示 y/a/n
                    打印 queued / compacted / ToolOutputDelta
@@ -237,7 +237,7 @@ nanobuild          --accept-edits
 | cwd | `cd` 到临时子目录后下一次 `pwd` 仍在子目录 |
 | env | `export FOO=1` 后下一次 `printf $FOO` 得到 1 |
 | 状态文件 | shell 运行期间状态文件 mode 为 `0600`；成功、失败、timeout、Cancel 后均已删除 |
-| 过滤 | dump 里的 `NANOBUILD_*` 不得进 exports |
+| 过滤 | dump 里的 `TANDRIO_*` 不得进 exports |
 | 后台 | `background=true` 且未给 timeout 的 `sleep 30` 在 1s 内返回 `task_id`；`await_bash` timeout=200 仍 running；显式 `timeout=200` 会在后台杀掉任务；idle session Shutdown/drop 也会完成 TERM→KILL→reap |
 | block_until | `sleep 2` + `block_until_ms=200` 转后台；转后台后原 timeout deadline 仍生效；`timeout=200, block_until_ms=5000` 的 `sleep 30` 被杀且无 task_id |
 | AcceptEdits | write_file 不 request；bash 仍 request |
@@ -252,4 +252,4 @@ nanobuild          --accept-edits
 
 ## 6. 文档
 
-改 `README.md` / `README.zh-CN.md` / `docs/superpowers/specs/2026-08-18-nanobuild-mvp-design.md` 里已过时的「六工具、两档权限、turn 中不能发送、不做 compaction、nudge 当 user」。历史 plan `2026-08-18-nanobuild-mvp.md` 不改写。
+改 `README.md` / `README.zh-CN.md` / `docs/superpowers/specs/2026-08-18-tandrio-mvp-design.md` 里已过时的「六工具、两档权限、turn 中不能发送、不做 compaction、nudge 当 user」。历史 plan `2026-08-18-tandrio-mvp.md` 不改写。

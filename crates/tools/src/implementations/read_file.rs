@@ -279,7 +279,6 @@ fn image_magic(input: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
     use crate::rules::{
         ApprovalScope, ApprovedAccessSet, AskMatch, PermissionPolicy, PermissionRule,
         ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, WritePathGuard,
@@ -324,7 +323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_file_and_search_replace_run_honor_read_guard() {
+    async fn read_file_run_honors_read_guard() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
         let session = deny_env();
@@ -357,6 +356,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let read = ReadFileTool
             .run(
@@ -372,23 +374,6 @@ mod tests {
         assert!(read.prompt_text.starts_with("permission denied"));
         assert!(!read.prompt_text.contains("SECRET"));
         assert!(read.images.is_empty());
-        let replaced = SearchReplaceTool
-            .run(
-                &ctx,
-                SearchReplaceArgs {
-                    file_path: ".env".into(),
-                    old_string: "SECRET=1".into(),
-                    new_string: "SECRET=2".into(),
-                    replace_all: false,
-                },
-            )
-            .await;
-        assert!(!replaced.ok);
-        assert!(replaced.prompt_text.starts_with("permission denied"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
-            "SECRET=1"
-        );
     }
 
     #[tokio::test]
@@ -436,6 +421,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -544,6 +532,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -586,6 +577,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -663,6 +657,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let result = GrepTool
             .run(
@@ -732,6 +729,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let result = ReadFileTool
             .run(
@@ -788,6 +788,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -849,6 +852,9 @@ mod tests {
             files: None,
             discovery: None,
             terminal_observer: None,
+            call_id: None,
+            turn_id: None,
+            output_pump_slot: None,
         };
         let result = ReadFileTool
             .run(

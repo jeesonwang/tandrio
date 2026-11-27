@@ -587,6 +587,7 @@ pub struct ChildCompletionAdmission {
     processing: Arc<EventProcessingAdmission>,
     agent_id: String,
     native_id: String,
+    correlation: super::AgentEventCorrelation,
     parent: Option<Arc<ChildCompletionAdmission>>,
     source: Mutex<Option<super::events::EventSourceAccess>>,
     presentation: Mutex<PresentationProviderState>,
@@ -598,23 +599,49 @@ impl std::fmt::Debug for ChildCompletionAdmission {
             .finish_non_exhaustive()
     }
 }
+fn correlation_bytes(correlation: &super::AgentEventCorrelation) -> usize {
+    correlation
+        .root_session_id
+        .len()
+        .saturating_add(correlation.parent_session_id.as_ref().map_or(0, String::len))
+        .saturating_add(correlation.session_id.len())
+        .saturating_add(correlation.agent_path.len())
+        .saturating_add(correlation.turn_id.as_ref().map_or(0, String::len))
+        .saturating_add(correlation.tool_call_id.as_ref().map_or(0, String::len))
+}
 impl ChildCompletionAdmission {
+    #[cfg(test)]
     pub(crate) fn new(
         processing: Arc<EventProcessingAdmission>,
         agent_id: &str,
         native_id: &str,
+    ) -> Result<Arc<Self>, BudgetExceeded> {
+        Self::new_with_correlation(
+            processing,
+            agent_id,
+            native_id,
+            super::AgentEventCorrelation::default(),
+        )
+    }
+    pub(crate) fn new_with_correlation(
+        processing: Arc<EventProcessingAdmission>,
+        agent_id: &str,
+        native_id: &str,
+        correlation: super::AgentEventCorrelation,
     ) -> Result<Arc<Self>, BudgetExceeded> {
         let metadata = processing.budget.try_reserve(
             0,
             std::mem::size_of::<Self>()
                 + 2 * std::mem::size_of::<usize>()
                 + agent_id.len()
-                + native_id.len(),
+                + native_id.len()
+                + correlation_bytes(&correlation),
         )?;
         Ok(Arc::new(Self {
             processing,
             agent_id: agent_id.to_owned(),
             native_id: native_id.to_owned(),
+            correlation,
             parent: None,
             source: Mutex::new(None),
             presentation: Mutex::new(PresentationProviderState::Disabled),
@@ -627,12 +654,31 @@ impl ChildCompletionAdmission {
     pub(crate) fn processing_admission(&self) -> Arc<EventProcessingAdmission> {
         self.processing.clone()
     }
+    #[cfg(test)]
     pub(crate) fn nested(
         parent: Arc<Self>,
         agent_id: &str,
         native_id: &str,
     ) -> Result<Arc<Self>, BudgetExceeded> {
-        let mut child = Self::new(parent.processing.clone(), agent_id, native_id)?;
+        Self::nested_with_correlation(
+            parent,
+            agent_id,
+            native_id,
+            super::AgentEventCorrelation::default(),
+        )
+    }
+    pub(crate) fn nested_with_correlation(
+        parent: Arc<Self>,
+        agent_id: &str,
+        native_id: &str,
+        correlation: super::AgentEventCorrelation,
+    ) -> Result<Arc<Self>, BudgetExceeded> {
+        let mut child = Self::new_with_correlation(
+            parent.processing.clone(),
+            agent_id,
+            native_id,
+            correlation,
+        )?;
         Arc::get_mut(&mut child)
             .expect("new child admission")
             .parent = Some(parent);
@@ -683,12 +729,33 @@ impl ChildCompletionAdmission {
             .as_ref()
             .map_or(1, |p| p.depth().saturating_add(1))
     }
+    fn correlation_for_event(
+        &self,
+        event: &SessionEvent,
+        source: &PresentationSource,
+    ) -> super::AgentEventCorrelation {
+        let mut correlation = self.correlation.clone();
+        correlation.turn_id = match event {
+            SessionEvent::PromptStarted { prompt_id, .. }
+            | SessionEvent::TurnEnded { prompt_id, .. } => Some(prompt_id.clone()),
+            _ => source.source.owner.turn_id.clone(),
+        };
+        correlation.tool_call_id = match event {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        };
+        correlation
+    }
     fn wrap_source(&self, event: SessionEvent, source: &PresentationSource) -> SessionEvent {
+        let correlation = self.correlation_for_event(&event, source);
         SessionEvent::SubagentTranscript {
             agent_id: self.agent_id.clone(),
             generation: source.generation,
             written: None,
             source: Some(source.source.clone()),
+            correlation,
             event: Box::new(event),
         }
     }
@@ -741,13 +808,18 @@ impl ChildCompletionAdmission {
                     .ok_or(())?
                     .snapshot(budget)?
             };
+            let correlation_slack = usize::from(snapshot.source.owner.turn_id.is_none()) * 64;
             let wrapper = std::mem::size_of::<SessionEvent>()
                 .saturating_add(context.agent_id.len())
+                .saturating_add(correlation_bytes(&context.correlation))
+                .saturating_add(correlation_slack)
                 .saturating_add(PresentationSource::bytes(&snapshot.source));
             guards.push(budget.try_reserve(0, wrapper).map_err(|_| ())?);
             event = context.wrap_source(event, &snapshot);
             // Each supervisor owns its own clone until the parent's real receipt.
-            fanout = fanout.saturating_add(super::events::event_payload_bytes(&event));
+            fanout = fanout
+                .saturating_add(super::events::event_payload_bytes(&event))
+                .saturating_add(correlation_slack);
             sources.push(snapshot);
             current = context.parent.as_deref();
         }
@@ -826,6 +898,8 @@ impl ChildCompletionAdmission {
             bytes
                 .saturating_add(std::mem::size_of::<SessionEvent>())
                 .saturating_add(context.agent_id.len())
+                .saturating_add(correlation_bytes(&context.correlation))
+                .saturating_add(64)
                 .saturating_add(PresentationSource::bytes(&source.source))
         })
     }
@@ -838,6 +912,8 @@ impl ChildCompletionAdmission {
             payload = payload
                 .saturating_add(std::mem::size_of::<SessionEvent>())
                 .saturating_add(context.agent_id.len())
+                .saturating_add(correlation_bytes(&context.correlation))
+                .saturating_add(64)
                 .saturating_add(PresentationSource::bytes(&source.source));
             total.saturating_add(payload)
         })

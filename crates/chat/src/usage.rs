@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use protocol::{ConversationItem, TokenUsage, UsageCompleteness};
+use protocol::{AgentMessageKind, ConversationItem, TokenUsage, UsageCompleteness};
 use serde::{Deserialize, Serialize};
 
 use crate::persist;
@@ -207,10 +207,12 @@ fn delta_outside_exclusion(
         if omitted.contains(&index) {
             continue;
         }
-        let ConversationItem::SubagentNotice(notice) = item else {
-            continue;
+        let notice_seq = match item {
+            ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
+            ConversationItem::AgentMessage(msg) => msg.notice_seq,
+            _ => continue,
         };
-        if notice.notice_seq > authoritative_notice_seq {
+        if notice_seq > authoritative_notice_seq {
             extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
         }
     }
@@ -221,7 +223,10 @@ fn delta_outside_exclusion(
         if omitted.contains(&(anchor + offset)) {
             continue;
         }
-        if matches!(item, ConversationItem::SubagentNotice(_)) {
+        if matches!(
+            item,
+            ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
+        ) {
             continue;
         }
         extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
@@ -295,7 +300,17 @@ fn estimate_items_bytes(items: &[ConversationItem]) -> usize {
                 bytes += i.raw.byte_len();
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
-            ConversationItem::SubagentNotice(notice) => bytes += notice.message.len(),
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                bytes += protocol::background_task_notice_fragment(notice)
+                    .len()
+                    .max(notice.summary.len());
+            }
+            ConversationItem::AgentMessage(msg) => {
+                bytes += protocol::agent_message_fragment(msg).len();
+            }
+            ConversationItem::TurnAborted(aborted) => {
+                bytes += protocol::turn_aborted_fragment(aborted).len();
+            }
         }
     }
     bytes
@@ -353,8 +368,30 @@ impl SessionMeta {
     }
 }
 
-pub fn notice_key(agent_id: &str, submission_id: &str) -> String {
-    format!("{agent_id}\u{1f}{submission_id}")
+pub fn bg_task_notice_key(delivery_id: &str) -> String {
+    format!("bg_task\0{delivery_id}")
+}
+
+pub fn agent_message_key(message_id: &str) -> String {
+    format!("agent_msg\0{message_id}")
+}
+
+pub fn agent_turn_result_key(sender_session_id: &str, turn_id: &str) -> String {
+    format!("agent_turn\u{1f}{sender_session_id}\u{1f}{turn_id}")
+}
+
+pub(crate) fn agent_message_dedup_key(
+    kind: AgentMessageKind,
+    message_id: &str,
+    sender_session_id: &str,
+    turn_id: Option<&str>,
+) -> String {
+    if kind == AgentMessageKind::TurnResult {
+        if let Some(turn_id) = turn_id {
+            return agent_turn_result_key(sender_session_id, turn_id);
+        }
+    }
+    agent_message_key(message_id)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -373,18 +410,30 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
     };
     let mut invalidate = false;
     for item in items {
-        let ConversationItem::SubagentNotice(notice) = item else {
-            continue;
+        let (key, notice_seq) = match item {
+            ConversationItem::BackgroundTaskNotice(notice) => (
+                bg_task_notice_key(&notice.delivery_id),
+                notice.notice_seq,
+            ),
+            ConversationItem::AgentMessage(msg) => (
+                agent_message_dedup_key(
+                    msg.kind,
+                    &msg.message_id,
+                    &msg.sender_session_id,
+                    msg.turn_id.as_deref(),
+                ),
+                msg.notice_seq,
+            ),
+            _ => continue,
         };
-        let key = notice_key(&notice.agent_id, &notice.submission_id);
         if let Some(existing) = book.receipts.get(&key) {
-            if *existing != notice.notice_seq {
+            if *existing != notice_seq {
                 invalidate = true;
             }
         } else {
-            book.receipts.insert(key, notice.notice_seq);
+            book.receipts.insert(key, notice_seq);
         }
-        book.high_water = book.high_water.max(notice.notice_seq);
+        book.high_water = book.high_water.max(notice_seq);
     }
     (book, invalidate)
 }

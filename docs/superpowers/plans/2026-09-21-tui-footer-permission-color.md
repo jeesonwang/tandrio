@@ -17,14 +17,14 @@
 - `always-approve` → `FAILED` `#F85149`. `accept-edits` → `WRITING` `#E3B341`. `default` → `DIM`.
 - Bypass wins, same as `permission_label`. No `BOLD`, no background, no new theme tokens.
 - Do not change `render_footer` copy, compact logic, Shift+Tab, toast, `/status`, Help, slash list, `allocate_screen`, composer, status-line sweep, queue list, or actor.
-- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. `cargo test -p nanobuild --lib -- <filter>` (library tests; never `--bin nanobuild`, never `--workspace`).
+- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. `cargo test -p tandrio --lib -- <filter>` (library tests; never `--bin tandrio`, never `--workspace`).
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer. Do not stage leftover compaction spec/plan files.
 
 ## File map
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/app.rs` | `paint_footer`, `permission_mode_range`, `draw_at` Paragraph wiring, unit + draw tests |
+| `crates/tandrio/src/tui/app.rs` | `paint_footer`, `permission_mode_range`, `draw_at` Paragraph wiring, unit + draw tests |
 
 Task order: 1 → 2. Do not start Task 2 until Task 1 is committed.
 
@@ -33,7 +33,7 @@ Task order: 1 → 2. Do not start Task 2 until Task 1 is committed.
 ### Task 1: `paint_footer`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `super::permission_label`, `rgb`, `DIM`, `FAILED`, `WRITING`
@@ -46,7 +46,7 @@ fn permission_mode_range(footer: &str, mode: &str) -> Option<(usize, usize)>
 
 Place both immediately after `paint_header` (the function that ends around line 4233). Do **not** change the footer `Paragraph` in `draw_at` yet.
 
-A non-test `cargo check -p nanobuild --lib` may warn `dead_code` on these fns until Task 2. Do not add `#[allow(dead_code)]`.
+A non-test `cargo check -p tandrio --lib` may warn `dead_code` on these fns until Task 2. Do not add `#[allow(dead_code)]`.
 
 - [ ] **Step 1: Write the failing tests** in `mod tests`, immediately before `ux_fix_footer_preserves_approval_mode` (around line 18795). Reuse `span_containing` and `assert_fg_only` already in that module.
 
@@ -120,7 +120,7 @@ A non-test `cargo check -p nanobuild --lib` may warn `dead_code` on these fns un
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline paint_footer_always_approve_uses_failed
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline paint_footer_always_approve_uses_failed
 ```
 
 Expected: compile error `cannot find function paint_footer` (or similar). Do not stub a whole-line `FAILED` paint.
@@ -179,7 +179,7 @@ Do **not** touch the `Paragraph::new(footer).style(DIM)` call yet.
 - [ ] **Step 4: Run the seven new tests** (one cargo invocation; the filter matches all seven)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline paint_footer_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline paint_footer_
 ```
 
 Expected: 7 passed.
@@ -187,7 +187,7 @@ Expected: 7 passed.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat: add paint_footer for permission-mode colors"
 ```
 
@@ -196,7 +196,7 @@ git commit -m "feat: add paint_footer for permission-mode colors"
 ### Task 2: Wire `draw_at`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `paint_footer(footer, self.bypass, self.accept_edits) -> Line<'static>`
@@ -235,7 +235,7 @@ Leave the string assembly above it unchanged (`render_footer`, hint prefix, comp
 - [ ] **Step 2: Run the test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline footer_paints_permission_mode_colors
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline footer_paints_permission_mode_colors
 ```
 
 Expected: FAIL — `always-approve` cells are still `DIM` (`assert_eq!(fg_of_text(...), rgb(FAILED))`).
@@ -272,7 +272,7 @@ Do not add a widget-level `fg`. Spans carry `DIM` / `FAILED` / `WRITING` themsel
 - [ ] **Step 4: Run the new draw test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline footer_paints_permission_mode_colors
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline footer_paints_permission_mode_colors
 ```
 
 Expected: PASS
@@ -280,7 +280,7 @@ Expected: PASS
 - [ ] **Step 5: Run the existing text-preservation test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline ux_fix_footer_preserves_approval_mode
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline ux_fix_footer_preserves_approval_mode
 ```
 
 Expected: PASS
@@ -288,7 +288,7 @@ Expected: PASS
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat: color footer permission mode in the TUI"
 ```
 

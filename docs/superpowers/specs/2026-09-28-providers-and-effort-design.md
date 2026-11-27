@@ -3,7 +3,7 @@
 日期：2026-09-28  
 状态：已实现  
 范围：`config.toml` 可以登记多家 provider；每个模型声明上下文、最大输出、输入模态和思考档；`/model` 只改当前会话，`/effort` 换档后写回该模型的 `thinking_level`。\
-参考：Pi 的 `models.json` provider、`Model.contextWindow` / `maxTokens` / `input` / `reasoning` / `thinkingLevelMap`，以及 `getSupportedThinkingLevels` 的夹档。Grok `/effort` 的「不支持就不发请求」。nanobuild 现有的三套 API 编码。  
+参考：Pi 的 `models.json` provider、`Model.contextWindow` / `maxTokens` / `input` / `reasoning` / `thinkingLevelMap`，以及 `getSupportedThinkingLevels` 的夹档。Grok `/effort` 的「不支持就不发请求」。Tandrio 现有的三套 API 编码。\
 姊妹 spec：`2026-09-11-tui-copy-status-model-design.md`、`2026-09-23-tui-settings-design.md`、`2026-09-24-image-input-design.md`、`2026-08-23-session-tui-design.md`、`2026-09-11-empty-session-discard-design.md`、`2026-09-24-rewind-picker-only-design.md`、`2026-09-18-compaction-strategy-design.md`。  
 不抄：Pi 的内置模型目录、OAuth、`/login`、`auth.json`、十几种 `thinkingFormat`、token budget、价格和缓存时长。不按模型改协议或 `base_url`。不按模型改图片缩放。
 
@@ -35,7 +35,7 @@
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 配置位置 | 仍是 `~/.nanobuild/config.toml` | 不另起 `models.json` |
+| 配置位置 | 仍是 `~/.tandrio/config.toml` | 不另起 `models.json` |
 | 多家的形状 | `[[providers]]` 加嵌套 `[[providers.models]]` | 对应 Pi 的 provider 与其 models |
 | 旧文件 | 没有 `[[providers]]` 时合成一家 id 为 `default` 的隐式 provider | 现有配置不用迁移 |
 | 思考档词汇 | `off` `minimal` `low` `medium` `high` `xhigh` `max` | 与 Pi 的菜单一致 |
@@ -46,7 +46,7 @@
 | 不支持思考 | `reasoning = false` 时省略思考字段 | 避免 grok-4 这类模型 400 |
 | 图片 | 会话里保留；纯文本模型只在请求副本里换成占位句 | 换回支持图片的模型后历史图片还能发 |
 | 窗口 | 写在模型上就固定；没写才向该 provider 发现 | 换模型后不用上一家留下的窗口 |
-| 启动覆盖 | CLI 与 `NANOBUILD_CONTEXT_WINDOW` / `NANOBUILD_MAX_COMPLETION_TOKENS` 只覆盖启动选中的那个模型 | 之后的 `/model` 用目标模型自己的数 |
+| 启动覆盖 | CLI 与 `TANDRIO_CONTEXT_WINDOW` / `TANDRIO_MAX_COMPLETION_TOKENS` 只覆盖启动选中的那个模型 | 之后的 `/model` 用目标模型自己的数 |
 
 ## 3. 配置
 
@@ -106,7 +106,7 @@ xhigh = "xhigh"
 
 这家的模型没写 `input` 时，仍按今天的行为发送图片。写了 `input` 就按第 3 节判断。`reasoning` 缺省仍是 false，所以旧模型不会突然带上思考字段。
 
-`[[models]]` 不存在或是空数组时，合成唯一一条目录项，规则与今天的 `fallback_model_catalog` 相同：`id` 和 `name` 都是这家的启动模型名，不写窗口和最大输出，`input` 缺省，`reasoning` 为 false。启动模型名来自 `--model`、`NANOBUILD_MODEL`、顶层 `model`、内建 `grok-4` 这条链；这一步使用裸模型名。令牌若因前缀命中了 provider 而已被拆开，合成用的是拆开后的模型 id。这样「没有 `[[models]]`」的旧文件仍然有一条可选模型，不会被「目标必须在目录里」拒绝。
+`[[models]]` 不存在或是空数组时，合成唯一一条目录项，规则与今天的 `fallback_model_catalog` 相同：`id` 和 `name` 都是这家的启动模型名，不写窗口和最大输出，`input` 缺省，`reasoning` 为 false。启动模型名来自 `--model`、`TANDRIO_MODEL`、顶层 `model`、内建 `grok-4` 这条链；这一步使用裸模型名。令牌若因前缀命中了 provider 而已被拆开，合成用的是拆开后的模型 id。这样「没有 `[[models]]`」的旧文件仍然有一条可选模型，不会被「目标必须在目录里」拒绝。
 
 `[[models]]` 里至少有一条有效 id 时，不再合成。启动模型不在这份名单里时仍允许启动，会话就用这个 id，目录不自动加入。`/model` 只有在令牌等于当前会话模型时能再次选中它。具名 provider 的模型表为空则跳过该 provider，不合成 `grok-4`。
 
@@ -123,13 +123,13 @@ xhigh = "xhigh"
 | provider id 为空、含 `/` 或空白 | 跳过，警告 |
 | 重复的 provider id | 保留先出现的，跳过后出现的，警告 `duplicate provider id: {id}` |
 | `api` 不是三种之一，或 `base_url` 不合法 | 跳过该 provider |
-| 需要密钥但没有可用的 `api_key` / `api_key_env`；隐式 provider 也没有 `NANOBUILD_API_KEY` | 跳过该 provider |
+| 需要密钥但没有可用的 `api_key` / `api_key_env`；隐式 provider 也没有 `TANDRIO_API_KEY` | 跳过该 provider |
 | `env_http_headers` 指向的变量缺失或为空 | 跳过该 provider 并警告。旧文件只有隐式这一家时，结果仍是启动失败 |
 | `auth_scheme = "none"` | 不需要密钥 |
 | 模型 id 为空 | 跳过该模型 |
 | 同一 provider 内重复模型 id | 后者覆盖前者，警告 `duplicate model id: {provider}/{id}` |
 
-密钥只来自该 provider 的 `api_key`，否则是 `api_key_env` 指向的环境变量。两个都写时用 `api_key`。`NANOBUILD_API_KEY` 只补给隐式 `default`，不进具名 provider。`api_key_env` 未设置或为空，视同没有密钥。任一 provider 内联了 `api_key` 时，文件模式仍是 `0600`。
+密钥只来自该 provider 的 `api_key`，否则是 `api_key_env` 指向的环境变量。两个都写时用 `api_key`。`TANDRIO_API_KEY` 只补给隐式 `default`，不进具名 provider。`api_key_env` 未设置或为空，视同没有密钥。任一 provider 内联了 `api_key` 时，文件模式仍是 `0600`。
 
 一家都没有可用模型时，按现有配置错误退出。用户指定了 provider 或模型、但目标不可用时，也退出，不改选另一家。没指定时的落点见第 4 节第 5 步。
 
@@ -145,17 +145,17 @@ xhigh = "xhigh"
 优先级：
 
 1. `--model`
-2. `NANOBUILD_MODEL`
+2. `TANDRIO_MODEL`
 3. 顶层 `provider` 与 `model`。只写了 `model` 就按上面的令牌规则解析。只写了 `provider` 就用该家的第一个有效模型。两个都写时，`model` 是这家内部的 id，不再按 `/` 拆。
 4. 没有 `[[providers]]` 时，内建 `grok-4` 落在隐式 `default` 上。
 5. 有具名 provider、用户又没指定时：隐式 `default` 有效就用它，否则用文件顺序中第一家有效具名 provider 的第一个有效模型。
 
-`--model` 与 `NANOBUILD_MODEL` 使用同一套令牌规则，并覆盖文件里的 `provider` 和 `model`。指定的目标不可用则启动失败，不替换成别的模型。
+`--model` 与 `TANDRIO_MODEL` 使用同一套令牌规则，并覆盖文件里的 `provider` 和 `model`。指定的目标不可用则启动失败，不替换成别的模型。
 
 选中模型的窗口，下面先命中的生效。最大输出用同一顺序：
 
 1. 命令行 `--context-window` / `--max-completion-tokens`
-2. `NANOBUILD_CONTEXT_WINDOW` / `NANOBUILD_MAX_COMPLETION_TOKENS`
+2. `TANDRIO_CONTEXT_WINDOW` / `TANDRIO_MAX_COMPLETION_TOKENS`
 3. 该模型条目里的字段
 4. 仅隐式 provider：顶层同名字段
 5. 该 provider 的模型发现
@@ -171,20 +171,20 @@ xhigh = "xhigh"
 
 ### 4.1 命令行与环境变量
 
-没有 `[[providers]]` 时，`--api`、`--base-url`、`NANOBUILD_BASE_URL` 和 `NANOBUILD_API_KEY` 的优先级与今天相同，只作用于隐式 `default`。
+没有 `[[providers]]` 时，`--api`、`--base-url`、`TANDRIO_BASE_URL` 和 `TANDRIO_API_KEY` 的优先级与今天相同，只作用于隐式 `default`。
 
 有 `[[providers]]` 时，这些开关和变量仍然只作用于隐式 `default`，不改任何具名 provider 的协议、地址或密钥。
 
 - 文件本身会合成 `default` 时，它们只覆盖这家在本进程里的值，不写回文件。
-- 文件本不会合成 `default`，但用户传了 `--api`、`--base-url` 或设置了 `NANOBUILD_BASE_URL` 时，为本进程合成一家 `default`。地址和协议用这些覆盖，没传的用内建默认。具名 provider 不变，也不写回文件。
+- 文件本不会合成 `default`，但用户传了 `--api`、`--base-url` 或设置了 `TANDRIO_BASE_URL` 时，为本进程合成一家 `default`。地址和协议用这些覆盖，没传的用内建默认。具名 provider 不变，也不写回文件。
 - 没传这些开关，文件也没有连接键时，不合成 `default`。
 - 启动选中的不是 `default`，而这些覆盖又确实生效时，启动 toast 一次 `endpoint override applies to provider default`。
 
-`--model` 与 `NANOBUILD_MODEL` 仍按第 4 节在整个目录里选择，可以选中具名 provider。`--context-window`、`--max-completion-tokens` 和对应的 `NANOBUILD_*` 仍只覆盖本次启动选中的那个模型。没有 `NANOBUILD_API`。协议的命令行入口只有 `--api`。
+`--model` 与 `TANDRIO_MODEL` 仍按第 4 节在整个目录里选择，可以选中具名 provider。`--context-window`、`--max-completion-tokens` 和对应的 `TANDRIO_*` 仍只覆盖本次启动选中的那个模型。没有 `TANDRIO_API`。协议的命令行入口只有 `--api`。
 
 ## 5. 能力如何跟着模型走
 
-`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。窗口的命令行和环境变量不参加这次计算。第 4.1 节的 `--api`、`--base-url`、`NANOBUILD_BASE_URL` 和 `NANOBUILD_API_KEY` 仍覆盖本进程的隐式 `default`，包括 `/model` 重读目录之后。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。确认顺序见第 11.2 节。
+`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。窗口的命令行和环境变量不参加这次计算。第 4.1 节的 `--api`、`--base-url`、`TANDRIO_BASE_URL` 和 `TANDRIO_API_KEY` 仍覆盖本进程的隐式 `default`，包括 `/model` 重读目录之后。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。确认顺序见第 11.2 节。
 
 从下一轮采样起用新端点。当前 turn 不会被改写；忙时根本不切换，见第 8 节。
 
@@ -351,7 +351,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 - 没有 `[[providers]]` 的旧文件仍能启动，footer 是裸模型 id，请求不带思考字段，图片仍发送。
 - 只有 `[[providers]]` 加顶层 `provider` / `model` 时不合成 `default`。顶层 `base_url` 或 `[[models]]` 与 `[[providers]]` 并存时出现 `default`。未指定启动目标时，有效的隐式 provider 优先于具名 provider。id 为 `default` 的具名 provider 被跳过。
-- `NANOBUILD_API_KEY` 不进入具名 provider。缺密钥的具名 provider 被跳过；用户点名了它则启动失败。
+- `TANDRIO_API_KEY` 不进入具名 provider。缺密钥的具名 provider 被跳过；用户点名了它则启动失败。
 - `--model xai/grok-4.7` 选中该对。裸 id 唯一时选中，重复时失败且错误里列出全部 `provider/id`。
 - 模型条目上的窗口压过发现。没写的字段才会发现。换模型后不保留上一模型的窗口，也不再使用启动时的命令行窗口。
 - `reasoning = true` 且没有有效映射的模型被跳过。`/effort` 在 `reasoning = false` 时不打开卡。
@@ -371,7 +371,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 - 纯文本模型的图片不进入压缩判定和输出预算。过滤快照与编码使用同一份 items。JSONL 仍保留原图片。
 - provider A 的发现迟到时，不覆盖已经切换到的 provider B，即使两边模型 id 相同。generation 或端点指纹不同的完成事件被丢弃。
 - v1 无 route 仍可读。v2 在写出 route 之前版本不变。首次 route 后头为 3，原条目还在。原子替换失败时原文件仍在。支持版本为 2 的读取拒绝 v3 头。
-- 有具名 provider 时，`--api`、`--base-url` 与 `NANOBUILD_BASE_URL` 不改具名 provider。启动目标不是 `default` 时 toast `endpoint override applies to provider default`。没有 `[[providers]]` 的旧命令行行为不变。
+- 有具名 provider 时，`--api`、`--base-url` 与 `TANDRIO_BASE_URL` 不改具名 provider。启动目标不是 `default` 时 toast `endpoint override applies to provider default`。没有 `[[providers]]` 的旧命令行行为不变。
 - route 写盘失败时，`/model` 与 `/effort` 都不改变内存或 sampler。sampler 确认失败时追加补偿 route，footer 仍是旧模型。补偿写盘也失败时拒绝下一次采样。sampler 通道关闭按确认失败处理。
 
 ## 13. README

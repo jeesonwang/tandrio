@@ -1,5 +1,6 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use protocol::ExecutionOwner;
@@ -7,39 +8,72 @@ use tokio_util::sync::CancellationToken;
 use tools::permission::{with_source, ApprovalScope};
 use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 
-/// Forwards asks to the root handler and keeps the preflight execution owner.
-/// Bypass and accept-edits are copied at creation and are not live parent flags.
+struct PermissionWaitGuard {
+    counter: Option<Arc<AtomicUsize>>,
+}
+
+impl PermissionWaitGuard {
+    fn new(counter: Option<Arc<AtomicUsize>>) -> Self {
+        if let Some(ref counter) = counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Self { counter }
+    }
+}
+
+impl Drop for PermissionWaitGuard {
+    fn drop(&mut self) {
+        if let Some(ref counter) = self.counter {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Scoped permission wrapper for child agents.
+///
+/// Session grants (`AllowSession`) stay isolated to this child's local `grants` set,
+/// mode setters (`set_bypass`, `set_accept_edits`) are no-ops so children cannot mutate
+/// the root, while `bypass`/`accept_edits` reads delegate live from `inner`.
 pub struct ChildPermissionHandle {
     inner: Arc<dyn PermissionHandle>,
-    agent_id: String,
-    bypass: AtomicBool,
-    accept_edits: AtomicBool,
+    agent_path: String,
+    session_id: String,
+    waiting_counter: Option<Arc<AtomicUsize>>,
+    grants: Mutex<HashSet<PermissionGrant>>,
     child_committed: tokio::sync::watch::Sender<bool>,
 }
 
 impl ChildPermissionHandle {
-    pub fn new(inner: Arc<dyn PermissionHandle>, agent_id: String) -> Self {
+    pub fn new(
+        inner: Arc<dyn PermissionHandle>,
+        agent_path: String,
+        session_id: String,
+        waiting_counter: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
-            bypass: AtomicBool::new(inner.bypass()),
-            accept_edits: AtomicBool::new(inner.accept_edits()),
             inner,
-            agent_id,
+            agent_path,
+            session_id,
+            waiting_counter,
+            grants: Mutex::new(HashSet::new()),
             child_committed: tokio::sync::watch::channel(true).0,
         }
     }
 
     fn attributed(&self, summary: &str) -> String {
-        if summary.contains(&self.agent_id) {
+        if summary.contains(&self.agent_path) {
             summary.to_string()
         } else {
-            format!("{summary} (subagent {})", self.agent_id)
+            format!("{summary} (subagent {})", self.agent_path)
         }
     }
 
     fn attributed_preview(&self, preview: &PermissionPreview) -> PermissionPreview {
         let mut owned = preview.clone();
         owned.summary = self.attributed(&owned.summary);
-        owned.source_agent_id = Some(self.agent_id.clone());
+        owned.source_agent_id = Some(self.session_id.clone());
+        owned.source_agent_path = Some(self.agent_path.clone());
+        owned.source_session_id = Some(self.session_id.clone());
         owned
     }
 }
@@ -52,13 +86,7 @@ impl PermissionHandle for ChildPermissionHandle {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        let preview = PermissionPreview {
-            call_id: String::new(),
-            summary: summary.to_string(),
-            display: None,
-            source_agent_id: None,
-            execution_owner: None,
-        };
+        let preview = PermissionPreview::new("", summary);
         self.request_preview(name, &preview, grant).await
     }
 
@@ -72,41 +100,55 @@ impl PermissionHandle for ChildPermissionHandle {
             return PermissionDecision::Cancelled;
         }
         let preview = self.attributed_preview(preview);
-        self.inner.request_preview(name, &preview, grant).await
+        let decision = {
+            let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+            self.inner.request_preview(name, &preview, grant.clone()).await
+        };
+        match decision {
+            PermissionDecision::AllowSession => {
+                if let Some(grant) = grant {
+                    self.grant(grant);
+                }
+                PermissionDecision::Allow
+            }
+            other => other,
+        }
     }
 
-    fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
-    }
+    fn set_bypass(&self, _on: bool) {}
 
     fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        self.inner.bypass()
     }
 
-    fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
-    }
+    fn set_accept_edits(&self, _on: bool) {}
 
     fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
+        self.inner.accept_edits()
     }
 
     fn grant(&self, grant: PermissionGrant) {
-        self.inner.grant(grant);
+        self.grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(grant);
     }
 
     fn is_granted(&self, grant: &PermissionGrant) -> bool {
-        self.inner.is_granted(grant)
+        self.grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(grant)
     }
 
     fn remembered_decision(&self, scope: &ApprovalScope) -> Option<PermissionDecision> {
         self.inner
-            .remembered_decision(&with_source(scope, &self.agent_id))
+            .remembered_decision(&with_source(scope, &self.session_id))
     }
 
     fn remember_decision(&self, scope: &ApprovalScope, decision: PermissionDecision) {
         self.inner
-            .remember_decision(&with_source(scope, &self.agent_id), decision);
+            .remember_decision(&with_source(scope, &self.session_id), decision);
     }
 
     async fn wait_child_publication(&self) -> bool {
@@ -137,6 +179,186 @@ impl PermissionHandle for ChildPermissionHandle {
 
     fn clear_turn(&self, owner: &ExecutionOwner, generation: u64) {
         self.inner.clear_turn(owner, generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+    use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
+
+    use super::ChildPermissionHandle;
+
+    struct ScriptedSessionDecisionPerm {
+        decision: PermissionDecision,
+        bypass: AtomicBool,
+        accept_edits: AtomicBool,
+        grants: Mutex<Vec<PermissionGrant>>,
+        last_preview: Mutex<Option<PermissionPreview>>,
+        gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    }
+
+    impl ScriptedSessionDecisionPerm {
+        fn new(decision: PermissionDecision) -> Self {
+            Self {
+                decision,
+                bypass: AtomicBool::new(false),
+                accept_edits: AtomicBool::new(false),
+                grants: Mutex::new(Vec::new()),
+                last_preview: Mutex::new(None),
+                gate: Mutex::new(None),
+            }
+        }
+
+        fn with_gate(self, entered: Arc<Notify>, release: Arc<Notify>) -> Self {
+            *self.gate.lock().unwrap() = Some((entered, release));
+            self
+        }
+
+        fn last_preview_path(&self) -> Option<String> {
+            self.last_preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|p| p.source_agent_path.clone())
+        }
+
+        fn last_preview_session_id(&self) -> Option<String> {
+            self.last_preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|p| p.source_session_id.clone())
+        }
+    }
+
+    #[async_trait]
+    impl PermissionHandle for ScriptedSessionDecisionPerm {
+        async fn request(
+            &self,
+            name: &str,
+            summary: &str,
+            grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.request_preview(name, &PermissionPreview::new("", summary), grant)
+                .await
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            *self.last_preview.lock().unwrap() = Some(preview.clone());
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            self.decision
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.bypass.store(on, Ordering::SeqCst);
+        }
+
+        fn bypass(&self) -> bool {
+            self.bypass.load(Ordering::SeqCst)
+        }
+
+        fn set_accept_edits(&self, on: bool) {
+            self.accept_edits.store(on, Ordering::SeqCst);
+        }
+
+        fn accept_edits(&self) -> bool {
+            self.accept_edits.load(Ordering::SeqCst)
+        }
+
+        fn grant(&self, grant: PermissionGrant) {
+            self.grants.lock().unwrap().push(grant);
+        }
+
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.grants.lock().unwrap().contains(grant)
+        }
+    }
+
+    #[tokio::test]
+    async fn child_permission_allow_session_isolates_grants_and_tracks_waiting_counter() {
+        let parent = Arc::new(ScriptedSessionDecisionPerm::new(
+            PermissionDecision::AllowSession,
+        ));
+        let counter_a = Arc::new(AtomicUsize::new(0));
+        let child_a = ChildPermissionHandle::new(
+            parent.clone(),
+            "/root/build".into(),
+            "sess-a".into(),
+            Some(counter_a.clone()),
+        );
+        let child_b = ChildPermissionHandle::new(
+            parent.clone(),
+            "/root/review".into(),
+            "sess-b".into(),
+            None,
+        );
+        let grant = PermissionGrant::Command {
+            command: "cargo test".into(),
+        };
+        let preview = PermissionPreview::new("c1", "run cargo test");
+        let decision = child_a
+            .request_preview("bash", &preview, Some(grant.clone()))
+            .await;
+        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(counter_a.load(Ordering::SeqCst), 0);
+        assert!(child_a.is_granted(&grant));
+        assert!(!parent.is_granted(&grant));
+        assert!(!child_b.is_granted(&grant));
+        assert_eq!(parent.last_preview_path().as_deref(), Some("/root/build"));
+        assert_eq!(
+            parent.last_preview_session_id().as_deref(),
+            Some("sess-a")
+        );
+        parent.set_bypass(true);
+        assert!(child_a.bypass());
+        parent.set_bypass(false); // Live tightening takes effect immediately.
+        assert!(!child_a.bypass());
+        // Child setters must not mutate parent state.
+        child_a.set_bypass(true);
+        assert!(!parent.bypass());
+        child_a.set_accept_edits(true);
+        assert!(!parent.accept_edits());
+    }
+
+    #[tokio::test]
+    async fn child_permission_waiting_counter_increments_while_waiting_and_decrements_on_drop() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let parent = Arc::new(
+            ScriptedSessionDecisionPerm::new(PermissionDecision::Allow)
+                .with_gate(entered.clone(), release.clone()),
+        );
+        let counter = Arc::new(AtomicUsize::new(0));
+        let child = ChildPermissionHandle::new(
+            parent,
+            "/root/build".into(),
+            "sess-drop".into(),
+            Some(counter.clone()),
+        );
+        let preview = PermissionPreview::new("c1", "run test");
+        let handle = tokio::spawn({
+            let preview = preview.clone();
+            async move { child.request_preview("bash", &preview, None).await }
+        });
+        entered.notified().await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -177,7 +399,12 @@ mod commit_tests {
     #[tokio::test]
     async fn child_permission_waits_for_commit_and_cancelled_waiter_cannot_ask_late() {
         let inner = Arc::new(Inner(AtomicUsize::new(0)));
-        let child = Arc::new(ChildPermissionHandle::new(inner.clone(), "child".into()));
+        let child = Arc::new(ChildPermissionHandle::new(
+            inner.clone(),
+            "/root/child".into(),
+            "child".into(),
+            None,
+        ));
         child.hold_child_permissions();
         let mut first = Box::pin(child.request("bash", "first", None));
         let mut cancelled = Box::pin(child.request("bash", "cancelled", None));

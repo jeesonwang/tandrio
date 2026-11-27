@@ -1,0 +1,298 @@
+use super::*;
+
+impl TuiView {
+    pub(super) fn handle_overlay_command(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        match cmd {
+            OverlayCommand::Open(open) => match open {
+                OverlayOpen::Help { session_id } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Help { session_id });
+                    self.dismiss_peer_modals(OverlayKind::Help);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Resume { entries } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Resume { entries });
+                    self.dismiss_peer_modals(OverlayKind::Resume);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Mcps { servers } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Mcps { servers });
+                    self.dismiss_peer_modals(OverlayKind::Mcps);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Skills { items } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Skills { items });
+                    self.dismiss_peer_modals(OverlayKind::Skills);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Copy { items } => {
+                    self.cancel_esc_arm();
+                    if items.is_empty() {
+                        self.toast(
+                            "no assistant reply to copy",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        self.overlays.close(OverlayKind::Copy);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                        OverlayAck::Hosted
+                    } else {
+                        self.dismiss_peer_modals(OverlayKind::Copy);
+                        let ack = self.overlays.open(OverlayOpen::Copy { items });
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                        ack
+                    }
+                }
+                OverlayOpen::Status { mut lines } => {
+                    self.cancel_esc_arm();
+                    self.append_notifications(&mut lines);
+                    self.dismiss_peer_modals(OverlayKind::Status);
+                    let ack = self.overlays.open(OverlayOpen::Status { lines });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Agents => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Agents);
+                    let ack = self.overlays.open(OverlayOpen::Agents);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Model { current, entries } => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Model);
+                    let ack = self.overlays.open(OverlayOpen::Model { current, entries });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Effort { current, levels } => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Effort);
+                    let ack = self.overlays.open(OverlayOpen::Effort { current, levels });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Rename { initial } => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Rename);
+                    let ack = self.overlays.open(OverlayOpen::Rename { initial });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Queue => {
+                    self.cancel_esc_arm();
+                    if self.queued.is_empty() {
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                        OverlayAck::Hosted
+                    } else {
+                        let creating = self.overlays.queue.is_none();
+                        self.dismiss_peer_modals(OverlayKind::Queue);
+                        let ack = self.overlays.open(OverlayOpen::Queue);
+                        if creating {
+                            if let Some(pane) = self.overlays.queue.as_mut() {
+                                pane.selected = self.queued.len().saturating_sub(1);
+                            }
+                        }
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                        ack
+                    }
+                }
+                OverlayOpen::RewindPicker { points } => {
+                    self.cancel_esc_arm();
+                    if !points.is_empty() {
+                        self.overlays.delete = None;
+                        self.dismiss_rewind_delete_card_peers();
+                    }
+                    let ack = self.overlays.open(OverlayOpen::RewindPicker { points });
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::RewindConfirm { target, preview } => {
+                    self.cancel_esc_arm();
+                    self.overlays.delete = None;
+                    self.dismiss_rewind_delete_card_peers();
+                    let ack = self
+                        .overlays
+                        .open(OverlayOpen::RewindConfirm { target, preview });
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Delete => {
+                    self.cancel_esc_arm();
+                    self.overlays.rewind = None;
+                    self.overlays.rewind_background_warning = None;
+                    self.dismiss_rewind_delete_card_peers();
+                    let ack = self.overlays.open(OverlayOpen::Delete);
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Settings { snapshot } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Settings { snapshot });
+                    self.dismiss_peer_modals(OverlayKind::Settings);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Tasks { tasks } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Tasks { tasks });
+                    self.dismiss_peer_modals(OverlayKind::Tasks);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+            },
+            OverlayCommand::Refresh(refresh) => {
+                let hosted = match &refresh {
+                    OverlayRefresh::Mcps { .. } => self.overlays.mcps.is_some(),
+                    OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
+                    OverlayRefresh::Resume { .. } => self.overlays.resume.is_some(),
+                    OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
+                    OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage { .. } => {
+                        self.overlays.tasks.is_some()
+                    }
+                };
+                if !hosted {
+                    return OverlayAck::Hosted;
+                }
+                self.cancel_esc_arm();
+                let page_step = self.overlay_page_step();
+                let ctx = OverlayCtx {
+                    width: self.overlay_view_width(),
+                    height: self.overlay_view_height(),
+                    page_step,
+                    queued: &self.queued,
+                    cwd: &self.cwd,
+                };
+                let ack = self.overlays.refresh(refresh, ctx);
+                self.focus = Focus::Input;
+                self.dirty = true;
+                ack
+            }
+            OverlayCommand::Close(kind) => {
+                match kind {
+                    OverlayKind::Help => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Help);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Resume => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Resume);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Mcps => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Mcps);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Skills => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Skills);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Copy => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Copy);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Status => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Status);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Agents => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Agents);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Model => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Model);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Effort => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Effort);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Rename => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Rename);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Queue => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Queue);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Rewind => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Rewind);
+                        self.dirty = true;
+                    }
+                    OverlayKind::Delete => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Delete);
+                        self.dirty = true;
+                    }
+                    OverlayKind::Settings => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Settings);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Tasks => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Tasks);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                }
+                if kind != OverlayKind::Queue {
+                    self.sync_queue_card_slot();
+                }
+                OverlayAck::Hosted
+            }
+            OverlayCommand::CloseAll => {
+                self.cancel_esc_arm();
+                self.overlays.close_all();
+                self.focus = Focus::Input;
+                self.dirty = true;
+                OverlayAck::Hosted
+            }
+        }
+    }
+}

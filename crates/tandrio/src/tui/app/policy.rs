@@ -1,0 +1,175 @@
+use super::*;
+
+impl TuiView {
+    pub(super) fn modal_card_open(&self) -> bool {
+        self.permission.is_some()
+            || self.overlays.delete.is_some()
+            || self.overlays.rewind.is_some()
+            || self.overlays.resume.is_some()
+            || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
+            || self.overlays.mcps.is_some()
+            || self.overlays.skills.is_some()
+            || self.overlays.copy.is_some()
+            || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
+            || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
+            || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
+    }
+
+    pub(super) fn modal_overlay_open(&self) -> bool {
+        self.modal_card_open() || self.overlays.queue_focused()
+    }
+
+    pub(super) fn card_slot_occupied(&self) -> bool {
+        self.modal_card_open() || self.slash_card_open() || self.mention_card_open()
+    }
+
+    pub(super) fn queue_slot_occupied(&self) -> bool {
+        self.modal_card_open()
+    }
+
+    pub(super) fn centered_card_open(&self) -> bool {
+        self.permission.is_none()
+            && (self.overlays.model.is_some()
+                || self.overlays.effort.is_some()
+                || self.overlays.copy.is_some()
+                || self.overlays.rename.is_some())
+    }
+
+    pub(super) fn modal_toast_reserved(&self) -> bool {
+        self.permission.is_none()
+            && (self.modal_is_open() || self.centered_card_open())
+            && self.toast.is_some()
+            && self.height > 0
+    }
+
+    pub(super) fn overlay_view_height(&self) -> u16 {
+        self.height
+            .saturating_sub(u16::from(self.modal_toast_reserved()))
+    }
+
+    pub(super) fn overlay_area_for(&self, rail: Rect) -> Rect {
+        let width = if rail.width > 0 { rail.x } else { self.width };
+        Rect::new(0, 0, width.min(self.width), self.overlay_view_height())
+    }
+
+    pub(super) fn overlay_view_width(&self) -> u16 {
+        self.overlay_area_for(self.geometry.rail_area).width
+    }
+
+    pub(super) fn queue_actions_visible(&self) -> bool {
+        self.width >= 4
+            && self.height >= 3
+            && (self.geometry.queue_list_area.width == 0 || self.overlays.queue_visible > 0)
+    }
+
+    pub(super) fn can_show_follow_cue(&self) -> bool {
+        !self.card_slot_occupied()
+    }
+
+    pub(super) fn composer_has_focus(&self) -> bool {
+        self.focus == Focus::Input && !self.modal_overlay_open()
+    }
+
+    pub(super) fn question_help_available(&self) -> bool {
+        self.input.is_empty() && !self.modal_overlay_open()
+    }
+
+    pub(super) fn queue_review_available(&self) -> bool {
+        self.composer_has_focus()
+            && self.input.is_empty()
+            && !self.slash_card_open()
+            && !self.mention_card_open()
+            && !self.queued.is_empty()
+    }
+
+    pub(super) fn sync_queue_card_slot(&mut self) {
+        self.restore_queue_if_pending();
+    }
+
+    pub(super) fn auto_show_unfocused_queue(&mut self) {
+        let n = self.queued.len();
+        if n == 0 {
+            return;
+        }
+        self.overlays.queue = Some(QueueState {
+            selected: n - 1,
+            focused: false,
+        });
+        self.overlays.queue_yielded = false;
+        self.overlays.queue_prev_len = n;
+    }
+
+    pub(super) fn restore_queue_if_pending(&mut self) {
+        if self.queued.is_empty() || self.queue_slot_occupied() {
+            return;
+        }
+        if self.overlays.queue.is_some() {
+            self.overlays.restore_yielded_queue();
+        } else if self.overlays.queue_prev_len > 0 {
+            self.auto_show_unfocused_queue();
+        }
+    }
+
+    pub(super) fn overlay_page_step(&self) -> i32 {
+        self.geometry
+            .card_layout
+            .as_ref()
+            .map(|c| c.body.height as i32)
+            .unwrap_or(MAX_BODY_ROWS as i32)
+            .max(1)
+    }
+
+    pub(super) fn mcps_or_skills_open(&self) -> bool {
+        self.overlays.mcps.is_some() || self.overlays.skills.is_some()
+    }
+
+    pub(super) fn modal_is_open(&self) -> bool {
+        self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
+            || self.overlays.mcps.is_some()
+            || self.overlays.skills.is_some()
+            || self.overlays.resume.is_some()
+            || self.overlays.tasks.is_some()
+    }
+
+    pub(super) fn close_modal(&mut self) {
+        self.overlays.close(OverlayKind::Help);
+        self.overlays.close(OverlayKind::Settings);
+        self.overlays.close(OverlayKind::Mcps);
+        self.overlays.close(OverlayKind::Skills);
+        self.overlays.close(OverlayKind::Resume);
+        self.overlays.close(OverlayKind::Tasks);
+        self.geometry.modal_row_hits.clear();
+        self.sync_queue_card_slot();
+        self.dirty = true;
+    }
+
+    pub(crate) fn can_ctrl_b_background(&self) -> bool {
+        if self.modal_overlay_open() || self.permission.is_some() {
+            return false;
+        }
+        if self.focus != Focus::Input {
+            return false;
+        }
+        if self.slash_card_open() || self.mention_card_open() {
+            return false;
+        }
+        if self.editing_queue.is_some() {
+            return false;
+        }
+        if !self.input.is_empty() {
+            return false;
+        }
+        if !self.subagent_view_stack.is_empty() {
+            return false;
+        }
+        if self.active_spawned_foreground_bashes.len() != 1 {
+            return false;
+        }
+        true
+    }
+}

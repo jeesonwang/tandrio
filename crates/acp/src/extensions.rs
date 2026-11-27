@@ -1,4 +1,4 @@
-//! Negotiated `_nanobuild/queue`, `_nanobuild/steer`, and `_nanobuild/tasks/kill`.
+//! Negotiated `_tandrio/queue`, `_tandrio/steer`, and `_tandrio/tasks/kill`.
 
 use agent_client_protocol::Error;
 use serde_json::{json, Value};
@@ -16,8 +16,8 @@ pub struct NegotiatedExtensions {
 
 pub fn negotiate(capabilities: &Value) -> NegotiatedExtensions {
     let extension = capabilities
-        .pointer("/_meta/nanobuild")
-        .or_else(|| capabilities.pointer("/nanobuild"))
+        .pointer("/_meta/tandrio")
+        .or_else(|| capabilities.pointer("/tandrio"))
         .cloned()
         .unwrap_or(Value::Null);
     if extension.get("version") != Some(&json!(1)) {
@@ -35,14 +35,14 @@ pub fn advertise_meta(existing_legacy: bool) -> Value {
     if existing_legacy {
         body["legacyModelSelection"] = json!({});
     }
-    json!({"nanobuild": body})
+    json!({"tandrio": body})
 }
 
 #[derive(
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[request(method = "_nanobuild/queue", response = AcceptedResponse)]
+#[request(method = "_tandrio/queue", response = AcceptedResponse)]
 pub struct QueueRequest {
     pub session_id: String,
     pub text: String,
@@ -52,7 +52,7 @@ pub struct QueueRequest {
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[request(method = "_nanobuild/steer", response = AcceptedResponse)]
+#[request(method = "_tandrio/steer", response = AcceptedResponse)]
 pub struct SteerRequest {
     pub session_id: String,
     pub text: String,
@@ -64,7 +64,7 @@ pub struct SteerRequest {
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[request(method = "_nanobuild/tasks/kill", response = KillResponse)]
+#[request(method = "_tandrio/tasks/kill", response = KillResponse)]
 pub struct KillTaskRequest {
     pub session_id: String,
     pub task_id: String,

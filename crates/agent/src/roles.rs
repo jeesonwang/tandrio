@@ -1,0 +1,335 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use protocol::ThinkingLevel;
+use serde::{Deserialize, Serialize};
+use tools::{ToolScope, WaitBounds};
+#[cfg(test)]
+use tools::AGENT_COORDINATION_TOOLS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRole {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub can_delegate: bool,
+    #[serde(default)]
+    pub can_background_bash: bool,
+}
+
+impl AgentRole {
+    /// Effective [`ToolScope`] implied by `allowed_tools`, `can_delegate`, and `can_background_bash`.
+    pub fn tool_scope(&self) -> ToolScope {
+        let base = match &self.allowed_tools {
+            None => ToolScope::All,
+            Some(tools) => ToolScope::AllowSet(tools.iter().cloned().collect()),
+        };
+        let scoped = if self.can_delegate {
+            base
+        } else if self.allowed_tools.is_none() {
+            base.without_coordination()
+        } else {
+            base.intersect(&ToolScope::Exclude(BTreeSet::from(["spawn_agent".to_string()])))
+        };
+        if self.can_background_bash {
+            scoped
+        } else {
+            scoped.intersect(&ToolScope::Exclude(BTreeSet::from([
+                "get_task_output".to_string(),
+                "kill_task".to_string(),
+            ])))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoleCatalog {
+    roles: BTreeMap<String, AgentRole>,
+}
+
+impl RoleCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn builtin() -> Self {
+        let mut catalog = Self::new();
+        let builtins = [
+            AgentRole {
+                name: "default".to_string(),
+                description: "Full-capability general coding agent.".to_string(),
+                instructions: String::new(),
+                allowed_tools: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: true,
+                can_background_bash: true,
+            },
+            AgentRole {
+                name: "explorer".to_string(),
+                description: "Read-only codebase exploration agent.".to_string(),
+                instructions:
+                    "Focus on reading and searching files without modifying the workspace."
+                        .to_string(),
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "grep".to_string(),
+                ]),
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: false,
+                can_background_bash: false,
+            },
+            AgentRole {
+                name: "worker".to_string(),
+                description: "Implementation agent for scoped file edits and command execution."
+                    .to_string(),
+                instructions:
+                    "Complete the assigned scoped task, verify your changes, and report concise results."
+                        .to_string(),
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "list_dir".to_string(),
+                    "grep".to_string(),
+                    "write_file".to_string(),
+                    "search_replace".to_string(),
+                    "bash".to_string(),
+                    "get_task_output".to_string(),
+                    "kill_task".to_string(),
+                    "todo_write".to_string(),
+                    "load_skill".to_string(),
+                    "spawn_agent".to_string(),
+                    "send_agent_message".to_string(),
+                    "interrupt_agent".to_string(),
+                    "list_agents".to_string(),
+                    "wait_agent".to_string(),
+                ]),
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: true,
+                can_background_bash: true,
+            },
+        ];
+        for role in builtins {
+            catalog
+                .register(role)
+                .expect("builtin roles have unique non-empty names");
+        }
+        catalog
+    }
+
+    pub fn register(&mut self, role: AgentRole) -> Result<(), String> {
+        let trimmed = role.name.trim();
+        if trimmed.is_empty() {
+            return Err("role name must not be empty".to_string());
+        }
+        if trimmed != role.name {
+            return Err(format!(
+                "role name '{}' must not have leading or trailing whitespace",
+                role.name
+            ));
+        }
+        if self.roles.contains_key(&role.name) {
+            return Err(format!("role '{}' is already registered", role.name));
+        }
+        self.roles.insert(role.name.clone(), role);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&AgentRole> {
+        self.roles.get(name)
+    }
+
+    pub fn roles(&self) -> Vec<&AgentRole> {
+        self.roles.values().collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionInfo {
+    pub token: String,
+    pub reasoning_efforts: Vec<ThinkingLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCapabilities {
+    pub self_path: String,
+    pub role_name: String,
+    pub role_instructions: String,
+    pub registered_tools: BTreeSet<String>,
+    pub can_background_bash: bool,
+    pub max_resident_subagents: usize,
+    pub wait_bounds: WaitBounds,
+    pub available_roles: Vec<AgentRole>,
+    pub available_models: Vec<ModelOptionInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_catalog_defines_default_explorer_and_worker() {
+        let catalog = RoleCatalog::builtin();
+        assert_eq!(catalog.roles().len(), 3);
+
+        let default = catalog.get("default").unwrap();
+        assert!(default.allowed_tools.is_none());
+        assert!(default.can_delegate);
+        assert!(default.can_background_bash);
+        assert_eq!(default.tool_scope(), ToolScope::All);
+
+        let explorer = catalog.get("explorer").unwrap();
+        assert_eq!(
+            explorer.allowed_tools.as_deref(),
+            Some(
+                ["read_file", "list_dir", "grep"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
+        assert!(!explorer.can_delegate);
+        assert!(!explorer.can_background_bash);
+        assert_eq!(
+            explorer.tool_scope(),
+            ToolScope::AllowSet(BTreeSet::from([
+                "read_file".to_string(),
+                "list_dir".to_string(),
+                "grep".to_string(),
+            ]))
+        );
+
+        let worker = catalog.get("worker").unwrap();
+        assert!(worker.can_delegate);
+        assert!(worker.can_background_bash);
+        let worker_scope = worker.tool_scope();
+        assert!(worker_scope.allows("write_file"));
+        assert!(worker_scope.allows("search_replace"));
+        assert!(worker_scope.allows("bash"));
+        assert!(worker_scope.allows("todo_write"));
+        assert!(worker_scope.allows("load_skill"));
+        assert!(worker_scope.allows("spawn_agent"));
+        assert!(!worker_scope.allows("mcp__server__tool"));
+    }
+
+    #[test]
+    fn register_rejects_empty_whitespace_and_duplicate_names() {
+        let mut catalog = RoleCatalog::builtin();
+        let err = catalog
+            .register(AgentRole {
+                name: "   ".to_string(),
+                description: "blank".to_string(),
+                instructions: String::new(),
+                allowed_tools: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: false,
+                can_background_bash: false,
+            })
+            .unwrap_err();
+        assert!(err.contains("empty"));
+
+        let err = catalog
+            .register(AgentRole {
+                name: " explorer ".to_string(),
+                description: "padded".to_string(),
+                instructions: String::new(),
+                allowed_tools: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: false,
+                can_background_bash: false,
+            })
+            .unwrap_err();
+        assert!(err.contains("whitespace"));
+
+        let err = catalog
+            .register(AgentRole {
+                name: "explorer".to_string(),
+                description: "dup".to_string(),
+                instructions: String::new(),
+                allowed_tools: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: false,
+                can_background_bash: false,
+            })
+            .unwrap_err();
+        assert!(err.contains("already registered"));
+
+        catalog
+            .register(AgentRole {
+                name: "reviewer".to_string(),
+                description: "Custom reviewer".to_string(),
+                instructions: "Check invariants.".to_string(),
+                allowed_tools: Some(vec!["read_file".to_string(), "grep".to_string()]),
+                default_model: Some("model-a".to_string()),
+                default_reasoning_effort: Some(ThinkingLevel::High),
+                can_delegate: false,
+                can_background_bash: false,
+            })
+            .unwrap();
+        assert_eq!(catalog.roles().len(), 4);
+        assert_eq!(catalog.get("reviewer").unwrap().name, "reviewer");
+    }
+
+    #[test]
+    fn tool_scope_preserves_explicit_allowlist_and_worker_coordination_tools() {
+        let custom_coord = AgentRole {
+            name: "coordinator".into(),
+            description: "coord".into(),
+            instructions: String::new(),
+            allowed_tools: Some(vec![
+                "read_file".into(),
+                "send_agent_message".into(),
+                "wait_agent".into(),
+                "list_agents".into(),
+            ]),
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: true,
+            can_background_bash: false,
+        };
+        let scope = custom_coord.tool_scope();
+        assert!(scope.allows("read_file"));
+        assert!(scope.allows("send_agent_message"));
+        assert!(scope.allows("wait_agent"));
+        assert!(scope.allows("list_agents"));
+        assert!(
+            !scope.allows("spawn_agent"),
+            "explicit allowlist must not implicitly gain spawn_agent"
+        );
+        assert!(
+            !scope.allows("interrupt_agent"),
+            "explicit allowlist must not implicitly gain interrupt_agent"
+        );
+
+        let mut non_delegating_coord = custom_coord;
+        non_delegating_coord.can_delegate = false;
+        let restricted = non_delegating_coord.tool_scope();
+        assert!(restricted.allows("send_agent_message"));
+        assert!(restricted.allows("wait_agent"));
+        assert!(restricted.allows("list_agents"));
+        assert!(!restricted.allows("spawn_agent"));
+
+        let catalog = RoleCatalog::builtin();
+        let worker = catalog.get("worker").unwrap();
+        let worker_scope = worker.tool_scope();
+        for tool in AGENT_COORDINATION_TOOLS {
+            assert!(
+                worker_scope.allows(tool),
+                "builtin worker must retain {tool}"
+            );
+        }
+    }
+}

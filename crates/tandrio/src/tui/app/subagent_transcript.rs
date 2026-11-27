@@ -1,0 +1,1852 @@
+use std::collections::HashSet;
+
+use super::*;
+
+/// One resident child's display events. Dropped when that child unloads
+/// unless its transcript is currently on screen.
+pub(crate) struct SubagentTranscriptView {
+    pub(crate) session_id: String,
+    pub(crate) agent_path: String,
+    pub(crate) transcript: TranscriptModel,
+    /// Still accepts `SubagentTranscript`. File replay and an unload while
+    /// open both clear this.
+    live: bool,
+    missing: bool,
+    follow: bool,
+    scroll: usize,
+    /// Source position of `scroll`. `None` while following the tail.
+    anchor: Option<ScrollAnchor>,
+    pub(super) scrollback: ScrollbackCache,
+    pub(super) selection: Option<InteractionTarget>,
+    pub(super) activity_units: Vec<ActivityUnit>,
+    pub(super) activity_state: ActivityState,
+}
+
+const ID_SUFFIX_CHARS: usize = 8;
+
+impl SubagentTranscriptView {
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
+    fn mirror_key(&self) -> &str {
+        if !self.session_id.is_empty() {
+            &self.session_id
+        } else {
+            &self.agent_path
+        }
+    }
+
+    fn matches_correlation(&self, correlation: &shell::AgentEventCorrelation) -> bool {
+        if !self.session_id.is_empty() && !correlation.session_id.is_empty() {
+            self.session_id == correlation.session_id
+        } else {
+            self.agent_path == correlation.agent_path
+        }
+    }
+
+    fn matches_key_or_path(&self, key: &str, agent_path: &str) -> bool {
+        if !self.session_id.is_empty() && !key.is_empty() {
+            self.session_id == key
+        } else {
+            self.agent_path == agent_path
+        }
+    }
+
+    fn matches_snapshot(&self, snapshot: &tools::AgentSnapshot) -> bool {
+        if !self.session_id.is_empty() && !snapshot.session_id.is_empty() {
+            self.session_id == snapshot.session_id
+        } else {
+            self.agent_path == snapshot.canonical_path
+        }
+    }
+
+    fn same_target(&self, session_id: &str, agent_path: &str) -> bool {
+        if !self.session_id.is_empty() && !session_id.is_empty() {
+            self.session_id == session_id
+        } else {
+            self.agent_path == agent_path
+        }
+    }
+
+    fn has_navigable_rows(&self) -> bool {
+        self.transcript.entries().iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::SubagentRow { .. }
+                    | TranscriptEntry::Tool { .. }
+                    | TranscriptEntry::Thought { .. }
+            )
+        })
+    }
+
+    pub(super) fn tool_animation_active(&self, page: usize) -> bool {
+        if self.missing {
+            return false;
+        }
+        let page = page.max(1);
+        let visible_start = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        self.scrollback.running_tool_in_view(visible_start, page)
+            || self.scrollback.live_thought_in_view(visible_start, page)
+    }
+}
+
+fn correlation_mirror_key(correlation: &shell::AgentEventCorrelation) -> &str {
+    if !correlation.session_id.is_empty() {
+        &correlation.session_id
+    } else {
+        &correlation.agent_path
+    }
+}
+
+fn snapshot_mirror_key(snapshot: &tools::AgentSnapshot) -> &str {
+    if !snapshot.session_id.is_empty() {
+        &snapshot.session_id
+    } else {
+        &snapshot.canonical_path
+    }
+}
+
+fn is_ancestor_path(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == "/" {
+        return descendant.starts_with('/') && descendant.len() > 1;
+    }
+    descendant.len() > ancestor.len()
+        && descendant.starts_with(ancestor)
+        && descendant.as_bytes()[ancestor.len()] == b'/'
+}
+
+impl TuiView {
+    pub(crate) fn active_subagent_view(&self) -> Option<&SubagentTranscriptView> {
+        self.subagent_view_stack.last()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn active_subagent_path(&self) -> Option<&str> {
+        self.subagent_view_stack
+            .last()
+            .map(|view| view.agent_path.as_str())
+    }
+
+    pub(super) fn active_subagent_selection(&self) -> Option<InteractionTarget> {
+        self.subagent_view_stack.last().and_then(|v| v.selection)
+    }
+
+    pub(super) fn set_child_selection(&mut self, target: Option<InteractionTarget>) {
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            view.selection = target;
+        }
+    }
+
+    pub(super) fn select_child_target(&mut self, target: InteractionTarget) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        view.selection = Some(target);
+        Self::leave_child_follow(view, body_rows);
+        Self::reveal_in_child(view, target, body_rows);
+        self.dirty = true;
+    }
+
+    pub(super) fn leave_child_follow_for_selection(&mut self) {
+        let body_rows = self.subagent_body_rows();
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            Self::leave_child_follow(view, body_rows);
+        }
+    }
+
+    fn leave_child_follow(view: &mut SubagentTranscriptView, body_rows: usize) {
+        let visible = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        view.follow = false;
+        let max = view.scrollback.total_lines().saturating_sub(body_rows);
+        view.scroll = visible.min(max);
+        view.anchor = view.scrollback.anchor_at(view.scroll);
+    }
+
+    fn reveal_in_child(
+        view: &mut SubagentTranscriptView,
+        target: InteractionTarget,
+        body_rows: usize,
+    ) {
+        let Some((start, len)) = view.scrollback.target_span(target) else {
+            return;
+        };
+        let visible = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        let visible_end = visible.saturating_add(body_rows);
+        let end = start.saturating_add(len);
+        let max = view.scrollback.total_lines().saturating_sub(body_rows);
+        let next = if start >= visible && end <= visible_end {
+            return;
+        } else if start < visible {
+            start.min(max)
+        } else {
+            end.saturating_sub(body_rows).min(max)
+        };
+        view.follow = false;
+        view.scroll = next;
+        view.anchor = view.scrollback.anchor_at(view.scroll);
+    }
+
+    pub(super) fn note_subagent_transcript(
+        &mut self,
+        correlation: &shell::AgentEventCorrelation,
+        event: &SessionEvent,
+    ) {
+        let key = correlation_mirror_key(correlation);
+        if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
+            return;
+        }
+        self.subagent_mirrors
+            .entry(key.to_string())
+            .or_default()
+            .push(event.clone());
+        let mut painted = false;
+        for view in &mut self.subagent_view_stack {
+            if view.matches_correlation(correlation) && view.live {
+                apply_child_event(&mut view.transcript, event);
+                painted = true;
+            }
+        }
+        if painted {
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshot) {
+        let key = snapshot_mirror_key(snapshot).to_string();
+        if snapshot.resident {
+            self.subagent_seen_resident.insert(key);
+            return;
+        }
+        // `record_accept` publishes this row before commit, while `resident`
+        // is still false. That is not an unload until a resident snapshot
+        // has already been seen; the following `PromptStarted` must land.
+        if !self.subagent_seen_resident.contains(&key) {
+            return;
+        }
+        self.subagent_reloaded_needs_disk.insert(key.clone());
+        self.subagent_reloaded_needs_disk
+            .insert(snapshot.canonical_path.clone());
+        self.freeze_or_drop_mirror(&key, &snapshot.canonical_path);
+    }
+
+    pub(super) fn reconcile_subagent_mirrors(&mut self) {
+        self.sync_seen_resident();
+        if let Some(request) = self.subagent_open_request.clone() {
+            let known = self
+                .subagents
+                .iter()
+                .any(|row| row.canonical_path == request || row.session_id == request);
+            if !known {
+                self.subagent_open_request = None;
+            }
+        }
+        // If an ancestor on the stack vanished (e.g. session replacement), pop it and descendants.
+        if let Some(bad_idx) = self.subagent_view_stack.iter().position(|view| {
+            !self
+                .subagents
+                .iter()
+                .any(|row| view.matches_snapshot(row))
+        }) {
+            let removed = self.subagent_view_stack.split_off(bad_idx);
+            for view in removed {
+                self.subagent_mirrors.remove(view.mirror_key());
+            }
+        }
+        for view in &mut self.subagent_view_stack {
+            let key = view.mirror_key().to_string();
+            let resident = self
+                .subagents
+                .iter()
+                .any(|row| view.matches_snapshot(row) && row.resident);
+            // Only a fall from resident freezes an open view. The first
+            // non-resident snapshot still accepts the child stream.
+            if !resident && self.subagent_seen_resident.contains(&key) {
+                view.live = false;
+            }
+        }
+        let open_keys: HashSet<String> = self
+            .subagent_view_stack
+            .iter()
+            .filter(|view| view.live)
+            .map(|view| view.mirror_key().to_string())
+            .collect();
+        self.subagent_mirrors.retain(|key, _| {
+            if open_keys.contains(key) {
+                return true;
+            }
+            match self
+                .subagents
+                .iter()
+                .find(|row| snapshot_mirror_key(row) == key)
+            {
+                Some(row) if row.resident => true,
+                Some(_) => !self.subagent_seen_resident.contains(key),
+                None => false,
+            }
+        });
+    }
+
+    fn sync_seen_resident(&mut self) {
+        let listed: HashSet<String> = self
+            .subagents
+            .iter()
+            .map(|row| snapshot_mirror_key(row).to_string())
+            .collect();
+        let listed_paths: HashSet<String> = self
+            .subagents
+            .iter()
+            .map(|row| row.canonical_path.clone())
+            .collect();
+        self.subagent_seen_resident
+            .retain(|key| listed.contains(key));
+        self.subagent_reloaded_needs_disk
+            .retain(|key| listed.contains(key) || listed_paths.contains(key));
+        for row in &self.subagents {
+            let key = snapshot_mirror_key(row).to_string();
+            if row.resident {
+                self.subagent_seen_resident.insert(key);
+            } else if row.status != tools::AgentStatus::PendingInit {
+                self.subagent_reloaded_needs_disk.insert(key);
+                self.subagent_reloaded_needs_disk
+                    .insert(row.canonical_path.clone());
+            }
+        }
+    }
+
+    pub(super) fn sync_open_child_settings(&mut self) {
+        let show = self.transcript.show_timestamps();
+        let cwd = self.cwd.clone();
+        let cards = self.run_edit;
+        for view in &mut self.subagent_view_stack {
+            view.transcript.set_cwd(&cwd);
+            view.transcript.set_show_timestamps(show);
+            view.transcript.set_run_edit_cards(cards);
+        }
+    }
+
+    pub(super) fn consume_subagent_open_request(&mut self) {
+        let Some(request) = self.subagent_open_request.clone() else {
+            return;
+        };
+        self.subagent_open_request = None;
+        let snap = self
+            .subagents
+            .iter()
+            .find(|row| {
+                row.canonical_path == request
+                    || (!row.session_id.is_empty() && row.session_id == request)
+            })
+            .cloned();
+        let (session_id, agent_path, resident) = match snap {
+            Some(row) => (row.session_id, row.canonical_path, row.resident),
+            None => (String::new(), request, false),
+        };
+        if resident {
+            self.open_live_subagent_entry(session_id, agent_path);
+            return;
+        }
+        let loaded = self
+            .subagent_reader
+            .as_ref()
+            .and_then(|reader| reader.read_transcript(&agent_path).ok());
+        match loaded {
+            Some(items) => self.open_replayed_subagent_entry(session_id, agent_path, items),
+            None => self.open_missing_subagent_entry(session_id, agent_path),
+        }
+    }
+
+    fn enter_child_scrollback(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        self.focus = Focus::Scrollback;
+        self.dirty = true;
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        let start = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        let ids = view.scrollback.interactive_in_view(start, body_rows);
+        if let Some(target) = ids.last().copied() {
+            view.selection = Some(target);
+            Self::leave_child_follow(view, body_rows);
+            Self::reveal_in_child(view, target, body_rows);
+        } else {
+            view.selection = None;
+        }
+    }
+
+    fn move_subagent_selection(&mut self, dir: i32) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        let ids = view.scrollback.interactive_targets();
+        if ids.is_empty() {
+            view.selection = None;
+            return;
+        }
+        let next = match view
+            .selection
+            .and_then(|id| ids.iter().position(|item| *item == id))
+        {
+            Some(idx) => {
+                let n = ids.len() as i32;
+                ids[(idx as i32 + dir).clamp(0, n - 1) as usize]
+            }
+            None if dir >= 0 => ids[0],
+            None => ids[ids.len() - 1],
+        };
+        view.selection = Some(next);
+        Self::leave_child_follow(view, body_rows);
+        Self::reveal_in_child(view, next, body_rows);
+        self.dirty = true;
+    }
+
+    fn with_child_header_anchor(
+        &mut self,
+        target: InteractionTarget,
+        action: impl FnOnce(&mut SubagentTranscriptView),
+    ) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let screen_row = self.subagent_view_stack.last().and_then(|view| {
+            let visible = if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll
+            };
+            view.scrollback.target_span(target).and_then(|(start, _)| {
+                (start >= visible && start < visible.saturating_add(body_rows))
+                    .then(|| start - visible)
+            })
+        });
+        let visible_before = self.subagent_view_stack.last().map_or(0, |view| {
+            if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll
+            }
+        });
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            action(view);
+        }
+        self.dirty = true;
+        self.sync_child_scrollback(width);
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            let restore = view.selection.unwrap_or(target);
+            let scroll = match (screen_row, view.scrollback.target_span(restore)) {
+                (Some(row), Some((start, _))) => start.saturating_sub(row),
+                (_, Some((start, _))) => start.min(visible_before),
+                _ => visible_before,
+            };
+            Self::leave_child_follow(view, body_rows);
+            let max = view.scrollback.total_lines().saturating_sub(body_rows);
+            view.scroll = scroll.min(max);
+            view.anchor = view.scrollback.anchor_at(view.scroll);
+        }
+    }
+
+    pub(super) fn activate_selected_in_subagent_view(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
+            return;
+        };
+        if let InteractionTarget::Member(id) = target {
+            let open_agent = {
+                let view = self.subagent_view_stack.last().expect("child view");
+                match view.transcript.entry(id) {
+                    Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
+                    Some(TranscriptEntry::SubagentWait { .. }) => return,
+                    _ => None,
+                }
+            };
+            if let Some(agent_path) = open_agent {
+                self.subagent_open_request = Some(agent_path);
+                self.dirty = true;
+                return;
+            }
+        }
+        self.with_child_header_anchor(target, |view| match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                let expanded = view.activity_state.expanded(group_id);
+                view.activity_state.set_expanded(group_id, !expanded);
+            }
+            InteractionTarget::Member(id) => view.transcript.toggle_collapsed(id),
+        });
+    }
+
+    fn handle_child_selected_right(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
+            return;
+        };
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                let expanded_first = self.subagent_view_stack.last().and_then(|view| {
+                    view.activity_state
+                        .expanded(group_id)
+                        .then(|| first_member_of(&view.activity_units, group_id))
+                        .flatten()
+                });
+                if let Some(first) = expanded_first {
+                    self.select_child_target(InteractionTarget::Member(first));
+                } else if self
+                    .subagent_view_stack
+                    .last()
+                    .is_some_and(|view| !view.activity_state.expanded(group_id))
+                {
+                    self.with_child_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, true);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                let collapsed = self.subagent_view_stack.last().and_then(|view| {
+                    super::navigation::entry_member_collapsed(&view.transcript, id)
+                });
+                if collapsed == Some(true) {
+                    self.with_child_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, false);
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_child_selected_left(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
+            return;
+        };
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                if self
+                    .subagent_view_stack
+                    .last()
+                    .is_some_and(|view| view.activity_state.expanded(group_id))
+                {
+                    self.with_child_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                let (collapsed, parent_group) = self
+                    .subagent_view_stack
+                    .last()
+                    .map(|view| {
+                        (
+                            super::navigation::entry_member_collapsed(&view.transcript, id),
+                            group_id_of(&view.activity_units, id),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                if collapsed == Some(false) {
+                    self.with_child_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, true);
+                    });
+                } else if let Some(group_id) = parent_group {
+                    let header = InteractionTarget::GroupHeader(group_id);
+                    self.with_child_header_anchor(header, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                        view.selection = Some(header);
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_subagent_view_key(&mut self, key: &KeyEvent) -> bool {
+        let allow_shift_page = key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+        if self.subagent_view_stack.is_empty() || (!key.modifiers.is_empty() && !allow_shift_page) {
+            return false;
+        }
+        // The composer, slash card, and mention card keep their own keys.
+        let parent_nav =
+            self.focus == Focus::Input || self.slash_card_open() || self.mention_card_open();
+        let has_interactive_child = self.subagent_view_stack.last().is_some_and(|view| {
+            !view.missing && (view.has_navigable_rows() || view.selection.is_some())
+        });
+        match key.code {
+            KeyCode::Esc => {
+                self.close_subagent_view();
+                true
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Tab
+                if parent_nav =>
+            {
+                if key.code == KeyCode::Tab
+                    && self.focus == Focus::Input
+                    && !self.slash_card_open()
+                    && !self.mention_card_open()
+                {
+                    self.enter_child_scrollback();
+                    return true;
+                }
+                false
+            }
+            KeyCode::PageUp | KeyCode::PageDown
+                if self.slash_card_open() || self.mention_card_open() =>
+            {
+                false
+            }
+            KeyCode::Up if has_interactive_child => {
+                self.move_subagent_selection(-1);
+                true
+            }
+            KeyCode::Down if has_interactive_child => {
+                self.move_subagent_selection(1);
+                true
+            }
+            KeyCode::Up => {
+                self.scroll_subagent_view(-1);
+                true
+            }
+            KeyCode::Down => {
+                self.scroll_subagent_view(1);
+                true
+            }
+            KeyCode::PageUp => {
+                self.scroll_subagent_view(-(self.subagent_body_rows() as i32));
+                true
+            }
+            KeyCode::PageDown => {
+                self.scroll_subagent_view(self.subagent_body_rows() as i32);
+                true
+            }
+            KeyCode::Home => {
+                self.subagent_view_home();
+                true
+            }
+            KeyCode::End => {
+                self.subagent_view_end();
+                true
+            }
+            KeyCode::Enter if self.focus != Focus::Input => {
+                self.activate_selected_in_subagent_view();
+                true
+            }
+            KeyCode::Right if self.focus != Focus::Input => {
+                self.handle_child_selected_right();
+                true
+            }
+            KeyCode::Left if self.focus != Focus::Input => {
+                self.handle_child_selected_left();
+                true
+            }
+            KeyCode::Tab => {
+                self.focus = Focus::Input;
+                self.dirty = true;
+                true
+            }
+            KeyCode::Char(c) if !c.is_control() && self.focus != Focus::Input => {
+                self.focus = Focus::Input;
+                let _ = self.handle_input_key(*key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn scroll_subagent_view(&mut self, delta: i32) {
+        if self.subagent_view_stack.is_empty()
+            || self
+                .subagent_view_stack
+                .last()
+                .is_some_and(|view| view.missing)
+        {
+            return;
+        }
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let page = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        let max = view.scrollback.total_lines().saturating_sub(page);
+        // `sync` leaves an unclamped resolve. Clamp before the step so
+        // `anchor_at` is not handed an offset past the cached lines.
+        if delta < 0 {
+            if view.follow {
+                view.follow = false;
+                view.scroll = max;
+            }
+            view.scroll = view.scroll.min(max);
+            view.scroll = view.scroll.saturating_sub((-delta) as usize);
+        } else if view.follow {
+            return;
+        } else {
+            view.scroll = view.scroll.min(max);
+            view.scroll = view.scroll.saturating_add(delta as usize).min(max);
+            if view.scroll >= max {
+                view.follow = true;
+            }
+        }
+        if view.follow {
+            view.anchor = None;
+        } else {
+            view.anchor = view.scrollback.anchor_at(view.scroll);
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn child_transcript_lines(
+        &mut self,
+        height: usize,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        if height == 0 || self.subagent_view_stack.is_empty() {
+            return Vec::new();
+        }
+        let header = pad_line_to_width(self.subagent_header_line(width), width);
+        let mut lines = vec![header];
+        let body_rows = height.saturating_sub(1);
+        if body_rows == 0 {
+            return lines;
+        }
+        if self
+            .subagent_view_stack
+            .last()
+            .is_some_and(|view| view.missing)
+        {
+            lines.push(pad_line_to_width(Line::from("No transcript"), width));
+            while lines.len() < height {
+                lines.push(pad_line_to_width(Line::default(), width));
+            }
+            return lines;
+        }
+        self.sync_child_scrollback(width);
+        let selection = self.active_subagent_selection();
+        let painted = {
+            let view = self.subagent_view_stack.last_mut().expect("child view");
+            let total = view.scrollback.total_lines();
+            let max_off = total.saturating_sub(body_rows);
+            let offset = if view.follow {
+                view.anchor = None;
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                let offset = view.scroll.min(max_off);
+                view.scroll = offset;
+                view.anchor = view.scrollback.anchor_at(offset);
+                offset
+            };
+            view.scrollback
+                .visible_painted(offset, body_rows)
+                .into_iter()
+                .enumerate()
+                .map(|(row, line)| {
+                    let selected = self.focus == Focus::Scrollback
+                        && selection.is_some_and(|sel| {
+                            view.scrollback
+                                .line_hit(offset + row)
+                                .is_some_and(|hit| hit.target == sel && hit.interactive_header)
+                        });
+                    (line.clone(), selected)
+                })
+                .collect::<Vec<_>>()
+        };
+        let tick = self.animation_tick;
+        let status_tick = self.turn_status.animation_tick();
+        let theme = self.theme;
+        let mut highlighted = false;
+        for (line, selected) in painted {
+            let rendered = paint_entry_line(line, width, tick, status_tick, false, selected, theme);
+            if selected && !highlighted {
+                highlighted = true;
+                lines.push(highlight_selected_line(rendered, width));
+            } else {
+                lines.push(rendered);
+            }
+        }
+        while lines.len() < height {
+            lines.push(pad_line_to_width(Line::default(), width));
+        }
+        lines
+    }
+
+    pub(super) fn rebuild_child_hits(&mut self, height: usize) {
+        self.geometry.header_hits.clear();
+        self.geometry.body_hits.clear();
+        let body_rows = height.saturating_sub(1);
+        if body_rows == 0 {
+            return;
+        }
+        let area = self.geometry.transcript_area;
+        let width = self.width.max(1);
+        let raw_hits: Vec<(bool, InteractionTarget, Rect)> = {
+            let Some(view) = self.subagent_view_stack.last() else {
+                return;
+            };
+            if view.missing {
+                return;
+            }
+            let max_off = view.scrollback.total_lines().saturating_sub(body_rows);
+            let offset = if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll.min(max_off)
+            };
+            (0..body_rows)
+                .filter_map(|row| {
+                    let index = offset + row;
+                    let hit = view.scrollback.line_hit(index)?;
+                    if !hit.interactive {
+                        return None;
+                    }
+                    Some((
+                        hit.interactive_header,
+                        hit.target,
+                        Rect {
+                            x: 0,
+                            y: area.y.saturating_add(1 + row as u16),
+                            width,
+                            height: 1,
+                        },
+                    ))
+                })
+                .collect()
+        };
+        for (is_header, target, raw_rect) in raw_hits {
+            let Some(rect) = self.clip_rail_hit(raw_rect) else {
+                continue;
+            };
+            if is_header {
+                self.geometry.header_hits.push((target, rect));
+            } else {
+                self.geometry.body_hits.push((target, rect));
+            }
+        }
+    }
+
+    fn accepts_subagent_mirror(&self, key: &str, agent_path: &str) -> bool {
+        // An open view that already unloaded stays frozen: no live events,
+        // and no file reread. However, if the agent later reloads (`resident: true`),
+        // resume buffering live mirror events for when a user reopens it while keeping
+        // the existing `!view.live` view untouched.
+        if self.subagents.iter().any(|row| {
+            row.resident
+                && (snapshot_mirror_key(row) == key || row.canonical_path == agent_path)
+        }) {
+            return true;
+        }
+        !self
+            .subagent_view_stack
+            .iter()
+            .any(|view| view.matches_key_or_path(key, agent_path) && !view.live)
+    }
+
+    fn freeze_or_drop_mirror(&mut self, key: &str, agent_path: &str) {
+        for view in &mut self.subagent_view_stack {
+            if view.matches_key_or_path(key, agent_path) {
+                view.live = false;
+            }
+        }
+        self.subagent_mirrors.remove(key);
+        self.subagent_mirrors.remove(agent_path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_live_subagent(&mut self, agent_id: String) {
+        let snap = self
+            .subagents
+            .iter()
+            .find(|row| {
+                row.canonical_path == agent_id
+                    || (!row.session_id.is_empty() && row.session_id == agent_id)
+            })
+            .cloned();
+        let (session_id, agent_path) = match snap {
+            Some(row) => (row.session_id, row.canonical_path),
+            None => (String::new(), agent_id),
+        };
+        self.open_live_subagent_entry(session_id, agent_path);
+    }
+
+    fn open_live_subagent_entry(&mut self, session_id: String, agent_path: String) {
+        let events = if !session_id.is_empty() {
+            self.subagent_mirrors
+                .get(&session_id)
+                .or_else(|| self.subagent_mirrors.get(&agent_path))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.subagent_mirrors
+                .get(&agent_path)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let needs_disk = (!session_id.is_empty()
+            && self.subagent_reloaded_needs_disk.contains(&session_id))
+            || self.subagent_reloaded_needs_disk.contains(&agent_path);
+        let mut transcript = self.fresh_child_transcript(&agent_path);
+        let mut overlaid_from_disk = false;
+        if needs_disk {
+            if let Some(items) = self
+                .subagent_reader
+                .as_ref()
+                .and_then(|reader| reader.read_transcript(&agent_path).ok())
+            {
+                if !items.is_empty() {
+                    transcript.replace_items_with_subagents(&items, &self.subagents);
+                    replay_post_persisted_mirror_events(&mut transcript, &items, &events);
+                    overlaid_from_disk = true;
+                }
+            }
+        }
+        if !overlaid_from_disk {
+            for event in &events {
+                apply_child_event(&mut transcript, event);
+            }
+        }
+        transcript.sync_subagent_rows(&self.subagents);
+        self.install_subagent_view(session_id, agent_path, transcript, true, false);
+    }
+
+    fn open_replayed_subagent_entry(
+        &mut self,
+        session_id: String,
+        agent_path: String,
+        items: Vec<ConversationItem>,
+    ) {
+        if !session_id.is_empty() {
+            self.subagent_mirrors.remove(&session_id);
+        }
+        self.subagent_mirrors.remove(&agent_path);
+        let mut transcript = self.fresh_child_transcript(&agent_path);
+        transcript.replace_items_with_subagents(&items, &self.subagents);
+        self.install_subagent_view(session_id, agent_path, transcript, false, false);
+    }
+
+    fn open_missing_subagent_entry(&mut self, session_id: String, agent_path: String) {
+        if !session_id.is_empty() {
+            self.subagent_mirrors.remove(&session_id);
+        }
+        self.subagent_mirrors.remove(&agent_path);
+        let transcript = self.fresh_child_transcript(&agent_path);
+        self.install_subagent_view(session_id, agent_path, transcript, false, true);
+    }
+
+    fn install_subagent_view(
+        &mut self,
+        session_id: String,
+        agent_path: String,
+        transcript: TranscriptModel,
+        live: bool,
+        missing: bool,
+    ) {
+        // Keep only strict tree ancestors of `agent_path` on the stack so
+        // drilling down preserves parent frames while opening a sibling or
+        // ancestor cleanly unwinds back to the shared tree branch.
+        let keep_len = self
+            .subagent_view_stack
+            .iter()
+            .take_while(|view| {
+                !view.same_target(&session_id, &agent_path)
+                    && is_ancestor_path(&view.agent_path, &agent_path)
+            })
+            .count();
+        if keep_len < self.subagent_view_stack.len() {
+            let removed = self.subagent_view_stack.split_off(keep_len);
+            for previous in removed {
+                if !previous.same_target(&session_id, &agent_path) {
+                    self.drop_mirror_if_unresident(&previous);
+                }
+            }
+        }
+        self.text_selection = None;
+        self.subagent_view_stack.push(SubagentTranscriptView {
+            session_id,
+            agent_path,
+            transcript,
+            live,
+            missing,
+            follow: true,
+            scroll: 0,
+            anchor: None,
+            scrollback: ScrollbackCache::new(),
+            selection: None,
+            activity_units: Vec::new(),
+            activity_state: ActivityState::default(),
+        });
+        self.dirty = true;
+    }
+
+    fn fresh_child_transcript(&self, owner_path: &str) -> TranscriptModel {
+        let mut transcript = TranscriptModel::default();
+        transcript.set_cwd(&self.cwd);
+        transcript.set_show_timestamps(self.transcript.show_timestamps());
+        transcript.set_run_edit_cards(self.run_edit);
+        transcript.set_owner_agent_path(owner_path);
+        transcript.sync_subagent_rows(&self.subagents);
+        transcript
+    }
+
+    pub(crate) fn close_subagent_view(&mut self) {
+        let Some(view) = self.subagent_view_stack.pop() else {
+            return;
+        };
+        let agent_path = view.agent_path.clone();
+        self.drop_mirror_if_unresident(&view);
+        self.text_selection = None;
+        self.dirty = true;
+
+        if !self.subagent_view_stack.is_empty() {
+            let width = self.transcript_column_width();
+            self.sync_child_scrollback(width);
+            let target = self
+                .subagent_view_stack
+                .last()
+                .and_then(|parent| {
+                    parent.transcript.entries().iter().find_map(|entry| match entry {
+                        TranscriptEntry::SubagentRow {
+                            id,
+                            agent_id: row_id,
+                            ..
+                        } if row_id == &agent_path => Some(InteractionTarget::Member(*id)),
+                        _ => None,
+                    })
+                });
+            if let Some(target) = target {
+                self.focus = Focus::Scrollback;
+                self.select_child_target(target);
+            }
+            return;
+        }
+
+        let target = self
+            .transcript
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                TranscriptEntry::SubagentRow {
+                    id,
+                    agent_id: row_id,
+                    ..
+                } if row_id == &agent_path => Some(InteractionTarget::Member(*id)),
+                _ => None,
+            });
+        if let Some(target) = target {
+            self.focus = Focus::Scrollback;
+            self.select_target(target);
+        }
+    }
+
+    fn drop_mirror_if_unresident(&mut self, view: &SubagentTranscriptView) {
+        let still_on_stack = self
+            .subagent_view_stack
+            .iter()
+            .any(|other| other.same_target(&view.session_id, &view.agent_path));
+        if still_on_stack {
+            return;
+        }
+        let resident = self
+            .subagents
+            .iter()
+            .any(|row| view.matches_snapshot(row) && row.resident);
+        let key = view.mirror_key();
+        if resident || !self.subagent_seen_resident.contains(key) {
+            return;
+        }
+        self.subagent_mirrors.remove(key);
+        self.subagent_mirrors.remove(&view.agent_path);
+    }
+
+    fn subagent_body_rows(&self) -> usize {
+        self.page.max(1).saturating_sub(1).max(1) as usize
+    }
+
+    fn subagent_view_home(&mut self) {
+        if self
+            .subagent_view_stack
+            .last()
+            .is_some_and(|view| view.missing)
+        {
+            return;
+        }
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            view.follow = false;
+            view.scroll = 0;
+            view.anchor = view.scrollback.anchor_at(0);
+            self.dirty = true;
+        }
+    }
+
+    fn subagent_view_end(&mut self) {
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            view.follow = true;
+            view.anchor = None;
+            self.dirty = true;
+        }
+    }
+
+    fn sync_child_scrollback(&mut self, width: usize) {
+        let cwd = self.cwd.clone();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        if view.missing {
+            return;
+        }
+        let keep_visible = view
+            .scrollback
+            .keep_visible_members(view.selection, view.anchor.as_ref());
+        let old_targets = view.scrollback.interactive_targets();
+        let units = scan_activity(view.transcript.entries());
+        let mapping = view.activity_state.reconcile(
+            &view.activity_units,
+            &units,
+            view.transcript.entries(),
+            &keep_visible,
+        );
+        view.activity_units = units;
+        if let Some(selected) = view.selection {
+            view.selection = Some(mapping.get(&selected).copied().unwrap_or(selected));
+        }
+        if let Some(anchor) = &mut view.anchor {
+            if let Some(mapped) = mapping.get(&anchor.target) {
+                anchor.target = *mapped;
+                anchor.visual = None;
+            } else if let InteractionTarget::Member(id) = anchor.target {
+                if let Some(group_id) = group_id_of(&view.activity_units, id) {
+                    if !view.activity_state.expanded(group_id) {
+                        anchor.target = InteractionTarget::GroupHeader(group_id);
+                        anchor.point = AnchorPoint::Header;
+                        anchor.visual = None;
+                    }
+                }
+            }
+        }
+        view.scrollback.sync_activity(
+            &view.transcript,
+            width.max(1),
+            Some(&cwd),
+            &view.activity_units,
+            &view.activity_state,
+            0,
+        );
+        let new_targets = view.scrollback.interactive_targets();
+        view.selection = resolved_selection(
+            view.selection,
+            &view.activity_units,
+            &old_targets,
+            &new_targets,
+        );
+        if view.follow {
+            view.anchor = None;
+            return;
+        }
+        let Some(anchor) = view.anchor else {
+            return;
+        };
+        // This frame's body height is not known yet. Clamping with the
+        // previous page pulls an anchor in the closing-rail gap upward
+        // and then saves that earlier text.
+        view.scroll = view.scrollback.resolve(&view.transcript, &anchor);
+    }
+
+    fn subagent_header_line(&self, width: usize) -> Line<'static> {
+        let Some(view) = self.subagent_view_stack.last() else {
+            return Line::default();
+        };
+        let snap = self
+            .subagents
+            .iter()
+            .find(|row| view.matches_snapshot(row));
+        let task = snap.and_then(|row| row.task_line.as_deref()).unwrap_or("");
+        let status = snap
+            .map(|row| row.status)
+            .unwrap_or(tools::AgentStatus::Running);
+        header_line(
+            task,
+            status_word(status),
+            &view.agent_path,
+            width,
+            palette(self.theme).dim,
+        )
+    }
+}
+
+fn is_real_turn_starter(item: &ConversationItem) -> bool {
+    matches!(item, ConversationItem::User(u) if !u.interjection && !item.is_environment_context())
+}
+
+fn is_turn_starter_item(item: &ConversationItem) -> bool {
+    is_real_turn_starter(item)
+        || matches!(
+            item,
+            ConversationItem::AgentMessage(m) if m.kind == protocol::AgentMessageKind::Followup
+        )
+}
+
+fn starter_matches_prompt(item: &ConversationItem, prompt_text: &str) -> bool {
+    match item {
+        ConversationItem::User(u) if !u.interjection && !item.is_environment_context() => {
+            u.content == prompt_text
+        }
+        ConversationItem::AgentMessage(m) => m.body == prompt_text,
+        _ => false,
+    }
+}
+
+fn replay_post_persisted_mirror_events(
+    transcript: &mut TranscriptModel,
+    items: &[ConversationItem],
+    events: &[SessionEvent],
+) {
+    if events.is_empty() {
+        return;
+    }
+    let mut replay_start = 0usize;
+    let mut turn_start = 0usize;
+    let mut turn_ranges = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(ev, SessionEvent::TurnEnded { .. }) {
+            turn_ranges.push((turn_start, idx));
+            turn_start = idx + 1;
+        }
+    }
+    let turn_prompts: Vec<Option<&str>> = turn_ranges
+        .iter()
+        .map(|&(start, end_idx)| {
+            events[start..=end_idx].iter().rev().find_map(|ev| match ev {
+                SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+        })
+        .collect();
+    let mut upper_item_bound = items.len();
+    let mut skipped_turn_end_idx: Option<usize> = None;
+    for (r_idx, &(start, end_idx)) in turn_ranges.iter().enumerate().rev() {
+        let same_up_to_here = turn_prompts[r_idx].map_or(0, |prompt| {
+            turn_prompts[..=r_idx]
+                .iter()
+                .filter(|other| **other == Some(prompt))
+                .count()
+        });
+        match check_turn_slice_persisted(
+            &items[..upper_item_bound],
+            &events[start..=end_idx],
+            same_up_to_here,
+        ) {
+            TurnPersistMatch::Persisted => {
+                replay_start = end_idx + 1;
+                skipped_turn_end_idx = Some(r_idx);
+                break;
+            }
+            TurnPersistMatch::UnpersistedAtStarter(pos) => {
+                upper_item_bound = pos;
+            }
+            TurnPersistMatch::Unpersisted => {}
+        }
+    }
+    let replay_slice = &events[replay_start..];
+    if replay_slice.is_empty() {
+        return;
+    }
+
+    let completed_call_ids: HashSet<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) => Some(tr.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let replay_call_ids: HashSet<&str> = replay_slice
+        .iter()
+        .filter_map(|ev| match ev {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let last_aborted_start = items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::TurnAborted(_)))
+        .map_or(0, |p| p + 1);
+    let active_turn_start = items[last_aborted_start..]
+        .iter()
+        .rposition(is_turn_starter_item)
+        .map_or(last_aborted_start, |rel| last_aborted_start + rel);
+
+    let prepared_only_calls: HashMap<&str, &str> = items[active_turn_start..]
+        .iter()
+        .flat_map(|item| match item {
+            ConversationItem::Assistant(a) => a
+                .tool_calls
+                .iter()
+                .filter(|c| {
+                    !completed_call_ids.contains(c.id.as_str())
+                        && replay_call_ids.contains(c.id.as_str())
+                })
+                .map(|c| (c.id.as_str(), c.name.as_str()))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+
+    for (&call_id, &tool_name) in &prepared_only_calls {
+        if TranscriptModel::is_subagent_tool_name(tool_name) {
+            transcript.remove_placeholder_failed_tool(call_id);
+        } else {
+            transcript.resume_inflight_tool(call_id);
+        }
+    }
+
+    let last_persisted_prepared_idx = replay_slice.iter().rposition(|ev| match ev {
+        SessionEvent::ToolCallPrepared { call_id, .. } => {
+            completed_call_ids.contains(call_id.as_str())
+                || prepared_only_calls.contains_key(call_id.as_str())
+        }
+        _ => false,
+    });
+    let last_persisted_done_idx = replay_slice.iter().rposition(|ev| match ev {
+        SessionEvent::ToolFinished { call_id, .. } => {
+            completed_call_ids.contains(call_id.as_str())
+        }
+        _ => false,
+    });
+    let persisted_step_cutoff = last_persisted_prepared_idx.max(last_persisted_done_idx);
+
+    let first_turn_end = replay_slice
+        .iter()
+        .position(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
+        .map_or(replay_slice.len(), |idx| idx + 1);
+    let step_start = persisted_step_cutoff.map_or(0, |cut| (cut + 1).min(first_turn_end));
+    let step_end = replay_slice[step_start..first_turn_end]
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                SessionEvent::ToolCallPrepared { .. }
+                    | SessionEvent::ToolStarted { .. }
+                    | SessionEvent::ToolFinished { .. }
+                    | SessionEvent::TurnEnded { .. }
+            )
+        })
+        .map_or(first_turn_end, |rel| step_start + rel);
+
+    let mut step_live_text = String::new();
+    let mut step_live_reasoning = String::new();
+    for ev in &replay_slice[step_start..step_end] {
+        match ev {
+            SessionEvent::TextDelta { text } => step_live_text.push_str(text),
+            SessionEvent::ReasoningDelta { text } => step_live_reasoning.push_str(text),
+            _ => {}
+        }
+    }
+
+    let tail_items = &items[active_turn_start..];
+    let after_tool_result = tail_items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::ToolResult(_)))
+        .map_or(0, |p| p + 1);
+    let tail_after_results = &tail_items[after_tool_result..];
+    let skipped_same_prompt_count = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => skipped_turn_end_idx
+            .map_or(0, |end_r_idx| {
+                turn_prompts[..=end_r_idx]
+                    .iter()
+                    .filter(|p| **p == Some(text.as_str()))
+                    .count()
+            }),
+        _ => 0,
+    };
+    let starter_count_on_disk = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => items[last_aborted_start..]
+            .iter()
+            .filter(|item| starter_matches_prompt(item, text))
+            .count(),
+        _ => 0,
+    };
+    let tail_starter_matches = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => {
+            starter_count_on_disk > skipped_same_prompt_count
+                && tail_items
+                    .first()
+                    .is_some_and(|item| starter_matches_prompt(item, text))
+        }
+        _ => false,
+    };
+    let response_text_persisted = !step_live_text.is_empty()
+        && tail_after_results.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.content == step_live_text)
+        });
+    let reasoning_persisted = !step_live_reasoning.is_empty()
+        && tail_after_results.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::Reasoning(r) if r.text.as_deref() == Some(step_live_reasoning.as_str())
+            )
+        });
+    let starter_matches_for_sample = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { .. }) => tail_starter_matches,
+        _ => true,
+    };
+    let skip_persisted_step_text =
+        response_text_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
+    let skip_persisted_step_reasoning =
+        reasoning_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
+
+    let skip_first_prompt = persisted_step_cutoff.is_some() || tail_starter_matches;
+
+    for (idx, event) in replay_slice.iter().enumerate() {
+        if idx == 0 && skip_first_prompt && matches!(event, SessionEvent::PromptStarted { .. }) {
+            continue;
+        }
+        if persisted_step_cutoff.is_some_and(|cut| idx < cut)
+            && matches!(
+                event,
+                SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. }
+            )
+        {
+            continue;
+        }
+        if idx >= step_start && idx < step_end {
+            if skip_persisted_step_text && matches!(event, SessionEvent::TextDelta { .. }) {
+                continue;
+            }
+            if skip_persisted_step_reasoning && matches!(event, SessionEvent::ReasoningDelta { .. })
+            {
+                continue;
+            }
+        }
+        match event {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. }
+                if completed_call_ids.contains(call_id.as_str()) =>
+            {
+                continue;
+            }
+            SessionEvent::ToolCallPrepared { call_id, name, .. }
+                if !TranscriptModel::is_subagent_tool_name(name)
+                    && prepared_only_calls.contains_key(call_id.as_str()) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        apply_child_event(transcript, event);
+    }
+}
+
+enum TurnPersistMatch {
+    Persisted,
+    UnpersistedAtStarter(usize),
+    Unpersisted,
+}
+
+fn turn_window_end(items: &[ConversationItem], start: usize, turn_call_ids: &[&str]) -> usize {
+    for idx in start..items.len() {
+        if is_real_turn_starter(&items[idx]) {
+            return idx;
+        }
+        if matches!(
+            &items[idx],
+            ConversationItem::AgentMessage(m) if m.kind == protocol::AgentMessageKind::Followup
+        ) {
+            let mut look = idx + 1;
+            let mut has_remaining_turn_call = false;
+            while look < items.len() && !is_real_turn_starter(&items[look]) {
+                let matches_call = match &items[look] {
+                    ConversationItem::ToolResult(tr) => {
+                        turn_call_ids.contains(&tr.tool_call_id.as_str())
+                    }
+                    ConversationItem::Assistant(a) => a
+                        .tool_calls
+                        .iter()
+                        .any(|c| turn_call_ids.contains(&c.id.as_str())),
+                    _ => false,
+                };
+                if matches_call {
+                    has_remaining_turn_call = true;
+                    break;
+                }
+                look += 1;
+            }
+            if !has_remaining_turn_call {
+                return idx;
+            }
+        }
+    }
+    items.len()
+}
+
+fn window_matches_turn(
+    window: &[ConversationItem],
+    _prompt_id: &str,
+    outcome: &shell::TurnOutcome,
+    turn_call_ids: &[&str],
+    has_trailing_text: bool,
+    has_later_turn_on_disk: bool,
+    is_promptless_toolless: bool,
+) -> bool {
+    if !turn_call_ids.iter().all(|id| {
+        window
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(tr) if tr.tool_call_id == *id))
+    }) {
+        return false;
+    }
+
+    match outcome {
+        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
+            window.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(a)
+                        if a.tool_calls.is_empty() && a.content == *final_text
+                )
+            })
+        }
+        shell::TurnOutcome::Cancelled => {
+            if has_later_turn_on_disk
+                || window.iter().any(|item| {
+                    matches!(item, ConversationItem::TurnAborted(ab) if ab.reason != "fork_boundary")
+                })
+            {
+                return true;
+            }
+            if has_trailing_text {
+                return window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(a)
+                            if a.tool_calls.is_empty() && !a.content.trim().is_empty()
+                    )
+                });
+            }
+            false
+        }
+        shell::TurnOutcome::Completed { .. }
+        | shell::TurnOutcome::Empty
+        | shell::TurnOutcome::Error { .. }
+        | shell::TurnOutcome::StationarityEnded
+        | shell::TurnOutcome::MaxTurnsReached { .. }
+        | shell::TurnOutcome::Steered { .. }
+        | shell::TurnOutcome::PermissionDenied
+        | shell::TurnOutcome::WaitingUser { .. }
+        | shell::TurnOutcome::RejectedInteraction { .. } => {
+            if is_promptless_toolless {
+                return false;
+            }
+            if has_trailing_text {
+                return window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(a)
+                            if a.tool_calls.is_empty() && !a.content.trim().is_empty()
+                    )
+                });
+            }
+            !turn_call_ids.is_empty()
+                || has_later_turn_on_disk
+                || window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(_)
+                            | ConversationItem::TurnAborted(_)
+                    )
+                })
+        }
+    }
+}
+
+fn check_turn_slice_persisted(
+    items: &[ConversationItem],
+    turn_slice: &[SessionEvent],
+    same_prompt_count: usize,
+) -> TurnPersistMatch {
+    let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
+        return TurnPersistMatch::Unpersisted;
+    };
+
+    let mut turn_call_ids: Vec<&str> = Vec::new();
+    let mut last_tool_idx: Option<usize> = None;
+    for (idx, ev) in turn_slice.iter().enumerate() {
+        match ev {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => {
+                last_tool_idx = Some(idx);
+                if !turn_call_ids.contains(&call_id.as_str()) {
+                    turn_call_ids.push(call_id.as_str());
+                }
+            }
+            SessionEvent::ToolOutputDelta { .. } => {
+                last_tool_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let text_scan_start = last_tool_idx.map_or(0, |idx| idx + 1);
+    let has_trailing_text = turn_slice[text_scan_start..]
+        .iter()
+        .any(|ev| matches!(ev, SessionEvent::TextDelta { text } if !text.trim().is_empty()));
+
+    if let Some(prompt_text) = turn_slice.iter().rev().find_map(|ev| match ev {
+        SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+        _ => None,
+    }) {
+        let matching_positions: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, item)| starter_matches_prompt(item, prompt_text).then_some(pos))
+            .collect();
+        if matching_positions.len() < same_prompt_count.max(1) {
+            return TurnPersistMatch::Unpersisted;
+        }
+        let pos = *matching_positions.last().expect("non-empty positions");
+        let end = turn_window_end(items, pos + 1, &turn_call_ids);
+        let has_later_turn = end < items.len();
+        if window_matches_turn(
+            &items[pos + 1..end],
+            prompt_id,
+            outcome,
+            &turn_call_ids,
+            has_trailing_text,
+            has_later_turn,
+            false,
+        ) {
+            return TurnPersistMatch::Persisted;
+        }
+        return TurnPersistMatch::UnpersistedAtStarter(pos);
+    }
+
+    if let Some(pos) = items.iter().rposition(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(m) if m.turn_id.as_deref() == Some(prompt_id.as_str())
+        )
+    }) {
+        let end = turn_window_end(items, pos + 1, &turn_call_ids);
+        let has_later_turn = end < items.len();
+        if window_matches_turn(
+            &items[pos + 1..end],
+            prompt_id,
+            outcome,
+            &turn_call_ids,
+            has_trailing_text,
+            has_later_turn,
+            false,
+        ) {
+            return TurnPersistMatch::Persisted;
+        }
+        return TurnPersistMatch::UnpersistedAtStarter(pos);
+    }
+
+    if let Some(first_call_id) = turn_call_ids.first().copied() {
+        if let Some(call_pos) = items.iter().rposition(|item| match item {
+            ConversationItem::Assistant(a) => a.tool_calls.iter().any(|c| c.id == first_call_id),
+            ConversationItem::ToolResult(tr) => tr.tool_call_id == first_call_id,
+            _ => false,
+        }) {
+            let win_start = items[..=call_pos]
+                .iter()
+                .rposition(|item| {
+                    is_turn_starter_item(item) || matches!(item, ConversationItem::TurnAborted(_))
+                })
+                .map_or(0, |p| p + 1);
+            let win_end = turn_window_end(items, call_pos + 1, &turn_call_ids);
+            let has_later_turn = win_end < items.len();
+            if window_matches_turn(
+                &items[win_start..win_end],
+                prompt_id,
+                outcome,
+                &turn_call_ids,
+                has_trailing_text,
+                has_later_turn,
+                false,
+            ) {
+                return TurnPersistMatch::Persisted;
+            }
+        }
+        return TurnPersistMatch::Unpersisted;
+    }
+
+    // Promptless wake with no tool calls: restrict strictly past last starter and TurnAborted.
+    let last_start = items
+        .iter()
+        .rposition(|item| {
+            is_turn_starter_item(item) || matches!(item, ConversationItem::TurnAborted(_))
+        })
+        .map_or(0, |p| p + 1);
+    if window_matches_turn(
+        &items[last_start..],
+        prompt_id,
+        outcome,
+        &turn_call_ids,
+        has_trailing_text,
+        false,
+        true,
+    ) {
+        TurnPersistMatch::Persisted
+    } else {
+        TurnPersistMatch::Unpersisted
+    }
+}
+
+fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {
+    let now = Local::now();
+    let tick = Instant::now();
+    match event {
+        SessionEvent::PromptStarted {
+            prompt_id,
+            text,
+            skill_name,
+        } => {
+            transcript.begin_turn(tick);
+            match skill_name {
+                Some(name) => transcript.echo_skill_user(prompt_id, name, text, now),
+                None => transcript.echo_user(text, now),
+            }
+        }
+        SessionEvent::PromptSteered { text, .. } => {
+            transcript.echo_user(text, now);
+        }
+        other => transcript.apply_event(other, now, tick),
+    }
+}
+
+#[cfg(test)]
+impl TuiView {
+    pub(super) fn child_anchor_source_offset(&self) -> Option<u64> {
+        let view = self.subagent_view_stack.last()?;
+        match view.anchor?.point {
+            AnchorPoint::Content { source_offset, .. } => Some(source_offset),
+            _ => None,
+        }
+    }
+
+    pub(super) fn child_top_covers(&self, offset: u64) -> bool {
+        let Some(view) = self.subagent_view_stack.last() else {
+            return false;
+        };
+        view.scrollback
+            .visible_painted(view.scroll, 1)
+            .first()
+            .is_some_and(|line| {
+                line.spans.iter().any(|span| {
+                    span.source_range
+                        .as_ref()
+                        .is_some_and(|range| range.start <= offset && offset < range.end)
+                })
+            })
+    }
+
+    pub(super) fn child_is_following(&self) -> bool {
+        self.subagent_view_stack
+            .last()
+            .is_some_and(|view| view.follow)
+    }
+}
+
+fn status_word(status: tools::AgentStatus) -> &'static str {
+    match status {
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => "running",
+        tools::AgentStatus::Completed => "completed",
+        tools::AgentStatus::Errored => "failed",
+        tools::AgentStatus::Shutdown => "shutdown",
+        tools::AgentStatus::Interrupted => "interrupted",
+    }
+}
+
+fn header_line(
+    task: &str,
+    status: &str,
+    agent_id: &str,
+    width: usize,
+    dim: (u8, u8, u8),
+) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let task = task.lines().next().unwrap_or("").trim();
+    let left = if task.is_empty() {
+        status.to_string()
+    } else {
+        format!("{task} · {status}")
+    };
+    let suffix = id_suffix(agent_id);
+    let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+    let left_width = UnicodeWidthStr::width(left.as_str());
+    if !suffix.is_empty() && left_width + 2 + suffix_width <= width {
+        let pad = width - left_width - suffix_width;
+        return Line::from(vec![
+            Span::raw(left),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(suffix, Style::default().fg(rgb(dim))),
+        ]);
+    }
+    Line::from(Span::raw(fit_header_without_id(task, status, &left, width)))
+}
+
+fn fit_header_without_id(task: &str, status: &str, left: &str, width: usize) -> String {
+    if task.is_empty() {
+        return truncate_ellipsis(left, width);
+    }
+    let status_part = format!(" · {status}");
+    let status_width = UnicodeWidthStr::width(status_part.as_str());
+    if status_width >= width {
+        return truncate_ellipsis(left, width);
+    }
+    let task_width = width - status_width;
+    let task_shown = if UnicodeWidthStr::width(task) <= task_width {
+        task.to_string()
+    } else {
+        truncate_ellipsis(task, task_width)
+    };
+    format!("{task_shown}{status_part}")
+}
+
+fn id_suffix(agent_id: &str) -> String {
+    if agent_id.is_empty() {
+        return String::new();
+    }
+    let tail: String = agent_id
+        .chars()
+        .rev()
+        .take(ID_SUFFIX_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}

@@ -267,6 +267,7 @@ pub async fn run(
                         &model,
                         discovered.context_window,
                         discovered.max_completion_tokens,
+                        discovered.parallel_tool_calls,
                     ) {
                         sync_runtime(&runtime, &windows_tx, current);
                     }
@@ -371,6 +372,8 @@ fn config_from_endpoint_update(
         context_window_overridden: update.context_window_overridden,
         max_completion_tokens: update.max_completion_tokens,
         max_completion_tokens_overridden: update.max_completion_tokens_overridden,
+        parallel_tool_calls: update.parallel_tool_calls,
+        parallel_tool_calls_overridden: update.parallel_tool_calls_overridden,
         auto_compact_threshold_percent,
         model_discovery: update.model_discovery,
         models_url: update.models_url.clone(),
@@ -390,6 +393,7 @@ fn sync_runtime(
     let mut runtime = lock_runtime(runtime);
     runtime.context_window = config.context_window;
     runtime.max_completion_tokens = config.max_completion_tokens;
+    runtime.parallel_tool_calls = config.parallel_tool_calls;
     publish_model_windows(
         windows_tx,
         config.context_window,
@@ -405,6 +409,7 @@ fn merge_discovered_windows(
     model: &str,
     context_window: u64,
     max_completion_tokens: u32,
+    parallel_tool_calls: Option<bool>,
 ) -> bool {
     if current.generation != generation
         || current.api_backend != backend
@@ -419,6 +424,9 @@ fn merge_discovered_windows(
     if !current.max_completion_tokens_overridden {
         current.max_completion_tokens = max_completion_tokens;
     }
+    if !current.parallel_tool_calls_overridden {
+        current.parallel_tool_calls = parallel_tool_calls;
+    }
     true
 }
 
@@ -431,7 +439,10 @@ fn maybe_spawn_rediscovery(
     if !config.model_discovery {
         return;
     }
-    if config.context_window_overridden && config.max_completion_tokens_overridden {
+    if config.context_window_overridden
+        && config.max_completion_tokens_overridden
+        && config.parallel_tool_calls_overridden
+    {
         return;
     }
     spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone(), access);
@@ -1228,6 +1239,13 @@ fn apply_sse(
                     arguments_delta,
                 });
             }
+            Delta::ToolDone { index, call } => {
+                let _ = event_tx.send(SamplingEvent::ToolCallReady {
+                    request_id: request_id.to_string(),
+                    tool_index: index,
+                    call,
+                });
+            }
         }
     }
     Ok(())
@@ -1256,6 +1274,7 @@ mod tests {
             &discovered.model,
             discovered.context_window,
             discovered.max_completion_tokens,
+            discovered.parallel_tool_calls,
         )
     }
     use crate::config::{
@@ -1414,6 +1433,8 @@ mod tests {
             context_window_overridden: false,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: true,
             models_url: None,
@@ -1491,6 +1512,7 @@ mod tests {
             context_window: old.context_window,
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+            parallel_tool_calls: old.parallel_tool_calls,
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
@@ -1597,6 +1619,7 @@ mod tests {
             context_window: old.context_window,
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+            parallel_tool_calls: old.parallel_tool_calls,
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
@@ -1712,6 +1735,7 @@ mod tests {
             context_window: old.context_window,
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+            parallel_tool_calls: old.parallel_tool_calls,
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);

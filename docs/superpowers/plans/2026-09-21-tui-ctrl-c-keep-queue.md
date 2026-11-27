@@ -6,7 +6,7 @@
 
 **Architecture:** TUI Ctrl+C on a normal turn sends `Cancel { drop_queue: false }`. `complete_running_turn` skips `maybe_start_next` for every `Cancel`. `QueueAbortEdit` gains `drain`. Session UI uses a Ctrl+C-only work check (`running_prompt_id` / compact / ask / extension) and does not change `PromptQueueView::busy` or `cancellable_busy`. The list stays VisibleUnfocused (`unfocus_queue`, no `hide_queue`).
 
-**Tech Stack:** Rust `shell` session actor + `nanobuild` TUI / session_ui. Tests in `crates/shell/tests/turn_loop.rs`, `crates/nanobuild` `--lib`, `session_ui_tests.rs`.
+**Tech Stack:** Rust `shell` session actor + `tandrio` TUI / session_ui. Tests in `crates/shell/tests/turn_loop.rs`, `crates/tandrio` `--lib`, `session_ui_tests.rs`.
 
 **Spec:** [2026-09-21-tui-ctrl-c-keep-queue-design.md](../specs/2026-09-21-tui-ctrl-c-keep-queue-design.md). Read it before coding.
 
@@ -21,7 +21,7 @@
 - Send now stays `QueueSendNow` and still `start_next_queued`.
 - Finish / TerminalError still `maybe_start_next` (blocked by `queue_edit_hold`).
 - No composer dump, no new “clear queue” key, no status-bar copy change.
-- One cargo invocation per step, at most one TESTNAME unless a shared prefix is specified. Task 1 prefix `keep_queued_`. Task 2 prefix `abort_edit_drain_`. Task 3 prefix `ctrl_c_keeps_queue_`. Task 4 prefix `ctrl_c_keep_queue_`. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
+- One cargo invocation per step, at most one TESTNAME unless a shared prefix is specified. Task 1 prefix `keep_queued_`. Task 2 prefix `abort_edit_drain_`. Task 3 prefix `ctrl_c_keeps_queue_`. Task 4 prefix `ctrl_c_keep_queue_`. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
 - Session UI Ctrl+C tests use `test_runtime()` + `cmd_rx` (same pattern as `queue_edit_steer_keeps_drain_fallback_for_stale_target`). Do not invent a new loop harness.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
@@ -33,11 +33,11 @@
 | `crates/shell/src/session/commands.rs` | `QueueAbortEdit { drain: bool }` |
 | `crates/shell/src/session/handle.rs` | `queue_abort_edit(drain: bool)` |
 | `crates/shell/tests/turn_loop.rs` | actor keep-queue / abort-drain tests |
-| `crates/nanobuild/src/ui/input_event.rs` | `CtrlC { queue_edit_aborted }`, `QueueAbortEdit { drain }` |
-| `crates/nanobuild/src/tui/app.rs` | no `hide_queue` on Ctrl+C; emit abort flag; Esc `drain: true` |
-| `crates/nanobuild/src/session_ui/input.rs` | Ctrl+C work check, compact vs turn `drop_queue`, idle abort |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | `handle_ctrl_c(..., drop_queue)` |
-| `crates/nanobuild/src/session_ui_tests.rs` | exhaustive matches + Ctrl+C routing tests |
+| `crates/tandrio/src/ui/input_event.rs` | `CtrlC { queue_edit_aborted }`, `QueueAbortEdit { drain }` |
+| `crates/tandrio/src/tui/app.rs` | no `hide_queue` on Ctrl+C; emit abort flag; Esc `drain: true` |
+| `crates/tandrio/src/session_ui/input.rs` | Ctrl+C work check, compact vs turn `drop_queue`, idle abort |
+| `crates/tandrio/src/session_ui/session_ops.rs` | `handle_ctrl_c(..., drop_queue)` |
+| `crates/tandrio/src/session_ui_tests.rs` | exhaustive matches + Ctrl+C routing tests |
 
 Task order: 1 → 2 → 3 → 4. Do not start a later task until the previous is committed.
 
@@ -423,7 +423,7 @@ Keep `cancel_drop_queue_true_cancels_running_and_queued` unchanged (covered for 
 - [ ] **Step 2: Run one new test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop keep_queued_on_cancel_false_without_starting
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop keep_queued_on_cancel_false_without_starting
 ```
 
 Expected: FAIL because A starts (`started_a` notifies). Today `Cancel { drop_queue: false }` already keeps oneshots; the hole is `complete_running_turn` calling `maybe_start_next`.
@@ -471,7 +471,7 @@ Do **not** change `run_manual_compact`'s `Cancel` arm or its trailing `maybe_sta
 - [ ] **Step 4: Run the new tests** (one cargo invocation; shared prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop keep_queued_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop keep_queued_
 ```
 
 Expected: all `keep_queued_*` tests pass.
@@ -492,10 +492,10 @@ git commit -m "fix(shell): keep wait queue on Cancel without drip-feed"
 - Modify: `crates/shell/src/session/handle.rs` (`queue_abort_edit` ~136)
 - Modify: `crates/shell/src/session/actor.rs` (`queue_abort_edit` ~626; mailbox arms ~1291 and ~1530)
 - Modify: `crates/shell/tests/turn_loop.rs` (existing abort send + new drain tests)
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/session_ui/input.rs` (`InputEvent::QueueAbortEdit` arm)
-- Modify: `crates/nanobuild/src/tui/app.rs` (Esc emit + `edit_esc_aborts_*` match)
-- Modify: `crates/nanobuild/src/session_ui_tests.rs` (every `SessionCommand::QueueAbortEdit` unit pattern → `QueueAbortEdit { .. }`)
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/session_ui/input.rs` (`InputEvent::QueueAbortEdit` arm)
+- Modify: `crates/tandrio/src/tui/app.rs` (Esc emit + `edit_esc_aborts_*` match)
+- Modify: `crates/tandrio/src/session_ui_tests.rs` (every `SessionCommand::QueueAbortEdit` unit pattern → `QueueAbortEdit { .. }`)
 
 **Interfaces:**
 - Consumes: Task 1 `maybe_start_next` / `queue_edit_hold`
@@ -637,7 +637,7 @@ Update `queue_edit_hold_blocks_drip_feed_until_abort` to send `QueueAbortEdit { 
 - [ ] **Step 2: Run the new test and confirm it fails to compile** (unit variant has no fields)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
 ```
 
 Expected: compile error on `QueueAbortEdit { drain: false }`.
@@ -674,13 +674,13 @@ Replace every `SessionCommand::QueueAbortEdit` in `session_ui_tests.rs` with `Se
 - [ ] **Step 4: Run tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop abort_edit_drain_
 ```
 
 Expected: `abort_edit_drain_false_clears_hold_without_starting` and `abort_edit_drain_false_then_completed_turn_starts_head` pass. Then one compile check:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests -- --list
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test session_ui_tests -- --list
 ```
 
 Expected: lists tests (exhaustive `QueueAbortEdit { .. }` matches compile). `queue_edit_hold_blocks_drip_feed_until_abort` is updated in this task; it is picked up by a later full `turn_loop` run. If the list command is the second invocation, skip the shell prefix rerun.
@@ -688,7 +688,7 @@ Expected: lists tests (exhaustive `QueueAbortEdit { .. }` matches compile). `que
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/tandrio/src/ui/input_event.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat: add drain flag to QueueAbortEdit"
 ```
 
@@ -697,9 +697,9 @@ git commit -m "feat: add drain flag to QueueAbortEdit"
 ### Task 3: TUI keeps the list and reports edit abort
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/input_event.rs` (`CtrlC`)
-- Modify: `crates/nanobuild/src/tui/app.rs` (Ctrl+C key arm ~389; tests that match `InputEvent::CtrlC`)
-- Modify: `crates/nanobuild/src/session_ui/input.rs` and `session_ui_tests.rs` only as needed to compile (`CtrlC { queue_edit_aborted: false }` / `{ .. }`). Do not implement the new Ctrl+C policy yet.
+- Modify: `crates/tandrio/src/ui/input_event.rs` (`CtrlC`)
+- Modify: `crates/tandrio/src/tui/app.rs` (Ctrl+C key arm ~389; tests that match `InputEvent::CtrlC`)
+- Modify: `crates/tandrio/src/session_ui/input.rs` and `session_ui_tests.rs` only as needed to compile (`CtrlC { queue_edit_aborted: false }` / `{ .. }`). Do not implement the new Ctrl+C policy yet.
 
 **Interfaces:**
 - Consumes: `restore_queue_edit_stash`, `unfocus_queue`
@@ -779,7 +779,7 @@ Update every `Some(InputEvent::CtrlC)` match in `app.rs` to `Some(InputEvent::Ct
 - [ ] **Step 2: Run the new list test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_keeps_queue_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_c_keeps_queue_
 ```
 
 Expected: FAIL `queue is None` (today `hide_queue()`).
@@ -809,7 +809,7 @@ Do **not** call `hide_queue()` here. Leave `close_all` / `OverlayKind::Queue` cl
 - [ ] **Step 4: Run TUI tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_keeps_queue_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_c_keeps_queue_
 ```
 
 Expected: the three new `ctrl_c_keeps_queue_*` tests pass. Existing `ctrl_c_always_becomes_ctrl_c` still compiles via `InputEvent::CtrlC { .. }`.
@@ -817,7 +817,7 @@ Expected: the three new `ctrl_c_keeps_queue_*` tests pass. Existing `ctrl_c_alwa
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/ui/input_event.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "fix(tui): keep queue list visible on Ctrl+C"
 ```
 
@@ -828,9 +828,9 @@ If `input.rs` still matches `InputEvent::CtrlC` without fields, add `{ queue_edi
 ### Task 4: Session UI Ctrl+C routing
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`handle_ctrl_c`; add `ctrl_c_work_outstanding`)
-- Modify: `crates/nanobuild/src/session_ui/input.rs` (`InputEvent::CtrlC` arm ~313)
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs` (`handle_ctrl_c`; add `ctrl_c_work_outstanding`)
+- Modify: `crates/tandrio/src/session_ui/input.rs` (`InputEvent::CtrlC` arm ~313)
+- Modify: `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: Task 2 `queue_abort_edit(drain)`, Task 3 `CtrlC { queue_edit_aborted }`
@@ -1063,7 +1063,7 @@ Extend `CompactLatch` with `last_drop_queue: Arc<Mutex<Option<bool>>>`. In the f
 - [ ] **Step 2: Run one new test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests ctrl_c_keep_queue_idle_clears_draft
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test session_ui_tests ctrl_c_keep_queue_idle_clears_draft
 ```
 
 Expected: FAIL because today's `cancellable_busy` is true whenever queued is non-empty, so Ctrl+C sends `Cancel { drop_queue: true }`.
@@ -1130,7 +1130,7 @@ Never `view.clear_input()` when `queue_edit_aborted` is true.
 - [ ] **Step 4: Run Task 4 tests** (one prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test session_ui_tests ctrl_c_keep_queue_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test session_ui_tests ctrl_c_keep_queue_
 ```
 
 Expected: all `ctrl_c_keep_queue_*` tests pass, including `ctrl_c_keep_queue_compact_sends_true`.
@@ -1138,7 +1138,7 @@ Expected: all `ctrl_c_keep_queue_*` tests pass, including `ctrl_c_keep_queue_com
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "fix(tui): keep wait queue on Ctrl+C except manual compact"
 ```
 

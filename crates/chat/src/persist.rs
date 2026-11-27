@@ -13,8 +13,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{ChatError, ChatResult};
 
-/// Highest JSONL header this binary accepts.
-pub(crate) const JSONL_SCHEMA_VERSION: u32 = 4;
+/// Highest JSONL header this binary accepts. Agent messages, aborted turns, and V4 identity batches require this version.
+pub const JSONL_SCHEMA_VERSION: u32 = 4;
 /// Route rows require at least schema version 3.
 pub(crate) const ROUTE_SCHEMA_VERSION: u32 = 3;
 /// Header emitted by route-free spawn and rewrite. Older route-free files stay here.
@@ -27,8 +27,9 @@ const UNIX_DIR_MODE: u32 = 0o700;
 
 /// On-disk JSONL layout. Append never writes a schema header. Route-free
 /// spawn and atomic rewrite emit `{"schema_version":2}`. A write whose items
-/// contain a route emits `{"schema_version":3}`. V4 identity batch histories emit
-/// `{"schema_version":4}` with a leading `identity_watermark` row.
+/// contain a route emits `{"schema_version":3}`. V4 histories (V4 identity
+/// batches with a leading `identity_watermark` row, `AgentMessage`, or
+/// `TurnAborted`) emit `{"schema_version":4}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistenceFormat {
     LegacyV1,
@@ -56,7 +57,15 @@ pub(crate) fn effective_header_version(
     version_floor: u32,
     has_v4_metadata: bool,
 ) -> u32 {
-    if version_floor >= JSONL_SCHEMA_VERSION || has_v4_metadata {
+    if version_floor >= JSONL_SCHEMA_VERSION
+        || has_v4_metadata
+        || items.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+            )
+        })
+    {
         JSONL_SCHEMA_VERSION
     } else if version_floor == ROUTE_SCHEMA_VERSION
         || items
@@ -202,6 +211,8 @@ async fn remove_artifacts(
     if let Some(child_dir) = child_dir {
         remove_subagent_tree(child_dir).await?;
     }
+    tools::remove_task_sidecar_dir(session_path)?;
+    remove_changes_temps(session_path).await?;
     for path in session_artifact_paths(session_path) {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {}
@@ -209,7 +220,6 @@ async fn remove_artifacts(
             Err(error) => return Err(error),
         }
     }
-    remove_changes_temps(session_path).await?;
     remove_image_dir(image_dir).await?;
     let pending_path = crate::images::pending_images_path(session_path);
     match tokio::fs::remove_file(&pending_path).await {
@@ -1495,7 +1505,7 @@ pub(crate) fn read_history_transcript_with_max(
                 Some("tool_batch_identity") => {
                     if watermark.is_none() {
                         return Err(ChatError::PersistenceFailed(format!(
-                            "tool_batch_identity before identity_watermark at line {line}"
+                            "tool_batch_identity without identity_watermark at line {line}"
                         )));
                     }
                     if !matches!(items.last(), Some(ConversationItem::Assistant(_)))
@@ -1526,15 +1536,15 @@ pub(crate) fn read_history_transcript_with_max(
                     separate_next_record = !has_newline;
                 }
                 _ => {
-                    if watermark.is_none() {
-                        return Err(ChatError::PersistenceFailed(format!(
-                            "v4 transcript item before identity_watermark at line {line}"
-                        )));
-                    }
                     let is_tool_result = kind == Some("tool_result");
                     let raw_binding = obj.remove("acp_identity");
                     let binding = match raw_binding {
                         Some(raw) => {
+                            if watermark.is_none() {
+                                return Err(ChatError::PersistenceFailed(format!(
+                                    "acp_identity without identity_watermark at line {line}"
+                                )));
+                            }
                             if !is_tool_result {
                                 return Err(ChatError::PersistenceFailed(format!(
                                     "acp_identity attached to non-tool_result at line {line}"
@@ -1583,16 +1593,26 @@ pub(crate) fn read_history_transcript_with_max(
         }
     }
     if version == JSONL_SCHEMA_VERSION {
-        if watermark.is_none() {
+        let has_v4_items = items.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+            )
+        });
+        let has_identity_records = tool_batches.iter().any(Option::is_some)
+            || tool_result_bindings.iter().any(Option::is_some);
+        if watermark.is_none() && (has_identity_records || !has_v4_items) {
             return Err(ChatError::PersistenceFailed(
                 "v4 transcript missing identity_watermark".into(),
             ));
         }
-        crate::identity_batch::validate_history_identities(
-            &items,
-            &tool_batches,
-            &tool_result_bindings,
-        )?;
+        if watermark.is_some() || has_identity_records {
+            crate::identity_batch::validate_history_identities(
+                &items,
+                &tool_batches,
+                &tool_result_bindings,
+            )?;
+        }
     }
     Ok(JsonlTranscript {
         malformed_tail,
@@ -1632,10 +1652,25 @@ pub(crate) fn apply_current_system(
     }
 }
 
+pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
+    let mut tool_batches = vec![None; items.len()];
+    let mut tool_result_bindings = vec![None; items.len()];
+    fill_missing_tool_results_inner(items, &mut tool_batches, &mut tool_result_bindings, true)
+}
+
 pub(crate) fn fill_missing_tool_results_with_identities(
     items: &mut Vec<ConversationItem>,
     tool_batches: &mut Vec<Option<crate::ToolBatchRecord>>,
     tool_result_bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+) -> usize {
+    fill_missing_tool_results_inner(items, tool_batches, tool_result_bindings, true)
+}
+
+fn fill_missing_tool_results_inner(
+    items: &mut Vec<ConversationItem>,
+    tool_batches: &mut Vec<Option<crate::ToolBatchRecord>>,
+    tool_result_bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+    include_trailing: bool,
 ) -> usize {
     let mut covered_by_later_batch = vec![false; items.len()];
     for (idx, maybe_batch) in tool_batches.iter().enumerate() {
@@ -1676,7 +1711,8 @@ pub(crate) fn fill_missing_tool_results_with_identities(
                         | ConversationItem::BackendToolCall(_)
                         | ConversationItem::SessionMeta(_)
                         | ConversationItem::Route(_)
-                        | ConversationItem::SubagentNotice(_),
+                        | ConversationItem::BackgroundTaskNotice(_)
+                        | ConversationItem::AgentMessage(_),
                     ) => {
                         insert_at += 1;
                     }
@@ -1734,34 +1770,49 @@ pub(crate) fn fill_missing_tool_results_with_identities(
             .map(|call| call.id.clone())
             .collect();
         let mut answered = std::collections::HashSet::new();
-        let mut insert_at = index + 1;
+        let mut scan = index + 1;
+        let mut last_result_end = index + 1;
+        let mut saw_following_content = false;
         loop {
-            match items.get(insert_at) {
+            match items.get(scan) {
                 Some(
                     ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_)
-                    | ConversationItem::SubagentNotice(_),
+                    | ConversationItem::Route(_),
                 ) => {
-                    insert_at += 1;
+                    scan += 1;
+                }
+                Some(
+                    ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::AgentMessage(_),
+                ) => {
+                    saw_following_content = true;
+                    scan += 1;
                 }
                 Some(ConversationItem::ToolResult(result)) => {
                     answered.insert(result.tool_call_id.clone());
-                    insert_at += 1;
+                    last_result_end = scan + 1;
+                    scan += 1;
                 }
-                _ => break,
+                Some(_) => {
+                    saw_following_content = true;
+                    break;
+                }
+                None => break,
             }
         }
-        let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = call_ids
-            .into_iter()
-            .filter(|id| !answered.contains(id))
-            .map(|id| (ConversationItem::tool_result(id, "interrupted"), None))
-            .collect();
-        if !synthesized.is_empty() {
-            repairs.push((insert_at, synthesized));
+        if include_trailing || saw_following_content {
+            let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = call_ids
+                .into_iter()
+                .filter(|id| !answered.contains(id))
+                .map(|id| (ConversationItem::tool_result(id, "interrupted"), None))
+                .collect();
+            if !synthesized.is_empty() {
+                repairs.push((last_result_end, synthesized));
+            }
         }
-        index = insert_at;
+        index = scan;
     }
 
     let repaired = repairs.iter().map(|(_, items)| items.len()).sum();
@@ -2540,20 +2591,31 @@ async fn write_jsonl_raw_into_v4(
     };
     write_file_header(&mut file, header_version).await?;
     if header_version == JSONL_SCHEMA_VERSION {
-        let Some(wm) = v4.and_then(|v| v.watermark) else {
+        let has_v4_items = items.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+            )
+        });
+        let has_identity_records = v4.is_some_and(|v| {
+            v.tool_batches.iter().any(Option::is_some)
+                || v.tool_result_bindings.iter().any(Option::is_some)
+        });
+        if let Some(wm) = v4.and_then(|v| v.watermark) {
+            crate::identity_batch::validate_watermark(wm)?;
+            let wm_line = WatermarkLine {
+                ty: "identity_watermark",
+                version: wm.version,
+                namespace: &wm.namespace,
+                history_epoch: wm.history_epoch,
+                next_sequence: wm.next_sequence,
+            };
+            write_file_serializable(path, &mut file, &wm_line, false).await?;
+        } else if has_identity_records || !has_v4_items {
             return Err(ChatError::PersistenceFailed(
                 "v4 transcript write missing identity_watermark".into(),
             ));
-        };
-        crate::identity_batch::validate_watermark(wm)?;
-        let wm_line = WatermarkLine {
-            ty: "identity_watermark",
-            version: wm.version,
-            namespace: &wm.namespace,
-            history_epoch: wm.history_epoch,
-            next_sequence: wm.next_sequence,
-        };
-        write_file_serializable(path, &mut file, &wm_line, false).await?;
+        }
     }
     for (idx, item) in items.iter().enumerate() {
         let binding = v4.and_then(|v| v.tool_result_bindings.get(idx).and_then(Option::as_ref));
@@ -3518,6 +3580,44 @@ mod tests {
         remove_session_artifacts(&path).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn remove_session_artifacts_deletes_tasks_sidecar_before_jsonl_and_preserves_jsonl_on_sidecar_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session_with_tasks.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let meta = crate::usage::meta_path_for(&session);
+        std::fs::write(&meta, "{\"schema_version\":2}\n").unwrap();
+
+        let tasks_dir = tools::task_dir_for(&session);
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let task_log = tasks_dir.join("task1.log");
+        std::fs::write(&task_log, "task log output\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Make tasks_dir read-only so deletion of task1.log fails with PermissionDenied
+            std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let res = remove_session_artifacts(&session).await;
+            assert!(res.is_err(), "expected remove_session_artifacts to fail when tasks sidecar cannot be deleted");
+
+            // On failure, session.jsonl and .meta.json MUST be preserved intact!
+            assert!(session.exists(), "session.jsonl must remain intact when tasks deletion fails");
+            assert!(meta.exists(), ".meta.json must remain intact when tasks deletion fails");
+
+            // Restore write permission on tasks_dir so cleanup can proceed
+            std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Now run normal removal; verify it cleans everything including .tasks/
+        let res = remove_session_artifacts(&session).await;
+        assert!(res.is_ok(), "normal removal must succeed: {:?}", res.err());
+        assert!(!session.exists(), "session.jsonl should be removed");
+        assert!(!meta.exists(), ".meta.json should be removed");
+        assert!(!tasks_dir.exists(), ".tasks directory should be removed");
+    }
+
     #[test]
     fn read_jsonl_skips_malformed_line_and_keeps_good_items() {
         let dir = tempfile::tempdir().unwrap();
@@ -4116,6 +4216,57 @@ mod tests {
         chat.shutdown_history().await.unwrap();
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn fill_missing_tool_results_inserts_before_following_agent_message() {
+        let mut items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::assistant(
+                "calling",
+                vec![
+                    protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c2".into(),
+                        name: "bash".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+            ConversationItem::tool_result("c1", "ok"),
+            ConversationItem::AgentMessage(protocol::AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m1".into(),
+                sender_session_id: "s-parent".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "s-child".into(),
+                recipient_path: "/root/worker".into(),
+                kind: protocol::AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "follow up".into(),
+                truncated: false,
+            }),
+        ];
+        let repaired = fill_missing_tool_results(&mut items);
+        assert_eq!(repaired, 1);
+        let c2_idx = items
+            .iter()
+            .position(|i| matches!(i, ConversationItem::ToolResult(tr) if tr.tool_call_id == "c2"))
+            .expect("synthesized c2 tool result");
+        let agent_idx = items
+            .iter()
+            .position(|i| matches!(i, ConversationItem::AgentMessage(_)))
+            .expect("agent message kept");
+        assert!(
+            c2_idx < agent_idx,
+            "synthesized ToolResult for c2 must be inserted before following AgentMessage, got c2={c2_idx}, agent={agent_idx}"
+        );
     }
 
     #[tokio::test]

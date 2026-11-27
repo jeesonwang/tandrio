@@ -65,13 +65,13 @@ fn fixture_tree() -> (
     fs::create_dir_all(repo.join(".git")).unwrap();
 
     write_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "review",
         "far-native",
     );
     write_skill(&repo.join(".agents").join("skills"), "review", "far-extra");
     write_skill(
-        &cwd.join(".nanobuild").join("skills"),
+        &cwd.join(".tandrio").join("skills"),
         "review",
         "near-native",
     );
@@ -99,7 +99,7 @@ fn nearer_layer_wins_over_farther_and_user_home_extra() {
     .unwrap();
     assert_eq!(desc(&catalog, "review"), "near-native");
     let path = catalog.resolve("review").unwrap().path.clone();
-    assert!(path.ends_with(Path::new(".nanobuild/skills/review/SKILL.md")));
+    assert!(path.ends_with(Path::new(".tandrio/skills/review/SKILL.md")));
     assert!(path.components().any(|c| c.as_os_str() == "sub"));
 }
 
@@ -109,7 +109,7 @@ fn native_directory_wins_over_extra_at_same_layer() {
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     write_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "review",
         "root-native",
     );
@@ -129,7 +129,7 @@ fn nearer_extra_wins_over_farther_native() {
     let cwd = repo.join("sub");
     fs::create_dir_all(repo.join(".git")).unwrap();
     write_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "review",
         "far-native",
     );
@@ -145,13 +145,13 @@ fn nearer_extra_wins_over_farther_native() {
 #[test]
 fn explicit_roots_are_lowest_priority() {
     let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
-    fs::remove_dir_all(cwd.join(".nanobuild")).unwrap();
+    fs::remove_dir_all(cwd.join(".tandrio")).unwrap();
     fs::remove_dir_all(cwd.join(".agents")).unwrap();
-    fs::remove_dir_all(repo.join(".nanobuild")).unwrap();
+    fs::remove_dir_all(repo.join(".tandrio")).unwrap();
     fs::remove_dir_all(repo.join(".agents")).unwrap();
     fs::remove_dir_all(user_dir.join("skills")).unwrap();
     fs::remove_dir_all(home.join(".agents")).unwrap();
-    write_skill(&cwd.join(".nanobuild").join("skills"), "other", "cwd-other");
+    write_skill(&cwd.join(".tandrio").join("skills"), "other", "cwd-other");
     let catalog = discover(
         &roots_for(&cwd, Some(&repo), Some(&user_dir), Some(&home)),
         &SkillsConfig {
@@ -168,7 +168,7 @@ fn explicit_roots_are_lowest_priority() {
 fn ignore_allows_lower_priority_fallback() {
     let (_tmp, repo, cwd, user_dir, home, extra) = fixture_tree();
     let ignore = cwd
-        .join(".nanobuild")
+        .join(".tandrio")
         .join("skills")
         .canonicalize()
         .unwrap()
@@ -215,11 +215,7 @@ fn canonical_path_is_deduplicated() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skill = write_skill(
-        &repo.join(".nanobuild").join("skills"),
-        "review",
-        "only-once",
-    );
+    let skill = write_skill(&repo.join(".tandrio").join("skills"), "review", "only-once");
     let catalog = discover(
         &roots_for(&repo, Some(&repo), None, None),
         &SkillsConfig {
@@ -241,7 +237,7 @@ fn same_level_conflict_picks_lexicographic_path() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     write_named_skill(&skills, "zzz", "clash", "from-zzz");
     write_named_skill(&skills, "aaa", "clash", "from-aaa");
     let catalog = discover(
@@ -267,11 +263,11 @@ fn without_git_root_only_cwd_is_scanned() {
     let repo = tmp.path().join("repo");
     let cwd = repo.join("sub");
     write_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "review",
         "parent-native",
     );
-    write_skill(&cwd.join(".nanobuild").join("skills"), "local", "cwd-only");
+    write_skill(&cwd.join(".tandrio").join("skills"), "local", "cwd-only");
     let catalog = discover(&roots_for(&cwd, None, None, None), &SkillsConfig::default()).unwrap();
     assert!(catalog.get("review").is_none());
     assert_eq!(desc(&catalog, "local"), "cwd-only");
@@ -282,7 +278,7 @@ fn does_not_follow_in_tree_directory_symlinks() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     write_skill(&skills, "review", "real");
     let outside = tmp.path().join("outside");
     write_skill(&outside, "escaped", "from-outside");
@@ -303,7 +299,7 @@ fn file_symlink_outside_root_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills").join("review");
+    let skills = repo.join(".tandrio").join("skills").join("review");
     fs::create_dir_all(&skills).unwrap();
     let outside = tmp.path().join("outside.md");
     fs::write(
@@ -329,7 +325,7 @@ fn depth_limit_fails_the_root_without_partial_success() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let mut dir = repo.join(".nanobuild").join("skills");
+    let mut dir = repo.join(".tandrio").join("skills");
     write_skill(&dir, "ok", "shallow");
     for i in 0..=MAX_SKILL_DEPTH {
         dir = dir.join(format!("d{i}"));
@@ -360,7 +356,7 @@ fn sibling_root_survives_depth_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let mut dir = repo.join(".nanobuild").join("skills");
+    let mut dir = repo.join(".tandrio").join("skills");
     for i in 0..=MAX_SKILL_DEPTH {
         dir = dir.join(format!("d{i}"));
     }
@@ -388,7 +384,7 @@ fn skill_at_max_depth_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let mut dir = repo.join(".nanobuild").join("skills");
+    let mut dir = repo.join(".tandrio").join("skills");
     for i in 0..MAX_SKILL_DEPTH {
         dir = dir.join(format!("d{i}"));
     }
@@ -411,7 +407,7 @@ fn entry_limit_fails_the_root() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     fs::create_dir_all(&skills).unwrap();
     for i in 0..=MAX_SKILL_ENTRIES_PER_ROOT {
         fs::write(skills.join(format!("f{i}.txt")), "x").unwrap();
@@ -437,7 +433,7 @@ fn oversized_file_fails_the_root() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skill_dir = repo.join(".nanobuild").join("skills").join("review");
+    let skill_dir = repo.join(".tandrio").join("skills").join("review");
     fs::create_dir_all(&skill_dir).unwrap();
     let mut body = String::from("---\nname: review\ndescription: big\n---\n");
     body.extend(std::iter::repeat_n('x', MAX_SKILL_FILE_BYTES));
@@ -463,7 +459,7 @@ fn skill_count_limit_fails_without_truncating() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     for i in 0..=MAX_SKILLS {
         write_skill(&skills, &format!("s{i:03}"), "n");
     }
@@ -488,7 +484,7 @@ fn non_utf8_and_bad_yaml_are_diagnostics_not_winners() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     write_skill(&skills, "ok", "good");
     let bad_yaml = skills.join("bad").join("SKILL.md");
     fs::create_dir_all(bad_yaml.parent().unwrap()).unwrap();
@@ -518,7 +514,7 @@ fn empty_description_and_illegal_name_are_diagnostics() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skills = repo.join(".nanobuild").join("skills");
+    let skills = repo.join(".tandrio").join("skills");
     let empty = skills.join("empty").join("SKILL.md");
     fs::create_dir_all(empty.parent().unwrap()).unwrap();
     fs::write(&empty, "---\nname: empty\n---\n# heading only\n").unwrap();
@@ -546,7 +542,7 @@ fn unknown_execution_fields_are_diagnosed() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let skill_dir = repo.join(".nanobuild").join("skills").join("review");
+    let skill_dir = repo.join(".tandrio").join("skills").join("review");
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
         skill_dir.join("SKILL.md"),
@@ -576,7 +572,7 @@ fn hash_uses_complete_bounded_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
-    let path = write_skill(&repo.join(".nanobuild").join("skills"), "review", "hashed");
+    let path = write_skill(&repo.join(".tandrio").join("skills"), "review", "hashed");
     let bytes = fs::read(&path).unwrap();
     let expected = format!("{:x}", Sha256::digest(&bytes));
     let catalog = discover(
@@ -650,12 +646,12 @@ fn overridden_skill_is_diagnosed() {
     let cwd = repo.join("sub");
     fs::create_dir_all(repo.join(".git")).unwrap();
     write_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "review",
         "far-native",
     );
     write_skill(
-        &cwd.join(".nanobuild").join("skills"),
+        &cwd.join(".tandrio").join("skills"),
         "review",
         "near-native",
     );
@@ -677,7 +673,7 @@ fn title_case_name_is_cataloged_as_slug() {
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     write_named_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "presentations",
         "Presentations",
         "slides",

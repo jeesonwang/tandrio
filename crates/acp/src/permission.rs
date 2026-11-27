@@ -208,6 +208,8 @@ impl PermissionHandle for AcpPermission {
             summary: summary.to_string(),
             display: None,
             source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
             execution_owner: None,
         };
         self.request_preview(name, &preview, grant).await

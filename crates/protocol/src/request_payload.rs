@@ -362,6 +362,9 @@ impl RequestBuilder {
     pub fn set_tool_choice(&mut self, choice: ToolChoice) {
         self.allocation.request.tool_choice = choice;
     }
+    pub fn set_parallel_tool_calls(&mut self, parallel: Option<bool>) {
+        self.allocation.request.parallel_tool_calls = parallel;
+    }
 }
 fn image_text_capacity(image: &crate::ImageRef) -> usize {
     match image {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use protocol::{
-    pack_responses_tool_id, validate_provider_state_limits, ApiBackend, ConversationItem,
+    validate_provider_state_limits, ApiBackend, ConversationItem,
     ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
     StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
     MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
@@ -17,7 +17,7 @@ use super::{
 
 pub enum BlockKind {
     Text,
-    Tool,
+    Tool(usize),
     Thinking,
 }
 
@@ -205,11 +205,11 @@ impl MessagesAccumulator {
                 let block = &data["content_block"];
                 match block["type"].as_str() {
                     Some("tool_use") => {
-                        self.record_block(index);
-                        self.blocks.insert(index, BlockKind::Tool);
                         let id = block["id"].as_str().unwrap_or("").to_string();
                         let name = block["name"].as_str().unwrap_or("").to_string();
                         let slot = self.tools.len();
+                        self.record_block(index);
+                        self.blocks.insert(index, BlockKind::Tool(slot));
                         self.tools.push(AccumTool {
                             id: id.clone(),
                             name: name.clone(),
@@ -345,6 +345,19 @@ impl MessagesAccumulator {
                 }
                 vec![]
             }
+            "content_block_stop" => {
+                let index = data["index"].as_u64().unwrap_or(0) as u32;
+                if let Some(BlockKind::Tool(slot)) = self.blocks.get(&index) {
+                    let tool = &self.tools[*slot];
+                    if !tool.id.is_empty() && !tool.name.is_empty() {
+                        return Ok(vec![Delta::ToolDone {
+                            index,
+                            call: tool.to_tool_call(),
+                        }]);
+                    }
+                }
+                vec![]
+            }
             "message_stop" => {
                 self.stopped = true;
                 vec![]
@@ -400,18 +413,9 @@ impl MessagesAccumulator {
                         pending_text.push_str(text);
                     }
                 }
-                Some(BlockKind::Tool) => {
-                    if let Some(&slot) = self.tool_slots.get(index) {
-                        if let Some(tool) = self.tools.get(slot) {
-                            pending_tools.push(ToolCall {
-                                id: pack_responses_tool_id(
-                                    &tool.id,
-                                    tool.provider_item_id.as_deref(),
-                                ),
-                                name: tool.name.clone(),
-                                arguments: tool.arguments.clone(),
-                            });
-                        }
+                Some(BlockKind::Tool(slot)) => {
+                    if let Some(tool) = self.tools.get(*slot) {
+                        pending_tools.push(tool.to_tool_call());
                     }
                 }
                 _ => {}

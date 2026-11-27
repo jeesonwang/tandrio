@@ -8,7 +8,7 @@
 
 **Architecture:** One actor-owned FIFO with per-item `inject_target: Option<TurnKey>`. Lease marks rows in place; it never removes/requeues them, so rollback cannot append or reorder. `PromptQueueState` publishes the actor-issued `running_key`; every steer returns it as `expected_target`, and actor admission binds only on an exact still-open match, so a delayed A command can never attach to B. The worker leases copied payloads via `LeasePendingSteers`; actor retains queue rows and completion senders. Reminder+User persist through one atomic chat batch. A guard reports the persisted subset through idempotent `ResolveSteerLease`. Cancel, Send now, and `TurnFinished` close admission but defer their terminal transition until every active lease resolves, then downgrade unpersisted/late steer before the next turn starts. Injected users use `prompt_index: None` plus explicit `interjection: true`.
 
-**Tech Stack:** Rust workspace (`shell`, `chat`, `nanobuild`); existing `turn_loop` scripted sampler; `toml_edit` + `write_config_atomic`.
+**Tech Stack:** Rust workspace (`shell`, `chat`, `tandrio`); existing `turn_loop` scripted sampler; `toml_edit` + `write_config_atomic`.
 
 ## Global Constraints
 
@@ -32,22 +32,22 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/config.rs` | `FollowUpBehavior`, load/write `follow_up_behavior` |
+| `crates/tandrio/src/config.rs` | `FollowUpBehavior`, load/write `follow_up_behavior` |
 | `crates/protocol/src/conversation.rs` | backward-compatible `UserItem.interjection` + constructor |
 | `crates/chat/src/actor.rs`, `handle.rs` | atomic `push_items_batch` contract |
 | `crates/shell/src/session/events.rs` | `PromptQueueState.running_key`, `QueuedPromptView.inject/leased`, `PromptStarted` / `PromptSteered` |
 | `crates/shell/src/session/commands.rs` | `FollowUpRoute`, `TurnKey`, lease/resolve commands and payloads |
 | `crates/shell/src/session/actor.rs` | target-bound in-place leases, pending transitions, finish close/downgrade, explicit `Steered` reply |
-| `crates/nanobuild/src/headless.rs`, `tui/transcript.rs`, tests | exhaustively handle completion-only `TurnOutcome::Steered`; never render it as a `TurnEnded` outcome |
+| `crates/tandrio/src/headless.rs`, `tui/transcript.rs`, tests | exhaustively handle completion-only `TurnOutcome::Steered`; never render it as a `TurnEnded` outcome |
 | `crates/shell/src/session/spawn.rs` | Put `cmd_tx` on `TurnCtx` |
 | `crates/shell/src/session/mod.rs` | `TurnCtx.cmd_tx` |
 | `crates/shell/src/session/steer.rs` | Reminder constants + cancel-safe lease guard + atomic inject |
 | `crates/shell/src/session/turn.rs` | Target-bound safe-point calls, mention bind |
 | `crates/shell/src/session/stationarity.rs` | `IdenticalToolCallRun::reset` |
 | `crates/chat/src/compact.rs` | real-user anchor uses `interjection == false`; tail keeps steer User + inject reminder |
-| `crates/nanobuild/src/session_ui/mod.rs`, `event_loop.rs`, `lib.rs` | initial config travels through `SessionUiOptions` |
-| `crates/nanobuild/src/session_ui/*` | No mid-turn echo, `/steer`, dispatch SteerSubmit |
-| `crates/nanobuild/src/tui/*` | Keys, footer, queue badge, Help |
+| `crates/tandrio/src/session_ui/mod.rs`, `event_loop.rs`, `lib.rs` | initial config travels through `SessionUiOptions` |
+| `crates/tandrio/src/session_ui/*` | No mid-turn echo, `/steer`, dispatch SteerSubmit |
+| `crates/tandrio/src/tui/*` | Keys, footer, queue badge, Help |
 | `README.md` / `README.zh-CN.md` | User-facing copy |
 
 ---
@@ -55,8 +55,8 @@
 ### Task 1: Persist `follow_up_behavior`
 
 **Files:**
-- Modify: `crates/nanobuild/src/config.rs`
-- Modify: `crates/nanobuild/tests/cli_config.rs` (`empty_cfg`)
+- Modify: `crates/tandrio/src/config.rs`
+- Modify: `crates/tandrio/tests/cli_config.rs` (`empty_cfg`)
 - Test: `#[cfg(test)]` in `config.rs`
 
 **Interfaces:**
@@ -120,13 +120,13 @@ fn write_follow_up_behavior_roundtrip_preserves_other_keys() {
 }
 ```
 
-- [ ] **Step 2: Run** `cargo test -p nanobuild --offline --lib follow_up_behavior_defaults_to_queue`
+- [ ] **Step 2: Run** `cargo test -p tandrio --offline --lib follow_up_behavior_defaults_to_queue`
 
 Expected: FAIL (type missing).
 
 - [ ] **Step 3: Implement** enum, `FileConfig` field, `AppConfig` field, parse in `load_config_with_dir`, `write_follow_up_behavior`. Update `empty_cfg()` in `cli_config.rs`.
 
-- [ ] **Step 4: Run** `cargo test -p nanobuild --offline --lib follow_up_behavior` then `cargo test -p nanobuild --offline --test cli_config`
+- [ ] **Step 4: Run** `cargo test -p tandrio --offline --lib follow_up_behavior` then `cargo test -p tandrio --offline --test cli_config`
 
 Expected: PASS.
 
@@ -142,7 +142,7 @@ Expected: PASS.
 - Modify: `crates/shell/src/session/actor.rs`
 - Modify: `crates/shell/src/session/mod.rs` (`TurnCtx.cmd_tx`)
 - Modify: `crates/shell/src/session/spawn.rs`
-- Modify: every exhaustive `TurnOutcome` match, notably `crates/nanobuild/src/headless.rs`, `crates/nanobuild/src/tui/transcript.rs`, and test fixtures
+- Modify: every exhaustive `TurnOutcome` match, notably `crates/tandrio/src/headless.rs`, `crates/tandrio/src/tui/transcript.rs`, and test fixtures
 - Modify: every `SessionCommand::Prompt {` / `QueuedPromptView {` literal
 - Test: `crates/shell/tests/turn_loop.rs`
 - Also: `TurnCtx {` literals in `host.rs` (via spawn), `tool_calls.rs` tests, `mcp_policy.rs`, `tool_lifecycle.rs`, `skills_history.rs` — give them a dummy `cmd_tx`
@@ -314,7 +314,7 @@ Expected: FAIL (unknown field / command).
 
 - [ ] **Step 3: Implement** structs, `PromptQueueState.running_key`, expected-target validation, in-place lease/resolve, pending transitions, finish close/downgrade, QueueSteer, and mailbox arms (main loop **and** compact inner loop). Fix every `Prompt {` literal with `route: Queue`; fix views with `inject/leased`; update every exhaustive `TurnOutcome` match and assert `TurnEnded` never carries `Steered`. Dummy `cmd_tx` in TurnCtx test fixtures.
 
-- [ ] **Step 4: Run** separately: `queue_steer_binds_to_running_turn_without_starting`, `lease_pending_steers_marks_rows_and_preserves_arrival_order`, `actor_rejects_stale_mutation_of_leased_row`, `send_now_clears_inject_on_remaining_rows`, `late_steer_after_final_lease_downgrades_at_finish`, `stale_expected_target_never_rebinds_to_next_turn`, `closing_admission_publishes_no_running_key_while_still_busy`, `terminal_error_preserves_targeted_steer_as_waiting`, `finish_waits_for_active_lease_resolution`, `pending_transition_merge_is_monotonic`, then `cargo check -p nanobuild --offline`
+- [ ] **Step 4: Run** separately: `queue_steer_binds_to_running_turn_without_starting`, `lease_pending_steers_marks_rows_and_preserves_arrival_order`, `actor_rejects_stale_mutation_of_leased_row`, `send_now_clears_inject_on_remaining_rows`, `late_steer_after_final_lease_downgrades_at_finish`, `stale_expected_target_never_rebinds_to_next_turn`, `closing_admission_publishes_no_running_key_while_still_busy`, `terminal_error_preserves_targeted_steer_as_waiting`, `finish_waits_for_active_lease_resolution`, `pending_transition_merge_is_monotonic`, then `cargo check -p tandrio --offline`
 
 Expected: PASS / clean.
 
@@ -567,11 +567,11 @@ Expected: PASS. Then any new mentions test in `turn_loop` by exact name.
 **Files:**
 - Modify: `crates/shell/src/session/events.rs`
 - Modify: `crates/shell/src/session/actor.rs` (`start_turn` emits `PromptStarted`)
-- Modify: `crates/nanobuild/src/session_ui/commands.rs` (`send_prompt(..., route)`, skip `echo_user` when `queue.busy()`)
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs` (`submit_skill_turn`: skip `echo_skill_user` when `queue.busy()`)
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` or `runtime.rs` (echoed id set)
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs` (`echoed: HashSet<String>`)
-- Test: `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs` (`send_prompt(..., route)`, skip `echo_user` when `queue.busy()`)
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs` (`submit_skill_turn`: skip `echo_skill_user` when `queue.busy()`)
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs` or `runtime.rs` (echoed id set)
+- Modify: `crates/tandrio/src/session_ui/runtime.rs` (`echoed: HashSet<String>`)
+- Test: `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: Task 2–3 events
@@ -598,13 +598,13 @@ Event pump: on `PromptStarted`, if `echoed.insert(prompt_id)` then `echo_skill_u
 
 Keep `mid_turn_can_submit` true.
 
-- [ ] **Step 2: Run** `cargo test -p nanobuild --offline --lib mid_turn_submit_does_not_echo_until_started`
+- [ ] **Step 2: Run** `cargo test -p tandrio --offline --lib mid_turn_submit_does_not_echo_until_started`
 
 Expected: FAIL (today echoes immediately).
 
 - [ ] **Step 3: Implement** events, `send_prompt` route arg, skip echo, dedupe set. Update test `SessionCommand` matches with `route` / new lease variants (`_ => {}` or explicit).
 
-- [ ] **Step 4: Run** `cargo test -p nanobuild --offline --lib mid_turn_submit_does_not_echo_until_started` then `cargo test -p nanobuild --offline --lib mid_turn_skill_does_not_echo_until_started`
+- [ ] **Step 4: Run** `cargo test -p tandrio --offline --lib mid_turn_submit_does_not_echo_until_started` then `cargo test -p tandrio --offline --lib mid_turn_skill_does_not_echo_until_started`
 
 Expected: PASS.
 
@@ -615,18 +615,18 @@ Expected: PASS.
 ### Task 6: `/steer`, footer, Help, status
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs` (`SlashCommand::Steer`, parse, `BUILTIN_SLASH_NAMES`)
-- Modify: `crates/nanobuild/src/tui/slash.rs` (`COMMANDS` after `/queue`, Help keyboard)
-- Modify: `crates/nanobuild/src/session_ui/commands.rs` (`/steer` toggle + `write_follow_up_behavior`)
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs` (`follow_up: FollowUpBehavior`)
-- Modify: `crates/nanobuild/src/session_ui/mod.rs` (`SessionUiOptions.follow_up_behavior` and compatibility defaults)
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` (thread option through loop constructors)
-- Modify: `crates/nanobuild/src/lib.rs` (pass `cfg.follow_up_behavior` before/alongside moved config fields)
-- Modify: `crates/nanobuild/tests/mcp_config.rs` and every `SessionUiOptions {` literal
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs` (`status_overlay_from` add `follow-up`)
-- Modify: `crates/nanobuild/src/ui/session_view.rs` (`set_follow_up_behavior`, default no-op)
-- Modify: `crates/nanobuild/src/tui/app.rs` (store flag)
-- Modify: `crates/nanobuild/src/tui/render.rs` (`render_footer(..., steer: bool)`)
+- Modify: `crates/tandrio/src/input.rs` (`SlashCommand::Steer`, parse, `BUILTIN_SLASH_NAMES`)
+- Modify: `crates/tandrio/src/tui/slash.rs` (`COMMANDS` after `/queue`, Help keyboard)
+- Modify: `crates/tandrio/src/session_ui/commands.rs` (`/steer` toggle + `write_follow_up_behavior`)
+- Modify: `crates/tandrio/src/session_ui/runtime.rs` (`follow_up: FollowUpBehavior`)
+- Modify: `crates/tandrio/src/session_ui/mod.rs` (`SessionUiOptions.follow_up_behavior` and compatibility defaults)
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs` (thread option through loop constructors)
+- Modify: `crates/tandrio/src/lib.rs` (pass `cfg.follow_up_behavior` before/alongside moved config fields)
+- Modify: `crates/tandrio/tests/mcp_config.rs` and every `SessionUiOptions {` literal
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs` (`status_overlay_from` add `follow-up`)
+- Modify: `crates/tandrio/src/ui/session_view.rs` (`set_follow_up_behavior`, default no-op)
+- Modify: `crates/tandrio/src/tui/app.rs` (store flag)
+- Modify: `crates/tandrio/src/tui/render.rs` (`render_footer(..., steer: bool)`)
 - Test: `input.rs` parse tests, `render.rs` footer test, `session_ui_tests.rs` toast + write
 
 **Interfaces:**
@@ -647,13 +647,13 @@ Help Keyboard: add `Ctrl+Enter / Ctrl+O` → `steer into current turn`; Enter �
 
 - [ ] **Step 1: Write failing tests** `parse_steer_toggle`, `footer_includes_steer_mode`, `steer_slash_writes_config_and_toasts`, and `session_ui_options_threads_initial_follow_up_behavior`.
 
-- [ ] **Step 2: Run** `cargo test -p nanobuild --offline --lib parse_steer_toggle`
+- [ ] **Step 2: Run** `cargo test -p tandrio --offline --lib parse_steer_toggle`
 
 Expected: FAIL.
 
 - [ ] **Step 3: Implement** slash, options/event-loop/lib wiring from `AppConfig` to runtime, compatibility constructors defaulting to Queue, toggle, footer, help, status. Wire `handle_line` route from `follow_up`; do not reparse config inside UI startup.
 
-- [ ] **Step 4: Run** the four tests by exact name (separate cargo invocations), plus `cargo check -p nanobuild --offline`.
+- [ ] **Step 4: Run** the four tests by exact name (separate cargo invocations), plus `cargo check -p tandrio --offline`.
 
 - [ ] **Step 5: Commit** `feat(tui): toggle steer follow-up from /steer`
 
@@ -662,13 +662,13 @@ Expected: FAIL.
 ### Task 7: Ctrl+Enter / Ctrl+O and queue-pane keys
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/input_event.rs` (`SteerSubmit`, `QueueSteer(String)`)
-- Modify: `crates/nanobuild/src/tui/app.rs` (`handle_input_key`: Ctrl+Enter **before** bare Enter; `ctrl_char(..., 'o')` → `SteerSubmit`)
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/permission.rs` (Ctrl+Enter noop)
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (queue compact footer string)
-- Modify: `crates/nanobuild/src/session_ui/input.rs` (`dispatch_input`)
-- Modify: `crates/nanobuild/src/tui/app.rs` `footer_context_hint` queue line
+- Modify: `crates/tandrio/src/ui/input_event.rs` (`SteerSubmit`, `QueueSteer(String)`)
+- Modify: `crates/tandrio/src/tui/app.rs` (`handle_input_key`: Ctrl+Enter **before** bare Enter; `ctrl_char(..., 'o')` → `SteerSubmit`)
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs`
+- Modify: `crates/tandrio/src/tui/overlays/permission.rs` (Ctrl+Enter noop)
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs` (queue compact footer string)
+- Modify: `crates/tandrio/src/session_ui/input.rs` (`dispatch_input`)
+- Modify: `crates/tandrio/src/tui/app.rs` `footer_context_hint` queue line
 - Modify: `README.md`, `README.zh-CN.md`
 - Test: `app.rs` unit tests for keys; `overlays/queue.rs` tests
 
@@ -706,13 +706,13 @@ README (EN + ZH): mid-turn Enter queues without drawing a user bubble; `/steer` 
   - `queue_pane_bare_enter_still_send_now`
   - `permission_ctrl_enter_does_not_confirm`
 
-- [ ] **Step 2: Run** `cargo test -p nanobuild --offline --lib queue_pane_ctrl_enter_is_queue_steer_not_send_now`
+- [ ] **Step 2: Run** `cargo test -p tandrio --offline --lib queue_pane_ctrl_enter_is_queue_steer_not_send_now`
 
 Expected: FAIL (today Ctrl+Enter is Send now).
 
 - [ ] **Step 3: Implement** keys, dispatch, badge, hints, README. Permission overlay: `KeyCode::Enter` with CONTROL is `None` (not `submit_selection`). slash/@ overlays still do not emit `SteerSubmit`. Ctrl+M remains Enter (`ctrl_char(..., 'm')` must not bind steer — existing test `ctrl_char(..., 'm') must not bind /model`).
 
-- [ ] **Step 4: Run** each new test name separately, plus `cargo test -p nanobuild --offline --lib empty_input_up_opens_queue_pane_when_queued`
+- [ ] **Step 4: Run** each new test name separately, plus `cargo test -p tandrio --offline --lib empty_input_up_opens_queue_pane_when_queued`
 
 Expected: PASS.
 
@@ -727,7 +727,7 @@ Expected: PASS.
 - `crates/shell/tests/turn_loop.rs`
 - `crates/shell/tests/cancel.rs`
 - `crates/chat/src/compact.rs` / `crates/chat/tests/persist.rs`
-- `crates/nanobuild/src/session_ui_tests.rs`
+- `crates/tandrio/src/session_ui_tests.rs`
 
 - [ ] **Step 1: Add a deterministic final-boundary gate** between the worker's last empty lease and actor `TurnFinished`; prove a steer admitted there becomes an ordinary queued turn and never appears in the next turn's first request.
 - [ ] **Step 1a: Add a stale-capability gate** where UI captures A's `running_key`, actor finishes A and starts B, then receives Prompt/QueueSteer carrying A. Prompt becomes ordinary waiting and QueueSteer is noop; neither may bind B.
@@ -742,7 +742,7 @@ Expected: PASS.
   cargo test -p chat --offline
   cargo test -p shell --offline --test turn_loop
   cargo test -p shell --offline --test cancel
-  cargo test -p nanobuild --offline
+  cargo test -p tandrio --offline
   ```
 
 - [ ] **Step 7: Run final workspace checks:**

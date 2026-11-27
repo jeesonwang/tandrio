@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use super::actor::SessionActor;
@@ -7,7 +8,7 @@ use super::{
     SessionCommand, SessionEventReceiver, SessionHandle, SessionHub, ShutdownTestHold,
     SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
 };
-use crate::subagents::{PersistedChildConfig, SubagentOrigins};
+use crate::subagents::{PersistedChildConfig, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS};
 use agent::Agent;
 use mcp::McpServerConfig;
 use tokio::sync::mpsc;
@@ -22,11 +23,26 @@ pub(crate) struct PreparedSession {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     origins: SubagentOrigins,
+    root_wait_bounds: tools::WaitBounds,
+    root_max_resident_subagents: usize,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_hold_epoch: Arc<AtomicU64>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
+    task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     pub(crate) handle: SessionHandle,
+}
+
+impl PreparedSession {
+    pub(crate) fn set_subagent_tree_config(
+        &mut self,
+        wait_bounds: tools::WaitBounds,
+        max_resident_subagents: usize,
+    ) {
+        self.root_wait_bounds = wait_bounds;
+        self.root_max_resident_subagents = max_resident_subagents;
+    }
 }
 
 pub(crate) fn prepare_session(
@@ -60,6 +76,7 @@ pub(crate) fn prepare_session(
     let rewind_test_hold = turn_ctx.rewind_test_hold.clone();
     let live_route = turn_ctx.live_route.clone();
     let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
+    let shutdown_hold_epoch = Arc::new(AtomicU64::new(0));
     let subagent_taint_hold = Arc::new(Mutex::new(None::<SubagentTaintTestHold>));
     let accept_send_hold = Arc::new(Mutex::new(None::<SubagentAcceptSendHold>));
     let events = turn_ctx.events.clone();
@@ -81,18 +98,25 @@ pub(crate) fn prepare_session(
     .with_rewind_test_hold(rewind_test_hold)
     .with_live_route(live_route)
     .with_shutdown_test_hold(Arc::clone(&shutdown_test_hold))
+    .with_shutdown_hold_epoch(Arc::clone(&shutdown_hold_epoch))
     .with_event_sender(events)
     .with_rewind(rewind)
     .with_subagents_enabled(subagents_enabled)
     .with_subagent_taint_hold(Arc::clone(&subagent_taint_hold))
     .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
     .with_hub(hub.clone())
-    .with_changes(turn_ctx.changes.clone());
+    .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
+    .with_changes(turn_ctx.changes.clone())
+    .with_live_root_policy(turn_ctx.live_root_policy.clone())
+    .with_caller_taint(turn_ctx.caller_taint.clone());
     if let Some(workspace) = workspace {
         handle = handle
             .with_workspace(workspace.clone())
             .with_authorized_workspace(workspace);
     }
+    let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
+    turn_ctx.bridge.tasks.set_event_sink(task_sink.clone());
+    turn_ctx.bridge.bash.set_event_sink(task_sink);
     PreparedSession {
         agent,
         turn_ctx,
@@ -103,10 +127,14 @@ pub(crate) fn prepare_session(
         mcp_servers,
         reload_seed,
         origins,
+        root_wait_bounds: tools::WaitBounds::default(),
+        root_max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         shutdown_test_hold,
+        shutdown_hold_epoch,
         subagent_taint_hold,
         accept_send_hold,
         hub,
+        task_event_rx,
         handle,
     }
 }
@@ -122,33 +150,39 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         mcp_servers,
         reload_seed,
         origins,
+        root_wait_bounds,
+        root_max_resident_subagents,
+        shutdown_test_hold,
+        shutdown_hold_epoch,
+        subagent_taint_hold,
+        accept_send_hold,
+        hub,
+        task_event_rx,
+        handle,
+    } = prepared;
+    let actor = SessionActor::new(
+        agent,
+        turn_ctx,
+        mailbox,
+        cmd_tx,
+        finished_tx,
+        finished_rx,
+        mcp_servers,
+        reload_seed,
+        origins,
         shutdown_test_hold,
         subagent_taint_hold,
         accept_send_hold,
         hub,
-        handle,
-    } = prepared;
-    tokio::spawn(
-        SessionActor::new(
-            agent,
-            turn_ctx,
-            mailbox,
-            cmd_tx,
-            finished_tx,
-            finished_rx,
-            mcp_servers,
-            reload_seed,
-            origins,
-            shutdown_test_hold,
-            subagent_taint_hold,
-            accept_send_hold,
-            hub,
-        )
-        .run(),
-    );
+        task_event_rx,
+    )
+    .with_subagent_tree_config(root_wait_bounds, root_max_resident_subagents)
+    .with_shutdown_hold_epoch(shutdown_hold_epoch);
+    tokio::spawn(actor.run());
     handle
 }
 
+#[cfg(test)]
 pub(crate) fn spawn(
     agent: Agent,
     turn_ctx: TurnCtx,

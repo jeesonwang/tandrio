@@ -17,14 +17,14 @@ use sampler::{
     SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
 use shell::{
-    session_event_channel, AgentHost, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
-    ClientSubmission, EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind,
-    QueuedPromptView, ReloadConfigError, SessionCommand, SessionEvent, SessionHandle,
-    SessionWiring, StopCause, SubagentBoot, SubagentManager, SubagentParent, SubagentStore,
-    TurnKey, TurnOutcome,
+    session_event_channel, AgentHost, AgentTreeManager, AgentTreeManagerConfig,
+    ChildConfigResolver, ChildSessionConfig, ChildSessionFactory, ClientSubmission,
+    EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind, QueuedPromptView,
+    ReloadConfigError, SessionCommand, SessionEvent, SessionHandle, SessionWiring, StopCause,
+    SubagentBoot, SubagentStore, TurnKey, TurnOutcome,
 };
 use tokio_util::sync::CancellationToken;
-use tools::{AtomicPermission, FileOpLock};
+use tools::{AtomicPermission, FileOpLock, ForkTurns};
 
 const REFUSED_PROMPT: &str = "refused-prompt-drop";
 
@@ -1279,6 +1279,14 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
             source: None,
             generation: 0,
             agent_id: "aa".into(),
+            correlation: shell::session::AgentEventCorrelation {
+                root_session_id: "root".into(),
+                parent_session_id: Some("root".into()),
+                session_id: "aa".into(),
+                agent_path: "/root/aa".into(),
+                turn_id: None,
+                tool_call_id: None,
+            },
             event: Box::new(SessionEvent::TextDelta { text }),
         })
         .is_err(),
@@ -1308,6 +1316,14 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
         source: None,
         generation: 0,
         agent_id: "aa".into(),
+        correlation: shell::session::AgentEventCorrelation {
+            root_session_id: "root".into(),
+            parent_session_id: Some("root".into()),
+            session_id: "aa".into(),
+            agent_path: "/root/aa".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::TextDelta {
             text: "nested".into(),
         }),
@@ -1473,7 +1489,6 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(budget.clone()).with_file_op_lock(FileOpLock::new()),
     );
-    let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
     let store = SubagentStore::open(handle.session_path()).unwrap();
     let body = "t".repeat(2_000);
     let child_release = Arc::new(tokio::sync::Notify::new());
@@ -1484,7 +1499,6 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     let child_go_for_factory = child_go.clone();
     let factory = ChildSessionFactory::new(
         handle.permission(),
-        handle.file_op_lock().unwrap(),
         store.directory().to_path_buf(),
     )
     .with_sampler_factory(move |_| {
@@ -1506,15 +1520,33 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
         }]);
         sampler
     });
-    let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
+    let manager = AgentTreeManager::new(
+        &handle,
+        factory,
+        SubagentBoot::empty(store),
+        Arc::new(UnusedResolver),
+        AgentTreeManagerConfig::default(),
+    );
     let mut events = handle.subscribe().unwrap();
     let parent_turn = send_prompt(&handle, "p-parent", "hold");
     timeout(Duration::from_secs(5), parent_started.notified())
         .await
         .expect("parent sample started");
+    let root_id = handle.session_id();
     timeout(
         Duration::from_secs(5),
-        manager.spawn("child-task".into(), &CancellationToken::new()),
+        manager.spawn_agent(
+            &root_id,
+            "child_task",
+            "child-task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("p-parent"),
+            "call-child-task",
+            &CancellationToken::new(),
+        ),
     )
     .await
     .expect("spawn")
@@ -1550,7 +1582,7 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
         }
     }
     drop(pressure);
-    let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
+    let _ = timeout(Duration::from_secs(3), manager.shutdown_descendants()).await;
     parent_release.notify_one();
     child_release.notify_one();
     let _ = timeout(Duration::from_secs(2), parent_turn).await;
@@ -1909,13 +1941,12 @@ async fn subagent_updated_budget_ends_child_with_error() {
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(budget.clone()).with_file_op_lock(FileOpLock::new()),
     );
-    let lock = handle.file_op_lock().expect("file op lock");
-    let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
     let store = SubagentStore::open(handle.session_path()).unwrap();
     let description_for_child = description.clone();
+    let child_lock_slot: Arc<Mutex<Option<tools::PendingFileOpLock>>> = Arc::new(Mutex::new(None));
+    let child_lock_capture = Arc::clone(&child_lock_slot);
     let factory = ChildSessionFactory::new(
         handle.permission(),
-        lock.clone(),
         store.directory().to_path_buf(),
     )
     .with_sampler_factory(move |_| {
@@ -1932,21 +1963,48 @@ async fn subagent_updated_budget_ends_child_with_error() {
             completed_text("child-done"),
         ]);
         sampler
+    })
+    .on_created(move |child| {
+        if let Some(lock) = child.file_op_lock() {
+            *child_lock_capture.lock().unwrap() = Some(lock.reserve_exclusive());
+        }
     });
-    let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
+    let manager = AgentTreeManager::new(
+        &handle,
+        factory,
+        SubagentBoot::empty(store),
+        Arc::new(UnusedResolver),
+        AgentTreeManagerConfig::default(),
+    );
     let mut events = handle.subscribe().unwrap();
     let parent_turn = send_prompt(&handle, "p-parent", "hold");
     timeout(Duration::from_secs(5), parent_started.notified())
         .await
         .expect("parent sample started");
-    let guard = lock.wait_for_exclusive().await;
+    let root_id = handle.session_id();
     timeout(
         Duration::from_secs(5),
-        manager.spawn("go".into(), &CancellationToken::new()),
+        manager.spawn_agent(
+            &root_id,
+            "go",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("p-parent"),
+            "call-go",
+            &CancellationToken::new(),
+        ),
     )
     .await
     .expect("spawn")
     .expect("child");
+    let guard = child_lock_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("child exclusive lock");
 
     let mut saw_prepared = false;
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2025,7 +2083,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
         }
     }
     drop(pressure);
-    let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
+    let _ = timeout(Duration::from_secs(3), manager.shutdown_descendants()).await;
     parent_release.notify_one();
     let _ = timeout(Duration::from_secs(2), parent_turn).await;
     release_turn(&handle, "p-parent");
@@ -2134,7 +2192,7 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
 }
 
 fn write_held_skill(cwd: &std::path::Path) {
-    let skill_dir = cwd.join(".nanobuild").join("skills").join("heldreview");
+    let skill_dir = cwd.join(".tandrio").join("skills").join("heldreview");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),

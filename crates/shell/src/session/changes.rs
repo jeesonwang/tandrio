@@ -1453,7 +1453,7 @@ fn collapse_pending(inner: &mut Inner) {
         }
         match inner.files.entry(pending.path) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                mark_unconfirmed(entry.get_mut())
+                mark_unconfirmed(entry.get_mut());
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 // No confirmed baseline or latest version, so the text does not
@@ -2989,7 +2989,7 @@ mod tests {
     }
 
     fn bash_background_script(command: &str, call_id: &str) -> ScriptedResponse {
-        let arguments = serde_json::json!({ "command": command, "background": true }).to_string();
+        let arguments = serde_json::json!({ "command": command, "block_until_ms": 0 }).to_string();
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant(
@@ -3085,6 +3085,8 @@ mod tests {
                 context_window_overridden: true,
                 max_completion_tokens: 1024,
                 max_completion_tokens_overridden: true,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: true,
                 auto_compact_threshold_percent: 85,
                 model_discovery: false,
                 models_url: None,
@@ -3404,12 +3406,40 @@ mod tests {
         let config = parent.snapshot_for_subagent().await.expect("child config");
         let factory = crate::ChildSessionFactory::new(
             parent.permission(),
-            parent.file_op_lock().expect("lock"),
             cwd.join("children"),
         )
         .with_changes(parent.changes_ledger().expect("ledger"));
-        let child = factory.create(config.clone()).await.expect("child");
-        let child_b = factory.create(config).await.expect("second child");
+        let make_req = |path: &str, cfg| crate::SpawnRequest {
+            parent_config: cfg,
+            parent_origins: crate::subagents::SubagentOrigins::default(),
+            parent_items: Vec::new(),
+            parent_is_mid_turn: false,
+            parent_session_path: parent.session_path(),
+            parent_session_id: parent.session_id(),
+            parent_path: "/root".into(),
+            root_session_id: parent.session_id(),
+            agent_path: path.into(),
+            initial_task: "child".into(),
+            agent_type: None,
+            fork_turns: tools::ForkTurns::None,
+            model: None,
+            reasoning_effort: None,
+            role_catalog: agent::RoleCatalog::builtin(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            live_root_policy: None,
+            caller_taint: None,
+            inbox_drainer: None,
+            waiting_counter: None,
+            child_control_slot: None,
+        };
+        let (child, _) = factory
+            .create(make_req("/root/child_a", config.clone()))
+            .await
+            .expect("child");
+        let (child_b, _) = factory
+            .create(make_req("/root/child_b", config))
+            .await
+            .expect("second child");
         assert_ne!(child.session_id(), parent.session_id());
         assert_ne!(child_b.session_id(), parent.session_id());
         assert_ne!(child.session_id(), child_b.session_id());
@@ -3551,6 +3581,8 @@ mod tests {
                 context_window_overridden: true,
                 max_completion_tokens: 128,
                 max_completion_tokens_overridden: true,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: true,
                 auto_compact_threshold_percent: 85,
                 model_discovery: false,
                 models_url: None,

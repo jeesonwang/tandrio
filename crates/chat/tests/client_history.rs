@@ -870,8 +870,30 @@ async fn rollback_admission_failure_blocks_writes_to_the_old_inode() {
 }
 
 async fn valid_unterminated_tail() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
+    valid_unterminated_tail_impl(false).await
+}
+
+async fn valid_unterminated_tail_impl(
+    seed_v4: bool,
+) -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
     let (dir, path, chat) = spawn().await;
     chat.push_user_message("existing row".into()).await.unwrap();
+    if seed_v4 {
+        chat.append_agent_message(protocol::AgentMessageDraft {
+            message_id: "seed-msg".into(),
+            sender_session_id: "sess-seed".into(),
+            sender_path: "/root/seed".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("seed-turn".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "seed".into(),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    }
     chat.shutdown_history().await.unwrap();
     let mut history = std::fs::OpenOptions::new()
         .append(true)
@@ -963,7 +985,7 @@ async fn short_client_append_does_not_damage_the_preceding_complete_row() {
 #[tokio::test]
 async fn paid_and_native_appends_keep_a_complete_unterminated_row() {
     for native in [false, true] {
-        let (_dir, path, prefix) = valid_unterminated_tail().await;
+        let (_dir, path, prefix) = valid_unterminated_tail_impl(!native).await;
         let budget = protocol::ContentBudget::new(32, 256 * 1024);
         let writer = ChatStateHandle::load_with_environment_budget(
             path.clone(),
@@ -982,20 +1004,21 @@ async fn paid_and_native_appends_keep_a_complete_unterminated_row() {
         } else {
             let workspace =
                 protocol::ContentWorkspace::reserve_with_items(&budget, 1, 16 * 1024).unwrap();
-            let agent_id = "agent-probe";
-            let submission_id = "submission-probe";
             let message = "paid append after tail";
-            let content = workspace
-                .take(1, agent_id.len() + submission_id.len() + message.len())
-                .unwrap();
+            let content = workspace.take(1, 512).unwrap();
             writer
-                .append_subagent_notice_owned(protocol::SubagentNoticePayload {
-                    draft: protocol::SubagentNoticeDraft {
-                        agent_id: agent_id.into(),
-                        submission_id: submission_id.into(),
-                        status: protocol::SubagentNoticeStatus::Completed,
-                        message: message.into(),
-                        result_truncated: false,
+                .append_agent_message_owned(protocol::AgentMessagePayload {
+                    draft: protocol::AgentMessageDraft {
+                        message_id: "msg-probe".into(),
+                        sender_session_id: "sess-probe".into(),
+                        sender_path: "/root/agent-probe".into(),
+                        recipient_session_id: "sess-root".into(),
+                        recipient_path: "/root".into(),
+                        kind: protocol::AgentMessageKind::TurnResult,
+                        turn_id: Some("submission-probe".into()),
+                        status: Some(protocol::AgentTurnStatus::Completed),
+                        body: message.into(),
+                        truncated: false,
                     },
                     content: Some(content),
                     workspace: Some(workspace),
@@ -1024,8 +1047,8 @@ async fn paid_and_native_appends_keep_a_complete_unterminated_row() {
             ConversationItem::Assistant(item) if native => {
                 item.content == "native append after tail"
             }
-            ConversationItem::SubagentNotice(item) if !native => {
-                item.message == "paid append after tail"
+            ConversationItem::AgentMessage(item) if !native => {
+                item.body == "paid append after tail"
             }
             _ => false,
         });

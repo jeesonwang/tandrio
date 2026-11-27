@@ -1,0 +1,107 @@
+use std::path::PathBuf;
+
+use protocol::ImageSpan;
+
+use crate::settings_menu::SettingId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerDraft {
+    pub text: String,
+    pub image_spans: Vec<ImageSpan>,
+    /// Highest image chip number issued in this draft. Deleting a chip does not lower it.
+    pub image_counter: usize,
+}
+
+pub(crate) fn image_chip_text(number: usize) -> String {
+    format!("[Image #{number}]")
+}
+
+pub(crate) fn image_display_high_water(spans: &[ImageSpan]) -> usize {
+    spans
+        .iter()
+        .filter_map(|span| image_display_number(&span.placeholder))
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn image_display_number(placeholder: &str) -> Option<usize> {
+    let rest = placeholder.strip_prefix("[Image #")?.strip_suffix(']')?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub text: String,
+    pub image_spans: Vec<ImageSpan>,
+    pub command_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueEditThen {
+    None,
+    SendNow,
+    Steer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Line(String),
+    ComposerSubmit(Submission),
+    ResumeSession(PathBuf),
+    DeleteListedSession(PathBuf),
+    RewindConfirm {
+        target: u64,
+    },
+    RewindCancel,
+    DeleteConfirm,
+    DeleteCancel,
+    McpsReconnect {
+        server: String,
+    },
+    SkillsReload,
+    SkillsToggle {
+        name: String,
+    },
+    QueueRemove(String),
+    QueueReorder {
+        prompt_id: String,
+        delta: i32,
+    },
+    QueueTake(String),
+    QueueBeginEdit(String),
+    QueueAbortEdit {
+        drain: bool,
+    },
+    QueueEdit {
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        then: QueueEditThen,
+    },
+    QueueSendNow(String),
+    QueueSteer(String),
+    SteerSubmit,
+    CyclePermission,
+    CycleSetting(SettingId),
+    OpenTasks,
+    TasksSelectPage {
+        owner_session_id: Option<String>,
+        task_id: String,
+        offset: u64,
+    },
+    TasksKill {
+        owner_session_id: Option<String>,
+        task_id: String,
+    },
+    BackgroundActiveBash,
+    CtrlC {
+        queue_edit_aborted: bool,
+        editing_prompt_id: Option<String>,
+        edit_stash: Option<ComposerDraft>,
+    },
+    Eof,
+    Error(String),
+}

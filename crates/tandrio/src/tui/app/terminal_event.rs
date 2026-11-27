@@ -1,0 +1,174 @@
+use super::*;
+
+impl TuiView {
+    pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
+        if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) {
+            return None;
+        }
+        if let Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            ..
+        }) = event
+        {
+            if self.permission.is_none() {
+                self.note_pointer(column, row);
+                return None;
+            }
+        }
+        self.dirty = true;
+        match event {
+            Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
+            Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
+                if let Some(state) = self.permission.as_mut() {
+                    state.expanded = !state.expanded;
+                    state.body_scroll = 0;
+                    self.permission_text_selection = None;
+                }
+                None
+            }
+            Event::Key(key) if ctrl_char(&key, 'c') => {
+                let editing = self.editing_queue.take();
+                let editing_prompt_id = editing.as_ref().map(|session| session.prompt_id.clone());
+                let edit_stash = editing.and_then(|session| session.stash);
+                let queue_edit_aborted = editing_prompt_id.is_some();
+                self.cancel_esc_arm();
+                self.close_modal();
+                self.overlays.copy = None;
+                self.overlays.status = None;
+                self.overlays.agents = None;
+                self.overlays.model = None;
+                self.overlays.effort = None;
+                self.overlays.rename = None;
+                self.overlays.unfocus_queue();
+                Some(InputEvent::CtrlC {
+                    queue_edit_aborted,
+                    editing_prompt_id,
+                    edit_stash,
+                })
+            }
+            Event::Key(key) if ctrl_char(&key, 'd') && self.input.is_empty() => {
+                if self.modal_overlay_open() {
+                    return None;
+                }
+                self.cancel_esc_arm();
+                Some(InputEvent::Eof)
+            }
+            Event::Key(key) if ctrl_char(&key, 'r') => {
+                if self.permission.is_some()
+                    || self.overlays.delete.is_some()
+                    || self.overlays.rewind.is_some()
+                {
+                    return None;
+                }
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/resume".into()))
+            }
+            Event::Key(key) if ctrl_char(&key, 't') => {
+                self.cancel_esc_arm();
+                self.todo_hidden = !self.todo_hidden;
+                None
+            }
+            Event::Key(key) if ctrl_char(&key, '.') => {
+                if self.permission.is_some()
+                    || self.overlays.delete.is_some()
+                    || self.overlays.rewind.is_some()
+                {
+                    return None;
+                }
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/help".into()))
+            }
+            Event::Key(key)
+                if matches!(key.code, KeyCode::Char('?'))
+                    && key.modifiers.is_empty()
+                    && self.question_help_available() =>
+            {
+                self.cancel_esc_arm();
+                Some(InputEvent::Line("/help".into()))
+            }
+            Event::Resize(w, h) => {
+                self.width = w;
+                self.height = h;
+                self.text_selection = None;
+                self.permission_text_selection = None;
+                let _ = self.terminal.resize(Rect::new(0, 0, w, h));
+                None
+            }
+            Event::Paste(_)
+                if self.permission.is_some()
+                    || self.overlays.delete.is_some()
+                    || self.overlays.rewind.is_some() =>
+            {
+                None
+            }
+            Event::Paste(text)
+                if self.overlays.resume.is_some()
+                    || self.overlays.help.is_some()
+                    || self.overlays.settings.is_some()
+                    || self.overlays.skills.is_some()
+                    || self.overlays.mcps.is_some() =>
+            {
+                let page_step = self.overlay_page_step();
+                let ctx = OverlayCtx {
+                    width: self.overlay_view_width(),
+                    height: self.overlay_view_height(),
+                    page_step,
+                    queued: &self.queued,
+                    cwd: &self.cwd,
+                };
+                self.overlays.push_query_chars(text.chars(), ctx);
+                None
+            }
+            Event::Paste(text) if self.overlays.rename.is_some() => {
+                self.cancel_esc_arm();
+                if let Some(overlay) = self.overlays.rename.as_mut() {
+                    overlay.insert_str(&text);
+                }
+                None
+            }
+            Event::Paste(_)
+                if self.overlays.delete.is_some()
+                    || self.overlays.rewind.is_some()
+                    || self.overlays.resume.is_some()
+                    || self.overlays.copy.is_some()
+                    || self.overlays.status.is_some()
+                    || self.overlays.agents.is_some()
+                    || self.overlays.model.is_some()
+                    || self.overlays.effort.is_some()
+                    || self.overlays.tasks.is_some()
+                    || self.overlays.queue_focused() =>
+            {
+                None
+            }
+            Event::Paste(text) => {
+                self.cancel_esc_arm();
+                self.focus = Focus::Input;
+                let home = dirs::home_dir();
+                if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
+                    for path in &paths {
+                        let _ = self
+                            .input
+                            .insert_image(protocol::ImageRef::path(path.display().to_string()));
+                    }
+                    self.input.dismiss_slash();
+                    self.input.dismiss_mention();
+                } else {
+                    self.input.insert_str(&text);
+                }
+                self.sync_mention_list();
+                self.sync_queue_card_slot();
+                None
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Key(key) => {
+                let out = self.dispatch_key(key);
+                self.sync_mention_list();
+                self.sync_queue_card_slot();
+                out
+            }
+            _ => None,
+        }
+    }
+}

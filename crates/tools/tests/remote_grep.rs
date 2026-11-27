@@ -416,7 +416,7 @@ async fn remote_search_respects_parent_gitignore_for_subdirectory() {
 #[tokio::test]
 async fn remote_search_does_not_require_remote_cwd_on_agent_host() {
     let root = PathBuf::from(format!(
-        "/nanobuild-virtual-workspace-{}",
+        "/tandrio-virtual-workspace-{}",
         uuid::Uuid::now_v7()
     ));
     assert!(!root.exists());

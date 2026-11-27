@@ -596,7 +596,7 @@ async fn run(options: Options) -> Result<Report, ()> {
         if bytes.len() > 64 * 1024 {
             return Err(());
         }
-        let dest = state_path.join(".nanobuild");
+        let dest = state_path.join(".tandrio");
         std::fs::create_dir_all(&dest).map_err(|_| ())?;
         std::fs::write(dest.join("config.toml"), bytes).map_err(|_| ())?;
     }
@@ -678,7 +678,7 @@ async fn run(options: Options) -> Result<Report, ()> {
                 2_u32,
                 sdk::schema::v2::InitializeRequest::new(
                     sdk::schema::ProtocolVersion::V2,
-                    typed(json!({"name":"nanobuild-reference-client","version":"foundation"}))?
+                    typed(json!({"name":"tandrio-reference-client","version":"foundation"}))?
                 )
             )?;
             report.status = Status::StdioChildCompleted;

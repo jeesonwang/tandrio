@@ -131,7 +131,7 @@ impl Case {
 fn route() -> RouteSnapshot {
     RouteSnapshot {
         route_name: "local".into(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -139,7 +139,7 @@ fn route() -> RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window: 8_192,
             max_completion_tokens: 1_024,
             context_window_overridden: true,
@@ -149,8 +149,11 @@ fn route() -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     }

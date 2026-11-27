@@ -1,0 +1,632 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use clap::Parser;
+use protocol::{ConversationResponse, ProviderScope, ToolCall};
+use sampler::derive_provider_scope;
+use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
+use shell::{AgentHost, SamplerConfig, SessionEvent, SessionWiring};
+use tandrio::{
+    merge_stdin_prompt, run, run_headless, run_headless_with_event_observer, ApiBackend,
+    AuthScheme, Cli, EnvSnapshot, HeadlessPermission,
+};
+
+fn test_wiring() -> SessionWiring {
+    SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ))
+}
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+fn cwd() -> PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    path
+}
+
+fn tempfile_path() -> PathBuf {
+    cwd().join("session.jsonl")
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(content, tool_calls),
+    }])
+}
+
+fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    }
+}
+
+async fn spawn_headless(
+    scripts: Vec<ScriptedResponse>,
+    permission: Arc<HeadlessPermission>,
+) -> (shell::SessionHandle, PathBuf) {
+    let cwd = cwd();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission,
+        test_wiring(),
+    );
+    (handle, cwd)
+}
+
+async fn run_captured(prompt: &str) -> (i32, String, String) {
+    let (handle, _) = spawn_headless(
+        vec![ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Hel".into(),
+            },
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "lo".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("Hello world", vec![]),
+            },
+        ])],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        prompt.into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    (
+        code,
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn stdout_is_exactly_final_text_not_concatenated_deltas() {
+    // 脚本 TextDelta("Hel"), TextDelta("lo"), Completed("Hello world")  ← 注意 final 不是 delta 拼接
+    let (code, stdout, stderr) = run_captured("hi").await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "Hello world\n");
+    assert!(!stdout.contains("Helo")); // 没有把 delta 拼进 stdout
+    let _ = stderr;
+}
+
+#[tokio::test]
+async fn empty_is_exit_0() {
+    // 空 items（无 reasoning / text / tools）→ Empty，stdout 为空。
+    let (handle, _) = spawn_headless(
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![]),
+        }])],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "hi".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(String::from_utf8_lossy(&stdout).is_empty());
+}
+
+#[tokio::test]
+async fn error_is_exit_1() {
+    // SamplingError::Auth
+    let (handle, _) = spawn_headless(
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::Auth {
+                status: 401,
+                message: "bad key".into(),
+            },
+        }])],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "hi".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stdout).is_empty());
+    assert!(String::from_utf8_lossy(&stderr).contains("auth failed"));
+}
+
+#[tokio::test]
+async fn session_creation_error_is_exit_2_without_sending_prompt() {
+    // resume_path 不存在或 ChatState failing opener；断言 stderr 有原因、sampler submits == 0。
+    let (_sampler, probe) = scripted_handle(vec![completed_text("should not sample")]);
+    let cwd = cwd();
+    let missing = cwd.join("missing.jsonl");
+    let started = AgentHost::new_session(
+        cwd,
+        AgentDefinition::builtin(),
+        SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "grok-4".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
+            provider_scope: derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "grok-4",
+                "https://example.invalid/v1",
+            )
+            .unwrap(),
+        },
+        Arc::new(HeadlessPermission::new(false)),
+        Some(missing),
+        test_wiring(),
+    )
+    .await;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = match started {
+        Ok(handle) => {
+            run_headless(
+                handle,
+                "hi".into(),
+                &mut stdout,
+                &mut stderr,
+                CancellationToken::new(),
+            )
+            .await
+        }
+        Err(err) => {
+            let _ = writeln!(&mut stderr, "{err}");
+            2
+        }
+    };
+
+    assert_eq!(code, 2);
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        !err.is_empty(),
+        "stderr should explain why session init failed"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+
+    let home = tempfile::tempdir().unwrap();
+    let cli = Cli::try_parse_from(["tandrio", "--resume", "-p", "hi"]).unwrap();
+    let env = EnvSnapshot {
+        api_key: Some("k".into()),
+        ..Default::default()
+    };
+    assert_eq!(run(cli, env, Some(home.path().to_path_buf())).await, 2);
+}
+
+#[tokio::test]
+async fn interrupt_sends_cancel_and_exits_1() {
+    let (sampler, probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd(),
+        AgentDefinition::builtin(),
+        sampler,
+        ChatStateHandle::spawn(tempfile_path(), "sys".into())
+            .await
+            .unwrap(),
+        Arc::new(HeadlessPermission::new(false)),
+        test_wiring(),
+    );
+    let interrupt = CancellationToken::new();
+    let cancel_flag = interrupt.clone();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = {
+        let run = run_headless(handle, "hi".into(), &mut stdout, &mut stderr, interrupt);
+        tokio::pin!(run);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_flag.cancel();
+        timeout(Duration::from_secs(2), run).await.unwrap()
+    };
+    assert_eq!(code, 1);
+    assert_eq!(probe.active_requests.load(Ordering::SeqCst), 0);
+    assert!(String::from_utf8_lossy(&stdout).is_empty());
+}
+
+#[tokio::test]
+async fn default_cancels_write_and_bash_without_yes() {
+    let (handle, cwd) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call(
+                        "c1",
+                        "write_file",
+                        r#"{"path":"created.txt","content":"secret"}"#,
+                    ),
+                    tool_call("c2", "bash", r#"{"command":"touch created.txt"}"#),
+                ],
+            ),
+            completed_text("should-not-run"),
+        ],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "do stuff".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stdout).is_empty());
+    assert!(!cwd.join("created.txt").exists());
+    assert!(String::from_utf8_lossy(&stderr).contains("permission denied"));
+}
+
+#[tokio::test]
+async fn default_allows_readonly_without_yes() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c1", "list_dir", r#"{"target_directory":"."}"#)],
+            ),
+            completed_text("listed"),
+        ],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "look".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout), "listed\n");
+    assert!(String::from_utf8_lossy(&stderr).contains("list_dir"));
+}
+
+#[test]
+fn stdin_tty_is_not_read() {
+    assert_eq!(
+        merge_stdin_prompt(Some("p".into()), true, "FROMSTDIN").unwrap(),
+        "p"
+    );
+}
+
+#[test]
+fn stdin_pipe_appended() {
+    assert_eq!(
+        merge_stdin_prompt(Some("p".into()), false, "BODY").unwrap(),
+        "p\nBODY"
+    );
+}
+
+#[test]
+fn stdin_binary_rejected() {
+    assert!(merge_stdin_prompt(None, false, "a\0b").is_err());
+}
+
+#[test]
+fn without_p_print_is_false() {
+    let c = Cli::try_parse_from(["tandrio"]).unwrap();
+    assert!(!c.print);
+}
+
+#[tokio::test]
+async fn headless_prints_attach_skip_notice_to_stderr() {
+    let (handle, cwd) = spawn_headless(
+        vec![completed_text("ok")],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    std::fs::write(cwd.join("bin.dat"), b"ok\0no").unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "@bin.dat".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        err.contains("skipped binary: bin.dat"),
+        "headless must print attach skip notices to stderr, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn bash_output_delta_goes_to_stderr_not_stdout() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"printf 'hello\nworld\n'"}"#,
+                )],
+            ),
+            completed_text("done"),
+        ],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "run".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    let out = String::from_utf8_lossy(&stdout);
+    let err = String::from_utf8_lossy(&stderr);
+    assert_eq!(out, "done\n");
+    assert!(
+        err.lines().any(|line| line == "hello"),
+        "stderr must contain streamed bash line, got {err}"
+    );
+    assert!(!out.contains("hello"));
+}
+
+#[tokio::test]
+async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unconfirmed() {
+    let (handle, _) = spawn_headless(
+        vec![completed_text("all done")],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let tasks = handle.tasks().expect("tasks registry");
+    let task_id = tasks.insert_test_task(
+        "sleep 100",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    tasks.mark_cleanup_unconfirmed(&task_id);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "run".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 1, "exit code 0 must map to 1 when cleanup_unconfirmed is non-empty");
+    assert_eq!(String::from_utf8_lossy(&stdout), "all done\n");
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        err.contains(&task_id),
+        "stderr must include unconfirmed task id {task_id}, got: {err}"
+    );
+
+    let (handle2, _) = spawn_headless(
+        vec![completed_text("cancelled turn")],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let tasks2 = handle2.tasks().expect("tasks registry");
+    let task_id2 = tasks2.insert_test_task(
+        "sleep 200",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    tasks2.mark_cleanup_unconfirmed(&task_id2);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut stdout2 = Vec::new();
+    let mut stderr2 = Vec::new();
+    let code2 = run_headless(
+        handle2,
+        "run".into(),
+        &mut stdout2,
+        &mut stderr2,
+        cancel,
+    )
+    .await;
+    assert_eq!(code2, 1, "non-zero exit code stays non-zero");
+    let err2 = String::from_utf8_lossy(&stderr2);
+    assert!(
+        err2.contains(&task_id2),
+        "stderr must include unconfirmed task id {task_id2}, got: {err2}"
+    );
+}
+
+#[tokio::test]
+async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout() {
+    let cwd = cwd();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "bash",
+                r#"{"command":"printf 'headless-bg-done\n'","block_until_ms":0}"#,
+            )],
+        ),
+        completed_text("background task launched successfully"),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(HeadlessPermission::new(true)),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "launch background".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(code, 0, "headless run should exit 0");
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "background task launched successfully\n",
+        "stdout must contain exactly the model's text without wake turns or extra text"
+    );
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        2,
+        "only 2 submits (prompt -> tool, tool result -> text); auto_wake=false must not start follow-up wake turns"
+    );
+}
+
+#[tokio::test]
+async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_exits_1() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c-bg-1",
+                    "bash",
+                    r#"{"command":"printf 'bg-corr-ok\n'","block_until_ms":0}"#,
+                )],
+            ),
+            completed_text("root clean text"),
+        ],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let root_session_id = handle.session_id();
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release,
+        fail_with: Some("root local teardown failed".into()),
+    }));
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut events = Vec::new();
+    let code = run_headless_with_event_observer(
+        handle,
+        "run bg".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+        |ev| events.push(ev.clone()),
+    )
+    .await;
+
+    let out = String::from_utf8_lossy(&stdout);
+    let err = String::from_utf8_lossy(&stderr);
+    assert_eq!(code, 1, "root cleanup failure must exit 1; stderr:\n{err}");
+    assert_eq!(out, "root clean text\n");
+    assert!(
+        err.contains("root local teardown failed"),
+        "stderr must report root cleanup error:\n{err}"
+    );
+
+    let started_corr = events
+        .iter()
+        .find_map(|ev| match ev {
+            SessionEvent::TaskStarted {
+                tool_call_id,
+                correlation,
+                ..
+            } if tool_call_id.as_deref() == Some("c-bg-1") => correlation.clone(),
+            _ => None,
+        })
+        .expect("expected TaskStarted with AgentEventCorrelation");
+    assert_eq!(started_corr.root_session_id, root_session_id);
+    assert_eq!(started_corr.parent_session_id, None);
+    assert_eq!(started_corr.session_id, root_session_id);
+    assert_eq!(started_corr.agent_path, "/root");
+    assert!(started_corr
+        .turn_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty()));
+    assert_eq!(started_corr.tool_call_id.as_deref(), Some("c-bg-1"));
+}
+

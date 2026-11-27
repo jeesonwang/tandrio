@@ -108,7 +108,7 @@ async fn start(version: ProtocolFlavor, negotiated: bool) -> (AcpTestRig, Probes
     let mut rig =
         AcpTestRig::start_with_factory(version, acp::ServerLimits::default(), factory, home).await;
     if negotiated {
-        rig.set_client_capabilities(json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}}}));
+        rig.set_client_capabilities(json!({"_meta":{"tandrio":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}}}));
     }
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
@@ -254,7 +254,7 @@ fn session_transcript(rig: &AcpTestRig, session: &str) -> String {
         .cwd()
         .parent()
         .expect("home")
-        .join(".nanobuild")
+        .join(".tandrio")
         .join("sessions");
     let path = std::fs::read_dir(&root)
         .unwrap_or_else(|error| panic!("sessions dir {}: {error}", root.display()))
@@ -318,7 +318,7 @@ async fn commands_and_skills_refresh() {
 
     let unnegotiated_extension = rig
         .call(
-            "_nanobuild/queue",
+            "_tandrio/queue",
             json!({"sessionId": session, "text": "later"}),
         )
         .await;
@@ -364,14 +364,14 @@ async fn commands_and_skills_refresh() {
     );
     let queued = negotiated
         .call(
-            "_nanobuild/queue",
+            "_tandrio/queue",
             json!({"sessionId": session, "text": "not-a-turn-yet"}),
         )
         .await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
     let ended = negotiated
         .call(
-            "_nanobuild/steer",
+            "_tandrio/steer",
             json!({"sessionId": session, "text": "nope", "promptId": "missing", "generation": 1}),
         )
         .await;
@@ -381,7 +381,7 @@ async fn commands_and_skills_refresh() {
     );
     let killed = negotiated
         .call(
-            "_nanobuild/tasks/kill",
+            "_tandrio/tasks/kill",
             json!({"sessionId": session, "taskId": "missing"}),
         )
         .await;
@@ -460,7 +460,7 @@ fn session_jsonl(rig: &AcpTestRig, session: &str) -> std::path::PathBuf {
         .cwd()
         .parent()
         .expect("home")
-        .join(".nanobuild")
+        .join(".tandrio")
         .join("sessions");
     std::fs::read_dir(&root)
         .unwrap_or_else(|error| panic!("sessions dir {}: {error}", root.display()))
@@ -611,7 +611,7 @@ async fn idle_queue_waits_for_the_write_barrier() {
     rig.gate().pause();
     rig.begin_call_id(
         "queue-1",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "later-body"}),
     )
     .await;
@@ -731,7 +731,7 @@ async fn exit_keeps_the_sampler_gate_until_close_finishes() {
     wait_until(|| rig.response_ticket_ready("exit-1")).await;
     rig.begin_call_id(
         "queue-during-exit",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "should-not-sample"}),
     )
     .await;
@@ -866,7 +866,7 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
     rig.gate().pause();
     rig.begin_call_id(
         "queue-v1",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "v1-body"}),
     )
     .await;
@@ -929,7 +929,7 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
     )
     .await;
     rig.set_client_capabilities(
-        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+        json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
@@ -944,7 +944,7 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
         .to_string();
     rig.begin_call_id(
         "queue-hold",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "hold-body"}),
     )
     .await;
@@ -1069,7 +1069,7 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
     )
     .await;
     rig.set_client_capabilities(
-        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+        json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
@@ -1091,7 +1091,7 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
         .expect("standard turn did not reach the sampler");
     rig.begin_call_id(
         "queue-during",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "queued-turn"}),
     )
     .await;
@@ -1147,7 +1147,7 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
     )
     .await;
     rig.set_client_capabilities(
-        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+        json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
@@ -1163,7 +1163,7 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
     rig.gate().pause();
     rig.begin_call_id(
         "queue-echo",
-        "_nanobuild/queue",
+        "_tandrio/queue",
         json!({"sessionId": session, "text": "echo-body"}),
     )
     .await;
@@ -1173,7 +1173,7 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
             rig.cwd()
                 .parent()
                 .expect("home")
-                .join(".nanobuild")
+                .join(".tandrio")
                 .join("sessions"),
         )
         .ok()

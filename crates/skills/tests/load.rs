@@ -51,7 +51,7 @@ fn catalog_at(cwd: &Path, config: SkillsConfig) -> skills::SkillCatalog {
 }
 
 fn native_root(tmp: &Path) -> PathBuf {
-    tmp.join(".nanobuild").join("skills")
+    tmp.join(".tandrio").join("skills")
 }
 
 fn chmod_file(path: &Path, mode: u32) {

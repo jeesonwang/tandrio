@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::pin::Pin;
+
 mod actor;
 mod changes;
 mod client_prompt;
@@ -10,7 +13,6 @@ pub use config_commit::{CommittedConfig, PermissionMode, SessionConfigChange};
 mod compact_policy;
 mod event_identity;
 mod events;
-pub(crate) use events::{discard_unforwarded_terminal, event_payload_bytes};
 mod processing;
 pub use processing::{
     ChildCompletionAdmission, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
@@ -26,6 +28,7 @@ mod route_tests;
 mod spawn;
 mod stationarity;
 mod steer;
+pub mod tasks;
 pub mod tool_calls;
 pub mod turn;
 
@@ -34,32 +37,40 @@ pub use client_prompt::ClientSubmission;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
-    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
-    NoticeCallback, PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
-    RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
-    SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FollowUpRoute,
+    ForkSnapshot, LiveRouteConfig, NextAgentTurn, PendingTurnTransition, RestoredQueueItem,
+    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
+    SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
+    TurnPreparation, TurnRequest,
 };
 pub use compact::{
-    fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
-    COMPACTION_TERMINAL_UNDELIVERED, SUMMARY_BUDGET_RESERVE_TOKENS,
+    fail_next_compaction_identity, format_runtime_compaction_reminder,
+    script_compaction_notify_faults, CompactionNotifyFault, COMPACTION_TERMINAL_UNDELIVERED,
+    SUMMARY_BUDGET_RESERVE_TOKENS,
 };
+pub use tools::ShutdownCleanupReport;
 
 /// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
 /// stop, not a model failure the parent can reload.
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
-pub(crate) use events::WeakSessionEventSender;
+pub(crate) use events::{event_payload_bytes, WeakSessionEventSender};
 pub use events::{
-    session_event_channel, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
-    EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView, RouteUsageOrigin,
-    SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation, SessionSendError,
-    StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
+    session_event_channel, AgentEventCorrelation, CompactionSummaryOp, CompactionTerminal,
+    EventDeliveryPolicy, EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView,
+    RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation,
+    SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
 };
+pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
-    SubmittedSkill,
+    SubmittedSkill, TreeCleanupCoordinator,
 };
+pub use handle::DeleteError;
 pub use rewind_state::RewindState;
+pub use tasks::{
+    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
+};
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
     thinking_for_snapshot, RouteMemoryState,
@@ -67,17 +78,17 @@ pub(crate) use route_bind::{
 pub use route_bind::{
     clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
 };
-pub(crate) use spawn::{prepare_session, spawn, start_prepared, PreparedSession};
+pub(crate) use spawn::{prepare_session, start_prepared, PreparedSession};
+#[cfg(test)]
+pub(crate) use spawn::spawn;
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     UNFINISHED_TASKS_REMINDER,
 };
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use chat::ChatStateHandle;
@@ -141,22 +152,6 @@ pub struct SubagentAcceptSendHold {
     pub sent: Arc<Notify>,
 }
 
-/// Fires after a notice is durable and before it is visible to `wait`.
-#[derive(Clone)]
-pub struct NoticePublishHold {
-    pub persisted: Arc<Notify>,
-    pub release: Arc<Notify>,
-}
-
-/// Fires after `announce` and before `AppendSubagentNotice` returns.
-///
-/// `wait` can claim while this is held. Aggregate status must already be stored.
-#[derive(Clone)]
-pub struct NoticeAnnounceHold {
-    pub announced: Arc<Notify>,
-    pub release: Arc<Notify>,
-}
-
 /// Parent prompts that are queued and not yet leased for injection.
 pub struct ParentInputWatch {
     pending: AtomicBool,
@@ -180,88 +175,6 @@ impl ParentInputWatch {
 
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn notify(&self) -> &Notify {
-        &self.notify
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NoticeWake {
-    #[allow(dead_code)]
-    pub seq: u64,
-    pub agent_id: String,
-}
-
-pub(crate) struct NoticeBoard {
-    /// Held across the status write and the queue push so `lookup` cannot
-    /// observe a terminal status before the notice is claimable.
-    visible: Mutex<()>,
-    queue: Mutex<VecDeque<NoticeWake>>,
-    announced: Mutex<BTreeSet<u64>>,
-    truncated: AtomicBool,
-    notify: Notify,
-}
-
-impl NoticeBoard {
-    const MAX_UNOBSERVED: usize = 64;
-
-    fn new() -> Self {
-        Self {
-            visible: Mutex::new(()),
-            queue: Mutex::new(VecDeque::new()),
-            announced: Mutex::new(BTreeSet::new()),
-            truncated: AtomicBool::new(false),
-            notify: Notify::new(),
-        }
-    }
-
-    pub(crate) fn lock_visible(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.visible
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// `prepare` runs after the notice is accepted and before it is queued.
-    /// Waiters are woken only after both are visible.
-    pub(crate) fn announce_after(&self, seq: u64, agent_id: &str, prepare: impl FnOnce()) {
-        let _visible = self.lock_visible();
-        let mut announced = self
-            .announced
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !announced.insert(seq) {
-            return;
-        }
-        prepare();
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.push_back(NoticeWake {
-            seq,
-            agent_id: agent_id.to_string(),
-        });
-        while queue.len() > Self::MAX_UNOBSERVED {
-            queue.pop_front();
-            self.truncated.store(true, Ordering::SeqCst);
-        }
-        drop(queue);
-        drop(announced);
-        drop(_visible);
-        self.notify.notify_waiters();
-    }
-
-    pub(crate) fn claim(&self) -> (Vec<NoticeWake>, bool) {
-        let _visible = self.lock_visible();
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let items: Vec<_> = queue.drain(..).collect();
-        let truncated = self.truncated.swap(false, Ordering::SeqCst);
-        (items, truncated)
     }
 
     pub(crate) fn notify(&self) -> &Notify {
@@ -385,6 +298,7 @@ impl AdmissionMirror {
 pub(crate) type ChildTurnAdmission =
     Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>;
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
+type TurnEndedHook = Arc<dyn Fn(&str, &TurnOutcome) + Send + Sync>;
 type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
@@ -451,19 +365,16 @@ impl Drop for ImmediateTurnOwner {
 pub(crate) struct SessionHub {
     immediate_cancel: Arc<Mutex<Weak<ImmediateTurnCancel>>>,
     pub parent_input: Arc<ParentInputWatch>,
-    pub notices: Arc<NoticeBoard>,
-    pub notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
-    pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
     pub steer_resolve_hold: Arc<Mutex<Option<SteerResolveTestHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub queue_preview: Arc<Mutex<Arc<QueuePreviews>>>,
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
+    pub turn_ended: Arc<Mutex<Option<TurnEndedHook>>>,
     pub turn_admission: Arc<Mutex<Option<ChildTurnAdmission>>>,
     pub disabled_providers: Arc<Mutex<Arc<DisabledProviderReader>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
-    /// Test hook. The next N parent notice appends fail before they touch the transcript.
-    pub notice_failures: Arc<AtomicUsize>,
+    pub root_shutdown_clean: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SessionHub {
@@ -500,18 +411,16 @@ impl SessionHub {
         Self {
             immediate_cancel: Arc::new(Mutex::new(Weak::new())),
             parent_input: Arc::new(ParentInputWatch::new()),
-            notices: Arc::new(NoticeBoard::new()),
-            notice_hold: Arc::new(Mutex::new(None)),
-            announce_hold: Arc::new(Mutex::new(None)),
             steer_resolve_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             queue_preview: Arc::new(Mutex::new(QueuePreviews::empty_shared())),
             prompt_started: Arc::new(Mutex::new(None)),
+            turn_ended: Arc::new(Mutex::new(None)),
             turn_admission: Arc::new(Mutex::new(None)),
             disabled_providers: Arc::new(Mutex::new(Arc::new(|visit| visit(&BTreeSet::new())))),
             before_delete: Arc::new(Mutex::new(None)),
-            notice_failures: Arc::new(AtomicUsize::new(0)),
+            root_shutdown_clean: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -520,22 +429,6 @@ impl SessionHub {
             .disabled_providers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = providers;
-    }
-
-    pub(crate) fn take_injected_notice_failure(&self) -> bool {
-        loop {
-            let current = self.notice_failures.load(Ordering::SeqCst);
-            if current == 0 {
-                return false;
-            }
-            if self
-                .notice_failures
-                .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return true;
-            }
-        }
     }
 }
 
@@ -603,6 +496,20 @@ pub struct TurnCtx {
     pub executor_session_id: String,
     /// Prompt index for the active turn. Tool dedup pairs it with the call id.
     pub change_turn: Arc<Mutex<String>>,
+    /// Whether background task completion triggers synthetic wake turns.
+    pub background_task_auto_wake: bool,
+    /// Shared background task delivery coordinator.
+    pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
+    /// Optional agent inbox drainer for safe-point draining & atomic turn chaining.
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    /// Active turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
+    pub current_turn_id: Arc<Mutex<Option<String>>>,
+    /// Shared live root policy for monotonic runtime policy tightening across child sessions.
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    /// Dispatch-time caller-taint origin binder for user turns and agent wakes.
+    pub caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
+    /// Optional base correlation metadata for `TaskStarted`/`TaskCompleted` events.
+    pub event_correlation: Option<AgentEventCorrelation>,
 }
 
 pub struct RunningTurn {
@@ -619,9 +526,15 @@ pub struct RunningTurn {
     pub injection_closed: bool,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
+    pub is_synthetic_wake: bool,
+    pub execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl TurnCtx {
+    pub fn idle_tasks_coordinator() -> Arc<Mutex<SessionTaskCoordinator>> {
+        Arc::new(Mutex::new(SessionTaskCoordinator::new()))
+    }
+
     pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
         Arc::new(Mutex::new(None))
     }
@@ -636,6 +549,19 @@ impl TurnCtx {
 
     pub fn idle_change_turn() -> Arc<Mutex<String>> {
         Arc::new(Mutex::new(String::new()))
+    }
+
+    pub fn idle_current_turn_id() -> Arc<Mutex<Option<String>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    pub fn effective_policy(&self) -> SessionPolicy {
+        match &self.live_root_policy {
+            Some(live) => self
+                .policy
+                .tighten_with(&live.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
+            None => self.policy.clone(),
+        }
     }
 
     pub(crate) async fn emit_usage(&self) {
@@ -1246,7 +1172,7 @@ impl ExtensionOps {
             .lock()
             .expect("skills_config")
             .enabled;
-        if enabled && catalog.expose_load_skill() {
+        if enabled && catalog.expose_load_skill() && bridge.tool_scope().allows("load_skill") {
             bridge.set_skill_loader(Some(catalog));
         } else {
             bridge.set_skill_loader(None);
@@ -1256,7 +1182,11 @@ impl ExtensionOps {
     pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
         let tools = bridge.snapshot();
         let skills = self.skills();
-        let extension_context = crate::skill_extension_context(&skills);
+        let extension_context = if bridge.tool_scope().allows("load_skill") {
+            crate::skill_extension_context(&skills)
+        } else {
+            String::new()
+        };
         crate::ExtensionTurnSnapshot {
             tools,
             skills,

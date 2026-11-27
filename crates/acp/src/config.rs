@@ -243,7 +243,7 @@ pub fn legacy_model_change(id: &str) -> AcpResult<SessionConfigChange> {
 }
 /// Both initialize peers advertise the versioned extension before this gate is used.
 pub fn legacy_model_selection(capabilities: &serde_json::Value) -> bool {
-    let extension = &capabilities["_meta"]["nanobuild"];
+    let extension = &capabilities["_meta"]["tandrio"];
     extension["version"] == 1 && extension["legacyModelSelection"].is_object()
 }
 

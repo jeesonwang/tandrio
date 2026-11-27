@@ -66,6 +66,8 @@ async fn provider_errors_are_safe_with_trace_logging() {
         models_inherit_request_config: false,
         include_stream_options: false,
         accepts_images: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         generation: 0,
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,

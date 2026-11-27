@@ -19,9 +19,9 @@
 - 不改 Conversation 抽取（6 条消息、1 MiB 尾扫）、`←`/`→` 展开、点选、Enter resume、搜索、删除。
 - 产品 Resume 路径不得再调用 `medium()`：`render_resume_modal`、`resume_list_view_rows`，以及任何算 Resume 窗高的函数。
 - `full()` 宽高 = 屏减 2，不要 `.max(min_width)`，不要 `saturating_sub(4)`，不要 max 140。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`（filter 不要有空格）。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`（filter 不要有空格）。
 - 每个任务单独提交；不要 `git add .`。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 
 ---
 
@@ -29,8 +29,8 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/modal_window.rs` | `ModalSizing::full()`、`fill` 字段、`compute_modal_dims` 独立分支 |
-| `crates/nanobuild/src/tui/app.rs` | Resume 用 `full()`；`resume_list_view_rows`；`resume_sync_scroll`；滚动条按叶子数 |
+| `crates/tandrio/src/tui/modal_window.rs` | `ModalSizing::full()`、`fill` 字段、`compute_modal_dims` 独立分支 |
+| `crates/tandrio/src/tui/app.rs` | Resume 用 `full()`；`resume_list_view_rows`；`resume_sync_scroll`；滚动条按叶子数 |
 | `README.md` / `README.zh-CN.md` | `/resume` 近全屏，不写居中 |
 
 执行顺序：**T1 → T2 → T3**。
@@ -40,7 +40,7 @@
 ### Task 1: `ModalSizing::full()` 几何
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/modal_window.rs`（`ModalSizing`、`compute_modal_dims`、tests）
+- Modify: `crates/tandrio/src/tui/modal_window.rs`（`ModalSizing`、`compute_modal_dims`、tests）
 - Test: 同文件 `mod tests`
 
 **Interfaces:**
@@ -104,7 +104,7 @@
 
 - [ ] **Step 2: 跑测确认失败**
 
-Run: `cargo test -p nanobuild --lib --offline full_fills_terminal_minus_one_cell_gutter full_does_not_lift_width_with_medium_min_on_narrow_terminal -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline full_fills_terminal_minus_one_cell_gutter full_does_not_lift_width_with_medium_min_on_narrow_terminal -- --nocapture`
 
 Expected: FAIL 编译（`no function or associated item named full` / `no field fill`）。
 
@@ -142,14 +142,14 @@ Expected: FAIL 编译（`no function or associated item named full` / `no field 
 
 - [ ] **Step 4: 跑测确认通过**
 
-Run: `cargo test -p nanobuild --lib --offline full_fills_terminal_minus_one_cell_gutter full_does_not_lift_width_with_medium_min_on_narrow_terminal large_is_wider_than_medium_and_centered too_small_does_not_draw -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline full_fills_terminal_minus_one_cell_gutter full_does_not_lift_width_with_medium_min_on_narrow_terminal large_is_wider_than_medium_and_centered too_small_does_not_draw -- --nocapture`
 
 Expected: PASS。`large()` 仍 90×26。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs
+git add crates/tandrio/src/tui/modal_window.rs
 git commit -m "feat(tui): add ModalSizing::full for near-fullscreen popups"
 ```
 
@@ -158,7 +158,7 @@ git commit -m "feat(tui): add ModalSizing::full for near-fullscreen popups"
 ### Task 2: Resume 绘制和 Page 步长走 `full()`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`render_resume_modal` 的 `sizing`；`resume_list_view_rows`）
+- Modify: `crates/tandrio/src/tui/app.rs`（`render_resume_modal` 的 `sizing`；`resume_list_view_rows`）
 - Test: 同文件 `mod tests`
 
 **Interfaces:**
@@ -218,7 +218,7 @@ git commit -m "feat(tui): add ModalSizing::full for near-fullscreen popups"
 
 - [ ] **Step 2: 跑测确认失败**
 
-Run: `cargo test -p nanobuild --lib --offline resume_modal_is_near_fullscreen_on_100x40 resume_page_down_uses_full_list_height_not_medium skills_modal_stays_large_centered_on_100x40 -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_modal_is_near_fullscreen_on_100x40 resume_page_down_uses_full_list_height_not_medium skills_modal_stays_large_centered_on_100x40 -- --nocapture`
 
 Expected: FAIL。今日 Resume `medium()` 在 `100×40` 上 popup 宽 60、高 32；PageDown 步长 25，`selected` 停在 25 而不是 27。
 
@@ -236,14 +236,14 @@ Expected: FAIL。今日 Resume `medium()` 在 `100×40` 上 popup 宽 60、高 3
 
 - [ ] **Step 4: 跑测确认通过**
 
-Run: `cargo test -p nanobuild --lib --offline resume_modal_is_near_fullscreen_on_100x40 resume_page_down_uses_full_list_height_not_medium skills_modal_stays_large_centered_on_100x40 resume_picker_overlays_history_and_emits_selected_path resume_modal_click_outside_closes_pending_delete -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_modal_is_near_fullscreen_on_100x40 resume_page_down_uses_full_list_height_not_medium skills_modal_stays_large_centered_on_100x40 resume_picker_overlays_history_and_emits_selected_path resume_modal_click_outside_closes_pending_delete -- --nocapture`
 
 Expected: PASS。点 `(0,0)` 仍在 `popup_area` 外。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): size the resume modal to the full terminal"
 ```
 
@@ -252,9 +252,9 @@ git commit -m "feat(tui): size the resume modal to the full terminal"
 ### Task 3: 展开置顶、滚动条按叶子数、README
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`resume_sync_scroll`、绘制、键盘、滚轮）
+- Modify: `crates/tandrio/src/tui/app.rs`（`resume_sync_scroll`、绘制、键盘、滚轮）
 - Modify: `README.md`、`README.zh-CN.md`
-- Test: `crates/nanobuild/src/tui/app.rs` `mod tests`
+- Test: `crates/tandrio/src/tui/app.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: T2 的 `full()` Resume；现有 `ensure_visible`、`scrollbar_thumb`、`expand_selected_resume_session`
@@ -339,7 +339,7 @@ git commit -m "feat(tui): size the resume modal to the full terminal"
 
 - [ ] **Step 2: 跑测确认失败**
 
-Run: `cargo test -p nanobuild --lib --offline resume_expand_pins_selected_title_to_top resume_expand_does_not_add_scrollbar_gutter_for_three_sessions resume_scrollbar_follows_leaf_index_when_many_sessions -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_expand_pins_selected_title_to_top resume_expand_does_not_add_scrollbar_gutter_for_three_sessions resume_scrollbar_follows_leaf_index_when_many_sessions -- --nocapture`
 
 Expected: FAIL。今日每帧 `ensure_visible` 在 `n <= view` 时把 `scroll` 打回 0，`Pin0` 仍在；`80×16` 上 3 条 + 空预览详情的 `painted_total` > `view_rows`，展开后出现 `█`。
 
@@ -435,18 +435,18 @@ README.zh-CN.md 把
 
 - [ ] **Step 4: 跑测确认通过**
 
-Run: `cargo test -p nanobuild --lib --offline resume_expand_pins_selected_title_to_top resume_expand_does_not_add_scrollbar_gutter_for_three_sessions resume_scrollbar_follows_leaf_index_when_many_sessions resume_arrow_right_expands_codex_details_and_left_collapses resume_click_maps_through_expanded_detail_height resume_detail_hits_use_leaf_index_without_group_id resume_filter_does_not_clear_expanded resume_key_e_types_query_and_does_not_expand -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_expand_pins_selected_title_to_top resume_expand_does_not_add_scrollbar_gutter_for_three_sessions resume_scrollbar_follows_leaf_index_when_many_sessions resume_arrow_right_expands_codex_details_and_left_collapses resume_click_maps_through_expanded_detail_height resume_detail_hits_use_leaf_index_without_group_id resume_filter_does_not_clear_expanded resume_key_e_types_query_and_does_not_expand -- --nocapture`
 
 Expected: PASS。
 
-再跑：`cargo test -p nanobuild --lib --offline -- resume_`
+再跑：`cargo test -p tandrio --lib --offline -- resume_`
 
 Expected: Resume 相关全绿。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/app.rs README.md README.zh-CN.md
 git commit -m "feat(tui): pin expanded resume titles and scrollbar to session rows"
 ```
 

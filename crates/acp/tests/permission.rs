@@ -82,7 +82,7 @@ async fn start_with(
 fn local_route() -> RouteSnapshot {
     RouteSnapshot {
         route_name: "local".into(),
-        model_id: "nanobuild".into(),
+        model_id: "tandrio".into(),
         endpoint: EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -90,7 +90,7 @@ fn local_route() -> RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "nanobuild".into(),
+            model: "tandrio".into(),
             context_window: 8_192,
             max_completion_tokens: 1_024,
             context_window_overridden: true,
@@ -100,8 +100,11 @@ fn local_route() -> RouteSnapshot {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
         },
         reasoning: false,
+        parallel_tool_calls: None,
         startup_thinking: None,
         thinking_map: std::collections::BTreeMap::new(),
     }
@@ -137,15 +140,14 @@ fn read_env() -> ScriptedResponse {
 }
 
 fn spawn_child(message: &str) -> ScriptedResponse {
-    let arguments = serde_json::json!({ "message": message }).to_string();
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse::assistant(
             "",
             vec![ToolCall {
                 id: "spawn-1".into(),
-                name: "spawn_subagent".into(),
-                arguments,
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({ "task_name": "worker", "message": message }).to_string(),
             }],
         ),
     }])

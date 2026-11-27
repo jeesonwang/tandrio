@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 为 nanobuild 实现四个高优先级对齐项：provider reasoning/opaque state 无损往返、权威 usage 校准本地估算、hard-deny 权限规则引擎 + workspace 写边界、prompt 文件快照与 `/rewind`。
+**Goal:** 为 Tandrio 实现四个高优先级对齐项：provider reasoning/opaque state 无损往返、权威 usage 校准本地估算、hard-deny 权限规则引擎 + workspace 写边界、prompt 文件快照与 `/rewind`。
 
-**Architecture:** 扩展 `ConversationItem` 类型契约（新增 Reasoning/BackendToolCall 平级 item、`ProviderScope` 与 UserItem.images），provider opaque state 以不可变、保留原始 JSON 词法字节的 `ProviderRawItem` 持久化，仅允许同 provider scope 的 encoder 解析临时副本做 wire 清洗；sampler 三个 accumulator 捕获 provider state 并以 `items: Vec<ConversationItem>` 形式返回。chat actor 持有 TokenLedger（仅 Complete usage 建立权威基线，meta sidecar 通过 JSONL anchor 校验/恢复增量）。nanobuild-tools 新增 fail-closed 的 `PermissionPolicy`（gitignore 语义 globset，不是 `glob` crate）；**read/list/grep/write/replace/delete 的 `run()` 必须调用 guard**，不能只在 `rules.rs` 里定义。write/delete 工具受 workspace 边界约束。本计划与 Pi 一样没有 OS sandbox，**默认允许 bash**（沿用现有确认 / `--bypass`）；工具层路径 deny 不能声称约束了 shell。用户可显式设置 `bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash。生产 `SessionWiring` 由 `nanobuild` 装配后传入 `AgentHost::new_session_with_max_turns`（含 `/clear`）；host **禁止**在内部 `SessionWiring::new` 丢掉 caller 的 policy。`session_policy_from_app_config` 是 `nanobuild` 的自由函数，不是 `SessionPolicy` 的 inherent 方法。chat/shell 使用稳定 prompt index、每 prompt checkpoint（即使无文件变化）、taint 标记和事务日志实现可恢复 `/rewind`。本阶段新增受 policy、snapshot 与 transaction 保护的 `delete_file`，不交付 `/fork`、OS sandbox 或 rename 工具。
+**Architecture:** 扩展 `ConversationItem` 类型契约（新增 Reasoning/BackendToolCall 平级 item、`ProviderScope` 与 UserItem.images），provider opaque state 以不可变、保留原始 JSON 词法字节的 `ProviderRawItem` 持久化，仅允许同 provider scope 的 encoder 解析临时副本做 wire 清洗；sampler 三个 accumulator 捕获 provider state 并以 `items: Vec<ConversationItem>` 形式返回。chat actor 持有 TokenLedger（仅 Complete usage 建立权威基线，meta sidecar 通过 JSONL anchor 校验/恢复增量）。tandrio-tools 新增 fail-closed 的 `PermissionPolicy`（gitignore 语义 globset，不是 `glob` crate）；**read/list/grep/write/replace/delete 的 `run()` 必须调用 guard**，不能只在 `rules.rs` 里定义。write/delete 工具受 workspace 边界约束。本计划与 Pi 一样没有 OS sandbox，**默认允许 bash**（沿用现有确认 / `--bypass`）；工具层路径 deny 不能声称约束了 shell。用户可显式设置 `bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash。生产 `SessionWiring` 由 `tandrio` 装配后传入 `AgentHost::new_session_with_max_turns`（含 `/clear`）；host **禁止**在内部 `SessionWiring::new` 丢掉 caller 的 policy。`session_policy_from_app_config` 是 `tandrio` 的自由函数，不是 `SessionPolicy` 的 inherent 方法。chat/shell 使用稳定 prompt index、每 prompt checkpoint（即使无文件变化）、taint 标记和事务日志实现可恢复 `/rewind`。本阶段新增受 policy、snapshot 与 transaction 保护的 `delete_file`，不交付 `/fork`、OS sandbox 或 rename 工具。
 
 **Tech Stack:** Rust（Cargo workspace），serde/tokio/async-trait/globset，无新框架。
 
@@ -23,7 +23,7 @@
 - provider raw state 不允许静默截断：单 item 序列化上限 1 MiB、单 response raw state 总量上限 8 MiB；超限返回明确 sampling/persistence error，整轮不持久化部分 provider state。日志只记录 scope、item type/id 和 byte size，绝不打印 raw/encrypted 内容。
 - 规则引擎不是 OS sandbox；bash 无法静态完全约束。默认与 Pi 一样：**打开 bash**，工具层 hard deny / workspace 边界只约束 read/edit/write 工具，不自动禁用 bash。README 必须写明 bash 可以读 `.env`、写出 workspace；不得声称静态 shell 解析提供了文件边界。
 - 用户显式 `bash_requires_sandbox = true` 且没有可用 sandbox 时，任意 bash 才 fail closed 为 Deny（含 `--bypass`）。显式 `tool = "bash"` / `any` 的 Deny 规则在 `--bypass` 下仍然生效。
-- **生产默认（配置测试锁死）：** 空用户配置启用默认敏感 read/edit deny，且 `enforce_boundary = true`（作用于 write_file/search_replace，以及 Task 7 交付后的 delete_file），`bash_enforcement = Unrestricted`。`echo hi` / `git status` / `cargo test` 走现有确认或 `--bypass`，不被 `bash_verdict` 拒绝。`WorkspaceFileConfig` **手写 `Default`**（`enforce_boundary: true`），禁止 `#[derive(Default)]` 把 bool 默认成 false。装配函数是 `nanobuild::session_policy_from_app_config(&AppConfig, &cwd) -> Result<SessionPolicy, ConfigError>`（因 orphan rule 不能给 tools 的 `SessionPolicy` 写 inherent impl）。`SessionPolicy::default()` 仍是测试无规则行为。锁测试必须经 `AgentHost::new_session_with_max_turns`（及 `/clear` 重建）断言，不能只测装配函数。
+- **生产默认（配置测试锁死）：** 空用户配置启用默认敏感 read/edit deny，且 `enforce_boundary = true`（作用于 write_file/search_replace，以及 Task 7 交付后的 delete_file），`bash_enforcement = Unrestricted`。`echo hi` / `git status` / `cargo test` 走现有确认或 `--bypass`，不被 `bash_verdict` 拒绝。`WorkspaceFileConfig` **手写 `Default`**（`enforce_boundary: true`），禁止 `#[derive(Default)]` 把 bool 默认成 false。装配函数是 `tandrio::session_policy_from_app_config(&AppConfig, &cwd) -> Result<SessionPolicy, ConfigError>`（因 orphan rule 不能给 tools 的 `SessionPolicy` 写 inherent impl）。`SessionPolicy::default()` 仍是测试无规则行为。锁测试必须经 `AgentHost::new_session_with_max_turns`（及 `/clear` 重建）断言，不能只测装配函数。
 - 路径 glob 必须使用 gitignore 语义（workspace 增加 `globset = "0.4"`，不要加 `glob = "1"`）。匹配 forms 对齐 Grok `path_match_forms`：**规范化绝对路径、cwd 相对、`./` 相对**；**不要**匹配「仅文件名」，否则无 `/` 的 pattern（`id_rsa`、`*`）会命中任意目录同名文件。`**/.env` 必须匹配 cwd `.env`、`./.env`、`src/.env` 与更深路径。若 globset 对 `**/.env`×相对 `.env` 不匹配，compile 时额外加入去掉 `**/` 前缀的 matcher，并有测试锁死。
 - read/list/grep 的 deny 必须作用于每个实际读取或展示的路径，落点是 `implementations/{read_file,grep,list_dir}.rs` 的 `run()` / `search_file` / `push_entry`，不是只改 `rules.rs`。省略 grep path 不能绕过敏感文件规则。Ask 规则在 preview/同步枚举中不得读内容（跳过该条目）；用户批准或 bypass 后，执行 guard 只批准本次 tool call 中预检实际命中的 Ask rule：带 pattern 的 path rule 绑定 canonical exact path，缺 pattern 的 call-wide Ask 绑定 rule index + 当前 call。Deny 永远不能被 approval token 放行，枚举中新命中的未批准 child-specific Ask 仍跳过。hard deny / workspace boundary 必须在 `preview_summary` 之前判定；Deny 的路径不得被 preview 或 `search_replace::run` 读取。write/delete 的 use-time guard 必须在 `create_dir_all` **之前**以及安全 open/rename/unlink 之前重验 canonical + deny + boundary，并使用 anchored/no-follow 文件操作消除 check/use 竞态。
 - 空 Chat Completions（无 reasoning、无 text、无 tools）仍返回 `TurnOutcome::Empty` 且不持久化空 Assistant。仅有 Reasoning/BackendToolCall 才是 `Completed`。
@@ -38,7 +38,7 @@
 - 本计划不交付 `/fork`、OS sandbox 或 rename 工具。rewind 验收覆盖 `write_file` 新建、write/search_replace 修改与 `delete_file` 删除；agent 经 bash 删除的文件仍因 taint 拒绝文件 rewind。
 - 提交信息遵循现有风格：`feat:` / `fix:` / `test:` 前缀（见 `git log`）。
 - 每次提交前先检查 `git status --short` 与 staged diff，只 stage 当前 Task 的明确文件；命令中的目录级 path 仅在确认目录内没有用户既有/无关更改时使用，绝不能顺带提交未跟踪报告或其他工作树内容。提交前对 **index** 运行 `cargo check --workspace`（或 `git stash --keep-index` 后 check）：工作树全绿但漏 stage 的文件会导致该 commit 无法构建。
-- `SessionWiring` 必须 `pub use` 自 `nanobuild-shell`（现码 `lib.rs` 只导出 `AgentHost`）。后续 Task 只给该结构加字段并扩展 `new()` 默认值，保留 `with_policy` / `with_rewind`；禁止用整段 `impl` 覆盖掉已有方法。
+- `SessionWiring` 必须 `pub use` 自 `tandrio-shell`（现码 `lib.rs` 只导出 `AgentHost`）。后续 Task 只给该结构加字段并扩展 `new()` 默认值，保留 `with_policy` / `with_rewind`；禁止用整段 `impl` 覆盖掉已有方法。
 
 ---
 
@@ -46,28 +46,28 @@
 
 | 文件 | 责任 | 动作 |
 | --- | --- | --- |
-| `crates/nanobuild-types/src/types.rs` | `ApiBackend` 增加 `Hash`（`ProviderScope` 需要） | 修改 |
-| `crates/nanobuild-types/src/conversation.rs` | 类型契约：ProviderScope/ProviderRawItem/ReasoningItem raw/BackendToolCallItem/UserItem.prompt_index+images/TokenUsage 完整性/ConversationResponse.items。本阶段不引入未使用的 `ContentPart` | 修改 |
-| `crates/nanobuild-types/src/conversation/{messages,responses,chat_completions}.rs` | 三个 encoder 对新 item 的渲染 | 修改 |
-| `crates/nanobuild-sampler/src/stream/{mod,messages,responses,chat_completions}.rs` | 三个 accumulator 捕获 opaque state、产出 items | 修改 |
-| `crates/nanobuild-sampler/src/config.rs`、`Cargo.toml` | 运行时 ProviderScope 的单一来源、非敏感 provider_id derivation，并校验 backend/model 一致性；增加 `sha2.workspace = true` | 修改 |
-| `crates/nanobuild-sampler/src/budget.rs` | 估算计入新 item | 修改 |
-| `crates/nanobuild-chat/src/{handle,actor,commands,persist,session_id}.rs` | push_item、schema header、ledger 命令、meta sidecar、会话扫描排除 sidecar | 修改 |
-| `crates/nanobuild-chat/Cargo.toml` | 增加 `serde.workspace = true`（Task 4 起 TokenLedger/RewindPoint/SessionMeta 需要） | 修改 |
-| `crates/nanobuild-chat/src/usage.rs` | TokenLedger + JSONL anchor 校验/恢复 + estimate_items_tokens | 新建 |
-| `crates/nanobuild-chat/src/rewind.rs` | FileSnapshot/RewindPoint/taint/transaction journal/plan_rewind/持久化 | 新建 |
-| `crates/nanobuild-chat/src/compact.rs` | `split_for_compact` 跨过新 item；切点仍落在 User | 修改 |
-| `crates/nanobuild-shell/src/session/{turn,compact}.rs` | 持久化 response.items、record_usage、effective estimate、compact 用 `text()`/`provider_scope`、compact 走 `reseed_after_compaction` | 修改 |
-| `crates/nanobuild-shell/src/session/{mod,commands,actor,handle,tool_calls}.rs` | `SessionWiring`、Rewind 命令（oneshot 不阻塞 UI）、policy 预检先于 preview | 修改 |
-| `crates/nanobuild-shell/src/session/rewind_state.rs` | prompt 级快照生命周期 | 新建 |
-| `crates/nanobuild-shell/src/host.rs`、`lib.rs` | `SessionWiring`（pub use）；`new_session*` 接收 caller wiring，覆盖 scope，不丢 policy/rewind | 修改 |
-| `crates/nanobuild-tools/src/rules.rs` | fail-closed 规则引擎、SessionPolicy、ReadPathGuard/WritePathGuard、write boundary、bash enforceability gate | 新建 |
-| `crates/nanobuild-tools/src/{bridge,paths,permission,preview,lib,tool.rs}` | 注册 delete_file、normalize_path 提为 pub、preview/execute 分阶段 read guard、ToolContext 注入 guards、re-export | 修改 |
-| `crates/nanobuild-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace,delete_file}.rs` | `run()` 在 anchored open/create/write/unlink 前调用 guard；delete_file 新建 | 修改/新建 |
-| `crates/nanobuild-tools/Cargo.toml` | `globset.workspace = true` | 修改 |
-| `crates/nanobuild-agent/src/config.rs`、`crates/nanobuild-agent/tests/prompt.rs` | builtin tool 列表加入 `delete_file`，同步工具名/描述测试 | 修改 |
-| `crates/nanobuild/src/{config,lib,input,session_ui}.rs` | `session_policy_from_app_config`、生产 wiring 传入 host 与 `/clear`、`/rewind` oneshot（`session_busy` 含 rewind_rx） | 修改 |
-| `crates/nanobuild/tests/{headless,session_ui,cli_config}.rs` | `ConversationResponse {` / `SessionWiring` 字面量；空配置经 host 锁 bash + write boundary | 修改 |
+| `crates/tandrio-types/src/types.rs` | `ApiBackend` 增加 `Hash`（`ProviderScope` 需要） | 修改 |
+| `crates/tandrio-types/src/conversation.rs` | 类型契约：ProviderScope/ProviderRawItem/ReasoningItem raw/BackendToolCallItem/UserItem.prompt_index+images/TokenUsage 完整性/ConversationResponse.items。本阶段不引入未使用的 `ContentPart` | 修改 |
+| `crates/tandrio-types/src/conversation/{messages,responses,chat_completions}.rs` | 三个 encoder 对新 item 的渲染 | 修改 |
+| `crates/tandrio-sampler/src/stream/{mod,messages,responses,chat_completions}.rs` | 三个 accumulator 捕获 opaque state、产出 items | 修改 |
+| `crates/tandrio-sampler/src/config.rs`、`Cargo.toml` | 运行时 ProviderScope 的单一来源、非敏感 provider_id derivation，并校验 backend/model 一致性；增加 `sha2.workspace = true` | 修改 |
+| `crates/tandrio-sampler/src/budget.rs` | 估算计入新 item | 修改 |
+| `crates/tandrio-chat/src/{handle,actor,commands,persist,session_id}.rs` | push_item、schema header、ledger 命令、meta sidecar、会话扫描排除 sidecar | 修改 |
+| `crates/tandrio-chat/Cargo.toml` | 增加 `serde.workspace = true`（Task 4 起 TokenLedger/RewindPoint/SessionMeta 需要） | 修改 |
+| `crates/tandrio-chat/src/usage.rs` | TokenLedger + JSONL anchor 校验/恢复 + estimate_items_tokens | 新建 |
+| `crates/tandrio-chat/src/rewind.rs` | FileSnapshot/RewindPoint/taint/transaction journal/plan_rewind/持久化 | 新建 |
+| `crates/tandrio-chat/src/compact.rs` | `split_for_compact` 跨过新 item；切点仍落在 User | 修改 |
+| `crates/tandrio-shell/src/session/{turn,compact}.rs` | 持久化 response.items、record_usage、effective estimate、compact 用 `text()`/`provider_scope`、compact 走 `reseed_after_compaction` | 修改 |
+| `crates/tandrio-shell/src/session/{mod,commands,actor,handle,tool_calls}.rs` | `SessionWiring`、Rewind 命令（oneshot 不阻塞 UI）、policy 预检先于 preview | 修改 |
+| `crates/tandrio-shell/src/session/rewind_state.rs` | prompt 级快照生命周期 | 新建 |
+| `crates/tandrio-shell/src/host.rs`、`lib.rs` | `SessionWiring`（pub use）；`new_session*` 接收 caller wiring，覆盖 scope，不丢 policy/rewind | 修改 |
+| `crates/tandrio-tools/src/rules.rs` | fail-closed 规则引擎、SessionPolicy、ReadPathGuard/WritePathGuard、write boundary、bash enforceability gate | 新建 |
+| `crates/tandrio-tools/src/{bridge,paths,permission,preview,lib,tool.rs}` | 注册 delete_file、normalize_path 提为 pub、preview/execute 分阶段 read guard、ToolContext 注入 guards、re-export | 修改 |
+| `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace,delete_file}.rs` | `run()` 在 anchored open/create/write/unlink 前调用 guard；delete_file 新建 | 修改/新建 |
+| `crates/tandrio-tools/Cargo.toml` | `globset.workspace = true` | 修改 |
+| `crates/tandrio-agent/src/config.rs`、`crates/tandrio-agent/tests/prompt.rs` | builtin tool 列表加入 `delete_file`，同步工具名/描述测试 | 修改 |
+| `crates/tandrio/src/{config,lib,input,session_ui}.rs` | `session_policy_from_app_config`、生产 wiring 传入 host 与 `/clear`、`/rewind` oneshot（`session_busy` 含 rewind_rx） | 修改 |
+| `crates/tandrio/tests/{headless,session_ui,cli_config}.rs` | `ConversationResponse {` / `SessionWiring` 字面量；空配置经 host 锁 bash + write boundary | 修改 |
 | 根 `Cargo.toml` | workspace deps 增加 `globset = "0.4"`（不要加 `glob`）；`serde_json` 启用 `raw_value` 用于从 Responses SSE 捕获原始 item 片段 | 修改 |
 | `README.md` / `README.zh-CN.md` | 默认 bash 可用、工具层路径 deny 不约束 shell、可选 `bash_requires_sandbox`、permission/usage/schema/rewind（不含 fork） | 修改 |
 
@@ -76,17 +76,17 @@
 ### Task 1: 类型契约 — ProviderScope/Reasoning raw/BackendToolCall/images/TokenUsage/Response.items + 三个 encoder
 
 **Files:**
-- Modify: `crates/nanobuild-types/src/types.rs`（`ApiBackend` 增加 `Hash`，否则 `ProviderScope` 无法派生 `Hash`）
-- Modify: `crates/nanobuild-types/src/conversation.rs`
-- Modify: `crates/nanobuild-types/src/conversation/messages.rs`
-- Modify: `crates/nanobuild-types/src/conversation/responses.rs`
-- Modify: `crates/nanobuild-types/src/conversation/chat_completions.rs`
-- Modify: `crates/nanobuild-sampler/src/budget.rs`
-- Modify: `crates/nanobuild-sampler/src/config.rs`、`Cargo.toml`（增加运行时 `provider_scope`；复用 `reqwest::Url` 与 workspace `sha2` 生成 fallback；保留既有 backend/model 字段时必须校验一致）
+- Modify: `crates/tandrio-types/src/types.rs`（`ApiBackend` 增加 `Hash`，否则 `ProviderScope` 无法派生 `Hash`）
+- Modify: `crates/tandrio-types/src/conversation.rs`
+- Modify: `crates/tandrio-types/src/conversation/messages.rs`
+- Modify: `crates/tandrio-types/src/conversation/responses.rs`
+- Modify: `crates/tandrio-types/src/conversation/chat_completions.rs`
+- Modify: `crates/tandrio-sampler/src/budget.rs`
+- Modify: `crates/tandrio-sampler/src/config.rs`、`Cargo.toml`（增加运行时 `provider_scope`；复用 `reqwest::Url` 与 workspace `sha2` 生成 fallback；保留既有 backend/model 字段时必须校验一致）
 - Modify: 根 `Cargo.toml`（workspace `serde_json` 启用 `raw_value`，供 Responses SSE mirror 捕获嵌套 raw item）
-- Modify: `crates/nanobuild-shell/src/{lib,host,session/mod}.rs`（`pub use SessionWiring`；替换 `model: String`；与 Task 3 一起提交）
-- Modify: `crates/nanobuild/src/{config,lib,session_ui}.rs`（`provider_id` 与 ProviderScope 装配；`new_session_with_max_turns` 补 wiring 实参；与 Task 3 一起提交）
-- Test: `crates/nanobuild-types/tests/{messages,responses,chat_completions}.rs`（追加用例）
+- Modify: `crates/tandrio-shell/src/{lib,host,session/mod}.rs`（`pub use SessionWiring`；替换 `model: String`；与 Task 3 一起提交）
+- Modify: `crates/tandrio/src/{config,lib,session_ui}.rs`（`provider_id` 与 ProviderScope 装配；`new_session_with_max_turns` 补 wiring 实参；与 Task 3 一起提交）
+- Test: `crates/tandrio-types/tests/{messages,responses,chat_completions}.rs`（追加用例）
 
 **Interfaces:**
 - Produces（后续任务依赖）：
@@ -105,7 +105,7 @@
 
 - [ ] **Step 1: 写失败测试（类型 + serde 兼容）**
 
-在 `crates/nanobuild-types/src/conversation.rs` 的 `mod tests` 中追加：
+在 `crates/tandrio-types/src/conversation.rs` 的 `mod tests` 中追加：
 
 ```rust
 fn scope(backend: ApiBackend, provider_id: &str, model: &str) -> ProviderScope {
@@ -272,16 +272,16 @@ fn conversation_response_accessors() {
 }
 ```
 
-注意：`ApiBackend` 已定义于 `crates/nanobuild-types/src/types.rs:9`，需在 tests 里 `use super::*; use crate::ApiBackend;`（`lib.rs` 已 re-export `types::*`，确认路径后调整）。**同一处给 `ApiBackend` 加上 `Hash`**，否则 `ProviderScope` 无法派生 `Hash`。`config.rs` 增加可选 `provider_id`；缺省 derivation 必须单测去除 URL query/userinfo，且不得把 API key/env header 纳入 scope 或日志。
+注意：`ApiBackend` 已定义于 `crates/tandrio-types/src/types.rs:9`，需在 tests 里 `use super::*; use crate::ApiBackend;`（`lib.rs` 已 re-export `types::*`，确认路径后调整）。**同一处给 `ApiBackend` 加上 `Hash`**，否则 `ProviderScope` 无法派生 `Hash`。`config.rs` 增加可选 `provider_id`；缺省 derivation 必须单测去除 URL query/userinfo，且不得把 API key/env header 纳入 scope 或日志。
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p nanobuild-types`
+Run: `cargo test -p tandrio-types`
 Expected: 编译失败（`ReasoningItem` 等未定义）。
 
 - [ ] **Step 3: 实现类型**
 
-`crates/nanobuild-types/src/conversation.rs`：
+`crates/tandrio-types/src/conversation.rs`：
 
 ```rust
 use crate::ApiBackend;
@@ -473,20 +473,20 @@ impl ConversationResponse {
 
 在 types 层集中定义 provider-state size helper：Reasoning 有 raw 时只按 `ProviderRawItem::byte_len()` 计一次，没有 raw 时按 encrypted bytes；BackendToolCall 按 raw 原始字节数，普通展示 text 不计入 opaque-state aggregate（仍受请求/SSE/JSONL 总体上限）。sampler/turn 在产生或接收单个 `Completed` response 时校验 per-item + 该 response aggregate；chat load/append 只复用 per-item 校验，不能把整段合法历史误套 8 MiB 的“单 response”上限。任何超限/无效 raw object 都返回 typed error，不能只丢 raw、只留 summary/text 或写入半轮 items。`Debug` 派生可以保留供测试比较，但 production tracing/error formatting 禁止输出完整 `ConversationItem`/raw/encrypted，只输出 redacted metadata。
 
-`nanobuild-sampler::SamplerConfig` 增加同一份 `provider_scope: ProviderScope`；配置加载完成后校验 `scope.backend == api_backend && scope.model == model`。`SamplerHandle::spawn`、三个 accumulator 和 `AgentHost`/`TurnCtx` 都从这份值 clone。测试 helper 也必须显式构造 scope，避免生产路径继续只传 `model: String`。根 `serde_json` workspace dependency 改成 `{ version = "1", features = ["raw_value"] }`，Responses adapter 用 `RawValue` 从 SSE `data` 捕获嵌套 output item 的原始片段；`ProviderRawItem` 自身仍以字符串字段持久化，避免 JSONL load 规范化其内容。
+`tandrio-sampler::SamplerConfig` 增加同一份 `provider_scope: ProviderScope`；配置加载完成后校验 `scope.backend == api_backend && scope.model == model`。`SamplerHandle::spawn`、三个 accumulator 和 `AgentHost`/`TurnCtx` 都从这份值 clone。测试 helper 也必须显式构造 scope，避免生产路径继续只传 `model: String`。根 `serde_json` workspace dependency 改成 `{ version = "1", features = ["raw_value"] }`，Responses adapter 用 `RawValue` 从 SSE `data` 捕获嵌套 output item 的原始片段；`ProviderRawItem` 自身仍以字符串字段持久化，避免 JSONL load 规范化其内容。
 
-fallback derivation 放在 `nanobuild-sampler/src/config.rs`，该 crate 的 Cargo 增加 `sha2.workspace = true`，复用已有 `reqwest::Url`：parse base URL 后清除 username/password/query/fragment，保留规范化 scheme/host/port/path；对 `backend + "\n" + sanitized_url` 做 SHA-256，输出如 `endpoint-<前16个hex>`。函数只返回 digest，不在错误或 tracing 中打印原始 URL；显式 `provider_id` trim 后不得为空。追加测试覆盖 query/userinfo/fragment 攫取不到 scope、同 endpoint 稳定、不同 host/port 不同、API key/header 完全不参与。无需给 nanobuild binary 增加 `sha2` 依赖。
+fallback derivation 放在 `tandrio-sampler/src/config.rs`，该 crate 的 Cargo 增加 `sha2.workspace = true`，复用已有 `reqwest::Url`：parse base URL 后清除 username/password/query/fragment，保留规范化 scheme/host/port/path；对 `backend + "\n" + sanitized_url` 做 SHA-256，输出如 `endpoint-<前16个hex>`。函数只返回 digest，不在错误或 tracing 中打印原始 URL；显式 `provider_id` trim 后不得为空。追加测试覆盖 query/userinfo/fragment 攫取不到 scope、同 endpoint 稳定、不同 host/port 不同、API key/header 完全不参与。无需给 Tandrio binary 增加 `sha2` 依赖。
 
 同时更新现有构造函数：`ConversationItem::user` 需设置 `images: vec![]`、`prompt_index: None`；新增 `ConversationItem::indexed_user(content, prompt_index)`。修复本文件既有测试中所有直接构造 `UserItem`/`ConversationResponse { content, .. }` 的位置。旧 user JSONL 没有 `prompt_index` 时必须反序列化为 `None`。
 
 - [ ] **Step 4: 运行类型测试通过**
 
-Run: `cargo test -p nanobuild-types --lib`
+Run: `cargo test -p tandrio-types --lib`
 Expected: PASS。此时只建立契约 checkpoint，不提交；立即继续 Task 2/3 完成所有调用方迁移。任何 Git commit 都必须保持 `cargo check --workspace` 通过。
 
 - [ ] **Step 5: 写三个 encoder 的失败测试**
 
-在 `crates/nanobuild-types/tests/messages.rs` 追加（沿用该文件已有的构造辅助风格）：
+在 `crates/tandrio-types/tests/messages.rs` 追加（沿用该文件已有的构造辅助风格）：
 
 ```rust
 #[test]
@@ -543,7 +543,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
 }
 ```
 
-`crates/nanobuild-types/tests/responses.rs` 追加：
+`crates/tandrio-types/tests/responses.rs` 追加：
 
 ```rust
 #[test]
@@ -627,7 +627,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
 }
 ```
 
-`crates/nanobuild-types/tests/chat_completions.rs` 追加：
+`crates/tandrio-types/tests/chat_completions.rs` 追加：
 
 ```rust
 #[test]
@@ -665,7 +665,7 @@ Messages 额外增加 `foreign_backend_tool_summary_is_skipped_not_leaked`：构
 
 - [ ] **Step 6: 运行确认失败后实现 encoder**
 
-Run: `cargo test -p nanobuild-types`（Expected: FAIL）
+Run: `cargo test -p tandrio-types`（Expected: FAIL）
 
 `conversation/messages.rs`：在 `for item in &req.items` 循环中引入 pending assistant content 缓冲，`Reasoning` 并入同一条 assistant 消息的 thinking block：
 
@@ -730,7 +730,7 @@ input.push(wire);
 
 - [ ] **Step 7: 更新 budget 估算并跑全量 types/sampler 测试**
 
-`crates/nanobuild-sampler/src/budget.rs` `TokenEstimateBuilder::add_item` 追加两个分支：
+`crates/tandrio-sampler/src/budget.rs` `TokenEstimateBuilder::add_item` 追加两个分支：
 
 ```rust
 ConversationItem::Reasoning(item) => {
@@ -748,12 +748,12 @@ ConversationItem::BackendToolCall(item) => {
 
 `User(item)` 分支每张 image 追加固定 `self.add_text(&"i".repeat(1_200))`（约 300 token/张的保守常量，直接写字面量常量 `const IMAGE_ESTIMATE_CHARS: usize = 1_200;`）。
 
-Run: `cargo test -p nanobuild-types -p nanobuild-sampler`
-Expected: nanobuild-types PASS；若 sampler 尚未迁移，只运行 types 的定向测试并记录这是未提交的工作 checkpoint。不得把已知不可构建状态提交到 Git。
+Run: `cargo test -p tandrio-types -p tandrio-sampler`
+Expected: tandrio-types PASS；若 sampler 尚未迁移，只运行 types 的定向测试并记录这是未提交的工作 checkpoint。不得把已知不可构建状态提交到 Git。
 
 - [ ] **Step 8: 未提交 checkpoint**
 
-Run: `cargo fmt --all -- --check && cargo test -p nanobuild-types`
+Run: `cargo fmt --all -- --check && cargo test -p tandrio-types`
 
 Expected: PASS。保留工作树修改，继续 Task 2/3；首次提交在 Task 3 workspace 全绿之后创建。
 
@@ -762,12 +762,12 @@ Expected: PASS。保留工作树修改，继续 Task 2/3；首次提交在 Task 
 ### Task 2: Sampler 三个 accumulator 产出 items
 
 **Files:**
-- Modify: `crates/nanobuild-sampler/src/stream/messages.rs`
-- Modify: `crates/nanobuild-sampler/src/stream/responses.rs`
-- Modify: `crates/nanobuild-sampler/src/stream/chat_completions.rs`
-- Modify: `crates/nanobuild-sampler/src/stream/mod.rs`（`into_response` 删除或改为辅助）
-- Modify: `crates/nanobuild-sampler/src/actor.rs`（accumulator 构造处、`apply_sse`、`Terminal`、tests）
-- Test: `crates/nanobuild-sampler/tests/{messages_sse,responses_sse,chat_completions_sse}.rs`（文件名以实际存在为准）
+- Modify: `crates/tandrio-sampler/src/stream/messages.rs`
+- Modify: `crates/tandrio-sampler/src/stream/responses.rs`
+- Modify: `crates/tandrio-sampler/src/stream/chat_completions.rs`
+- Modify: `crates/tandrio-sampler/src/stream/mod.rs`（`into_response` 删除或改为辅助）
+- Modify: `crates/tandrio-sampler/src/actor.rs`（accumulator 构造处、`apply_sse`、`Terminal`、tests）
+- Test: `crates/tandrio-sampler/tests/{messages_sse,responses_sse,chat_completions_sse}.rs`（文件名以实际存在为准）
 
 **Interfaces:**
 - Consumes: Task 1 的 `ReasoningItem`、`BackendToolCallItem`、`ConversationResponse::with_items`。
@@ -810,7 +810,7 @@ fn thinking_signature_is_captured_into_reasoning_item() {
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p nanobuild-sampler`
+Run: `cargo test -p tandrio-sampler`
 Expected: 编译失败或新测试 FAIL。
 
 - [ ] **Step 3: 实现 MessagesAccumulator**
@@ -1052,7 +1052,7 @@ pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
 `stream/mod.rs`：删除 `pub fn into_response`（三个 accumulator 不再引用它），并把 `SseParser::push/finish` 迁移为 fallible API；`drain_sse`/retry 路径把超限映射为不可重试的 `SamplingError::Protocol`，日志只记 size。全 workspace `cargo build`，一次性改完所有 `ConversationResponse {` / `.content` / `.tool_calls` / `ConversationRequest {` 字面量，包括：
 
 - 生产：`turn.rs`、**`session/compact.rs:39-46`（补 `provider_scope: ctx.provider_scope.clone()`）与 `:60-62`（`response.text()`）**、**`chat/actor.rs:134` 与 `commands.rs` 的 `BuildRequest`**、`sampler/actor.rs`、`scripted.rs`
-- 测试：`chat/actor.rs:203`、`chat/tests/persist.rs:146,204`、`turn.rs:397`、`turn_loop.rs`、`cancel.rs`、`subscribe.rs`、`crates/nanobuild/tests/{headless,session_ui}.rs`、三套 SSE `req()`、types encoder 测试、budget 测试、`models.rs`
+- 测试：`chat/actor.rs:203`、`chat/tests/persist.rs:146,204`、`turn.rs:397`、`turn_loop.rs`、`cancel.rs`、`subscribe.rs`、`crates/tandrio/tests/{headless,session_ui}.rs`、三套 SSE `req()`、types encoder 测试、budget 测试、`models.rs`
 
 不得留下 `response.content` 字段访问。SamplerConfig 没有 `Default`，14 处 struct literal 都要显式加 `provider_scope`。
 
@@ -1062,7 +1062,7 @@ Responses 测试：fixture `response.completed` 的 `output = [reasoning(含 enc
 
 另加 raw-only reasoning fixture（只有 `type/id/status/unknown_future_field`，无 summary/encrypted_content），断言仍产生 `ReasoningItem { raw: Some(..) }`，JSONL 往返后 `is_empty()==false`，匹配 scope 的 Responses encoder 能回放；不得因当前版本不认识字段而丢弃整个 provider item。
 
-Run: `cargo test -p nanobuild-sampler`
+Run: `cargo test -p tandrio-sampler`
 Expected: PASS。
 
 - [ ] **Step 8: 未提交 checkpoint**
@@ -1076,27 +1076,27 @@ Expected: 若仍有 shell/chat 调用方依赖旧 `ConversationResponse` 字段�
 ### Task 3: Shell 持久化 provider items + compact 兼容
 
 **Files:**
-- Modify: `crates/nanobuild-chat/src/{handle,actor,commands}.rs`（`BuildRequest` 改为 `provider_scope: ProviderScope`）
-- Modify: `crates/nanobuild-chat/src/persist.rs`（`fill_missing_tool_results` 跨过 Reasoning/BackendToolCall）
-- Modify: `crates/nanobuild-chat/src/compact.rs`（`split_for_compact` 回归）
-- Modify: `crates/nanobuild-chat/tests/persist.rs`（`build_request` 新签名；本 Task 还没有 JSONL header）
-- Modify: `crates/nanobuild-shell/src/session/turn.rs`
-- Modify: `crates/nanobuild-shell/src/{lib.rs,host.rs,session/mod.rs}`（`pub use SessionWiring`；`new_session*` 接收 caller wiring）
-- Modify: `crates/nanobuild-shell/src/session/compact.rs`（`format_item` 两新变体；summarizer `ConversationRequest` 补 `provider_scope`；采样结果改 `response.text()`）
-- Modify: `crates/nanobuild-shell/src/session/tool_calls.rs`（仅当编译需要）
-- Modify: `crates/nanobuild/src/{lib,session_ui}.rs`（`new_session_with_max_turns` 补 `wiring` 实参；`/clear` 同一 wiring）
-- Modify: `crates/nanobuild/tests/{headless,session_ui}.rs`、`crates/nanobuild-shell/tests/{turn_loop,cancel,subscribe}.rs`（`SessionWiring` / Response accessors）
-- Test: `crates/nanobuild-shell/src/session/turn.rs` tests / 新增集成测试
+- Modify: `crates/tandrio-chat/src/{handle,actor,commands}.rs`（`BuildRequest` 改为 `provider_scope: ProviderScope`）
+- Modify: `crates/tandrio-chat/src/persist.rs`（`fill_missing_tool_results` 跨过 Reasoning/BackendToolCall）
+- Modify: `crates/tandrio-chat/src/compact.rs`（`split_for_compact` 回归）
+- Modify: `crates/tandrio-chat/tests/persist.rs`（`build_request` 新签名；本 Task 还没有 JSONL header）
+- Modify: `crates/tandrio-shell/src/session/turn.rs`
+- Modify: `crates/tandrio-shell/src/{lib.rs,host.rs,session/mod.rs}`（`pub use SessionWiring`；`new_session*` 接收 caller wiring）
+- Modify: `crates/tandrio-shell/src/session/compact.rs`（`format_item` 两新变体；summarizer `ConversationRequest` 补 `provider_scope`；采样结果改 `response.text()`）
+- Modify: `crates/tandrio-shell/src/session/tool_calls.rs`（仅当编译需要）
+- Modify: `crates/tandrio/src/{lib,session_ui}.rs`（`new_session_with_max_turns` 补 `wiring` 实参；`/clear` 同一 wiring）
+- Modify: `crates/tandrio/tests/{headless,session_ui}.rs`、`crates/tandrio-shell/tests/{turn_loop,cancel,subscribe}.rs`（`SessionWiring` / Response accessors）
+- Test: `crates/tandrio-shell/src/session/turn.rs` tests / 新增集成测试
 
 **Interfaces:**
 - Consumes: Task 1/2 的类型与 `ConversationResponse.items`。
 - Produces: `ChatStateHandle::push_item(item: ConversationItem)`；turn 完成后 items 按序入库。
-- Produces: `SessionWiring { provider_scope: ProviderScope }` 与 `SessionWiring::new(scope)`。`finish_session` / `new_session` / `new_session_with_max_turns` / `new_session_with_handles*` **全部**接收 `wiring: SessionWiring`。`new_session_with_max_turns` **禁止**在内部 `SessionWiring::new(scope)` 丢掉 caller 字段：只把 `wiring.provider_scope` 覆盖为 `sampler.provider_scope.clone()`（sampler 是 scope 单一来源），policy/rewind 原样保留。现码生产入口全走 `new_session_with_max_turns`（`lib.rs:144`、`session_ui.rs:154` 启动、`session_ui.rs:643` `/clear`），测试入口还有 `new_session`（`headless.rs:188`、`session_ui.rs:700`、`subscribe.rs:205`）。Task 5/7 只往结构加字段并扩展 `new()` 默认值，保留 `with_policy`/`with_rewind`。`TurnCtx` 存 `provider_scope`，不再另存可漂移的 `model: String`。`nanobuild-shell/src/lib.rs` `pub use host::SessionWiring`。
+- Produces: `SessionWiring { provider_scope: ProviderScope }` 与 `SessionWiring::new(scope)`。`finish_session` / `new_session` / `new_session_with_max_turns` / `new_session_with_handles*` **全部**接收 `wiring: SessionWiring`。`new_session_with_max_turns` **禁止**在内部 `SessionWiring::new(scope)` 丢掉 caller 字段：只把 `wiring.provider_scope` 覆盖为 `sampler.provider_scope.clone()`（sampler 是 scope 单一来源），policy/rewind 原样保留。现码生产入口全走 `new_session_with_max_turns`（`lib.rs:144`、`session_ui.rs:154` 启动、`session_ui.rs:643` `/clear`），测试入口还有 `new_session`（`headless.rs:188`、`session_ui.rs:700`、`subscribe.rs:205`）。Task 5/7 只往结构加字段并扩展 `new()` 默认值，保留 `with_policy`/`with_rewind`。`TurnCtx` 存 `provider_scope`，不再另存可漂移的 `model: String`。`tandrio-shell/src/lib.rs` `pub use host::SessionWiring`。
 - Produces: `fill_missing_tool_results` 扫描 Assistant 的 tool_calls 时跳过中间的 Reasoning/BackendToolCall，继续匹配随后的 ToolResult；不得在 provider item 处提前结束并合成虚假 `interrupted`。
 
 - [ ] **Step 1: 写失败测试（全链路往返）**
 
-在 `crates/nanobuild-shell/src/session/turn.rs` 的 tests 模块追加（复用现有 `scripted_handle` + `AgentHost::new_session_with_handles` 模式）：
+在 `crates/tandrio-shell/src/session/turn.rs` 的 tests 模块追加（复用现有 `scripted_handle` + `AgentHost::new_session_with_handles` 模式）：
 
 ```rust
 fn scripted_items(items: Vec<ConversationItem>) -> ScriptedResponse {
@@ -1152,12 +1152,12 @@ async fn reasoning_items_are_persisted_in_order() {
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p nanobuild-shell reasoning_items_are_persisted_in_order`
+Run: `cargo test -p tandrio-shell reasoning_items_are_persisted_in_order`
 Expected: FAIL（reasoning 未持久化）。
 
 - [ ] **Step 3: 实现 push_item 与 turn.rs 持久化**
 
-`crates/nanobuild-chat/src/handle.rs`：
+`crates/tandrio-chat/src/handle.rs`：
 
 ```rust
 pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
@@ -1165,7 +1165,7 @@ pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
 }
 ```
 
-`crates/nanobuild-shell/src/session/turn.rs`：将两个 `push_assistant` 分支（:162-190）替换为统一的 items 持久化。**仅有 Reasoning/BackendToolCall、没有可见文本的响应是 Completed，不得先 push 再 Empty：**
+`crates/tandrio-shell/src/session/turn.rs`：将两个 `push_assistant` 分支（:162-190）替换为统一的 items 持久化。**仅有 Reasoning/BackendToolCall、没有可见文本的响应是 Completed，不得先 push 再 Empty：**
 
 ```rust
 let final_text = response.text();
@@ -1213,7 +1213,7 @@ impl SessionWiring {
 }
 ```
 
-`nanobuild-shell/src/lib.rs` 增加 `pub use host::{AgentHost, HostError, SessionWiring};`。
+`tandrio-shell/src/lib.rs` 增加 `pub use host::{AgentHost, HostError, SessionWiring};`。
 
 `finish_session` 的 `model: String` 换成 `wiring: SessionWiring`。`new_session` / `new_session_with_max_turns` / `new_session_with_handles*` 都接收 `wiring: SessionWiring`（不要在 host 内部 `SessionWiring::new` 覆盖 caller）。`new_session_with_max_turns`：
 
@@ -1244,15 +1244,15 @@ Expected: PASS（此步结束 Task 1–3 契约单元完整落地，workspace �
 
 - [ ] **Step 5: 补 compact 无孤立 item 回归测试**
 
-在 `crates/nanobuild-chat/src/compact.rs` tests 追加：items 序列 `[system, user(u1), Reasoning, assistant(a1), user(u2), assistant(a2)]`，`split_for_compact(items, 1)` 断言 `split.tail[0]` 是 User。再追加 compact **之后**的会话形状测试：prefix 被摘要替换后，tail 仍以 User 开头，不得出现「摘要 assistant + 孤立 Reasoning」；reasoning-only 已完成 turn 的 User 后面可以跟 Reasoning，摘要文本只含 `[reasoning]` 标记而不复制 encrypted/raw。
+在 `crates/tandrio-chat/src/compact.rs` tests 追加：items 序列 `[system, user(u1), Reasoning, assistant(a1), user(u2), assistant(a2)]`，`split_for_compact(items, 1)` 断言 `split.tail[0]` 是 User。再追加 compact **之后**的会话形状测试：prefix 被摘要替换后，tail 仍以 User 开头，不得出现「摘要 assistant + 孤立 Reasoning」；reasoning-only 已完成 turn 的 User 后面可以跟 Reasoning，摘要文本只含 `[reasoning]` 标记而不复制 encrypted/raw。
 
-Run: `cargo test -p nanobuild-chat`
+Run: `cargo test -p tandrio-chat`
 Expected: PASS。
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add Cargo.toml crates/nanobuild-types crates/nanobuild-sampler crates/nanobuild-chat crates/nanobuild-shell crates/nanobuild/src/config.rs crates/nanobuild/src/lib.rs crates/nanobuild/src/session_ui.rs crates/nanobuild/tests
+git add Cargo.toml crates/tandrio-types crates/tandrio-sampler crates/tandrio-chat crates/tandrio-shell crates/tandrio/src/config.rs crates/tandrio/src/lib.rs crates/tandrio/src/session_ui.rs crates/tandrio/tests
 git status --short
 git diff --cached --name-only
 git diff --cached --check
@@ -1260,18 +1260,18 @@ cargo check --workspace
 git commit -m "feat: preserve provider-scoped reasoning through session turns"
 ```
 
-`git add crates/nanobuild-chat` 必须包含 `actor.rs`、`commands.rs`、`tests/persist.rs`，不能只加 handle/compact/persist。确认 staged 名单含这些路径后再 commit。
+`git add crates/tandrio-chat` 必须包含 `actor.rs`、`commands.rs`、`tests/persist.rs`，不能只加 handle/compact/persist。确认 staged 名单含这些路径后再 commit。
 
 ---
 
 ### Task 4: TokenLedger 权威 usage 闭环 + meta sidecar
 
 **Files:**
-- Create: `crates/nanobuild-chat/src/usage.rs`
-- Modify: `crates/nanobuild-chat/Cargo.toml`（增加 `serde = { workspace = true, features = ["derive"] }`；现码只有 `serde_json`，否则 TokenLedger/SessionMeta 无法派生）
-- Modify: `crates/nanobuild-chat/src/{lib,actor,commands,handle,persist}.rs`
-- Modify: `crates/nanobuild-shell/src/session/{turn,compact}.rs`
-- Test: `crates/nanobuild-chat/src/usage.rs` tests、shell turn tests
+- Create: `crates/tandrio-chat/src/usage.rs`
+- Modify: `crates/tandrio-chat/Cargo.toml`（增加 `serde = { workspace = true, features = ["derive"] }`；现码只有 `serde_json`，否则 TokenLedger/SessionMeta 无法派生）
+- Modify: `crates/tandrio-chat/src/{lib,actor,commands,handle,persist}.rs`
+- Modify: `crates/tandrio-shell/src/session/{turn,compact}.rs`
+- Test: `crates/tandrio-chat/src/usage.rs` tests、shell turn tests
 
 **Interfaces:**
 - Produces:
@@ -1479,11 +1479,11 @@ fn reseeded_for_items_clears_authoritative_baseline() {
 
 - [ ] **Step 2: 运行确认失败后实现 usage.rs**
 
-Run: `cargo test -p nanobuild-chat usage`（Expected: 编译失败）
+Run: `cargo test -p tandrio-chat usage`（Expected: 编译失败）
 
 ```rust
-// crates/nanobuild-chat/src/usage.rs
-use nanobuild_types::{ConversationItem, TokenUsage, UsageCompleteness};
+// crates/tandrio-chat/src/usage.rs
+use tandrio_types::{ConversationItem, TokenUsage, UsageCompleteness};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1615,7 +1615,7 @@ fn is_provider_output_item(item: &ConversationItem) -> bool {
 }
 ```
 
-`lib.rs` 增加 `pub mod usage; pub use usage::{estimate_items_tokens, TokenLedger};`；`UsageCompleteness` 从 nanobuild-types re-export，不在 chat crate 重复定义。
+`lib.rs` 增加 `pub mod usage; pub use usage::{estimate_items_tokens, TokenLedger};`；`UsageCompleteness` 从 tandrio-types re-export，不在 chat crate 重复定义。
 
 `persist.rs` 本 Task 就加入：
 
@@ -1627,12 +1627,12 @@ pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 - [ ] **Step 3: 运行 usage 测试通过**
 
-Run: `cargo test -p nanobuild-chat usage`
+Run: `cargo test -p tandrio-chat usage`
 Expected: PASS。
 
 - [ ] **Step 4: actor/handle 接线（失败测试先行）**
 
-在 `crates/nanobuild-chat/src/handle.rs` tests 追加：
+在 `crates/tandrio-chat/src/handle.rs` tests 追加：
 
 ```rust
 #[tokio::test]
@@ -1721,7 +1721,7 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
 
 - [ ] **Step 5: 修复所有 build_request 调用方并运行**
 
-`TurnCtx.provider_scope` 已由 Task 3 的 `SessionWiring` 注入（与 sampler accumulator 同源）。`crates/nanobuild-shell/src/session/turn.rs` :97-102 改为：
+`TurnCtx.provider_scope` 已由 Task 3 的 `SessionWiring` 注入（与 sampler accumulator 同源）。`crates/tandrio-shell/src/session/turn.rs` :97-102 改为：
 
 ```rust
 let chat_request = match ctx.chat.build_request(tools, ctx.provider_scope.clone()).await {
@@ -1735,7 +1735,7 @@ let estimated_input_tokens = chat_request.ledger.effective_input_tokens(token_es
 
 其余 `build_request` 调用方（若还有）同步改为 `.request`。summarizer 输入**不是** `build_request`：`session/compact.rs:39-46` 直接构造 `ConversationRequest`，必须在 Task 3 已补 `provider_scope`。
 
-Run: `cargo test -p nanobuild-chat -p nanobuild-shell`
+Run: `cargo test -p tandrio-chat -p tandrio-shell`
 Expected: PASS。
 
 - [ ] **Step 6: turn 完成后 record_usage + compact reseed（失败测试先行）**
@@ -1752,7 +1752,7 @@ if let Err(error) = ctx.chat.record_usage(response.usage.clone()).await {
 
 `handle.record_usage` 接收 `Option<TokenUsage>`，None 转为 `TokenUsage::default()` 后再发 `ChatCommand::RecordUsage { usage: TokenUsage, ... }`。不能在 usage 缺失时保留上一轮 authoritative_total，否则下一轮会把旧 provider 基线误当成最近响应后的上下文。适配器必须把全 0 标 `Missing`：`authoritative_context_total()` 对 Complete 且 total=0 返回 None，但 `last_usage_completeness` 仍可能是 Complete。
 
-`crates/nanobuild-shell/src/session/compact.rs` 的 `compact_chat` 在 `replace_items` 成功后走 **`reseed_after_compaction`**，不得调用 rewind 用的 `reseeded_for_items`（那会清掉 Complete 基线）：
+`crates/tandrio-shell/src/session/compact.rs` 的 `compact_chat` 在 `replace_items` 成功后走 **`reseed_after_compaction`**，不得调用 rewind 用的 `reseeded_for_items`（那会清掉 Complete 基线）：
 
 ```rust
 let new_items = ctx.chat.items().await?;
@@ -1778,7 +1778,7 @@ Expected: PASS。
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/nanobuild-chat crates/nanobuild-shell
+git add crates/tandrio-chat crates/tandrio-shell
 git diff --cached --check
 git commit -m "feat: calibrate token accounting with provider-reported usage"
 ```
@@ -1788,14 +1788,14 @@ git commit -m "feat: calibrate token accounting with provider-reported usage"
 ### Task 5: hard-deny 权限规则引擎 + workspace 写边界
 
 **Files:**
-- Create: `crates/nanobuild-tools/src/rules.rs`
-- Modify: `crates/nanobuild-tools/src/{paths,permission,preview,lib,tool}.rs`、`Cargo.toml`
-- Modify: `crates/nanobuild-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace}.rs`（`run()` 调用 guard；不改这些文件则默认 deny/边界对真实 I/O 无效）
+- Create: `crates/tandrio-tools/src/rules.rs`
+- Modify: `crates/tandrio-tools/src/{paths,permission,preview,lib,tool}.rs`、`Cargo.toml`
+- Modify: `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace}.rs`（`run()` 调用 guard；不改这些文件则默认 deny/边界对真实 I/O 无效）
 - Note: `delete_file` 的 access/mutation 名称可在本 Task 的通用 helper 中预留，但实现与注册延后到 Task 7，与 snapshot observer 同一提交，禁止出现“已可删除但尚不可 rewind”的中间 commit
 - Modify: 根 `Cargo.toml`（workspace deps 增加 `globset = "0.4"`，**不要**加 `glob`）
-- Modify: `crates/nanobuild-shell/src/session/{mod,tool_calls}.rs`、`crates/nanobuild-shell/src/host.rs`
-- Modify: `crates/nanobuild/src/{config,lib,session_ui}.rs`（装配函数、`new_session_with_max_turns` 传入 wiring、`/clear` 不得掉回 Default）
-- Modify: `crates/nanobuild/tests/cli_config.rs`（空配置经 host 锁默认）
+- Modify: `crates/tandrio-shell/src/session/{mod,tool_calls}.rs`、`crates/tandrio-shell/src/host.rs`
+- Modify: `crates/tandrio/src/{config,lib,session_ui}.rs`（装配函数、`new_session_with_max_turns` 传入 wiring、`/clear` 不得掉回 Default）
+- Modify: `crates/tandrio/tests/cli_config.rs`（空配置经 host 锁默认）
 - Modify: `README.md`、`README.zh-CN.md`（**改掉**「绝对路径原样使用。没有沙箱。」；delete_file 文档延后到 Task 9）
 - Test: `rules.rs` tests、`implementations` 的 grep/list/write guard 测试、shell tool_calls 集成测试、cli_config 生产默认测试
 
@@ -1812,7 +1812,7 @@ git commit -m "feat: calibrate token accounting with provider-reported usage"
   - `ApprovedAccessSet` 由 shell 在 PermissionDecision::Allow 或 bypass 后针对预检阶段实际命中的 Ask rule 构造，元素为 `{ rule_index, tool_call_id, tool, scope: Exact(PathBuf) | CallWide }`；不能跨 tool call/grant/session 复用，不能包含 Deny。CallWide 只允许由 `pattern=None` 的 Ask 产生
   - `BashEnforcement { Unrestricted, RequireSandbox }`。**默认 Unrestricted。** 仅当用户显式 `bash_requires_sandbox = true` 时为 RequireSandbox；不得因为存在 path deny 或 workspace boundary 就自动切换
   - `SessionPolicy { policy: PermissionPolicy, writable_roots: Vec<PathBuf>, enforce_workspace_boundary: bool, bash_enforcement: BashEnforcement, sandbox_available: bool }`。`Default` / `SessionWiring::new` 与生产空配置在 **bash** 这一点上相同（Unrestricted）。生产默认敏感 deny 与 write boundary 只存在于 `session_policy_from_app_config`
-  - `nanobuild::session_policy_from_app_config(cfg: &AppConfig, cwd: &Path) -> Result<SessionPolicy, ConfigError>`：自由函数，放在 `crates/nanobuild/src/config.rs`。**不是** `SessionPolicy` 的 inherent 方法
+  - `tandrio::session_policy_from_app_config(cfg: &AppConfig, cwd: &Path) -> Result<SessionPolicy, ConfigError>`：自由函数，放在 `crates/tandrio/src/config.rs`。**不是** `SessionPolicy` 的 inherent 方法
   - `accesses_for` / `within_write_boundary` 同前；`search_replace` 同时产生 Read + Edit access，确保自定义 Read Ask 不会只在执行 guard 才出现且永远得不到批准；`delete_file` 产生 Edit access
   - `ReadPathGuard` / `WritePathGuard` 与 `ReadGuardPhase` 注入 `ToolContext`（`tool.rs`）。preview context 固定 `Preview`；实际执行 context 使用本次 call 的 `Execute(ApprovedAccessSet)`；测试 default None = 无 policy
   - `paths::normalize_path` 改为 `pub`（从 `permission.rs:75` 移入）
@@ -1951,7 +1951,7 @@ fn explicit_bash_requires_sandbox_denies_all_bash_without_sandbox() {
 }
 
 // 以下三条放在 `implementations/{grep,list_dir,write_file,search_replace}.rs` 的 tests
-// 或 `crates/nanobuild-tools/tests/policy_guards.rs`，不要留在 rules.rs。
+// 或 `crates/tandrio-tools/tests/policy_guards.rs`，不要留在 rules.rs。
 #[tokio::test]
 async fn grep_without_path_and_list_dir_do_not_leak_denied_entries() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2033,12 +2033,12 @@ fn write_boundary_contains_cwd_and_extra_roots() {
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p nanobuild-tools rules`
+Run: `cargo test -p tandrio-tools rules`
 Expected: 编译失败。
 
 - [ ] **Step 3: 实现 rules.rs**
 
-根 `Cargo.toml` `[workspace.dependencies]` 加 `globset = "0.4"`；`crates/nanobuild-tools/Cargo.toml` 加 `globset.workspace = true`。**不要**依赖 rust-lang `glob` crate：`**` 不是 gitignore 语义，`**/.env` 匹配不了 cwd `.env`。
+根 `Cargo.toml` `[workspace.dependencies]` 加 `globset = "0.4"`；`crates/tandrio-tools/Cargo.toml` 加 `globset.workspace = true`。**不要**依赖 rust-lang `glob` crate：`**` 不是 gitignore 语义，`**/.env` 匹配不了 cwd `.env`。
 
 `paths.rs`：`normalize_path` 从 `permission.rs:75` 移入并改 `pub fn normalize_path(path: PathBuf) -> PathBuf`（permission.rs 改为 `use crate::paths::normalize_path;`）。
 
@@ -2244,12 +2244,12 @@ TOCTOU 集成测试（shell）：`write_file` 不是 auto-allow。自定义 `Per
 
 - [ ] **Step 4: 运行规则引擎测试通过**
 
-Run: `cargo test -p nanobuild-tools`
+Run: `cargo test -p tandrio-tools`
 Expected: PASS。
 
 - [ ] **Step 5: tool_calls.rs 预检接线（失败测试先行）**
 
-在 `crates/nanobuild-shell` 新增集成测试（tests/ 或 session 模块 tests，复用 AtomicPermission::allow_all）：
+在 `crates/tandrio-shell` 新增集成测试（tests/ 或 session 模块 tests，复用 AtomicPermission::allow_all）：
 
 ```rust
 #[tokio::test]
@@ -2266,7 +2266,7 @@ async fn policy_deny_wins_over_bypass() {
 Deny / boundary **只判定一次**，continue 后不要再 match Deny（避免两套实现打架）：
 
 ```rust
-let accesses = nanobuild_tools::accesses_for(&ctx.cwd, &call.name, &args);
+let accesses = tandrio_tools::accesses_for(&ctx.cwd, &call.name, &args);
 let enforceability = (call.name == "bash")
     .then(|| ctx.policy.bash_verdict())
     .flatten();
@@ -2330,7 +2330,7 @@ impl SessionWiring {
 }
 ```
 
-函数签名保持 `wiring: SessionWiring`（Task 3 已改）。生产 **禁止**在 host 内重新 `SessionWiring::new`。`crates/nanobuild/src/lib.rs` 的 `run()`：
+函数签名保持 `wiring: SessionWiring`（Task 3 已改）。生产 **禁止**在 host 内重新 `SessionWiring::new`。`crates/tandrio/src/lib.rs` 的 `run()`：
 
 ```rust
 let policy = session_policy_from_app_config(&cfg, &cwd)?;
@@ -2343,7 +2343,7 @@ let wiring = SessionWiring::new(sampler.provider_scope.clone()).with_policy(poli
 
 - [ ] **Step 6: 配置接线**
 
-`crates/nanobuild/src/config.rs`：`FileConfig` 增加
+`crates/tandrio/src/config.rs`：`FileConfig` 增加
 
 ```rust
 #[serde(default)]
@@ -2354,7 +2354,7 @@ workspace: WorkspaceFileConfig,
 #[derive(Default, Deserialize)]
 struct PermissionFileConfig {
     #[serde(default)]
-    rules: Vec<nanobuild_tools::PermissionRule>,
+    rules: Vec<tandrio_tools::PermissionRule>,
     #[serde(default)]
     disable_default_deny: bool,
 }
@@ -2384,7 +2384,7 @@ impl Default for WorkspaceFileConfig {
 ```rust
 fn default_enforce_boundary() -> bool { true }
 
-/// 放在 nanobuild，不是 SessionPolicy 的 inherent impl（orphan rule）。
+/// 放在 tandrio，不是 SessionPolicy 的 inherent impl（orphan rule）。
 pub fn session_policy_from_app_config(
     cfg: &AppConfig,
     cwd: &Path,
@@ -2413,7 +2413,7 @@ pub fn session_policy_from_app_config(
 
 `load_config` 中：把文件/默认映射进 `AppConfig`（`enforce_workspace_boundary` 取 `file.workspace.enforce_boundary`，空文件走 `WorkspaceFileConfig::default()` → true）。`PermissionPolicy::compile` 错误转换为配置错误并指出规则序号。相对 writable root 相对 canonical cwd 解析，再走 `canonicalize_nearest_existing`；非法/不可访问 root 阻止启动。`lib.rs` `run()` 只调用 `session_policy_from_app_config`，**仅当** `bash_requires_sandbox == true` 时为 RequireSandbox；path deny 与 `enforce_boundary` 不得触发该切换。
 
-**生产默认：** 空 TOML + 空 CLI → 默认敏感 deny ON（read/edit）+ `enforce_boundary=true`（write 工具）+ bash Unrestricted。锁测试放在 `crates/nanobuild/tests/cli_config.rs`：
+**生产默认：** 空 TOML + 空 CLI → 默认敏感 deny ON（read/edit）+ `enforce_boundary=true`（write 工具）+ bash Unrestricted。锁测试放在 `crates/tandrio/tests/cli_config.rs`：
 
 - `empty_config_allows_bash`：`load_config` → `session_policy_from_app_config` → **再经** `AgentHost::new_session_with_max_turns(..., wiring)`；`echo hi` 不被 `bash_verdict` 拒绝；`.env` 仍 Deny read
 - `empty_config_enforces_write_boundary`：cwd 外 `write_file` Deny，文件未创建
@@ -2436,7 +2436,7 @@ README.md 与 README.zh-CN.md：
 2. 同步增加：默认 bash 可用（与 Pi 一样无 sandbox）；默认敏感 deny 只作用于 read/edit 工具；可选 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash。permission 规则配置示例（TOML）、判定顺序（`deny > ask > allow`；**Deny** 在 `--bypass` 下生效，**Ask 不压过 bypass**）、Ask exact approval token、缺省 `action = deny` 且缺 pattern = 匹配该 tool 全部调用、逐路径 read 过滤、写边界语义。
 
 ```bash
-git add crates/nanobuild-tools crates/nanobuild-shell crates/nanobuild Cargo.toml README.md README.zh-CN.md
+git add crates/tandrio-tools crates/tandrio-shell crates/tandrio Cargo.toml README.md README.zh-CN.md
 git status --short
 git diff --cached --name-only
 git diff --cached --check
@@ -2450,15 +2450,15 @@ staged 必须包含 `implementations/{read_file,grep,list_dir,write_file,search_
 ### Task 6: JSONL schema version
 
 **Files:**
-- Modify: `crates/nanobuild-chat/src/{persist,handle,session_id,usage}.rs`
-- Modify: `crates/nanobuild-shell/src/host.rs`（创建 session dir 时应用私有权限 helper）
-- Test: `crates/nanobuild-chat/src/persist.rs` tests、`crates/nanobuild-chat/tests/persist.rs`、`session_id.rs` 扫描测试
+- Modify: `crates/tandrio-chat/src/{persist,handle,session_id,usage}.rs`
+- Modify: `crates/tandrio-shell/src/host.rs`（创建 session dir 时应用私有权限 helper）
+- Test: `crates/tandrio-chat/src/persist.rs` tests、`crates/tandrio-chat/tests/persist.rs`、`session_id.rs` 扫描测试
 
 **Interfaces:**
 - Produces: 复用 Task 4 的 `persist::SCHEMA_VERSION: u32 = 2`（不要再定义第二个常量）、`MAX_JSONL_LINE_BYTES = 16 MiB`；`read_jsonl(path) -> ChatResult<(u32, Vec<ConversationItem>)>`（仅首个非空行 `{"schema_version":N}` 视为 header；无 header → (1, items)）；在 JSON decode 前拒绝超长完整行。新 spawn 与任何整体 rewrite 始终写 v2 header；legacy v1 单纯 load/append 保持 headerless，直到第一次 repair/replace/compact/rewind 的原子 rewrite 才升级。`N > SCHEMA_VERSION` 必须返回明确 UnsupportedSchema 错误，不能用当前类型静默读取未来格式，也不得 rewrite 该文件。
 - Produces: `ensure_private_session_dir(path)` 与 `open_private_create` / `open_private_append` / atomic-replace helper（`pub(crate)`，Task 7 `append_point` 必须调用）；Unix 上 session dir=0700，conversation/meta/rewind/transaction/temp/backup 文件=0600，Windows 保持平台 ACL 默认并在文档中说明
 - Produces: `scan_session_entries` 只接受文件名匹配会话 UUID 的 `*.jsonl`（`Uuid::parse_str(stem)` 成功且后缀 `.jsonl`），忽略 `*.jsonl.meta.json`、`*.jsonl.rewind_points`、`*.jsonl.tmp` 以及任何非会话 stem 的 `.jsonl`。**必须改**现码 `list_session_paths_newest_first_skips_non_jsonl`（`session_id.rs:154-169`）：`older.jsonl` / `newer.jsonl` 不是 UUID，收紧后列表为空；改成合法 UUID 文件名。
-- 现有 `crates/nanobuild-chat/tests/persist.rs`：`appends_one_json_object_per_item_and_flushes`（`:33-40`）假定 3 行且每行都是 `ConversationItem`；spawn 写 header 后是 4 行。手工读 JSONL 必须跳过首个 schema header。`fills_missing_tool_results_with_interrupted` 对 rewrite 后的磁盘同样跳过 header。
+- 现有 `crates/tandrio-chat/tests/persist.rs`：`appends_one_json_object_per_item_and_flushes`（`:33-40`）假定 3 行且每行都是 `ConversationItem`；spawn 写 header 后是 4 行。手工读 JSONL 必须跳过首个 schema header。`fills_missing_tool_results_with_interrupted` 对 rewrite 后的磁盘同样跳过 header。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -2528,7 +2528,7 @@ async fn session_artifacts_are_private() {
 
 - [ ] **Step 2: 运行确认失败**
 
-Run: `cargo test -p nanobuild-chat`
+Run: `cargo test -p tandrio-chat`
 Expected: FAIL。
 
 - [ ] **Step 3: 实现**
@@ -2569,12 +2569,12 @@ async fn write_header<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W) -> ChatRes
 - [ ] **Step 4: 运行通过并全量回归**
 
 Run: `cargo test --workspace`
-Expected: PASS。`crates/nanobuild-chat/tests/persist.rs` 与 `session_id.rs` 的 UUID/header 断言必须一并改绿，不能只改 `read_jsonl` 签名。
+Expected: PASS。`crates/tandrio-chat/tests/persist.rs` 与 `session_id.rs` 的 UUID/header 断言必须一并改绿，不能只改 `read_jsonl` 签名。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-chat/src/persist.rs crates/nanobuild-chat/src/handle.rs crates/nanobuild-chat/src/session_id.rs crates/nanobuild-chat/src/usage.rs crates/nanobuild-shell/src/host.rs
+git add crates/tandrio-chat/src/persist.rs crates/tandrio-chat/src/handle.rs crates/tandrio-chat/src/session_id.rs crates/tandrio-chat/src/usage.rs crates/tandrio-shell/src/host.rs
 git commit -m "feat: add JSONL schema version header to session files"
 ```
 
@@ -2583,14 +2583,14 @@ git commit -m "feat: add JSONL schema version header to session files"
 ### Task 7: RewindState 快照生命周期（begin/capture/finalize）
 
 **Files:**
-- Create: `crates/nanobuild-chat/src/rewind.rs`
-- Create: `crates/nanobuild-shell/src/session/rewind_state.rs`
-- Create: `crates/nanobuild-tools/src/implementations/delete_file.rs`
-- Modify: `crates/nanobuild-chat/src/lib.rs`
-- Modify: `crates/nanobuild-tools/src/{bridge,permission,preview,lib,tool}.rs`、`crates/nanobuild-tools/src/implementations/{mod,read_file}.rs`（注册 delete_file、MutationIntent、SnapshotObserver、edit 分类；read_file 在真实 open 前 capture）
-- Modify: `crates/nanobuild-agent/src/config.rs`、`crates/nanobuild-agent/tests/prompt.rs`（builtin tool 与测试加入 delete_file）
-- Modify: `crates/nanobuild-shell/src/session/{mod,turn,tool_calls}.rs`、`crates/nanobuild-shell/src/host.rs`
-- Modify: `crates/nanobuild-chat/src/session_id.rs`（防御：sidecar 即使误用 jsonl 后缀也不进列表）
+- Create: `crates/tandrio-chat/src/rewind.rs`
+- Create: `crates/tandrio-shell/src/session/rewind_state.rs`
+- Create: `crates/tandrio-tools/src/implementations/delete_file.rs`
+- Modify: `crates/tandrio-chat/src/lib.rs`
+- Modify: `crates/tandrio-tools/src/{bridge,permission,preview,lib,tool}.rs`、`crates/tandrio-tools/src/implementations/{mod,read_file}.rs`（注册 delete_file、MutationIntent、SnapshotObserver、edit 分类；read_file 在真实 open 前 capture）
+- Modify: `crates/tandrio-agent/src/config.rs`、`crates/tandrio-agent/tests/prompt.rs`（builtin tool 与测试加入 delete_file）
+- Modify: `crates/tandrio-shell/src/session/{mod,turn,tool_calls}.rs`、`crates/tandrio-shell/src/host.rs`
+- Modify: `crates/tandrio-chat/src/session_id.rs`（防御：sidecar 即使误用 jsonl 后缀也不进列表）
 - Test: chat/shell/tools/agent 的对应 tests
 
 **Interfaces:**
@@ -2688,10 +2688,10 @@ async fn delete_file_requires_restorable_snapshot_and_safe_unlink() {
 
 - [ ] **Step 2: 运行确认失败后实现 rewind.rs**
 
-Run: `cargo test -p nanobuild-chat rewind`（Expected: FAIL）
+Run: `cargo test -p tandrio-chat rewind`（Expected: FAIL）
 
 ```rust
-// crates/nanobuild-chat/src/rewind.rs
+// crates/tandrio-chat/src/rewind.rs
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -2849,12 +2849,12 @@ pub fn snapshot_file(path: &Path) -> SnapshotOutcome {
 shell 测试：scripted 响应触发 `write_file`（AtomicPermission::allow_all），turn 结束后断言 `s.jsonl.rewind_points` 存在且含 1 个点：before content 为 None（新建），after content 为写入内容。文件扩展名不是 `jsonl`。
 
 ```rust
-// crates/nanobuild-shell/src/session/rewind_state.rs
+// crates/tandrio-shell/src/session/rewind_state.rs
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use nanobuild_chat::rewind::{append_point, rewind_points_path, snapshot_file, RewindPoint};
-use nanobuild_tools::{normalize_path, resolve_path};
+use tandrio_chat::rewind::{append_point, rewind_points_path, snapshot_file, RewindPoint};
+use tandrio_tools::{normalize_path, resolve_path};
 
 pub struct RewindState {
     session_path: PathBuf,
@@ -2940,7 +2940,7 @@ impl RewindState {
 `session/tool_calls.rs`：Allow 分支 `bridge.call` 之前（:87 前）通过统一 mutation helper 处理 write/search_replace/delete：
 
 ```rust
-if let Some(intent) = nanobuild_tools::mutation_intent_for(&ctx.cwd, &call.name, &args) {
+if let Some(intent) = tandrio_tools::mutation_intent_for(&ctx.cwd, &call.name, &args) {
     let captured = ctx.rewind.capture_before(&ctx.cwd, intent.raw_path());
     if matches!(intent, MutationIntent::Delete { .. })
         && !matches!(captured,
@@ -2990,7 +2990,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-chat/src/rewind.rs crates/nanobuild-chat/src/lib.rs crates/nanobuild-tools/src/implementations/delete_file.rs crates/nanobuild-tools/src/implementations/mod.rs crates/nanobuild-tools/src/implementations/read_file.rs crates/nanobuild-tools/src/bridge.rs crates/nanobuild-tools/src/permission.rs crates/nanobuild-tools/src/preview.rs crates/nanobuild-tools/src/lib.rs crates/nanobuild-tools/src/tool.rs crates/nanobuild-agent/src/config.rs crates/nanobuild-agent/tests/prompt.rs crates/nanobuild-shell
+git add crates/tandrio-chat/src/rewind.rs crates/tandrio-chat/src/lib.rs crates/tandrio-tools/src/implementations/delete_file.rs crates/tandrio-tools/src/implementations/mod.rs crates/tandrio-tools/src/implementations/read_file.rs crates/tandrio-tools/src/bridge.rs crates/tandrio-tools/src/permission.rs crates/tandrio-tools/src/preview.rs crates/tandrio-tools/src/lib.rs crates/tandrio-tools/src/tool.rs crates/tandrio-agent/src/config.rs crates/tandrio-agent/tests/prompt.rs crates/tandrio-shell
 git commit -m "feat: capture snapshots and add rewindable file deletion"
 ```
 
@@ -2999,9 +2999,9 @@ git commit -m "feat: capture snapshots and add rewindable file deletion"
 ### Task 8: SessionCommand::Rewind + /rewind UI
 
 **Files:**
-- Modify: `crates/nanobuild-chat/src/{rewind,actor,commands,handle,persist}.rs`（plan/conflict/transaction journal + ChatRewindGuard）
-- Modify: `crates/nanobuild-shell/src/session/{commands,actor,handle}.rs`（可选新建 `rewind_cmd.rs`）
-- Modify: `crates/nanobuild/src/{input,session_ui}.rs`
+- Modify: `crates/tandrio-chat/src/{rewind,actor,commands,handle,persist}.rs`（plan/conflict/transaction journal + ChatRewindGuard）
+- Modify: `crates/tandrio-shell/src/session/{commands,actor,handle}.rs`（可选新建 `rewind_cmd.rs`）
+- Modify: `crates/tandrio/src/{input,session_ui}.rs`
 - Test: shell 集成测试、input 单元测试
 
 **Interfaces:**
@@ -3084,7 +3084,7 @@ async fn transaction_journal_staging_and_backups_are_mode_0600() {
 
 - [ ] **Step 2: 运行确认失败后实现 plan/conflicts**
 
-Run: `cargo test -p nanobuild-chat rewind`（Expected: FAIL）
+Run: `cargo test -p tandrio-chat rewind`（Expected: FAIL）
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3174,7 +3174,7 @@ Rewind {
 },
 ```
 
-`RewindReport` 定义在 `session/commands.rs`（`#[derive(Clone, Debug, Default, PartialEq, Eq)]`；conflicts/taints 引用 `nanobuild_chat::rewind` 类型，nanobuild-shell 已依赖 nanobuild-chat）。
+`RewindReport` 定义在 `session/commands.rs`（`#[derive(Clone, Debug, Default, PartialEq, Eq)]`；conflicts/taints 引用 `tandrio_chat::rewind` 类型，tandrio-shell 已依赖 tandrio-chat）。
 
 `ChatStateHandle::load`/session host 在返回可用 handle 之前调用 `recover_incomplete_rewind(session_path)`：Prepared 可安全删除 staging；Applying/RollingBack 根据 journal+backups 完成 rollback；Committed 清理备份/journal。恢复失败则该 session 以只读错误状态拒绝继续，不能让用户在未知的文件/JSONL 混合状态上追加 turn。
 
@@ -3195,7 +3195,7 @@ Some(SessionCommand::Rewind { target, respond_to }) => {
 
 ```rust
 async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindReport {
-    let points = match nanobuild_chat::rewind::load_points(&ctx.rewind.points_path()).await {
+    let points = match tandrio_chat::rewind::load_points(&ctx.rewind.points_path()).await {
         Ok(points) => points,
         Err(error) => return RewindReport::error(format!("rewind history is unavailable: {error}")),
     };
@@ -3306,7 +3306,7 @@ Expected: PASS。
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild-chat crates/nanobuild-shell crates/nanobuild
+git add crates/tandrio-chat crates/tandrio-shell crates/tandrio
 git commit -m "feat: add transactional rewind with stable prompt checkpoints"
 ```
 
@@ -3315,8 +3315,8 @@ git commit -m "feat: add transactional rewind with stable prompt checkpoints"
 ### Task 9: 跨模块集成验证 + 文档收尾
 
 **Files:**
-- Test: `crates/nanobuild-shell/tests/parity_matrix.rs`（新建；**不含**需要 `AppConfig`/`load_config` 的用例）
-- Test: `crates/nanobuild/tests/cli_config.rs`（空配置经 host 的 bash + write boundary）
+- Test: `crates/tandrio-shell/tests/parity_matrix.rs`（新建；**不含**需要 `AppConfig`/`load_config` 的用例）
+- Test: `crates/tandrio/tests/cli_config.rs`（空配置经 host 的 bash + write boundary）
 - Modify: `README.md`、`README.zh-CN.md`
 
 **Interfaces:**
@@ -3361,7 +3361,7 @@ async fn rewind_target_uses_prompt_index_not_user_ordinal() { /* compact 后仍�
 async fn delete_file_roundtrips_through_checkpoint_and_rewind() { /* 原生 delete_file → before Some/after None → rewind 恢复内容+mode */ }
 ```
 
-空配置默认值测试放在 `crates/nanobuild/tests/cli_config.rs`（shell 测试不能依赖 `nanobuild::load_config`）：
+空配置默认值测试放在 `crates/tandrio/tests/cli_config.rs`（shell 测试不能依赖 `tandrio::load_config`）：
 
 ```rust
 #[tokio::test]
@@ -3377,7 +3377,7 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
 
 - [ ] **Step 2: 运行矩阵测试**
 
-Run: `cargo test -p nanobuild-shell --tests`
+Run: `cargo test -p tandrio-shell --tests`
 Expected: PASS。
 
 - [ ] **Step 3: README 补 usage/rewind 文档**
@@ -3401,7 +3401,7 @@ Expected: 全部通过。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild-shell/tests/parity_matrix.rs crates/nanobuild/tests/cli_config.rs README.md README.zh-CN.md
+git add crates/tandrio-shell/tests/parity_matrix.rs crates/tandrio/tests/cli_config.rs README.md README.zh-CN.md
 git diff --cached --check
 git commit -m "test: add cross-module parity validation for provider state, usage, deny rules, and rewind"
 ```
@@ -3414,5 +3414,5 @@ git commit -m "test: add cross-module parity validation for provider state, usag
 2. **NB-PARITY-002**：Complete-only 权威基线；Partial/Missing/全 0 回退估算；Messages cache 桶加进 `input_tokens`（Anthropic 的 `input_tokens` 是未缓存部分），Responses/CC 的原生 input 已是全量、只填 `cached_input_tokens`。三条 SSE 数字 fixture 锁死。`reseeded_for_items` 与 `reseed_after_compaction` 不得共用。
 3. **NB-PARITY-003**：globset + Grok `path_match_forms`（绝对/相对/`./`，无 basename）。guard 落在 `implementations/{read_file,grep,list_dir,write_file,search_replace,delete_file}.rs` 与 `tool.rs`。Ask preview/枚举不读，最终批准/bypass 通过 call/rule-bound approval token 执行：pattern path 为 exact，pattern=None 才可 CallWide；Deny 永远不进 token。write/delete/snapshot 使用 anchored/no-follow I/O 消除 guard 后路径交换。生产 policy 经 `session_policy_from_app_config` 传入 `new_session_with_max_turns`（含 `/clear`），host 不在内部 `SessionWiring::new` 丢掉字段。`WorkspaceFileConfig` 手写 Default（`enforce_boundary: true`）。Deny 压过 bypass；Ask 不压过 bypass。空配置经 host 锁：bash 开、`.env` Deny read、cwd 外 edit Deny。README 改掉「绝对路径原样使用」。
 4. **NB-PARITY-004**：稳定 prompt index（从 1 起）、每 prompt checkpoint、sidecar 非 `.jsonl`、grep 不建快照、单 handle bounded snapshot、taint 拒绝文件 rewind、原生 delete_file 的 before Some/after None 与恢复、事务 journal。`session_busy` 含 `rewind_rx`。`append_point` 走 Task 6 私有 0600 helper。legacy v1 load/append 不改写，第一次 repair/replace/compact/rewind 才原子升级；JSONL header 现有 persist/session_id 测试一并改。`/fork`、rename、OS sandbox 不交付。
-5. **兼容与提交**：UserItem `content + images`；JSONL/meta 共用 `SCHEMA_VERSION = 2`；`nanobuild-chat` 加 `serde`；`ApiBackend` 加 `Hash`；`SessionWiring` pub use。Tasks 1–3 首次提交含完整 `crates/nanobuild-chat`（actor/commands/tests）。提交前对 index 做 `cargo check`。
+5. **兼容与提交**：UserItem `content + images`；JSONL/meta 共用 `SCHEMA_VERSION = 2`；`tandrio-chat` 加 `serde`；`ApiBackend` 加 `Hash`；`SessionWiring` pub use。Tasks 1–3 首次提交含完整 `crates/tandrio-chat`（actor/commands/tests）。提交前对 index 做 `cargo check`。
 6. **计划修订**：globset；preview 后置；reasoning-only Completed；默认打开 bash；host 真正吃进 policy、I/O 落点进 Files、空 CC Empty、serde Default vs 写边界、Ask/bypass、path forms 无 basename、cache 算术 fixture、0600 helper、persist/UUID 测试、`session_busy`+rewind、`with_policy` 不被 Task 7 覆盖。第三次审核补上：Ask exact approval token、Responses raw lexical bytes、legacy v1 延迟原子升级、single-handle bounded/no-follow snapshot 与原生 delete_file rewind。

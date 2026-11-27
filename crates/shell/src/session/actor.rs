@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::Agent;
@@ -28,16 +28,16 @@ use super::route_bind::{
 use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnFinished, TurnStart};
 use super::{
-    ExtensionOperationKind, ExtensionServerStatus, LiveRouteConfig, QueuedKind, QueuedPromptView,
-    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
-    RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation, SessionStopHook,
-    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome,
-    TurnRequest,
+    ExtensionOperationKind, ExtensionServerStatus, ForkSnapshot, LiveRouteConfig, QueuedKind,
+    QueuedPromptView, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
+    RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation,
+    SessionStopHook, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
+    TurnOutcome, TurnRequest,
 };
 use crate::subagents::{
-    definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
-    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    ProviderOrigin, SubagentOrigins,
+    default_child_role, definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef,
+    CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
+    PersistedSessionPolicy, ProviderOrigin, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -110,14 +110,11 @@ struct InFlightSkillsReload {
     operation_id: String,
     epoch: u64,
     cancel: CancellationToken,
-    #[allow(dead_code)]
-    join: JoinHandle<()>,
     respond_to: oneshot::Sender<Result<(), String>>,
     pending_result: Option<Result<Arc<SkillCatalog>, String>>,
 }
 
 pub(crate) struct SessionActor {
-    #[allow(dead_code)]
     // Agent definition and tool configuration owned by this session.
     agent: Agent,
     // Shared context used to execute conversation turns.
@@ -157,14 +154,19 @@ pub(crate) struct SessionActor {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     origins: SubagentOrigins,
+    root_wait_bounds: tools::WaitBounds,
+    root_max_resident_subagents: usize,
     catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
     startup_provider_origin: Option<ProviderOrigin>,
     live_config: Option<LiveRouteConfig>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_hold_epoch: Arc<AtomicU64>,
+    fired_hold_epoch: Option<(u64, Option<String>)>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
+    shutdown_with_report_replies: Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
     shutdown_finished: bool,
     client_insert_pending: bool,
     phase: CoreTurnPhase,
@@ -191,6 +193,13 @@ pub(crate) struct SessionActor {
     /// The initial committed window is announced once even when it matches the route.
     windows_announced: bool,
     route_publication_unconfirmed: bool,
+    local_teardown_done: bool,
+    shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
+    task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
+    coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
+    max_turns_exhausted: bool,
+    task_turn_ids: HashMap<String, Option<String>>,
+    active_turn_for_drop: Option<String>,
 }
 
 impl SessionActor {
@@ -209,6 +218,7 @@ impl SessionActor {
         subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
         hub: SessionHub,
+        task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     ) -> Self {
         let waiting_user = waiting_user_pending(&turn_ctx.chat.path());
         let catalog_provider_origins = origins.providers.clone();
@@ -216,6 +226,7 @@ impl SessionActor {
             .startup_route
             .as_ref()
             .and_then(|route| origins.providers.get(&route.route_name).cloned());
+        let coordinator = Arc::clone(&turn_ctx.tasks_coordinator);
         let mut actor = Self {
             agent,
             turn_ctx,
@@ -245,14 +256,19 @@ impl SessionActor {
             mcp_servers,
             reload_seed,
             origins,
+            root_wait_bounds: tools::WaitBounds::default(),
+            root_max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
             catalog_provider_origins,
             startup_provider_origin,
             live_config: None,
             shutdown_test_hold,
+            shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
+            fired_hold_epoch: None,
             subagent_taint_hold,
             accept_send_hold,
             hub,
             shutdown_replies: Vec::new(),
+            shutdown_with_report_replies: Vec::new(),
             shutdown_finished: false,
             client_insert_pending: false,
             phase: CoreTurnPhase::Idle,
@@ -273,9 +289,189 @@ impl SessionActor {
             local_finish_pause: None,
             windows_announced: false,
             route_publication_unconfirmed: false,
+            local_teardown_done: false,
+            shutdown_report: None,
+            task_event_rx,
+            coordinator,
+            max_turns_exhausted: false,
+            task_turn_ids: HashMap::new(),
+            active_turn_for_drop: None,
         };
         actor.prime_initialize();
         actor
+    }
+
+    pub(crate) fn with_subagent_tree_config(
+        mut self,
+        wait_bounds: tools::WaitBounds,
+        max_resident_subagents: usize,
+    ) -> Self {
+        self.root_wait_bounds = wait_bounds;
+        self.root_max_resident_subagents = max_resident_subagents;
+        self
+    }
+
+    pub(crate) fn with_shutdown_hold_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.shutdown_hold_epoch = epoch;
+        self
+    }
+
+    fn emit_turn_ended_hook(&self, prompt_id: &str, outcome: &TurnOutcome) {
+        if let Some(hook) = self
+            .hub
+            .turn_ended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(prompt_id, outcome);
+        }
+    }
+
+    fn build_task_correlation(
+        &self,
+        session_id: &str,
+        turn_id: Option<String>,
+        tool_call_id: Option<String>,
+    ) -> Option<super::AgentEventCorrelation> {
+        self.turn_ctx.event_correlation.as_ref().map(|base| {
+            let mut corr = base.clone();
+            corr.session_id = session_id.to_string();
+            corr.turn_id = turn_id;
+            corr.tool_call_id = tool_call_id;
+            corr
+        })
+    }
+
+    fn forward_task_lifecycle_event(&mut self, event: tools::TaskLifecycleEvent) {
+        match event {
+            tools::TaskLifecycleEvent::Started(start) => {
+                let session_id = start
+                    .owner_session_id
+                    .unwrap_or_else(|| self.turn_ctx.executor_session_id.clone());
+                let turn_id = self
+                    .turn_ctx
+                    .current_turn_id
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .or_else(|| self.running.as_ref().map(|run| run.prompt_id.clone()));
+                self.task_turn_ids.insert(start.id.clone(), turn_id.clone());
+                let correlation =
+                    self.build_task_correlation(&session_id, turn_id, start.tool_call_id.clone());
+                let _ = self.turn_ctx.events.send(SessionEvent::TaskStarted {
+                    session_id,
+                    task_id: start.id,
+                    tool_call_id: start.tool_call_id,
+                    command: tools::clamp_display_text(&start.command, 4096),
+                    description: start.description.map(|text| tools::clamp_display_text(&text, 4096)),
+                    cwd: start.cwd.map(|text| tools::clamp_display_text(&text, 4096)),
+                    started_at_ms: start.started_at_ms,
+                    correlation,
+                });
+            }
+            tools::TaskLifecycleEvent::Completed(complete) => {
+                let session_id = complete
+                    .snapshot
+                    .owner_session_id
+                    .unwrap_or_else(|| self.turn_ctx.executor_session_id.clone());
+                let turn_id = self
+                    .task_turn_ids
+                    .remove(&complete.id)
+                    .flatten()
+                    .or_else(|| {
+                        self.turn_ctx
+                            .current_turn_id
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                    })
+                    .or_else(|| self.running.as_ref().map(|run| run.prompt_id.clone()));
+                let correlation = self.build_task_correlation(
+                    &session_id,
+                    turn_id,
+                    complete.snapshot.tool_call_id.clone(),
+                );
+                let label = complete
+                    .snapshot
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| complete.snapshot.command.clone());
+                let label = tools::clamp_display_text(&label, 4096);
+                let termination = complete
+                    .snapshot
+                    .termination
+                    .unwrap_or(tools::TerminationReason::Unknown);
+                let duration_ms = complete
+                    .snapshot
+                    .finished_at_ms
+                    .unwrap_or(complete.snapshot.started_at_ms)
+                    .saturating_sub(complete.snapshot.started_at_ms);
+                let summary = format!("{}: {:?}", label, termination);
+                let _ = self.turn_ctx.events.send(SessionEvent::TaskCompleted {
+                    session_id,
+                    task_id: complete.id,
+                    tool_call_id: complete.snapshot.tool_call_id,
+                    label,
+                    duration_ms,
+                    termination,
+                    output_drain_incomplete: complete.snapshot.output_drain_incomplete,
+                    cleanup_unconfirmed: complete.snapshot.cleanup_unconfirmed,
+                    log_availability: complete.snapshot.log_availability,
+                    summary,
+                    correlation,
+                });
+            }
+            tools::TaskLifecycleEvent::ForegroundSpawned { call_id } => {
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::ForegroundBashSpawned { call_id });
+            }
+            tools::TaskLifecycleEvent::ForegroundCleared { call_id } => {
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::ForegroundBashCleared { call_id });
+            }
+        }
+    }
+
+    fn handle_task_event_sync(&mut self, event: tools::TaskLifecycleEvent) {
+        self.forward_task_lifecycle_event(event.clone());
+        match event {
+            tools::TaskLifecycleEvent::Started(start) => {
+                let current_prompt_index = self
+                    .running
+                    .as_ref()
+                    .and_then(|_run| self.turn_ctx.change_turn.lock().unwrap().parse::<u64>().ok());
+                let in_synthetic_wake = self
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| run.is_synthetic_wake);
+                self.coordinator.lock().unwrap().on_task_started(
+                    start,
+                    current_prompt_index,
+                    in_synthetic_wake,
+                );
+            }
+            tools::TaskLifecycleEvent::Completed(complete) => {
+                self.coordinator.lock().unwrap().on_task_completed(complete);
+            }
+            tools::TaskLifecycleEvent::ForegroundSpawned { .. }
+            | tools::TaskLifecycleEvent::ForegroundCleared { .. } => {}
+        }
+    }
+
+    fn drain_task_events(&mut self) {
+        while let Ok(event) = self.task_event_rx.try_recv() {
+            self.handle_task_event_sync(event);
+        }
+    }
+
+    async fn handle_task_event(&mut self, event: tools::TaskLifecycleEvent) {
+        self.handle_task_event_sync(event);
+        self.maybe_trigger_synthetic_wake().await;
     }
 
     /// Admission pays for the finite lifecycle already being accepted. A row
@@ -504,12 +700,17 @@ impl SessionActor {
             .filter(|run| run.admission_open)
             .map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
-        let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
+        let queued: Vec<_> = self
+            .queued
+            .iter()
+            .filter(|row| is_user_queued(row))
+            .map(queued_prompt_view)
+            .collect();
         let parent_input_pending = queued.iter().any(|row| !row.leased);
         let event = SessionEvent::PromptQueueState {
-            running_prompt_id,
-            running_key,
-            queued,
+            running_prompt_id: running_prompt_id.clone(),
+            running_key: running_key.clone(),
+            queued: queued.clone(),
         };
         let (source_cache, mirror, preview_hold) =
             if let Some((source, cache, mirror, previews)) = owners {
@@ -517,18 +718,10 @@ impl SessionActor {
             } else {
                 (None, None, None)
             };
-        let SessionEvent::PromptQueueState {
-            running_prompt_id,
-            running_key,
-            queued,
-        } = &event
-        else {
-            unreachable!()
-        };
         self.hub.parent_input.set_pending(parent_input_pending);
         self.hub.admission.set_queue(
-            running_prompt_id.clone(),
-            running_key.clone(),
+            running_prompt_id,
+            running_key,
             parent_input_pending,
             !self.queued.is_empty(),
             mirror,
@@ -669,6 +862,7 @@ impl SessionActor {
         client_submission: Option<ClientSubmission>,
         accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
     ) {
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
         if self.cancel_episode.is_some() {
             let rejection = client_submission.map_or(
                 chat::PromptInsertError::NotInserted,
@@ -780,7 +974,7 @@ impl SessionActor {
         }
     }
 
-    fn release_local(&mut self, prompt_id: String, start_next: bool) {
+    async fn release_local(&mut self, prompt_id: String, start_next: bool) {
         if self.local_hold.as_deref() != Some(prompt_id.as_str()) {
             return;
         }
@@ -793,7 +987,7 @@ impl SessionActor {
             row.client_submission.is_some() && row.persisted_prompt_index.is_none()
         });
         if start_next || admitted_client {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
         }
         self.publish_queue_state();
     }
@@ -1116,7 +1310,7 @@ impl SessionActor {
             )
             .await
         } else {
-            self.start_turn(prompt_id, request, respond_to)
+            self.start_turn(prompt_id, request, respond_to).await
         };
         if started {
             self.publish_queue_state();
@@ -1142,7 +1336,7 @@ impl SessionActor {
             return;
         }
         self.queued.push_front(next);
-        self.start_next_queued();
+        self.start_next_queued().await;
     }
 
     async fn start_queued_skill_client(&mut self, next: QueuedPrompt) {
@@ -1200,7 +1394,7 @@ impl SessionActor {
     async fn insert_client_and_start(&mut self, mut queued: QueuedPrompt, already_queued: bool) {
         let Some(submission) = queued.client_submission.take() else {
             self.queued.push_front(queued);
-            self.start_next_queued();
+            self.start_next_queued().await;
             return;
         };
         let immediate = (self.waiting_user && !queued.local_only).then(|| {
@@ -1514,6 +1708,9 @@ impl SessionActor {
         }) else {
             return;
         };
+        if !is_user_queued(&self.queued[index]) {
+            return;
+        }
         let Ok(prepared) = self.prepare_queue_change(None, false) else {
             return;
         };
@@ -1832,10 +2029,34 @@ impl SessionActor {
         }
     }
 
+    fn settle_dropped_queued_turn(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
+        if let TurnRequest::AgentWake {
+            turn_id,
+            execution_permit,
+            ..
+        } = queued.request
+        {
+            let settled = Self::reject_steered_turn_ended(outcome.clone());
+            if let Some(taint) = &self.turn_ctx.caller_taint {
+                taint.note_turn_finished(&turn_id);
+            }
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: turn_id.clone(),
+                outcome: settled.clone(),
+            });
+            self.emit_turn_ended_hook(&turn_id, &settled);
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &settled, false);
+            }
+            drop(execution_permit);
+        }
+        let _ = queued.respond_to.send(outcome);
+    }
+
     fn complete_queued(&mut self, mut queued: QueuedPrompt, outcome: TurnOutcome) {
         let accepted = queued.persisted_prompt_index.is_some()
             || (queued.client_submission.is_none() && queued.accepted_to.is_none());
-        if accepted {
+        if accepted && is_user_queued(&queued) {
             self.complete_before_start(&queued.prompt_id, &outcome);
         }
         if queued.persisted_prompt_index.is_none() {
@@ -1867,7 +2088,7 @@ impl SessionActor {
                     }),
                 });
         }
-        let _ = queued.respond_to.send(outcome);
+        self.settle_dropped_queued_turn(queued, outcome);
     }
 
     fn complete_before_start(&self, prompt_id: &str, outcome: &TurnOutcome) {
@@ -1893,6 +2114,20 @@ impl SessionActor {
             // The actor has sealed this not-started operation. Any unused
             // funding can retire; no physical frame was created.
             self.turn_ctx.events.finish_before_start(prompt_id);
+        }
+    }
+
+    fn notify_unspawned_agent_wake_end(
+        &self,
+        request: &TurnRequest,
+        prompt_id: &str,
+        outcome: &TurnOutcome,
+    ) {
+        if matches!(request, TurnRequest::AgentWake { .. }) {
+            self.emit_turn_ended_hook(prompt_id, outcome);
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                let _ = drainer.on_turn_finished_and_claim_next(prompt_id, outcome, false);
+            }
         }
     }
 
@@ -1929,16 +2164,18 @@ impl SessionActor {
         let drained: Vec<_> = self.queued.drain(..).collect();
         let mut restored = Vec::with_capacity(drained.len());
         for mut queued in drained {
-            if queued.persisted_prompt_index.is_some()
-                || (queued.client_submission.is_none() && queued.accepted_to.is_none())
-            {
-                self.complete_before_start(&queued.prompt_id, &TurnOutcome::Cancelled);
+            if is_user_queued(&queued) {
+                if queued.persisted_prompt_index.is_some()
+                    || (queued.client_submission.is_none() && queued.accepted_to.is_none())
+                {
+                    self.complete_before_start(&queued.prompt_id, &TurnOutcome::Cancelled);
+                }
+                restored.push(RestoredQueueItem {
+                    prompt_id: queued.prompt_id.clone(),
+                    text: queued_text(&queued),
+                    image_spans: queued_image_spans(&queued),
+                });
             }
-            restored.push(RestoredQueueItem {
-                prompt_id: queued.prompt_id.clone(),
-                text: queued_text(&queued),
-                image_spans: queued_image_spans(&queued),
-            });
             if queued.persisted_prompt_index.is_none() {
                 let rejection = queued.client_submission.take().map_or(
                     chat::PromptInsertError::NotInserted,
@@ -1948,7 +2185,7 @@ impl SessionActor {
                     let _ = accepted_to.send(Err(rejection));
                 }
             }
-            let _ = queued.respond_to.send(TurnOutcome::Cancelled);
+            self.settle_dropped_queued_turn(queued, TurnOutcome::Cancelled);
         }
         restored
     }
@@ -2076,12 +2313,22 @@ impl SessionActor {
         }
     }
 
-    fn start_turn(
+    async fn start_turn(
         &mut self,
         prompt_id: String,
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        if !matches!(
+            request,
+            TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. }
+        ) {
+            self.flush_pending_task_notices_before_user_turn().await;
+        } else if matches!(request, TurnRequest::AgentWake { .. }) {
+            // Pull completed background task events into `self.coordinator` before
+            // the `AgentWake` turn worker flushes pending notices into chat.
+            self.drain_task_events();
+        }
         self.start_turn_input(
             prompt_id,
             TurnStart {
@@ -2105,8 +2352,10 @@ impl SessionActor {
     ) -> bool {
         let immediate = immediate.unwrap_or_else(|| self.hub.register_immediate_turn_cancel(None));
         if immediate.token.is_cancelled() {
-            self.complete_before_start_with_idle(&prompt_id, &TurnOutcome::Cancelled, report_idle);
-            let _ = respond_to.send(TurnOutcome::Cancelled);
+            let outcome = TurnOutcome::Cancelled;
+            self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+            self.notify_unspawned_agent_wake_end(&start_input.request, &prompt_id, &outcome);
+            let _ = respond_to.send(outcome);
             return false;
         }
         let request = &start_input.request;
@@ -2130,6 +2379,7 @@ impl SessionActor {
                 message: message.into(),
             };
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             if self.turn_ctx.sampling_blocked {
                 self.fail_blocked_queue();
@@ -2144,6 +2394,7 @@ impl SessionActor {
                 original_input,
                 ..
             } => (original_input.clone(), Some(name.clone())),
+            TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => (String::new(), None),
         };
         let event = SessionEvent::PromptStarted {
             prompt_id: prompt_id.clone(),
@@ -2165,6 +2416,7 @@ impl SessionActor {
                         message: "content budget exceeded".into(),
                     };
                     self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                    self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                     let _ = respond_to.send(outcome);
                     return false;
                 }
@@ -2175,6 +2427,7 @@ impl SessionActor {
                 message: "completion source unavailable".into(),
             };
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
@@ -2190,6 +2443,7 @@ impl SessionActor {
                     message: "content budget exceeded".into(),
                 };
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2208,6 +2462,7 @@ impl SessionActor {
             if let Err(message) = check(&scope) {
                 let outcome = TurnOutcome::Error { message };
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome.clone());
                 self.fail_queue(outcome);
                 self.publish_queue_state();
@@ -2228,6 +2483,7 @@ impl SessionActor {
                     }
                 };
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2245,6 +2501,7 @@ impl SessionActor {
                     message: "completion source unavailable".into(),
                 };
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2252,9 +2509,11 @@ impl SessionActor {
                 self.turn_ctx
                     .events
                     .abandon_unpublished_start(&prompt_id, generation);
-                let _ = respond_to.send(TurnOutcome::Error {
+                let outcome = TurnOutcome::Error {
                     message: "completion source unavailable".into(),
-                });
+                };
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                let _ = respond_to.send(outcome);
                 return false;
             }
         }
@@ -2266,9 +2525,11 @@ impl SessionActor {
             self.turn_ctx
                 .events
                 .abandon_unpublished_start(&prompt_id, generation);
-            let _ = respond_to.send(TurnOutcome::Error {
+            let outcome = TurnOutcome::Error {
                 message: "session event delivery unavailable".into(),
-            });
+            };
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+            let _ = respond_to.send(outcome);
             return false;
         }
         self.hub
@@ -2290,6 +2551,8 @@ impl SessionActor {
             generation,
             Some(sampling),
             Some(immediate),
+            false,
+            None,
         )
     }
 
@@ -2309,6 +2572,7 @@ impl SessionActor {
                 message: "provider is disabled".into(),
             };
             self.complete_before_start(&prompt_id, &outcome);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
@@ -2317,6 +2581,7 @@ impl SessionActor {
                 message: "model switch failed".into(),
             };
             self.complete_before_start(&prompt_id, &outcome);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             self.fail_blocked_queue();
             return false;
@@ -2326,6 +2591,7 @@ impl SessionActor {
                 message: "image attachment state invalid".into(),
             };
             self.complete_before_start(&prompt_id, &outcome);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
@@ -2340,36 +2606,78 @@ impl SessionActor {
                 message: "completion source unavailable".into(),
             };
             self.complete_before_start(&prompt_id, &outcome);
+            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
-        let (text, skill_name) = match request {
-            TurnRequest::Prompt { text, .. } => (text.clone(), None),
-            TurnRequest::Skill {
-                name,
-                original_input,
-                ..
-            } => (original_input.clone(), Some(name.clone())),
-        };
-        if matches!(
-            self.turn_ctx.events.send(SessionEvent::PromptStarted {
-                prompt_id: prompt_id.clone(),
-                text,
-                skill_name,
-            }),
-            Err(SessionSendError::Budget(_))
-        ) {
-            self.turn_ctx.events.note_budget_failure();
-            let outcome = TurnOutcome::Error {
-                message: "content budget exceeded".into(),
-            };
-            self.emit_stopped(&prompt_id, &outcome);
-            let _ = self
+        let is_synthetic_wake = matches!(
+            request,
+            TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. }
+        );
+        let is_child_agent_wake = matches!(request, TurnRequest::AgentWake { .. })
+            && (self.turn_ctx.event_correlation.is_some()
+                || self
+                    .turn_ctx
+                    .caller_taint
+                    .as_ref()
+                    .is_some_and(|t| !t.is_root()));
+        let is_root_bg_wake = matches!(request, TurnRequest::BackgroundWake)
+            && self
                 .turn_ctx
-                .events
-                .send_turn_ended(&prompt_id.clone(), &outcome);
-            let _ = respond_to.send(outcome);
-            return false;
+                .caller_taint
+                .as_ref()
+                .is_some_and(|t| t.is_root());
+        let execution_permit = match request {
+            TurnRequest::AgentWake {
+                execution_permit, ..
+            } => execution_permit.clone(),
+            _ => None,
+        };
+        if !is_synthetic_wake || is_child_agent_wake {
+            let (text, skill_name) = match request {
+                TurnRequest::Prompt { text, .. } => (text.clone(), None),
+                TurnRequest::Skill {
+                    name,
+                    original_input,
+                    ..
+                } => (original_input.clone(), Some(name.clone())),
+                TurnRequest::BackgroundWake => (String::new(), None),
+                TurnRequest::AgentWake {
+                    origin_message_id, ..
+                } => {
+                    let body = if is_child_agent_wake {
+                        self.turn_ctx
+                            .inbox_drainer
+                            .as_ref()
+                            .and_then(|drainer| drainer.wake_prompt_text(origin_message_id.as_deref()))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (body, None)
+                }
+            };
+            if matches!(
+                self.turn_ctx.events.send(SessionEvent::PromptStarted {
+                    prompt_id: prompt_id.clone(),
+                    text,
+                    skill_name,
+                }),
+                Err(SessionSendError::Budget(_))
+            ) {
+                self.turn_ctx.events.note_budget_failure();
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
+                self.emit_stopped(&prompt_id, &outcome);
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send_turn_ended(&prompt_id.clone(), &outcome);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
         }
         let mirror_hold = match self
             .queue_funding
@@ -2383,6 +2691,7 @@ impl SessionActor {
                     message: "content budget exceeded".into(),
                 };
                 let _ = self.turn_ctx.events.send_turn_ended(&prompt_id, &outcome);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2417,15 +2726,50 @@ impl SessionActor {
                     .turn_ctx
                     .events
                     .send_turn_ended(&prompt_id.clone(), &outcome);
+                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
                 let _ = respond_to.send(outcome.clone());
                 self.fail_queue(outcome);
                 self.publish_queue_state();
                 return false;
             }
         }
-        self.spawn_started_turn(prompt_id, start_input, respond_to, generation, None, None)
+        if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+            *turn = Some(prompt_id.clone());
+        }
+        self.active_turn_for_drop = Some(prompt_id.clone());
+        if let Some(taint) = &self.turn_ctx.caller_taint {
+            taint.note_turn_started(&prompt_id, !is_synthetic_wake || is_root_bg_wake);
+        }
+        if is_root_bg_wake {
+            self.turn_ctx
+                .rewind
+                .set_background_wake_anchor(start_input.persisted_prompt_index.or(Some(0)));
+        }
+        if !is_synthetic_wake {
+            if let Some(index) = start_input.persisted_prompt_index {
+                self.turn_ctx.rewind.begin_prompt(index);
+                if self.turn_ctx.rewind.agents_are_open() {
+                    self.turn_ctx
+                        .rewind
+                        .mark_taint(chat::rewind::CheckpointTaint::Subagent {
+                            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+                        });
+                }
+            }
+        }
+        self.spawn_started_turn(
+            prompt_id,
+            start_input,
+            respond_to,
+            generation,
+            None,
+            None,
+            is_synthetic_wake,
+            execution_permit,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_started_turn(
         &mut self,
         prompt_id: String,
@@ -2434,6 +2778,8 @@ impl SessionActor {
         generation: u64,
         sampling: Option<sampler::TurnSampling>,
         immediate: Option<super::ImmediateTurnOwner>,
+        is_synthetic_wake: bool,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> bool {
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
@@ -2466,30 +2812,32 @@ impl SessionActor {
             injection_closed: false,
             pending: None,
             finished_outcome: None,
+            is_synthetic_wake,
+            execution_permit,
         });
         let _ = start_tx.send(());
         self.phase = CoreTurnPhase::Executing;
         true
     }
 
-    fn start_released_queue(&mut self, start: bool) {
+    async fn start_released_queue(&mut self, start: bool) {
         let selected = self.release_selected.take();
         if !start {
             return;
         }
         if let Some(selected) = selected {
             if self.move_queued_to_front(&selected) {
-                self.start_next_queued();
+                self.start_next_queued().await;
             }
         } else {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
         }
     }
 
     /// Every worker end, including cancel, walks the same phase. Native has no
     /// commit queue, so CommittingConfig advances immediately and may start the
     /// next turn. Reliable mode holds that start until ReleaseTurn.
-    fn finish_worker(&mut self, prompt_id: String, start_next: bool) {
+    async fn finish_worker(&mut self, prompt_id: String, start_next: bool) {
         self.phase = CoreTurnPhase::CommittingConfig;
         // Task 17 owns the commit queue. With none, this phase advances.
         self.phase = CoreTurnPhase::Draining;
@@ -2500,16 +2848,16 @@ impl SessionActor {
         }
         self.release_starts_queue = false;
         self.phase = CoreTurnPhase::Idle;
-        self.start_released_queue(start_next);
+        self.start_released_queue(start_next).await;
     }
 
-    fn release_turn(&mut self, prompt_id: String) {
+    async fn release_turn(&mut self, prompt_id: String) {
         if self.holding_release.as_deref() == Some(prompt_id.as_str()) {
             let start = self.release_starts_queue;
             self.holding_release = None;
             self.release_starts_queue = false;
             self.phase = CoreTurnPhase::Idle;
-            self.start_released_queue(start);
+            self.start_released_queue(start).await;
             self.publish_queue_state();
             return;
         }
@@ -2541,7 +2889,7 @@ impl SessionActor {
         });
     }
 
-    fn start_next_queued(&mut self) {
+    async fn start_next_queued(&mut self) {
         if self.waiting_user || self.holding_release.is_some() || self.local_hold.is_some() {
             return;
         }
@@ -2577,25 +2925,143 @@ impl SessionActor {
             } else {
                 self.publish_queue_state();
                 if self.turn_ctx.events.budget_failed() {
-                    self.maybe_start_next();
+                    Box::pin(self.maybe_start_next()).await;
                 }
             }
             return;
         }
-        if !self.start_turn(next.prompt_id, next.request, next.respond_to) {
+        if !self.start_turn(next.prompt_id, next.request, next.respond_to).await {
             self.publish_queue_state();
             if self.turn_ctx.events.budget_failed() {
-                self.maybe_start_next();
+                Box::pin(self.maybe_start_next()).await;
             }
         }
     }
 
-    fn maybe_start_next(&mut self) {
+    async fn maybe_start_next(&mut self) {
         if self.holding_release.is_some() || self.local_hold.is_some() || self.waiting_user {
             return;
         }
         if self.queue_edit_hold.is_none() && self.running.is_none() {
-            self.start_next_queued();
+            if !self.queued.is_empty() {
+                self.start_next_queued().await;
+            } else {
+                self.maybe_trigger_synthetic_wake().await;
+            }
+        }
+    }
+
+    fn max_turns_exhausted(&self) -> bool {
+        self.max_turns_exhausted
+    }
+
+    async fn flush_idle_agent_inbox(&self) -> Result<(), String> {
+        if self.running.is_some()
+            || self
+                .queued
+                .iter()
+                .any(|row| matches!(row.request, TurnRequest::AgentWake { .. }))
+            || self.shutdown_finished
+            || self.exit_after_transition
+            || self.local_teardown_done
+        {
+            return Ok(());
+        }
+        if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+            drainer.drain_ready(false, false, "").await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_pending_task_notices_before_user_turn(&mut self) {
+        self.drain_task_events();
+        self.max_turns_exhausted = false;
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+        flush_pending_task_notices(
+            &self.coordinator,
+            &self.turn_ctx.chat,
+            &self.turn_ctx.bridge.tasks,
+            &self.turn_ctx.events,
+        )
+        .await;
+    }
+
+    async fn maybe_trigger_synthetic_wake(&mut self) {
+        if self.running.is_some()
+            || !self.queued.is_empty()
+            || self.queue_edit_hold.is_some()
+            || self.cancel_episode.is_some()
+            || self.exit_after_transition
+            || self.shutdown_finished
+            || self.local_teardown_done
+            || !self.shutdown_replies.is_empty()
+            || !self.shutdown_with_report_replies.is_empty()
+            || !self.turn_ctx.background_task_auto_wake
+            || self.max_turns_exhausted()
+        {
+            return;
+        }
+
+        self.drain_task_events();
+        if !self.coordinator.lock().unwrap().has_pending_for_wake() {
+            return;
+        }
+
+        let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
+            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+            super::tasks::DEFAULT_MAX_NOTICE_BYTES,
+        );
+        let Some((draft, task_ids)) = reservation else {
+            return;
+        };
+        let delivery_id = draft.delivery_id.clone();
+        match self.turn_ctx.chat.append_background_task_notice(draft).await {
+            Ok(receipt) => {
+                let mut anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                if anchor.is_none() {
+                    anchor = match self.turn_ctx.chat.items().await {
+                        Ok(items) => chat::rewind::indexed_prompt_indices(&items).last().copied(),
+                        Err(_) => chat::rewind::load_points(&self.turn_ctx.rewind.points_path())
+                            .await
+                            .ok()
+                            .and_then(|pts| pts.last().map(|point| point.prompt_index)),
+                    };
+                    if let Some(idx) = anchor {
+                        self.coordinator
+                            .lock()
+                            .unwrap()
+                            .set_last_committed_prompt_index(Some(idx));
+                    }
+                }
+                self.coordinator.lock().unwrap().commit_batch_delivered(
+                    &task_ids,
+                    &delivery_id,
+                    receipt.notice_seq,
+                    anchor,
+                    &self.turn_ctx.bridge.tasks,
+                );
+                let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
+                let _ = self.turn_ctx.events.send(SessionEvent::BackgroundWakeStarted {
+                    turn_id: turn_id.clone(),
+                    task_ids,
+                });
+                let (dummy_tx, _) = oneshot::channel();
+                self.start_turn_input(
+                    turn_id,
+                    TurnStart {
+                        request: TurnRequest::BackgroundWake,
+                        persisted_prompt_index: anchor,
+                    },
+                    dummy_tx,
+                );
+                self.publish_queue_state();
+            }
+            Err(err) => {
+                self.coordinator.lock().unwrap().rollback_reservation(&task_ids, &delivery_id);
+                let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to append background task notice: {err}"),
+                });
+            }
         }
     }
 
@@ -2611,7 +3077,7 @@ impl SessionActor {
             .max(last_leased.map(|index| index + 1).unwrap_or(0))
     }
 
-    fn accept_skill_prompt(
+    async fn accept_skill_prompt(
         &mut self,
         prompt_id: String,
         request: TurnRequest,
@@ -2641,7 +3107,7 @@ impl SessionActor {
         completion.commit();
         if self.sampler_gate_closed() || !start_if_idle {
             self.enqueue_prompt(prompt_id, request, respond_to, None);
-        } else if self.start_turn(prompt_id, request, respond_to) {
+        } else if self.start_turn(prompt_id, request, respond_to).await {
             self.publish_queue_state();
         }
     }
@@ -2693,7 +3159,7 @@ impl SessionActor {
             });
             return false;
         }
-        if !self.publish_queued_notice(&prompt_id, &request) {
+        if is_user_queued_request(&request) && !self.publish_queued_notice(&prompt_id, &request) {
             let outcome = TurnOutcome::Error {
                 message: "content budget exceeded".into(),
             };
@@ -2701,6 +3167,7 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
+        let is_agent_wake = matches!(request, TurnRequest::AgentWake { .. });
         let prompt = QueuedPrompt {
             prompt_id,
             request,
@@ -2715,6 +3182,14 @@ impl SessionActor {
         };
         if prompt.inject_target.is_some() {
             let index = self.steer_insert_index();
+            self.queued.insert(index, prompt);
+        } else if !is_agent_wake {
+            // Keep real user input ahead of any deferred AgentWake entries.
+            let index = self
+                .queued
+                .iter()
+                .position(|row| matches!(row.request, TurnRequest::AgentWake { .. }))
+                .unwrap_or(self.queued.len());
             self.queued.insert(index, prompt);
         } else {
             self.queued.push_back(prompt);
@@ -2783,8 +3258,13 @@ impl SessionActor {
         taken
     }
 
-    fn queue_remove(&mut self, prompt_id: String) {
-        if self.row_is_leased(&prompt_id) {
+    async fn queue_remove(&mut self, prompt_id: String) {
+        if self.row_is_leased(&prompt_id)
+            || !self
+                .queued
+                .iter()
+                .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
+        {
             return;
         }
         let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
@@ -2792,14 +3272,19 @@ impl SessionActor {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
             if was_held {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
         }
     }
 
-    fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
-        if self.row_is_leased(&prompt_id) {
+    async fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
+        if self.row_is_leased(&prompt_id)
+            || !self
+                .queued
+                .iter()
+                .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
+        {
             let _ = respond_to.send(None);
             return;
         }
@@ -2809,7 +3294,7 @@ impl SessionActor {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
             if was_held {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
             let _ = respond_to.send(Some(text));
@@ -2829,12 +3314,18 @@ impl SessionActor {
         else {
             return;
         };
+        if !is_user_queued(&self.queued[idx]) {
+            return;
+        }
         let step = delta.clamp(-1, 1);
         if step == 0 {
             return;
         }
         let target = idx as i32 + step;
-        if target < 0 || target >= self.queued.len() as i32 {
+        if target < 0
+            || target >= self.queued.len() as i32
+            || !is_user_queued(&self.queued[target as usize])
+        {
             return;
         }
         let Ok(prepared) = self.prepare_queue_change(None, false) else {
@@ -2861,7 +3352,7 @@ impl SessionActor {
         true
     }
 
-    fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
+    async fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
         if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
             self.queue_edit_hold = None;
         }
@@ -2871,7 +3362,7 @@ impl SessionActor {
         if !self
             .queued
             .iter()
-            .any(|prompt| prompt.prompt_id == prompt_id)
+            .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
         {
             return;
         }
@@ -2891,7 +3382,7 @@ impl SessionActor {
             self.cancel_running(tx);
         } else if start_if_idle {
             self.move_queued_to_front(&prompt_id);
-            self.start_next_queued();
+            self.start_next_queued().await;
             self.publish_queue_state();
         }
     }
@@ -2900,21 +3391,21 @@ impl SessionActor {
         let exists = self
             .queued
             .iter()
-            .any(|prompt| prompt.prompt_id == prompt_id);
+            .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt));
         if exists && !self.row_is_leased(&prompt_id) {
             self.queue_edit_hold = Some(prompt_id);
         }
     }
 
-    fn queue_abort_edit(&mut self, drain: bool) {
+    async fn queue_abort_edit(&mut self, drain: bool) {
         self.queue_edit_hold = None;
         if drain {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
         }
         self.publish_queue_state();
     }
 
-    fn queue_edit(
+    async fn queue_edit(
         &mut self,
         prompt_id: String,
         text: String,
@@ -2937,7 +3428,7 @@ impl SessionActor {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice {
                 text: "queued prompt was steered before the edit could be saved".into(),
             });
-            self.maybe_start_next();
+            self.maybe_start_next().await;
             self.publish_queue_state();
             return;
         }
@@ -2956,14 +3447,14 @@ impl SessionActor {
         let Some(row) = self
             .queued
             .iter_mut()
-            .find(|prompt| prompt.prompt_id == prompt_id)
+            .find(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
         else {
             let released_hold = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
             if released_hold {
                 self.queue_edit_hold = None;
             }
             if drain || released_hold {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
             return;
@@ -2987,11 +3478,12 @@ impl SessionActor {
                 *original_input = text;
                 *spans = image_spans;
             }
+            TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => {}
         }
         self.publish_queue_state();
         self.queue_edit_hold = None;
         if drain {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
             self.publish_queue_state();
         }
     }
@@ -3016,6 +3508,7 @@ impl SessionActor {
         quiet_drop: bool,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     ) {
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(true);
         let quiet_drop = drop_queue && quiet_drop;
         if !drop_queue {
             self.queue_edit_hold = None;
@@ -3109,9 +3602,20 @@ impl SessionActor {
     }
 
     async fn complete_running_turn(&mut self) -> bool {
+        // Started events queued by this turn must retain its prompt anchor.
+        self.drain_task_events();
         let Some(mut run) = self.running.take() else {
             return false;
         };
+        let old_permit = run.execution_permit.take();
+        if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+            if turn.as_deref() == Some(run.prompt_id.as_str()) {
+                *turn = None;
+            }
+        }
+        if let Some(taint) = &self.turn_ctx.caller_taint {
+            taint.note_turn_finished(&run.prompt_id);
+        }
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
         match &pending {
             PendingTurnTransition::Cancel {
@@ -3204,26 +3708,109 @@ impl SessionActor {
             .turn_ctx
             .events
             .send_turn_ended(&run.prompt_id.clone(), &outcome);
+        if matches!(outcome, TurnOutcome::MaxTurnsReached { .. }) {
+            self.max_turns_exhausted = true;
+        }
         if let Some(reply) = run.prompt_reply.take() {
-            let _ = reply.send(outcome);
+            let _ = reply.send(outcome.clone());
         }
         self.ack_finished_cancel_episode(&mut run.cancel_acks);
+        let allow_chain = !self.exit_after_transition
+            && !self.turn_ctx.sampling_blocked
+            && self.queue_edit_hold.is_none()
+            && self.queued.is_empty()
+            && match &pending {
+                PendingTurnTransition::Shutdown
+                | PendingTurnTransition::Delete
+                | PendingTurnTransition::QueueSendNow { .. } => false,
+                PendingTurnTransition::Cancel { drop_queue, .. } => {
+                    !*drop_queue && self.turn_ctx.resume_queue_after_cancel
+                }
+                PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => true,
+            };
+        self.emit_turn_ended_hook(&run.prompt_id, &outcome);
+        let chained_next = self.turn_ctx.inbox_drainer.as_ref().and_then(|drainer| {
+            drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, allow_chain)
+        });
+        if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
+            self.active_turn_for_drop = None;
+        }
         if matches!(
             pending,
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
         ) || self.exit_after_transition
         {
-            self.shutdown_session().await;
-            return true;
+            drop(old_permit);
+            return self.shutdown_session().await;
         }
         self.flush_pending_skills_reload();
+        if let Some(next) = chained_next {
+            let turn_id = next.turn_id.clone();
+            let request = TurnRequest::AgentWake {
+                turn_id: next.turn_id,
+                origin_message_id: next.origin_message_id,
+                execution_permit: next.execution_permit,
+            };
+            let (dummy_tx, _) = oneshot::channel();
+            let queue_prepared = match self.prepare_queue_change(
+                Some((&turn_id, &request, false, false)),
+                false,
+            ) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    let outcome = TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    };
+                    self.notify_unspawned_agent_wake_end(&request, &turn_id, &outcome);
+                    drop(old_permit);
+                    self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
+                    return false;
+                }
+            };
+            if self.turn_ctx.events.is_reliable() {
+                match self.turn_ctx.events.prepare_completion(&turn_id) {
+                    Ok(prepared) => prepared.commit(),
+                    Err(()) => {
+                        let outcome = TurnOutcome::Error {
+                            message: "content budget exceeded".into(),
+                        };
+                        self.notify_unspawned_agent_wake_end(&request, &turn_id, &outcome);
+                        drop(old_permit);
+                        self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
+                        return false;
+                    }
+                }
+                self.commit_queue_change(queue_prepared);
+                if !self.released_turns.remove(&run.prompt_id) {
+                    let _ = self.enqueue_prompt(turn_id, request, dummy_tx, None);
+                    drop(old_permit);
+                    self.finish_worker(run.prompt_id.clone(), true).await;
+                    return false;
+                }
+            } else {
+                self.commit_queue_change(queue_prepared);
+            }
+            self.drain_task_events();
+            self.start_turn_input(
+                turn_id,
+                TurnStart {
+                    request,
+                    persisted_prompt_index: None,
+                },
+                dummy_tx,
+            );
+            drop(old_permit);
+            self.publish_queue_state();
+            return false;
+        }
+        drop(old_permit);
         match pending {
             PendingTurnTransition::QueueSendNow { prompt_id } => {
                 self.release_selected = Some(prompt_id);
-                self.finish_worker(run.prompt_id.clone(), true);
+                self.finish_worker(run.prompt_id.clone(), true).await;
             }
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.finish_worker(run.prompt_id.clone(), !pause_queue);
+                self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
             }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
@@ -3231,12 +3818,13 @@ impl SessionActor {
                 self.finish_worker(
                     run.prompt_id.clone(),
                     self.turn_ctx.resume_queue_after_cancel,
-                );
+                )
+                .await;
             }
             PendingTurnTransition::Cancel {
                 drop_queue: true, ..
             } => {
-                self.finish_worker(run.prompt_id.clone(), false);
+                self.finish_worker(run.prompt_id.clone(), false).await;
             }
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
         }
@@ -3248,6 +3836,7 @@ impl SessionActor {
         &mut self,
         delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     ) -> bool {
+        self.turn_ctx.bridge.tasks.close_admissions();
         let incoming = if delete_reply.is_some() {
             PendingTurnTransition::Delete
         } else {
@@ -3266,14 +3855,22 @@ impl SessionActor {
         if let Some(reply) = delete_reply {
             self.delete_reply = Some(reply);
         }
-        self.shutdown_session().await;
-        true
+        self.shutdown_session().await
     }
 
     async fn shutdown_running(&mut self) {
         let Some(mut run) = self.running.take() else {
             return;
         };
+        let old_permit = run.execution_permit.take();
+        if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+            if turn.as_deref() == Some(run.prompt_id.as_str()) {
+                *turn = None;
+            }
+        }
+        if let Some(taint) = &self.turn_ctx.caller_taint {
+            taint.note_turn_finished(&run.prompt_id);
+        }
         run.cancel.cancel();
         if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
             if let Some(request_id) = guard.as_ref() {
@@ -3290,6 +3887,7 @@ impl SessionActor {
             run.supervisor_join.abort();
         }
         let _ = run.supervisor_join.await;
+        let _ = self.turn_ctx.rewind.finalize().await;
         let outcome = TurnOutcome::Error {
             message: super::SHUTDOWN_TURN_ERROR.into(),
         };
@@ -3300,28 +3898,204 @@ impl SessionActor {
             .events
             .send_turn_ended(&run.prompt_id, &outcome);
         if let Some(reply) = run.prompt_reply.take() {
-            let _ = reply.send(outcome);
+            let _ = reply.send(outcome.clone());
         }
         self.ack_finished_cancel_episode(&mut run.cancel_acks);
+        self.emit_turn_ended_hook(&run.prompt_id, &outcome);
+        if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+            let _ = drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, false);
+        }
+        if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
+            self.active_turn_for_drop = None;
+        }
+        drop(old_permit);
     }
 
     fn note_shutdown_reply(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
         if self.shutdown_finished {
-            let _ = respond_to.send(Ok(()));
+            let res = self
+                .shutdown_report
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.clone()))
+                .unwrap_or(Ok(()));
+            let _ = respond_to.send(res);
             return;
         }
         self.shutdown_replies.push(respond_to);
+    }
+
+    fn note_shutdown_with_report_reply(
+        &mut self,
+        respond_to: oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>,
+    ) {
+        if self.shutdown_finished {
+            let res = self
+                .shutdown_report
+                .clone()
+                .unwrap_or_else(|| Ok(tools::ShutdownCleanupReport::default()));
+            let _ = respond_to.send(res);
+            return;
+        }
+        self.shutdown_with_report_replies.push(respond_to);
     }
 
     fn answer_snapshot(&self, respond_to: oneshot::Sender<Result<ChildSessionConfig, String>>) {
         let _ = respond_to.send(self.child_snapshot());
     }
 
+    async fn answer_fork_snapshot(&self, respond_to: oneshot::Sender<Result<ForkSnapshot, String>>) {
+        let is_mid_turn = self.running.is_some();
+        let session_path = self.turn_ctx.chat.path();
+        let child_config = match self.child_snapshot() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let _ = respond_to.send(Err(err));
+                return;
+            }
+        };
+        match self.turn_ctx.chat.items().await {
+            Ok(items) => {
+                let mut providers = self.catalog_provider_origins.clone();
+                if let Some(active) = self.origins.providers.get(&self.turn_ctx.route_name) {
+                    providers
+                        .entry(self.turn_ctx.route_name.clone())
+                        .or_insert_with(|| active.clone());
+                }
+                let origins = SubagentOrigins {
+                    providers,
+                    mcp: self.origins.mcp.clone(),
+                };
+                let _ = respond_to.send(Ok(ForkSnapshot {
+                    items: items.to_vec(),
+                    is_mid_turn,
+                    session_path,
+                    child_config,
+                    origins,
+                }));
+            }
+            Err(err) => {
+                let _ = respond_to.send(Err(err.to_string()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_drain_agent_inbox(
+        &mut self,
+        wake_if_idle: bool,
+        turn_id: Option<String>,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        accept: oneshot::Sender<Result<String, String>>,
+        nested_busy: bool,
+        shutting_down: bool,
+    ) {
+        if !wake_if_idle {
+            if accept.is_closed() {
+                return;
+            }
+            if nested_busy || shutting_down || self.local_teardown_done || self.running.is_some() {
+                let _ = accept.send(Ok(String::new()));
+                return;
+            }
+            let drain_tid = turn_id.unwrap_or_default();
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                match drainer.drain_ready(false, false, &drain_tid).await {
+                    Ok(count) => {
+                        let _ = accept.send(Ok(count.to_string()));
+                    }
+                    Err(err) => {
+                        let _ = accept.send(Err(err));
+                    }
+                }
+            } else {
+                let _ = accept.send(Err("agent inbox drainer unavailable".into()));
+            }
+            return;
+        }
+        if shutting_down
+            || self.shutdown_finished
+            || self.exit_after_transition
+            || self.local_teardown_done
+        {
+            let _ = accept.send(Err("session shut down".into()));
+            return;
+        }
+        if self.turn_ctx.sampling_blocked {
+            let _ = accept.send(Err("model switch failed".into()));
+            return;
+        }
+        if self.cancel_episode.is_some() {
+            let _ = accept.send(Err("cancelled".into()));
+            return;
+        }
+        let Some(turn_id) = turn_id else {
+            let _ = accept.send(Err("agent wake requires turn_id".into()));
+            return;
+        };
+        let request = TurnRequest::AgentWake {
+            turn_id: turn_id.clone(),
+            origin_message_id,
+            execution_permit,
+        };
+        let queue_prepared = match self.prepare_queue_change(
+            Some((&turn_id, &request, false, false)),
+            false,
+        ) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                let _ = accept.send(Err("content budget exceeded".into()));
+                return;
+            }
+        };
+        let completion = match self.turn_ctx.events.prepare_completion(&turn_id) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                let _ = accept.send(Err("content budget exceeded".into()));
+                return;
+            }
+        };
+        // Atomically claim and acknowledge acceptance before mutating SessionActor state so
+        // concurrent `oneshot::Receiver::close()` can never race behind turn creation without
+        // blocking `DrainAgentInbox` on any `.await` (sampling_blocked is false and
+        // `TurnRequest::AgentWake` spans are always valid, so start/enqueue cannot fail).
+        if accept.send(Ok(turn_id.clone())).is_err() {
+            return;
+        }
+        self.commit_queue_change(queue_prepared);
+        completion.commit();
+        let (dummy_tx, _) = oneshot::channel();
+        if !nested_busy
+            && self.running.is_none()
+            && self.holding_release.is_none()
+            && self.local_hold.is_none()
+            && self.queued.is_empty()
+            && self.queue_edit_hold.is_none()
+        {
+            self.drain_task_events();
+            if self.start_turn_input(
+                turn_id,
+                TurnStart {
+                    request,
+                    persisted_prompt_index: None,
+                },
+                dummy_tx,
+            ) {
+                self.publish_queue_state();
+            }
+            return;
+        }
+        let _ = self.enqueue_prompt(turn_id, request, dummy_tx, None);
+    }
+
     async fn answer_mark_subagent_taint(
         &self,
         reason: String,
         rollback: bool,
+        target_checkpoint: Option<u64>,
         preserve: Option<u64>,
+        max_epoch: Option<u64>,
+        epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
         mut respond_to: oneshot::Sender<Result<u64, String>>,
     ) {
         if !rollback {
@@ -3341,13 +4115,22 @@ impl SessionActor {
             if respond_to.is_closed() {
                 return;
             }
-            let result = self.turn_ctx.rewind.mark_open_subagent(&reason);
+            let result = self
+                .turn_ctx
+                .rewind
+                .mark_open_subagent_with_epoch(&reason)
+                .map(|(id, epoch)| {
+                    if let Some(out) = epoch_out {
+                        out.store(epoch, Ordering::SeqCst);
+                    }
+                    id
+                });
             let _ = respond_to.send(result);
             return;
         }
         self.turn_ctx
             .rewind
-            .clear_open_subagent_taint_unless(preserve);
+            .clear_open_subagent_taint_unless_epoch(target_checkpoint, preserve, max_epoch);
         let _ = respond_to.send(Ok(0));
     }
 
@@ -3368,82 +4151,6 @@ impl SessionActor {
     ) {
         let _ = accept.send(Err("cancelled".into()));
         let _ = respond_to.send(TurnOutcome::Cancelled);
-    }
-
-    async fn append_subagent_notice(
-        &self,
-        notice: protocol::SubagentNoticePayload,
-        before_announce: Option<super::commands::NoticeCallback>,
-        respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
-    ) {
-        if self.hub.take_injected_notice_failure() {
-            let _ = respond_to.send(Err("injected notice failure".into()));
-            return;
-        }
-        // Borrow the callback's announcement key through the native request.
-        // This independent copy is prepaid before allocation.
-        let agent_owner = notice
-            .workspace
-            .as_ref()
-            .map(|space| space.take(0, notice.draft.agent_id.len()))
-            .transpose();
-        let Ok(agent_owner) = agent_owner else {
-            let _ = respond_to.send(Err("content budget exceeded".into()));
-            return;
-        };
-        let agent_id = notice.draft.agent_id.clone();
-        match self
-            .turn_ctx
-            .chat
-            .append_subagent_notice_owned(notice)
-            .await
-        {
-            Ok(receipt) => {
-                let hold = self
-                    .hub
-                    .notice_hold
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                if let Some(hold) = hold {
-                    let released = hold.release.notified();
-                    tokio::pin!(released);
-                    released.as_mut().enable();
-                    hold.persisted.notify_waiters();
-                    released.await;
-                }
-                // Persist, then aggregate status, then queue the notice, then wake.
-                // Status and the queue share one lock so a poller cannot see a
-                // terminal status before the notice is claimable.
-                let publish = before_announce;
-                self.hub
-                    .notices
-                    .announce_after(receipt.notice_seq, &agent_id, move || {
-                        if let Some(publish) = publish {
-                            publish.run();
-                        }
-                    });
-                let announced = self
-                    .hub
-                    .announce_hold
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                if let Some(announced) = announced {
-                    let released = announced.release.notified();
-                    tokio::pin!(released);
-                    released.as_mut().enable();
-                    announced.announced.notify_waiters();
-                    released.await;
-                }
-                let _ = respond_to.send(Ok(receipt));
-            }
-            Err(error) => {
-                let _ = respond_to.send(Err(error.to_string()));
-            }
-        }
-        drop(agent_id);
-        drop(agent_owner);
     }
 
     async fn deliver_subagent_accept(
@@ -3576,6 +4283,12 @@ impl SessionActor {
             && self.local_hold.is_none()
             && start_if_idle
         {
+            if let Err(message) = self.flush_idle_agent_inbox().await {
+                let _ = accept.send(Err(message.clone()));
+                let _ = respond_to.send(TurnOutcome::Error { message });
+                return;
+            }
+            self.flush_pending_task_notices_before_user_turn().await;
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?.try_to_mutable()?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
@@ -3670,8 +4383,13 @@ impl SessionActor {
         }
         let thinking = self.stored_thinking();
         let route = self.effective_route();
+        let routes = if self.turn_ctx.routes.is_empty() {
+            vec![route.clone()]
+        } else {
+            self.turn_ctx.routes.clone()
+        };
         let definition = self.agent.definition.clone();
-        let policy = self.turn_ctx.policy.clone();
+        let policy = self.turn_ctx.effective_policy();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();
         let max_turns = 100;
@@ -3680,7 +4398,10 @@ impl SessionActor {
             Some(seed) => seed.clone(),
             None => self.ephemeral_reload_spec(&route),
         };
-        reload_spec.version = 1;
+        let role = reload_spec.to_role();
+        let effective_tool_scope = reload_spec.effective_tool_scope.clone();
+        let can_background_bash = reload_spec.can_background_bash;
+        reload_spec.version = crate::AGENT_RECORD_VERSION;
         reload_spec.cwd = self.turn_ctx.cwd.clone();
         reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
         reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
@@ -3693,6 +4414,7 @@ impl SessionActor {
             cwd: self.turn_ctx.cwd.clone(),
             definition,
             route,
+            routes,
             thinking_level: thinking,
             policy,
             mcp_servers: self.mcp_servers.clone(),
@@ -3700,6 +4422,10 @@ impl SessionActor {
             discovery_roots,
             auto_compact_threshold_percent,
             max_turns,
+            role,
+            effective_tool_scope,
+            can_background_bash,
+            initial_items: None,
             reload_spec,
         })
     }
@@ -3722,11 +4448,15 @@ impl SessionActor {
         } else {
             vec![CredentialRef::Unavailable]
         };
+        let role = default_child_role();
+        let effective_policy = self.turn_ctx.effective_policy();
+        let effective_tool_scope = self.turn_ctx.bridge.tool_scope();
+        let can_background_bash = self.turn_ctx.bridge.can_background_bash();
         let mut spec = PersistedChildConfig {
-            version: 1,
+            version: crate::AGENT_RECORD_VERSION,
             cwd: self.turn_ctx.cwd.clone(),
             definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
-            policy: PersistedSessionPolicy::from_policy(&self.turn_ctx.policy),
+            policy: PersistedSessionPolicy::from_policy(&effective_policy),
             skills: self.turn_ctx.extensions.skills_config(),
             discovery_roots: self.turn_ctx.extensions.discovery_roots(),
             auto_compact_threshold_percent: self.turn_ctx.sampler.auto_compact_threshold_percent(),
@@ -3739,6 +4469,14 @@ impl SessionActor {
             },
             mcp,
             credential_refs,
+            role_name: role.name.clone(),
+            role_instructions: role.instructions,
+            effective_tool_scope: effective_tool_scope.clone(),
+            can_delegate: role.can_delegate && effective_tool_scope.allows("spawn_agent"),
+            can_background_bash,
+            fork_turns: tools::ForkTurns::None,
+            wait_bounds: self.root_wait_bounds,
+            max_resident_subagents: self.root_max_resident_subagents,
         };
         self.overlay_origins(&mut spec, route);
         spec
@@ -3761,6 +4499,7 @@ impl SessionActor {
         RouteSnapshot {
             route_name: self.turn_ctx.route_name.clone(),
             model_id: endpoint.model.clone(),
+            parallel_tool_calls: endpoint.parallel_tool_calls,
             endpoint,
             reasoning: self.turn_ctx.reasoning,
             startup_thinking: self.stored_thinking(),
@@ -3882,8 +4621,14 @@ impl SessionActor {
             SessionCommand::MarkSubagentTaint { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
+            SessionCommand::PersistAcceptedBackgroundWakeTaint { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
             SessionCommand::ConfirmShutdown { respond_to } => {
                 self.shutdown_replies.push(respond_to);
+            }
+            SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                self.shutdown_with_report_replies.push(respond_to);
             }
             SessionCommand::GetItems { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
@@ -3921,7 +4666,22 @@ impl SessionActor {
             SessionCommand::LeasePendingSteers { respond_to, .. } => {
                 let _ = respond_to.send(None);
             }
-            SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+            SessionCommand::ListTasks { respond_to } => {
+                let _ = respond_to.send(Ok(Vec::new()));
+            }
+            SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::KillSessionTask { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::BackgroundActiveBash { respond_to } => {
+                let _ = respond_to.send(Err(tools::TransferError::Other("session shut down".into())));
+            }
+            SessionCommand::DrainAgentInbox { accept, .. } => {
+                let _ = accept.send(Err("session shut down".into()));
+            }
+            SessionCommand::SnapshotForFork { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::InsertLocal {
@@ -3953,71 +4713,124 @@ impl SessionActor {
         }
     }
 
-    async fn shutdown_session(&mut self) {
+    async fn shutdown_session(&mut self) -> bool {
         if self.shutdown_finished {
-            return;
+            return true;
         }
-        self.shutdown_finished = true;
+        self.turn_ctx.bridge.tasks.close_admissions();
+        let hold_epoch = self.shutdown_hold_epoch.load(Ordering::SeqCst);
         let hold = self
             .shutdown_test_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let mut failure = None;
-        if let Some(hold) = hold {
-            hold.started.notify_one();
-            hold.release.notified().await;
-            failure = hold.fail_with;
-        }
-        self.fail_queue(TurnOutcome::Cancelled);
-        self.publish_queue_state();
-        self.cancel_skills_reload();
-        if let Some(op) = self.skills_reload.take() {
-            let _ = op.respond_to.send(Err("cancelled".into()));
-        }
-        if let Err(error) = self.shutdown_extension_op().await {
-            if failure.is_none() {
-                failure = Some(error);
+        let mut failure = match (&self.fired_hold_epoch, hold) {
+            (Some((prev_epoch, prev_err)), _) if *prev_epoch == hold_epoch => prev_err.clone(),
+            (_, Some(hold)) => {
+                hold.started.notify_one();
+                hold.release.notified().await;
+                let err = hold.fail_with;
+                self.fired_hold_epoch = Some((hold_epoch, err.clone()));
+                err
             }
-        }
-        self.shutdown_running().await;
-        self.publish_queue_state();
-        self.turn_ctx.bridge.kill_all_background().await;
-        self.discard_unprocessed();
-        if let Some(reply) = self.delete_reply.take() {
-            if let Some(ledger) = &self.turn_ctx.changes {
-                let session_path = self.turn_ctx.chat.persistent_path();
-                if session_path
-                    .as_deref()
-                    .is_some_and(|path| ledger.stores_session(path))
-                {
-                    ledger.quiesce_for_delete().await;
+            (_, None) => {
+                self.fired_hold_epoch = Some((hold_epoch, None));
+                None
+            }
+        };
+        if !self.local_teardown_done {
+            self.fail_queue(TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            self.cancel_skills_reload();
+            if let Some(op) = self.skills_reload.take() {
+                let _ = op.respond_to.send(Err("cancelled".into()));
+            }
+            if let Err(error) = self.shutdown_extension_op().await {
+                if failure.is_none() {
+                    failure = Some(error);
                 }
             }
-            let hook = self
-                .hub
-                .before_delete
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let result = if let Some(hook) = hook {
-                match self.drive_delete_hook(hook).await {
-                    Ok(()) => self
-                        .turn_ctx
+            self.shutdown_running().await;
+            self.publish_queue_state();
+        }
+        let shutdown_report = self
+            .turn_ctx
+            .bridge
+            .tasks
+            .shutdown_all_bounded(tools::SHUTDOWN_BUDGET)
+            .await;
+        let is_delete = self.delete_reply.is_some();
+        if !is_delete && !self.local_teardown_done {
+            self.drain_task_events();
+        }
+        if !self.local_teardown_done {
+            self.discard_unprocessed();
+            self.local_teardown_done = true;
+        }
+
+        if let Some(store) = self.turn_ctx.bridge.tasks.log_store() {
+            if let Err(error) = store.sync_meta().await {
+                if failure.is_none() {
+                    failure = Some(format!("failed to persist task metadata: {error}"));
+                }
+            }
+            if failure.is_none()
+                && shutdown_report.cleanup_unconfirmed_task_ids.is_empty()
+                && !shutdown_report.timed_out
+            {
+                store.quiesce_for_delete().await;
+            }
+        }
+
+        let clean = failure.is_none()
+            && shutdown_report.cleanup_unconfirmed_task_ids.is_empty()
+            && !shutdown_report.timed_out;
+
+        if let Some(reply) = self.delete_reply.take() {
+            let delete_result = if let Some(msg) = &failure {
+                Err(msg.clone())
+            } else if !shutdown_report.cleanup_unconfirmed_task_ids.is_empty() {
+                Err(format!(
+                    "session delete failed: unconfirmed background tasks: [{}]",
+                    shutdown_report.cleanup_unconfirmed_task_ids.join(", ")
+                ))
+            } else if shutdown_report.timed_out {
+                Err("session delete failed: background task cleanup timed out".into())
+            } else {
+                if let Some(ledger) = &self.turn_ctx.changes {
+                    let session_path = self.turn_ctx.chat.persistent_path();
+                    if session_path
+                        .as_deref()
+                        .is_some_and(|path| ledger.stores_session(path))
+                    {
+                        ledger.quiesce_for_delete().await;
+                    }
+                }
+                let hook = self
+                    .hub
+                    .before_delete
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    match self.drive_delete_hook(hook).await {
+                        Ok(()) => self
+                            .turn_ctx
+                            .chat
+                            .delete()
+                            .await
+                            .map_err(|err| err.to_string()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.turn_ctx
                         .chat
                         .delete()
                         .await
-                        .map_err(|err| err.to_string()),
-                    Err(error) => Err(error),
+                        .map_err(|err| err.to_string())
                 }
-            } else {
-                self.turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string())
             };
-            let _ = reply.send(result);
+            let _ = reply.send(delete_result);
         }
         if let Some(ledger) = &self.turn_ctx.changes {
             ledger.wait_saves().await;
@@ -4029,13 +4842,24 @@ impl SessionActor {
             .queue_preview
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = super::QueuePreviews::empty_shared();
-        let result = match failure {
+        let result: Result<tools::ShutdownCleanupReport, String> = match failure {
             Some(message) => Err(message),
-            None => Ok(()),
+            None => Ok(shutdown_report),
         };
+        if clean {
+            self.shutdown_finished = true;
+            self.hub.root_shutdown_clean.store(true, Ordering::Release);
+        } else {
+            self.exit_after_transition = false;
+        }
+        self.shutdown_report = Some(result.clone());
         for reply in self.shutdown_replies.drain(..) {
+            let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| e.clone()));
+        }
+        for reply in self.shutdown_with_report_replies.drain(..) {
             let _ = reply.send(result.clone());
         }
+        clean
     }
 
     /// Child shutdown publishes its terminal notice back to this actor.
@@ -4050,13 +4874,12 @@ impl SessionActor {
                 result = &mut work => return result,
                 cmd = self.mailbox.recv(), if mailbox_open => {
                     match cmd {
-                        Some(SessionCommand::AppendSubagentNotice {
-                            notice,
-                            before_announce,
-                            respond_to,
+                        Some(SessionCommand::DrainAgentInbox {
+                            wake_if_idle: false,
+                            accept,
+                            ..
                         }) => {
-                            self.append_subagent_notice(notice, before_announce, respond_to)
-                                .await;
+                            let _ = accept.send(Ok(String::new()));
                         }
                         Some(other) => self.nack_unprocessed(other),
                         None => mailbox_open = false,
@@ -4294,6 +5117,7 @@ impl SessionActor {
                 reasoning: self.turn_ctx.reasoning,
                 startup_thinking: self.stored_thinking(),
                 thinking_map: self.turn_ctx.thinking_map.clone(),
+                parallel_tool_calls: self.turn_ctx.sampler.parallel_tool_calls(),
             },
             routes,
             effort: self.stored_thinking(),
@@ -4504,7 +5328,9 @@ impl SessionActor {
                 }
                 self.deferred.push_front(SessionCommand::Shutdown);
             }
-            command @ (SessionCommand::Shutdown | SessionCommand::ConfirmShutdown { .. }) => {
+            command @ (SessionCommand::Shutdown
+            | SessionCommand::ConfirmShutdown { .. }
+            | SessionCommand::ConfirmShutdownWithReport { .. }) => {
                 self.exit_after_transition = true;
                 if let Some(running) = &self.running {
                     running.cancel.cancel();
@@ -5093,8 +5919,10 @@ impl SessionActor {
         let ops = self.turn_ctx.extensions.clone();
         let cmd_tx = self.cmd_tx.clone();
         let worker_id = operation_id.clone();
+        // Completion is delivered through the mailbox. Dropping the handle detaches
+        // the worker; epoch and cancellation checks reject stale reload results.
         let worker_cancel = cancel.clone();
-        let join = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let result = if ops.discovery_source().is_some() {
                 ops.reload_discovered(&worker_cancel).await
             } else {
@@ -5107,12 +5935,11 @@ impl SessionActor {
                 epoch,
                 result,
             });
-        });
+        }));
         self.skills_reload = Some(InFlightSkillsReload {
             operation_id,
             epoch,
             cancel,
-            join,
             respond_to,
             pending_result: None,
         });
@@ -5335,20 +6162,31 @@ impl SessionActor {
         let mut cancel_acks = Vec::new();
         let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
+        let mut mailbox_closed = false;
         let mut delete_reply = None;
         let mut pending_efforts = Vec::new();
-        let mut buffered_notices = Vec::new();
 
         let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
+                task_event = self.task_event_rx.recv() => {
+                    if let Some(event) = task_event {
+                        self.handle_task_event_sync(event);
+                    }
+                }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
-                    None | Some(SessionCommand::Shutdown) => {
+                    None => {
+                        mailbox_closed = true;
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
@@ -5359,25 +6197,70 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
-                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {let _=respond_to.send(Err("session is busy".into()));}
-                Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
+                        let _ = respond_to.send(Err("session is busy".into()));
+                    }
+                    Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_with_report_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::SnapshotForFork { respond_to }) => {
+                        self.answer_fork_snapshot(respond_to).await;
+                    }
+                    Some(SessionCommand::DrainAgentInbox {
+                        wake_if_idle,
+                        turn_id,
+                        origin_message_id,
+                        execution_permit,
+                        accept,
+                    }) => {
+                        self.handle_drain_agent_inbox(
+                            wake_if_idle,
+                            turn_id,
+                            origin_message_id,
+                            execution_permit,
+                            accept,
+                            true,
+                            shutting_down,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        target_checkpoint,
                         preserve,
+                        max_epoch,
+                        epoch_out,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                            .await;
+                        self.answer_mark_subagent_taint(
+                            reason,
+                            rollback,
+                            target_checkpoint,
+                            preserve,
+                            max_epoch,
+                            epoch_out,
+                            respond_to,
+                        )
+                        .await;
                     }
-                    Some(SessionCommand::AppendSubagentNotice {
-                        notice,
-                        before_announce,
+                    Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                        checkpoint_id,
                         respond_to,
                     }) => {
-                        buffered_notices.push((notice, before_announce, respond_to));
+                        let res = self
+                            .turn_ctx
+                            .rewind
+                            .persist_accepted_background_wake_taint(checkpoint_id)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(res);
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -5415,19 +6298,19 @@ impl SessionActor {
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id);
+                        self.queue_remove(prompt_id).await;
                     }
                     Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                         self.queue_reorder(prompt_id, delta);
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to);
+                        self.queue_take(prompt_id, respond_to).await;
                     }
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
                     Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain);
+                        self.queue_abort_edit(drain).await;
                     }
                     Some(SessionCommand::QueueEdit {
                         prompt_id,
@@ -5435,10 +6318,10 @@ impl SessionActor {
                         image_spans,
                         drain,
                     }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain);
+                        self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false);
+                        self.queue_send_now(prompt_id, false).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -5470,7 +6353,7 @@ impl SessionActor {
                         self.finish_local(prompt_id, reply, respond_to);
                     }
                     Some(SessionCommand::ReleaseLocal { prompt_id, start_next }) => {
-                        self.release_local(prompt_id, start_next);
+                        self.release_local(prompt_id, start_next).await;
                     }
                     Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
                         self.handle_skill_client(ClientSkillRequest { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }).await;
@@ -5508,7 +6391,8 @@ impl SessionActor {
                             },
                             respond_to,
                             false,
-                        );
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Compact { respond_to, .. }) => {
                         let _ = respond_to.send(Err("rewind is already running".into()));
@@ -5557,6 +6441,40 @@ impl SessionActor {
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ListTasks { respond_to }) => {
+                        let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                        let _ = respond_to.send(Ok(snapshots));
+                    }
+                    Some(SessionCommand::ReadTaskLogPage {
+                        task_id,
+                        offset,
+                        length,
+                        respond_to,
+                    }) => {
+                        let result = self
+                            .turn_ctx
+                            .bridge
+                            .tasks
+                            .read_task_log_page(&task_id, offset, length);
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                        let tasks = self.turn_ctx.bridge.tasks.clone();
+                        tokio::spawn(async move {
+                            if tasks.snapshot(&task_id).is_none()
+                                && tasks.record_snapshot(&task_id).is_none()
+                            {
+                                let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                                return;
+                            }
+                            let outcome =
+                                tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                            let _ = respond_to.send(Ok(outcome));
+                        });
+                    }
+                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
+                    }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
                         epoch,
@@ -5577,20 +6495,22 @@ impl SessionActor {
                         );
                     }
                     Some(SessionCommand::ReleaseTurn { prompt_id }) => {
-                        self.release_turn(prompt_id);
+                        self.release_turn(prompt_id).await;
                     }
                 },
             }
         };
-        if let Some(bind) = bind {
-            self.apply_route_bind(bind, origin);
-        }
-        for (level, respond_to) in pending_efforts {
-            self.apply_set_effort(level, respond_to).await;
-        }
-        for (notice, before_announce, respond_to) in buffered_notices {
-            self.append_subagent_notice(notice, before_announce, respond_to)
-                .await;
+        if !shutting_down {
+            if let Some(bind) = bind {
+                self.apply_route_bind(bind, origin);
+            }
+            for (level, respond_to) in pending_efforts {
+                self.apply_set_effort(level, respond_to).await;
+            }
+        } else {
+            for (_, respond_to) in pending_efforts {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
         }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
@@ -5601,14 +6521,16 @@ impl SessionActor {
             if let Some(reply) = delete_reply {
                 self.delete_reply = Some(reply);
             }
-            self.shutdown_session().await;
-            return (true, report);
+            let clean = self.shutdown_session().await;
+            return (clean || mailbox_closed, report);
         }
         if report.message == "rewound" {
             self.refresh_live_epoch().await;
         }
         self.commit_pending_config().await;
-        self.maybe_start_next();
+        self.drain_task_events();
+        let _ = self.flush_idle_agent_inbox().await;
+        self.maybe_start_next().await;
         self.publish_queue_state();
         (false, report)
     }
@@ -5643,18 +6565,31 @@ impl SessionActor {
         let mut cancel_acks = Vec::new();
         let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
+        let mut mailbox_closed = false;
         let mut delete_reply = None;
 
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
+                task_event = self.task_event_rx.recv() => {
+                    if let Some(event) = task_event {
+                        self.handle_task_event_sync(event);
+                    }
+                }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
-                    None | Some(SessionCommand::Shutdown) => {
+                    None => {
+                        mailbox_closed = true;
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
@@ -5667,26 +6602,71 @@ impl SessionActor {
                         self.publish_queue_state();
                         cancel.cancel();
                     }
-                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {let _=respond_to.send(Err("session is busy".into()));}
+                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
+                        let _ = respond_to.send(Err("session is busy".into()));
+                    }
+                    Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_with_report_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::SnapshotForFork { respond_to }) => {
+                        self.answer_fork_snapshot(respond_to).await;
+                    }
+                    Some(SessionCommand::DrainAgentInbox {
+                        wake_if_idle,
+                        turn_id,
+                        origin_message_id,
+                        execution_permit,
+                        accept,
+                    }) => {
+                        self.handle_drain_agent_inbox(
+                            wake_if_idle,
+                            turn_id,
+                            origin_message_id,
+                            execution_permit,
+                            accept,
+                            true,
+                            shutting_down,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        target_checkpoint,
                         preserve,
+                        max_epoch,
+                        epoch_out,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                            .await;
+                        self.answer_mark_subagent_taint(
+                            reason,
+                            rollback,
+                            target_checkpoint,
+                            preserve,
+                            max_epoch,
+                            epoch_out,
+                            respond_to,
+                        )
+                        .await;
                     }
-                    Some(SessionCommand::AppendSubagentNotice {
-                        notice,
-                        before_announce,
+                    Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                        checkpoint_id,
                         respond_to,
                     }) => {
-                        self.append_subagent_notice(notice, before_announce, respond_to)
-                            .await;
+                        let res = self
+                            .turn_ctx
+                            .rewind
+                            .persist_accepted_background_wake_taint(checkpoint_id)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(res);
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -5725,19 +6705,19 @@ impl SessionActor {
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id);
+                        self.queue_remove(prompt_id).await;
                     }
                     Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                         self.queue_reorder(prompt_id, delta);
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to);
+                        self.queue_take(prompt_id, respond_to).await;
                     }
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
                     Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain);
+                        self.queue_abort_edit(drain).await;
                     }
                     Some(SessionCommand::QueueEdit {
                         prompt_id,
@@ -5745,10 +6725,10 @@ impl SessionActor {
                         image_spans,
                         drain,
                     }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain);
+                        self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false);
+                        self.queue_send_now(prompt_id, false).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -5781,7 +6761,7 @@ impl SessionActor {
                         self.finish_local(prompt_id, reply, respond_to);
                     }
                     Some(SessionCommand::ReleaseLocal { prompt_id, start_next }) => {
-                        self.release_local(prompt_id, start_next);
+                        self.release_local(prompt_id, start_next).await;
                     }
                     Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
                         self.handle_skill_client(ClientSkillRequest { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }).await;
@@ -5819,7 +6799,8 @@ impl SessionActor {
                             },
                             respond_to,
                             false,
-                        );
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Compact { focus: _, respond_to }) => {
                         let _ = respond_to.send(Err("compact is already running".into()));
@@ -5868,6 +6849,40 @@ impl SessionActor {
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ListTasks { respond_to }) => {
+                        let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                        let _ = respond_to.send(Ok(snapshots));
+                    }
+                    Some(SessionCommand::ReadTaskLogPage {
+                        task_id,
+                        offset,
+                        length,
+                        respond_to,
+                    }) => {
+                        let result = self
+                            .turn_ctx
+                            .bridge
+                            .tasks
+                            .read_task_log_page(&task_id, offset, length);
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                        let tasks = self.turn_ctx.bridge.tasks.clone();
+                        tokio::spawn(async move {
+                            if tasks.snapshot(&task_id).is_none()
+                                && tasks.record_snapshot(&task_id).is_none()
+                            {
+                                let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                                return;
+                            }
+                            let outcome =
+                                tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                            let _ = respond_to.send(Ok(outcome));
+                        });
+                    }
+                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
+                    }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
                         epoch,
@@ -5888,7 +6903,7 @@ impl SessionActor {
                         );
                     }
                     Some(SessionCommand::ReleaseTurn { prompt_id }) => {
-                        self.release_turn(prompt_id);
+                        self.release_turn(prompt_id).await;
                     }
                 },
             }
@@ -5922,6 +6937,9 @@ impl SessionActor {
             }) => Err(format_unconfirmed(id, message, terminal_undelivered)),
             Err(error) => Err(error.to_string()),
         };
+        if !shutting_down {
+            let _ = self.flush_idle_agent_inbox().await;
+        }
         let _ = respond_to.send(command_result);
         let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
@@ -5932,11 +6950,11 @@ impl SessionActor {
             if let Some(reply) = delete_reply {
                 self.delete_reply = Some(reply);
             }
-            self.shutdown_session().await;
-            return true;
+            let clean = self.shutdown_session().await;
+            return clean || mailbox_closed;
         }
         self.commit_pending_config().await;
-        self.maybe_start_next();
+        self.maybe_start_next().await;
         self.publish_queue_state();
         false
     }
@@ -5969,6 +6987,18 @@ impl SessionActor {
             }
         }
         self.refresh_live_epoch().await;
+        let snapshots = self.turn_ctx.bridge.tasks.log_store()
+            .map(|store| store.recovered_snapshots()).unwrap_or_default();
+        if !snapshots.is_empty() {
+            match self.turn_ctx.chat.rewind_history().await {
+                Ok(items) => self.coordinator.lock().unwrap().restore_from_history(
+                    &snapshots, &items, &self.turn_ctx.bridge.tasks,
+                ),
+                Err(error) => { let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to restore background task history: {error}"),
+                }); }
+            }
+        }
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
         let mut windows = self.turn_ctx.sampler.model_windows();
@@ -6000,6 +7030,12 @@ impl SessionActor {
                         }
                         continue;
                     }
+                    task_event = self.task_event_rx.recv() => {
+                        if let Some(event) = task_event {
+                            self.handle_task_event(event).await;
+                        }
+                        continue;
+                    }
                     changed = windows.changed(), if windows_open => {
                         match changed {
                             Ok(()) if !self.route_publication_unconfirmed => self.note_windows_and_usage(false, &mut None).await,
@@ -6010,9 +7046,28 @@ impl SessionActor {
                     }
                 }
             };
+            if self.local_teardown_done {
+                match cmd {
+                    None
+                    | Some(
+                        SessionCommand::Shutdown
+                        | SessionCommand::ConfirmShutdown { .. }
+                        | SessionCommand::ConfirmShutdownWithReport { .. }
+                        | SessionCommand::Delete { .. }
+                        | SessionCommand::GetItems { .. }
+                        | SessionCommand::ListTasks { .. }
+                        | SessionCommand::ReadTaskLogPage { .. }
+                        | SessionCommand::KillSessionTask { .. },
+                    ) => {}
+                    Some(other) => {
+                        self.nack_unprocessed(other);
+                        continue;
+                    }
+                }
+            }
             match cmd {
                 None => {
-                    self.shutdown_session().await;
+                    let _ = self.shutdown_session().await;
                     stop = true;
                 }
                 #[cfg(feature = "test-local-accepted")]
@@ -6050,7 +7105,7 @@ impl SessionActor {
                     prompt_id,
                     start_next,
                 }) => {
-                    self.release_local(prompt_id, start_next);
+                    self.release_local(prompt_id, start_next).await;
                 }
                 Some(SessionCommand::SkillClient {
                     prompt_id,
@@ -6112,13 +7167,16 @@ impl SessionActor {
                         );
                         continue;
                     }
+                    self.max_turns_exhausted = false;
+                    self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
                     let request = TurnRequest::Skill {
                         name,
                         args,
                         original_input,
                         image_spans,
                     };
-                    self.accept_skill_prompt(prompt_id, request, respond_to, true);
+                    self.accept_skill_prompt(prompt_id, request, respond_to, true)
+                        .await;
                 }
                 Some(SessionCommand::Compact { focus, respond_to }) => {
                     if self.extension_op.is_some() || self.skills_reload.is_some() {
@@ -6184,7 +7242,7 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 Some(SessionCommand::QueueRemove { prompt_id }) => {
-                    self.queue_remove(prompt_id);
+                    self.queue_remove(prompt_id).await;
                 }
                 Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                     self.queue_reorder(prompt_id, delta);
@@ -6193,13 +7251,13 @@ impl SessionActor {
                     prompt_id,
                     respond_to,
                 }) => {
-                    self.queue_take(prompt_id, respond_to);
+                    self.queue_take(prompt_id, respond_to).await;
                 }
                 Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                     self.queue_begin_edit(prompt_id);
                 }
                 Some(SessionCommand::QueueAbortEdit { drain }) => {
-                    self.queue_abort_edit(drain);
+                    self.queue_abort_edit(drain).await;
                 }
                 Some(SessionCommand::QueueEdit {
                     prompt_id,
@@ -6207,10 +7265,10 @@ impl SessionActor {
                     image_spans,
                     drain,
                 }) => {
-                    self.queue_edit(prompt_id, text, image_spans, drain);
+                    self.queue_edit(prompt_id, text, image_spans, drain).await;
                 }
                 Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                    self.queue_send_now(prompt_id, true);
+                    self.queue_send_now(prompt_id, true).await;
                 }
                 Some(SessionCommand::QueueSteer {
                     prompt_id,
@@ -6433,22 +7491,58 @@ impl SessionActor {
                 Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                     self.answer_snapshot(respond_to);
                 }
+                Some(SessionCommand::SnapshotForFork { respond_to }) => {
+                    self.answer_fork_snapshot(respond_to).await;
+                }
+                Some(SessionCommand::DrainAgentInbox {
+                    wake_if_idle,
+                    turn_id,
+                    origin_message_id,
+                    execution_permit,
+                    accept,
+                }) => {
+                    self.handle_drain_agent_inbox(
+                        wake_if_idle,
+                        turn_id,
+                        origin_message_id,
+                        execution_permit,
+                        accept,
+                        false,
+                        false,
+                    )
+                    .await;
+                }
                 Some(SessionCommand::MarkSubagentTaint {
                     reason,
                     rollback,
+                    target_checkpoint,
                     preserve,
+                    max_epoch,
+                    epoch_out,
                     respond_to,
                 }) => {
-                    self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                        .await;
+                    self.answer_mark_subagent_taint(
+                        reason,
+                        rollback,
+                        target_checkpoint,
+                        preserve,
+                        max_epoch,
+                        epoch_out,
+                        respond_to,
+                    )
+                    .await;
                 }
-                Some(SessionCommand::AppendSubagentNotice {
-                    notice,
-                    before_announce,
+                Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                    checkpoint_id,
                     respond_to,
                 }) => {
-                    self.append_subagent_notice(notice, before_announce, respond_to)
-                        .await;
+                    let res = self
+                        .turn_ctx
+                        .rewind
+                        .persist_accepted_background_wake_taint(checkpoint_id)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = respond_to.send(res);
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,
@@ -6474,13 +7568,68 @@ impl SessionActor {
                         stop = true;
                     }
                 }
+                Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                    self.note_shutdown_with_report_reply(respond_to);
+                    if self.begin_shutdown_or_delete(None).await {
+                        stop = true;
+                    }
+                }
+                Some(SessionCommand::ListTasks { respond_to }) => {
+                    let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                    let _ = respond_to.send(Ok(snapshots));
+                }
+                Some(SessionCommand::ReadTaskLogPage {
+                    task_id,
+                    offset,
+                    length,
+                    respond_to,
+                }) => {
+                    let result = self
+                        .turn_ctx
+                        .bridge
+                        .tasks
+                        .read_task_log_page(&task_id, offset, length);
+                    let _ = respond_to.send(result);
+                }
+                Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                    let tasks = self.turn_ctx.bridge.tasks.clone();
+                    tokio::spawn(async move {
+                        if tasks.snapshot(&task_id).is_none()
+                            && tasks.record_snapshot(&task_id).is_none()
+                        {
+                            let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                            return;
+                        }
+                        let outcome =
+                            tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                        let _ = respond_to.send(Ok(outcome));
+                    });
+                }
+                Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                    let effective = self.turn_ctx.effective_policy();
+                    let (_, denied) = super::tool_calls::evaluate_effective_policy(
+                        &effective,
+                        "bash",
+                        &[tools::ToolAccess::Bash(String::new())],
+                        &self.turn_ctx.cwd,
+                    );
+                    if let Some(reason) = denied {
+                        let _ = respond_to.send(Err(tools::TransferError::Other(reason)));
+                        continue;
+                    }
+                    let bash = self.turn_ctx.bridge.bash.clone();
+                    tokio::spawn(async move {
+                        let result = bash.transfer().await;
+                        let _ = respond_to.send(result);
+                    });
+                }
                 Some(SessionCommand::Shutdown) => {
                     if self.begin_shutdown_or_delete(None).await {
                         stop = true;
                     }
                 }
                 Some(SessionCommand::ReleaseTurn { prompt_id }) => {
-                    self.release_turn(prompt_id);
+                    self.release_turn(prompt_id).await;
                 }
             }
         }
@@ -6706,10 +7855,19 @@ async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
     }
 }
 
+fn is_user_queued_request(request: &TurnRequest) -> bool {
+    matches!(request, TurnRequest::Prompt { .. } | TurnRequest::Skill { .. })
+}
+
+fn is_user_queued(prompt: &QueuedPrompt) -> bool {
+    is_user_queued_request(&prompt.request)
+}
+
 fn queued_text(prompt: &QueuedPrompt) -> String {
     match &prompt.request {
         TurnRequest::Prompt { text, .. } => text.clone(),
         TurnRequest::Skill { original_input, .. } => original_input.clone(),
+        TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => String::new(),
     }
 }
 
@@ -6717,6 +7875,7 @@ fn queued_image_spans(prompt: &QueuedPrompt) -> Vec<ImageSpan> {
     match &prompt.request {
         TurnRequest::Prompt { image_spans, .. } => image_spans.clone(),
         TurnRequest::Skill { image_spans, .. } => image_spans.clone(),
+        TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => Vec::new(),
     }
 }
 
@@ -6730,6 +7889,7 @@ fn turn_request_spans_ok(request: &TurnRequest) -> bool {
             image_spans,
             ..
         } => protocol::validate_image_spans(original_input, image_spans).is_ok(),
+        TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => true,
     }
 }
 
@@ -6807,6 +7967,7 @@ fn deferred_queue_id(id: &str) -> String {
     value.push_str("-run");
     value
 }
+
 fn queue_request_parts(request: &TurnRequest) -> (&str, &[ImageSpan]) {
     match request {
         TurnRequest::Prompt { text, image_spans } => (text, image_spans),
@@ -6815,6 +7976,25 @@ fn queue_request_parts(request: &TurnRequest) -> (&str, &[ImageSpan]) {
             image_spans,
             ..
         } => (original_input, image_spans),
+        TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => ("", &[]),
+    }
+}
+
+fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
+    let text = queued_text(prompt);
+    let kind = match &prompt.request {
+        TurnRequest::Prompt { .. } => QueuedKind::Prompt,
+        TurnRequest::Skill { .. } => QueuedKind::Skill,
+        TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => QueuedKind::Prompt,
+    };
+    QueuedPromptView {
+        prompt_id: prompt.prompt_id.clone(),
+        preview: first_line_truncated(&text, 80),
+        text,
+        image_spans: queued_image_spans(prompt),
+        kind,
+        inject: prompt.inject_target.is_some(),
+        leased: prompt.lease_id.is_some(),
     }
 }
 fn queue_row_bytes(id: &str, request: &TurnRequest) -> usize {
@@ -6857,14 +8037,6 @@ fn queue_request_view(
         leased,
     }
 }
-fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
-    queue_request_view(
-        &prompt.prompt_id,
-        &prompt.request,
-        prompt.inject_target.is_some(),
-        prompt.lease_id.is_some(),
-    )
-}
 fn preview_line(text: &str, max_chars: usize) -> &str {
     let line = text
         .lines()
@@ -6878,6 +8050,85 @@ fn preview_line(text: &str, max_chars: usize) -> &str {
 }
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
     preview_line(text, max_chars).to_owned()
+}
+
+/// Reserve and append at most one pending background-task notice batch to `chat`
+/// before sampling the next non-background-wake turn (`Prompt`, `Skill`, or `AgentWake`).
+pub(crate) async fn flush_pending_task_notices(
+    coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
+    chat: &chat::ChatStateHandle,
+    tasks: &tools::TaskRegistry,
+    events: &super::SessionEventSender,
+) {
+    if !coordinator.lock().unwrap().has_pending_delivery() {
+        return;
+    }
+    let reservation = coordinator.lock().unwrap().reserve_next_batch(
+        super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+        super::tasks::DEFAULT_MAX_NOTICE_BYTES,
+    );
+    let Some((draft, task_ids)) = reservation else {
+        return;
+    };
+    let delivery_id = draft.delivery_id.clone();
+    match chat.append_background_task_notice(draft).await {
+        Ok(receipt) => {
+            let anchor = coordinator.lock().unwrap().last_committed_prompt_index();
+            coordinator.lock().unwrap().commit_batch_delivered(
+                &task_ids,
+                &delivery_id,
+                receipt.notice_seq,
+                anchor,
+                tasks,
+            );
+        }
+        Err(err) => {
+            coordinator
+                .lock()
+                .unwrap()
+                .rollback_reservation(&task_ids, &delivery_id);
+            let _ = events.send(SessionEvent::Error {
+                message: format!("failed to append background task notice: {err}"),
+            });
+        }
+    }
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        if let Some(turn_id) = self.active_turn_for_drop.take() {
+            if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+                if turn.as_deref() == Some(turn_id.as_str()) {
+                    *turn = None;
+                }
+            }
+            if let Some(taint) = &self.turn_ctx.caller_taint {
+                taint.note_turn_finished(&turn_id);
+            }
+            let outcome = TurnOutcome::Error {
+                message: "session actor exited mid-turn".into(),
+            };
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: turn_id.clone(),
+                outcome: outcome.clone(),
+            });
+            self.emit_turn_ended_hook(&turn_id, &outcome);
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &outcome, false);
+            }
+        }
+        let remaining: Vec<_> = self.queued.drain(..).collect();
+        for queued in remaining {
+            if matches!(queued.request, TurnRequest::AgentWake { .. }) {
+                self.settle_dropped_queued_turn(
+                    queued,
+                    TurnOutcome::Error {
+                        message: "session actor exited before queued turn started".into(),
+                    },
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7289,6 +8540,8 @@ mod tests {
             models_inherit_request_config: false,
             include_stream_options: false,
             accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             generation: 0,
             provider_scope: scope.clone(),
         };
@@ -7738,5 +8991,1033 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_task_events_drained_on_turn_end_retain_correlation_turn_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("corr.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(vec![]);
+        let (event_tx, mut event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-1".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: Some(super::super::AgentEventCorrelation {
+                root_session_id: "root-1".into(),
+                parent_session_id: Some("root-1".into()),
+                session_id: "sess-1".into(),
+                agent_path: "/root/worker".into(),
+                turn_id: None,
+                tool_call_id: None,
+            }),
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx,
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+
+        let (prompt_tx, _prompt_rx) = oneshot::channel();
+        assert!(actor.start_turn_input(
+            "wake-turn-7".into(),
+            TurnStart {
+                request: TurnRequest::AgentWake {
+                    turn_id: "wake-turn-7".into(),
+                    origin_message_id: None,
+                    execution_permit: None,
+                },
+                persisted_prompt_index: None,
+            },
+            prompt_tx,
+        ));
+        // Abort worker cleanly so it exits quickly without mutating chat; simulate
+        // CurrentTurnIdGuard::drop having already cleared current_turn_id before
+        // complete_running_turn drains task_event_rx.
+        if let Some(run) = actor.running.as_ref() {
+            run.worker_abort.abort();
+        }
+        *actor.turn_ctx.current_turn_id.lock().unwrap() = None;
+
+        task_sink.emit_started(tools::TaskStartEvent {
+            id: "bg-delayed-1".into(),
+            command: "sleep 1".into(),
+            description: Some("bg delayed".into()),
+            cwd: None,
+            started_at_ms: 100,
+            tool_call_id: Some("call-bg-9".into()),
+            owner_session_id: Some("sess-1".into()),
+        });
+        task_sink.emit_completed(tools::TaskCompleteEvent {
+            id: "bg-delayed-1".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "bg-delayed-1".into(),
+                tool_call_id: Some("call-bg-9".into()),
+                owner_session_id: Some("sess-1".into()),
+                owner_agent_path: Some("/root/worker".into()),
+                command: "sleep 1".into(),
+                description: Some("bg delayed".into()),
+                cwd: None,
+                started_at_ms: 100,
+                finished_at_ms: Some(150),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            },
+        });
+
+        // Also start a second task whose TaskStarted arrives during wake-turn-7, then completes after turn ends.
+        task_sink.emit_started(tools::TaskStartEvent {
+            id: "bg-late-complete".into(),
+            command: "sleep 2".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 110,
+            tool_call_id: Some("call-bg-10".into()),
+            owner_session_id: None,
+        });
+
+        let _ = actor
+            .handle_turn_finished(
+                "wake-turn-7".into(),
+                TurnOutcome::Completed {
+                    final_text: "done".into(),
+                },
+            )
+            .await;
+
+        task_sink.emit_completed(tools::TaskCompleteEvent {
+            id: "bg-late-complete".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "bg-late-complete".into(),
+                tool_call_id: Some("call-bg-10".into()),
+                owner_session_id: None,
+                owner_agent_path: None,
+                command: "sleep 2".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 110,
+                finished_at_ms: Some(200),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            },
+        });
+        actor.drain_task_events();
+
+        let mut started_corrs = Vec::new();
+        let mut completed_corrs = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                SessionEvent::TaskStarted {
+                    task_id,
+                    correlation,
+                    ..
+                } => started_corrs.push((task_id, correlation)),
+                SessionEvent::TaskCompleted {
+                    task_id,
+                    correlation,
+                    ..
+                } => completed_corrs.push((task_id, correlation)),
+                _ => {}
+            }
+        }
+        assert_eq!(started_corrs.len(), 2);
+        assert_eq!(completed_corrs.len(), 2);
+        for (task_id, corr) in started_corrs.into_iter().chain(completed_corrs) {
+            let corr = corr.unwrap_or_else(|| panic!("missing correlation for {task_id}"));
+            assert_eq!(
+                corr.turn_id.as_deref(),
+                Some("wake-turn-7"),
+                "delayed task event for {task_id} must preserve turn_id"
+            );
+            assert_eq!(corr.root_session_id, "root-1");
+            assert_eq!(corr.agent_path, "/root/worker");
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_blocked_queue_and_actor_drop_settle_queued_agent_wake() {
+        struct RecordingDrainer {
+            finished: Mutex<Vec<(String, TurnOutcome, bool)>>,
+        }
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for RecordingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                outcome: &TurnOutcome,
+                allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                self.finished.lock().unwrap().push((
+                    finished_turn_id.to_string(),
+                    outcome.clone(),
+                    allow_chain,
+                ));
+                None
+            }
+        }
+        struct PermitDropCounter(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for PermitDropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("drop_wake.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(vec![]);
+        let (event_tx, mut event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let drainer = Arc::new(RecordingDrainer {
+            finished: Mutex::new(Vec::new()),
+        });
+        let permits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint = || -> Arc<dyn std::any::Any + Send + Sync> {
+            permits.fetch_add(1, Ordering::SeqCst);
+            Arc::new(PermitDropCounter(Arc::clone(&permits)))
+        };
+
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-drop".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx,
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+
+        let (tx1, _) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "wake-blocked".into(),
+            TurnRequest::AgentWake {
+                turn_id: "wake-blocked".into(),
+                origin_message_id: None,
+                execution_permit: Some(mint()),
+            },
+            tx1,
+            None,
+        ));
+        assert!(!actor.hub.parent_input.is_pending());
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        actor.fail_blocked_queue();
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+
+        let (tx2, _) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "wake-on-drop".into(),
+            TurnRequest::AgentWake {
+                turn_id: "wake-on-drop".into(),
+                origin_message_id: None,
+                execution_permit: Some(mint()),
+            },
+            tx2,
+            None,
+        ));
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+        drop(actor);
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+
+        let calls = drainer.finished.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "wake-blocked");
+        assert!(matches!(calls[0].1, TurnOutcome::Error { .. }));
+        assert!(!calls[0].2);
+        assert_eq!(calls[1].0, "wake-on-drop");
+        assert!(matches!(calls[1].1, TurnOutcome::Error { .. }));
+        assert!(!calls[1].2);
+
+        let mut ended_ids = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let SessionEvent::TurnEnded { prompt_id, .. } = ev {
+                ended_ids.push(prompt_id);
+            }
+        }
+        assert_eq!(ended_ids, vec!["wake-blocked", "wake-on-drop"]);
+    }
+
+    #[tokio::test]
+    async fn local_teardown_done_blocks_new_turns_wakes_and_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("teardown.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _probe) = sampler::scripted_handle(vec![]);
+        let (event_tx, _event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-teardown".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx.clone(),
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+        actor.local_teardown_done = true;
+
+        // Enqueue a pending background completion notice that would trigger synthetic wake if unguarded.
+        actor
+            .coordinator
+            .lock()
+            .unwrap()
+            .on_task_completed(tools::TaskCompleteEvent {
+                id: "t-late".into(),
+                snapshot: tools::TaskRecordSnapshot {
+                    id: "t-late".into(),
+                    tool_call_id: None,
+                    owner_session_id: None,
+                    owner_agent_path: None,
+                    command: "sleep 1".into(),
+                    description: None,
+                    cwd: None,
+                    started_at_ms: 1,
+                    finished_at_ms: Some(2),
+                    phase: tools::TaskPhase::Terminal,
+                    termination: Some(tools::TerminationReason::Exited(0)),
+                    cleanup_unconfirmed: false,
+                    output_drain_incomplete: false,
+                    log_availability: tools::LogAvailability::Available,
+                    output_bytes: 0,
+                    tail_preview: String::new(),
+                    needs_model_delivery: true,
+                    origin_branch_active: true,
+                },
+            });
+        actor.maybe_trigger_synthetic_wake().await;
+        assert!(
+            actor.running.is_none(),
+            "local_teardown_done must block synthetic background wake"
+        );
+
+        let task = tokio::spawn(actor.run());
+        let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "p-after-teardown".into(),
+                text: "hello".into(),
+                image_spans: Vec::new(),
+                route: super::super::FollowUpRoute::Queue,
+                respond_to: prompt_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        let prompt_outcome = tokio::time::timeout(std::time::Duration::from_secs(2), prompt_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompt_outcome, TurnOutcome::Cancelled);
+
+        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: true,
+                turn_id: Some("t-late".into()),
+                origin_message_id: None,
+                execution_permit: None,
+                accept: accept_tx,
+            })
+            .unwrap();
+        let drain_res = tokio::time::timeout(std::time::Duration::from_secs(2), accept_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            drain_res.is_err(),
+            "local_teardown_done must reject DrainAgentInbox: {drain_res:?}"
+        );
+
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(cmd_tx);
+        let _ = task.await;
+    }
+
+    fn build_actor_for_test(
+        jsonl: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        routes: Vec<super::super::RouteSnapshot>,
+        route_name: &str,
+        origins: SubagentOrigins,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+        rewind_test_hold: Arc<Mutex<Option<super::super::RewindTestHold>>>,
+        scripts: Vec<sampler::ScriptedResponse>,
+    ) -> (
+        SessionActor,
+        mpsc::UnboundedSender<SessionCommand>,
+        Arc<super::super::RewindState>,
+        sampler::ScriptedProbe,
+        super::super::SessionEventReceiver,
+    ) {
+        let rt = tokio::runtime::Handle::current();
+        let chat = tokio::task::block_in_place(|| {
+            rt.block_on(chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into()))
+        })
+        .unwrap();
+        let (sampler, probe) = sampler::scripted_handle(scripts);
+        let (event_tx, event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let rewind = Arc::new(super::super::RewindState::new(jsonl));
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::allow_all()),
+            cwd: cwd.clone(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                route_name,
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::clone(&rewind),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes,
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: route_name.to_string(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold,
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-test".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+        };
+        let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
+            .tools(bridge)
+            .build();
+        let actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx.clone(),
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            origins,
+            shutdown_test_hold,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+        (actor, cmd_tx, rewind, probe, event_rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answer_fork_snapshot_merges_catalog_provider_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("fork-origins.jsonl");
+        let p1_origin = crate::ProviderOrigin {
+            config_ref: crate::ConfigRef {
+                source: crate::ConfigSourceRef::Ephemeral,
+                selector: "p1".into(),
+                revision: "rev-1".into(),
+            },
+            credential_refs: Vec::new(),
+        };
+        let p2_origin = crate::ProviderOrigin {
+            config_ref: crate::ConfigRef {
+                source: crate::ConfigSourceRef::Ephemeral,
+                selector: "p2".into(),
+                revision: "rev-2".into(),
+            },
+            credential_refs: Vec::new(),
+        };
+        let mut initial_origins = SubagentOrigins::default();
+        initial_origins.providers.insert("p1".into(), p1_origin.clone());
+        let (actor, cmd_tx, _, _, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            initial_origins,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        let task = tokio::spawn(actor.run());
+
+        let mut catalog_providers = BTreeMap::new();
+        catalog_providers.insert("p1".into(), p1_origin.clone());
+        catalog_providers.insert("p2".into(), p2_origin.clone());
+        let (rep_tx, rep_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ReplaceRoutes {
+                routes: Vec::new(),
+                default_thinking_level: protocol::ThinkingLevel::Medium,
+                origins: Some(super::super::RouteCatalogOrigins {
+                    providers: catalog_providers,
+                    startup: None,
+                    live: Arc::new(Mutex::new(None)),
+                    bind_active: None,
+                }),
+                respond_to: rep_tx,
+            })
+            .unwrap();
+        rep_rx.await.unwrap();
+
+        let (snap_tx, snap_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForFork { respond_to: snap_tx })
+            .unwrap();
+        let snap = snap_rx.await.unwrap().unwrap();
+        assert_eq!(snap.origins.providers.get("p1"), Some(&p1_origin));
+        assert_eq!(snap.origins.providers.get("p2"), Some(&p2_origin));
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_clean_shutdown_during_rewind_keeps_actor_alive_and_rejects_pending_efforts() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("rewind-shutdown.jsonl");
+        let rewind_started = Arc::new(tokio::sync::Notify::new());
+        let rewind_release = Arc::new(tokio::sync::Notify::new());
+        let rewind_hold = Arc::new(Mutex::new(Some(super::super::RewindTestHold {
+            started: Arc::clone(&rewind_started),
+            release: Arc::clone(&rewind_release),
+        })));
+        let shut_started = Arc::new(tokio::sync::Notify::new());
+        let shut_release = Arc::new(tokio::sync::Notify::new());
+        let shutdown_hold_slot = Arc::new(Mutex::new(Some(ShutdownTestHold {
+            started: Arc::clone(&shut_started),
+            release: Arc::clone(&shut_release),
+            fail_with: Some("injected shutdown failure".into()),
+        })));
+        let (actor, cmd_tx, _, _, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::clone(&shutdown_hold_slot),
+            rewind_hold,
+            vec![],
+        );
+        let task = tokio::spawn(actor.run());
+
+        let (rw_tx, rw_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Rewind {
+                target: Some(99),
+                respond_to: rw_tx,
+            })
+            .unwrap();
+        rewind_started.notified().await;
+
+        let (eff_tx, eff_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SetEffort {
+                level: protocol::ThinkingLevel::High,
+                respond_to: eff_tx,
+            })
+            .unwrap();
+        let (ping_tx, ping_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForSubagent {
+                respond_to: ping_tx,
+            })
+            .unwrap();
+        let _ = ping_rx.await.unwrap();
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        // Give poll_rewind's select! loop a moment to receive ConfirmShutdown before releasing rewind_hold.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        rewind_release.notify_waiters();
+        shut_started.notified().await;
+        *shutdown_hold_slot.lock().unwrap() = None;
+        shut_release.notify_waiters();
+
+        let _ = rw_rx.await.unwrap();
+        let eff_res = eff_rx.await.unwrap();
+        assert!(
+            eff_res.is_err(),
+            "pending SetEffort must fail with shutdown error: {eff_res:?}"
+        );
+        let shut_res = shut_rx.await.unwrap();
+        assert!(shut_res.is_err(), "expected injected shutdown failure");
+
+        let (alive_tx, alive_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForSubagent {
+                respond_to: alive_tx,
+            })
+            .unwrap();
+        let alive_res = tokio::time::timeout(std::time::Duration::from_secs(2), alive_rx)
+            .await
+            .expect("actor must stay alive and answer mailbox when shutdown_session is non-clean")
+            .unwrap();
+        assert_eq!(alive_res.err().as_deref(), Some("session shut down"));
+        assert!(!task.is_finished());
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_turn_input_taints_rewind_synchronously_when_open_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("sync-taint.jsonl");
+        let (mut actor, _cmd_tx, rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        rewind.set_open_agents_probe(Arc::new(|| true));
+        actor.turn_ctx.rewind.begin_prompt(1);
+        let (tx, _rx) = oneshot::channel();
+        let started = actor.start_turn_input(
+            "p-1".into(),
+            super::TurnStart {
+                request: super::TurnRequest::Prompt {
+                    text: "hello".into(),
+                    image_spans: Vec::new(),
+                },
+                persisted_prompt_index: Some(1),
+            },
+            tx,
+        );
+        assert!(started);
+        assert!(
+            rewind.range_has_subagent(&[], 1),
+            "start_turn_input must taint rewind synchronously when agents_are_open()"
+        );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_subagent_prompt_idle_flushes_agent_inbox_before_persisting_user() {
+        struct RecordingDrainer(chat::ChatStateHandle);
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for RecordingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                self.0
+                    .append_agent_message(protocol::AgentMessageDraft {
+                        message_id: "pending-note-1".into(),
+                        sender_session_id: "child-1".into(),
+                        sender_path: "/root/c1".into(),
+                        recipient_session_id: "root".into(),
+                        recipient_path: "/root".into(),
+                        kind: protocol::AgentMessageKind::TurnResult,
+                        turn_id: Some("t-c1".into()),
+                        status: Some(protocol::AgentTurnStatus::Completed),
+                        body: "arrived before user prompt".into(),
+                        truncated: false,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(1)
+            }
+
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                _finished_turn_id: &str,
+                _outcome: &super::TurnOutcome,
+                _allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("idle-flush.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("ok", vec![]),
+                },
+            ])],
+        );
+        actor.turn_ctx.inbox_drainer = Some(Arc::new(RecordingDrainer(actor.turn_ctx.chat.clone())));
+
+        let (acc_tx, acc_rx) = oneshot::channel();
+        let (res_tx, _res_rx) = oneshot::channel();
+        actor
+            .admit_subagent_prompt(
+                "u-idle".into(),
+                super::TurnRequest::Prompt {
+                    text: "new user prompt".into(),
+                    image_spans: Vec::new(),
+                },
+                super::FollowUpRoute::Queue,
+                acc_tx,
+                res_tx,
+                true,
+            )
+            .await;
+        assert_eq!(acc_rx.await.unwrap().as_deref(), Ok("u-idle"));
+
+        let items = actor.turn_ctx.chat.items().await.unwrap();
+        let note_pos = items
+            .iter()
+            .position(|i| matches!(i, protocol::ConversationItem::AgentMessage(m) if m.message_id == "pending-note-1"))
+            .expect("flushed agent message");
+        let user_pos = items
+            .iter()
+            .position(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "new user prompt"))
+            .expect("persisted user prompt");
+        assert!(
+            note_pos < user_pos,
+            "idle inbox note ({note_pos}) must persist before new UserItem ({user_pos}): {items:?}"
+        );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_subagent_prompt_idle_propagates_flush_idle_agent_inbox_error() {
+        struct FailingDrainer;
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for FailingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Err("transient inbox flush failure".into())
+            }
+
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                _finished_turn_id: &str,
+                _outcome: &super::TurnOutcome,
+                _allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("idle-flush-err.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        actor.turn_ctx.inbox_drainer = Some(Arc::new(FailingDrainer));
+        let (acc_tx, acc_rx) = oneshot::channel();
+        let (res_tx, res_rx) = oneshot::channel();
+        actor
+            .admit_subagent_prompt(
+                "u-idle-err".into(),
+                super::TurnRequest::Prompt {
+                    text: "must not persist".into(),
+                    image_spans: Vec::new(),
+                },
+                super::FollowUpRoute::Queue,
+                acc_tx,
+                res_tx,
+                true,
+            )
+            .await;
+        assert_eq!(
+            acc_rx.await.unwrap().unwrap_err(),
+            "transient inbox flush failure"
+        );
+        assert_eq!(
+            res_rx.await.unwrap(),
+            super::TurnOutcome::Error {
+                message: "transient inbox flush failure".into()
+            }
+        );
+        let items = actor.turn_ctx.chat.items().await.unwrap();
+        assert!(
+            !items.iter().any(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "must not persist")),
+            "failed idle inbox flush must fail before persisting UserItem"
+        );
+        actor.shutdown_session().await;
     }
 }

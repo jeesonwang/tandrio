@@ -1,16 +1,34 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agent::{AgentDefinition, PermissionMode, PromptMode};
+use agent::{AgentDefinition, AgentRole, PermissionMode, PromptMode};
 use async_trait::async_trait;
 use mcp::McpServerConfig;
-use protocol::{ApiBackend, AuthScheme, ThinkingLevel};
+use protocol::{ApiBackend, AuthScheme, ConversationItem, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skills::{DiscoveryRoots, SkillsConfig};
-use tools::{BashEnforcement, PermissionPolicy, PermissionRule, SessionPolicy};
+use tools::{
+    BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule, SessionPolicy, ToolScope,
+    WaitBounds,
+};
 
 use crate::session::RouteSnapshot;
+
+pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 4;
+
+pub fn default_child_role() -> AgentRole {
+    AgentRole {
+        name: "default".to_string(),
+        description: "Full-capability general coding agent.".to_string(),
+        instructions: String::new(),
+        allowed_tools: None,
+        default_model: None,
+        default_reasoning_effort: None,
+        can_delegate: true,
+        can_background_bash: true,
+    }
+}
 
 /// Lowercase hex SHA-256 of the exact unexpanded definition bytes.
 pub fn definition_fingerprint(unexpanded_definition: &str) -> String {
@@ -119,21 +137,35 @@ pub struct PersistedSessionPolicy {
     /// Permission rules the child was created with. No secrets; patterns only.
     #[serde(default)]
     pub rules: Vec<PermissionRule>,
+    /// Layered permission rules when policy was tightened across layers (meet boundary).
+    #[serde(default)]
+    pub rule_layers: Vec<Vec<PermissionRule>>,
 }
 
 impl PersistedSessionPolicy {
     pub fn from_policy(policy: &SessionPolicy) -> Self {
+        let layers = policy.policy.source_rule_layers();
         Self {
             writable_roots: policy.writable_roots.clone(),
             enforce_workspace_boundary: policy.enforce_workspace_boundary,
             bash_enforcement: bash_enforcement_name(policy.bash_enforcement).to_string(),
             sandbox_available: policy.sandbox_available,
             rules: policy.policy.source_rules(),
+            rule_layers: if layers.len() > 1 {
+                layers
+            } else {
+                Vec::new()
+            },
         }
     }
 
     pub fn to_policy(&self) -> Result<SessionPolicy, String> {
-        let policy = PermissionPolicy::compile(&self.rules).map_err(|err| err.to_string())?;
+        let policy = if self.rule_layers.is_empty() {
+            PermissionPolicy::compile(&self.rules)
+        } else {
+            PermissionPolicy::compile_layers(&self.rule_layers)
+        }
+        .map_err(|err| err.to_string())?;
         Ok(SessionPolicy {
             policy,
             writable_roots: self.writable_roots.clone(),
@@ -156,6 +188,8 @@ pub struct PersistedRouteSettings {
     pub max_completion_tokens: u32,
     pub context_window_overridden: bool,
     pub max_completion_tokens_overridden: bool,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     pub accepts_images: bool,
     pub reasoning: bool,
     pub thinking_level: Option<ThinkingLevel>,
@@ -177,6 +211,7 @@ impl PersistedRouteSettings {
             max_completion_tokens: endpoint.max_completion_tokens,
             context_window_overridden: endpoint.context_window_overridden,
             max_completion_tokens_overridden: endpoint.max_completion_tokens_overridden,
+            parallel_tool_calls: route.parallel_tool_calls,
             accepts_images: endpoint.accepts_images,
             reasoning: route.reasoning,
             thinking_level,
@@ -202,14 +237,42 @@ pub struct PersistedChildConfig {
     pub provider: ConfigRef,
     pub mcp: BTreeMap<String, ConfigRef>,
     pub credential_refs: Vec<CredentialRef>,
+    pub role_name: String,
+    pub role_instructions: String,
+    pub effective_tool_scope: ToolScope,
+    pub can_delegate: bool,
+    pub can_background_bash: bool,
+    pub fork_turns: ForkTurns,
+    pub wait_bounds: WaitBounds,
+    pub max_resident_subagents: usize,
+}
+
+impl PersistedChildConfig {
+    pub fn to_role(&self) -> AgentRole {
+        AgentRole {
+            name: self.role_name.clone(),
+            description: String::new(),
+            instructions: self.role_instructions.clone(),
+            allowed_tools: match &self.effective_tool_scope {
+                ToolScope::All | ToolScope::Exclude(_) => None,
+                ToolScope::AllowSet(set) => Some(set.iter().cloned().collect()),
+            },
+            default_model: Some(self.route.model_id.clone()),
+            default_reasoning_effort: self.route.thinking_level,
+            can_delegate: self.can_delegate,
+            can_background_bash: self.can_background_bash,
+        }
+    }
 }
 
 /// In-memory child configuration. Expanded secrets stay here and are not serialized.
+/// `initial_items` is runtime-only and must never be serialized into `PersistedChildConfig`.
 #[derive(Clone, Debug)]
 pub struct ChildSessionConfig {
     pub cwd: PathBuf,
     pub definition: AgentDefinition,
     pub route: RouteSnapshot,
+    pub routes: Vec<RouteSnapshot>,
     pub thinking_level: Option<ThinkingLevel>,
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -217,6 +280,10 @@ pub struct ChildSessionConfig {
     pub discovery_roots: DiscoveryRoots,
     pub auto_compact_threshold_percent: u8,
     pub max_turns: u32,
+    pub role: AgentRole,
+    pub effective_tool_scope: ToolScope,
+    pub can_background_bash: bool,
+    pub initial_items: Option<Vec<ConversationItem>>,
     pub reload_spec: PersistedChildConfig,
 }
 
@@ -246,6 +313,17 @@ pub trait ChildConfigResolver: Send + Sync {
     fn preflight_runtime(&self, _config: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
         Ok(())
     }
+
+    /// Synchronize updated catalog routes after runtime reloads such as `/model`.
+    fn sync_catalog_routes(&self, _routes: &[crate::session::RouteSnapshot]) {}
+
+    /// Synchronize updated catalog provider origins after runtime catalog refreshes.
+    fn sync_catalog_provider_origins(&self, _providers: &BTreeMap<String, ProviderOrigin>) {}
+
+    /// Read the current live catalog provider origins if available.
+    fn live_catalog_provider_origins(&self) -> Option<BTreeMap<String, ProviderOrigin>> {
+        None
+    }
 }
 
 pub(crate) fn sanitize_base_url(url: &str) -> String {
@@ -255,13 +333,17 @@ pub(crate) fn sanitize_base_url(url: &str) -> String {
     };
     let rest = rest.split('?').next().unwrap_or(rest);
     let rest = rest.split('#').next().unwrap_or(rest);
-    let rest = match rest.rfind('@') {
-        Some(index) => &rest[index + 1..],
-        None => rest,
+    let (authority, suffix) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    let authority = match authority.rfind('@') {
+        Some(index) => &authority[index + 1..],
+        None => authority,
     };
     match scheme {
-        Some(scheme) => format!("{scheme}://{rest}"),
-        None => rest.to_string(),
+        Some(scheme) => format!("{scheme}://{authority}{suffix}"),
+        None => format!("{authority}{suffix}"),
     }
 }
 
@@ -309,5 +391,74 @@ fn parse_bash_enforcement(name: &str) -> Result<BashEnforcement, String> {
         "unrestricted" => Ok(BashEnforcement::Unrestricted),
         "require_sandbox" => Ok(BashEnforcement::RequireSandbox),
         other => Err(format!("unknown bash enforcement: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tools::{RuleAction, RuleTool, ToolAccess};
+
+    #[test]
+    fn persisted_session_policy_preserves_layered_tighten_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let saved = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+        let live = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/safe/**".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let tightened = saved.tighten_with(&live);
+        let persisted = PersistedSessionPolicy::from_policy(&tightened);
+        let json = serde_json::to_string(&persisted).unwrap();
+        let reloaded_persisted: PersistedSessionPolicy = serde_json::from_str(&json).unwrap();
+        let reloaded = reloaded_persisted.to_policy().unwrap();
+
+        assert!(matches!(
+            reloaded
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd),
+            Some(tools::PolicyVerdict::Allow)
+        ));
+        assert!(
+            reloaded
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+                .is_none(),
+            "reloaded layered policy must preserve strict meet revocation on src/other.rs"
+        );
+    }
+
+    #[test]
+    fn sanitize_base_url_strips_authority_credentials_only() {
+        assert_eq!(
+            sanitize_base_url("https://user:secret@api.example.com:8443/v1/@org/models?key=1#top"),
+            "https://api.example.com:8443/v1/@org/models"
+        );
+        assert_eq!(
+            sanitize_base_url("https://api.example.com/users/@alice"),
+            "https://api.example.com/users/@alice"
+        );
     }
 }

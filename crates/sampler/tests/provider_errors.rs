@@ -26,6 +26,8 @@ fn cfg(server: &MockServer, backend: ApiBackend) -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,
@@ -459,6 +461,8 @@ async fn provider_configuration_debug_never_expands_credentials() {
         models_inherit_request_config: false,
         include_stream_options: true,
         accepts_images: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
     };
     for debug in [format!("{config:?}"), format!("{update:?}")] {
         for secret in [

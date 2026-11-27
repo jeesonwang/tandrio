@@ -222,7 +222,7 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
 
 #[tokio::test]
 async fn new_session_reports_resume_open_error() {
-    let missing = std::env::temp_dir().join("nanobuild-no-such-session.jsonl");
+    let missing = std::env::temp_dir().join("tandrio-no-such-session.jsonl");
     let err = AgentHost::new_session(
         std::env::temp_dir(),
         AgentDefinition::builtin(),
@@ -238,6 +238,8 @@ async fn new_session_reports_resume_open_error() {
             context_window_overridden: true,
             max_completion_tokens: 8_192,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: 85,
             model_discovery: false,
             models_url: None,

@@ -955,7 +955,7 @@ impl SessionTransactions {
         Ok(recovered)
     }
     fn session_dirs(&self) -> ChatResult<Vec<PathBuf>> {
-        let root = self.layout.root.join(".nanobuild").join("sessions");
+        let root = self.layout.root.join(".tandrio").join("sessions");
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2169,14 +2169,16 @@ fn fork_journal(
                     );
                 }
             }
-            ConversationItem::SubagentNotice(notice) => {
-                let old = notice.agent_id.clone();
-                if let Some((_, turns)) = plan.agents.get(&(source_path.into(), old.clone())) {
-                    if let Some(turn) = turns.get(&notice.submission_id) {
-                        notice.submission_id = turn.clone();
+            ConversationItem::AgentMessage(msg) => {
+                let old = msg.sender_session_id.clone();
+                if let Some(turn_id) = msg.turn_id.as_mut() {
+                    if let Some((_, turns)) = plan.agents.get(&(source_path.into(), old.clone())) {
+                        if let Some(turn) = turns.get(turn_id.as_str()) {
+                            *turn_id = turn.clone();
+                        }
                     }
                 }
-                notice.agent_id = plan.agent(source_path, &old).unwrap_or_else(|| {
+                msg.sender_session_id = plan.agent(source_path, &old).unwrap_or_else(|| {
                     allocate(
                         plan,
                         source_path,
@@ -2195,8 +2197,12 @@ fn fork_journal(
                         &old,
                         "",
                     ),
-                    notice.agent_id.clone(),
+                    msg.sender_session_id.clone(),
                 );
+                if let Some(remapped_recipient) = plan.agent(source_path, &msg.recipient_session_id)
+                {
+                    msg.recipient_session_id = remapped_recipient;
+                }
             }
             _ => {}
         }

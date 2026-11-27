@@ -1,9 +1,12 @@
 use super::{
+    agent_message_fragment,
     chat_completions::{encode_chat_completions, encode_chat_completions_with_options},
-    messages::{encode_messages, encode_messages_with_options},
-    responses::{encode_responses, encode_responses_with_options},
+    messages::{self, encode_messages, encode_messages_with_options},
+    responses::{self, encode_responses, encode_responses_with_options},
+    turn_aborted_fragment, AgentMessageItem, AgentMessageKind, AgentTurnStatus,
+    BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus,
     ConversationItem, ConversationRequest, ProviderRawItem, ProviderScope, ProviderStateError,
-    ReasoningItem, SubagentNoticeItem, SubagentNoticeStatus, ToolCall,
+    ReasoningItem, ToolCall, TurnAbortedItem,
 };
 use crate::ApiBackend;
 use serde_json::Value;
@@ -25,13 +28,37 @@ fn call(id: &str) -> ToolCall {
 }
 
 fn notice(seq: u64, message: &str) -> ConversationItem {
-    ConversationItem::SubagentNotice(SubagentNoticeItem {
+    ConversationItem::AgentMessage(AgentMessageItem {
         notice_seq: seq,
-        agent_id: "agent-1".into(),
-        status: SubagentNoticeStatus::Completed,
-        submission_id: format!("sub-{seq}"),
-        message: message.into(),
-        result_truncated: false,
+        message_id: format!("msg-{seq}"),
+        sender_session_id: "sess-agent-1".into(),
+        sender_path: "/root/agent-1".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some(format!("turn-{seq}")),
+        status: Some(AgentTurnStatus::Completed),
+        body: message.into(),
+        truncated: false,
+    })
+}
+
+fn bg_notice(seq: u64, summary: &str) -> ConversationItem {
+    ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: seq,
+        delivery_id: format!("deliv-{seq}"),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: format!("task-{seq}"),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(100),
+            label: "echo prefix".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: summary.into(),
     })
 }
 
@@ -59,21 +86,14 @@ fn blob(value: &Value) -> String {
 }
 
 fn assert_wrapped_notice(body: &str, message: &str) {
-    let open = body.find("<subagent_notification>").expect("open tag");
-    let close = body.find("</subagent_notification>").expect("close tag");
-    assert!(open < close, "{body}");
-    let raw = &body[open + "<subagent_notification>".len()..close];
-    let json = raw.replace("\\\"", "\"").replace("\\\\", "\\");
-    let parsed: Value = serde_json::from_str(json.trim()).expect(&json);
-    assert_eq!(parsed["message"], message);
-    assert_eq!(parsed["status"], "completed");
-    assert_eq!(parsed["agent_id"], "agent-1");
-    assert!(parsed.get("notice_seq").is_some());
-    assert!(!body.contains("SubagentNotice"));
+    assert!(body.contains("<agent_message "), "{body}");
+    assert!(body.contains("</agent_message>"), "{body}");
+    assert!(body.contains(message), "{body}");
+    assert!(!body.contains("AgentMessage("), "{body}");
 }
 
 #[test]
-fn subagent_notice_encodes_with_tool_results() {
+fn agent_message_encodes_with_tool_results() {
     let items = vec![
         ConversationItem::user("before"),
         assistant_calls("call-text", &["call-a", "call-b"]),
@@ -112,7 +132,7 @@ fn subagent_notice_encodes_with_tool_results() {
 }
 
 #[test]
-fn subagent_notice_encodes_reversed_results() {
+fn agent_message_encodes_reversed_results() {
     let items = vec![
         assistant_calls("calls", &["call-a", "call-b"]),
         ConversationItem::tool_result("call-b", "result-b"),
@@ -141,7 +161,7 @@ fn subagent_notice_encodes_reversed_results() {
 }
 
 #[test]
-fn subagent_notice_encodes_missing_result() {
+fn agent_message_encodes_missing_result() {
     let items = vec![
         assistant_calls("calls", &["call-a", "call-b"]),
         notice(5, "notice-missing"),
@@ -168,7 +188,7 @@ fn subagent_notice_encodes_missing_result() {
 }
 
 #[test]
-fn subagent_notice_encodes_user_boundary() {
+fn agent_message_encodes_user_boundary() {
     let items = vec![
         assistant_calls("calls", &["call-a"]),
         notice(6, "notice-boundary"),
@@ -192,7 +212,7 @@ fn subagent_notice_encodes_user_boundary() {
 }
 
 #[test]
-fn subagent_notice_encodes_reasoning_prefix() {
+fn background_task_notice_encodes_reasoning_prefix() {
     let messages_scope = scope(ApiBackend::Messages);
     let messages_items = vec![
         ConversationItem::Reasoning(ReasoningItem {
@@ -203,7 +223,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw: None,
             duration_ms: None,
         }),
-        notice(7, "notice-prefix"),
+        bg_notice(7, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -239,7 +259,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw,
             summary: None,
         }),
-        notice(8, "notice-prefix"),
+        bg_notice(8, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -277,7 +297,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw: Some(raw),
             duration_ms: None,
         }),
-        notice(9, "notice-prefix"),
+        bg_notice(9, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -294,4 +314,554 @@ fn subagent_notice_encodes_reasoning_prefix() {
     let note = body.find("notice-prefix").expect(&body);
     assert!(raw_at < call && call < result && result < note, "{body}");
     assert!(body[raw_at..call].contains("call-text") || call > raw_at);
+}
+
+#[test]
+fn background_task_notice_is_not_encoded_as_bare_user_and_preserves_batch_fields() {
+    let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: 42,
+        delivery_id: "deliv-1".into(),
+        entries: vec![
+            BackgroundTaskNoticeEntry {
+                task_id: "task-alpha".into(),
+                status: BackgroundTaskNoticeStatus::TimedOut,
+                exit_code: None,
+                signal: Some(9),
+                duration_ms: Some(15_000),
+                label: "sleep 30".into(),
+                output_note: Some("use get_task_output to inspect logs".into()),
+                cleanup_unconfirmed: false,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "task-beta".into(),
+                status: BackgroundTaskNoticeStatus::StoppedByUser,
+                exit_code: Some(130),
+                signal: None,
+                duration_ms: Some(1_200),
+                label: "cargo build".into(),
+                output_note: None,
+                cleanup_unconfirmed: true,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "task-gamma".into(),
+                status: BackgroundTaskNoticeStatus::StoppedByModel,
+                exit_code: None,
+                signal: Some(15),
+                duration_ms: Some(450),
+                label: "tail -f log".into(),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            },
+        ],
+        remaining_pending: 3,
+        summary: "background task results".into(),
+    });
+
+    // Verify serde tag uses "background_task_notice", NOT "user"
+    let serialized = serde_json::to_string(&item).expect("serialize");
+    let json_val: Value = serde_json::from_str(&serialized).expect("parse json");
+    assert_eq!(json_val["type"], "background_task_notice");
+    assert_ne!(json_val["type"], "user");
+
+    // Verify Messages, Responses, and Chat Completions encoders
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &[item.clone()]) {
+            let body = blob(&encoded.expect("encode"));
+
+            // Must NOT leak internal Rust struct names
+            assert!(!body.contains("BackgroundTaskNoticeItem"), "{body}");
+            assert!(!body.contains("BackgroundTaskNoticeEntry"), "{body}");
+
+            // All task IDs must be present
+            assert!(body.contains("task-alpha"), "{body}");
+            assert!(body.contains("task-beta"), "{body}");
+            assert!(body.contains("task-gamma"), "{body}");
+
+            // Distinct termination statuses
+            assert!(body.contains("timed out") || body.contains("timed_out"), "{body}");
+            assert!(body.contains("stopped by user; do not restart"), "{body}");
+            assert!(body.contains("stopped by model"), "{body}");
+
+            // Output-note guidance referencing get_task_output
+            assert!(body.contains("get_task_output"), "{body}");
+
+            // Cleanup diagnostic for cleanup_unconfirmed: true
+            assert!(body.contains("cleanup unconfirmed"), "{body}");
+
+            // Overflow hint for remaining_pending: 3
+            assert!(
+                body.contains("remaining_pending: 3")
+                    || body.contains("remaining pending: 3")
+                    || body.contains("3 additional"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn normalize_notices_delays_background_task_notice_across_tool_group() {
+    let bg_notice = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: 10,
+        delivery_id: "deliv-bg".into(),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: "task-delayed".into(),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(250),
+            label: "ls -la".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: "task finished".into(),
+    });
+
+    let items = vec![
+        ConversationItem::user("before"),
+        assistant_calls("call-text", &["call-1", "call-2"]),
+        bg_notice,
+        ConversationItem::tool_result("call-1", "result-1"),
+        ConversationItem::tool_result("call-2", "result-2"),
+        ConversationItem::assistant("after-text", Vec::new()),
+    ];
+
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &items) {
+            let body = blob(&encoded.expect("paired encode"));
+            let call_1 = body.find("call-1").expect(&body);
+            let call_2 = body.find("call-2").expect(&body);
+            let result_1 = body.find("result-1").expect(&body);
+            let result_2 = body.find("result-2").expect(&body);
+            let task = body.find("task-delayed").expect(&body);
+
+            assert!(call_1 < call_2 && call_2 < result_1, "{body}");
+            assert!(result_1 < result_2 && result_2 < task, "{body}");
+        }
+    }
+}
+
+#[test]
+fn encode_all_three_adapters_handle_agent_message_turn_aborted_and_fork_boundary() {
+    let msg = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 7,
+        message_id: "msg-1".into(),
+        sender_session_id: "sess-build".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some("turn-9".into()),
+        status: Some(AgentTurnStatus::Completed),
+        body: "line1\nline2".into(),
+        truncated: false,
+    });
+    let items = vec![
+        ConversationItem::system("child sys"),
+        ConversationItem::user("<environment_context>cwd=/repo</environment_context>"),
+        ConversationItem::system_reminder("FORK_BOUNDARY_MARKER"),
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        msg.clone(),
+        ConversationItem::tool_result("c1", "interrupted"),
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }),
+    ];
+    let msg_json = serde_json::to_value(&msg).unwrap();
+    assert_eq!(msg_json["type"], "agent_message");
+    let cc = encode_chat_completions(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::ChatCompletions, "p", "m"),
+        items.clone(),
+        vec![],
+    ))
+    .unwrap();
+    let msgs_cc = cc["messages"].as_array().unwrap();
+    // Only message[0] is role=system; boundary stays in place after environment_context.
+    assert_eq!(
+        msgs_cc.iter().filter(|m| m["role"] == "system").count(),
+        1
+    );
+    let env_pos = msgs_cc
+        .iter()
+        .position(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("<environment_context>"))
+        })
+        .unwrap();
+    let bound_pos = msgs_cc
+        .iter()
+        .position(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("FORK_BOUNDARY_MARKER"))
+        })
+        .unwrap();
+    let tool_pos = msgs_cc.iter().position(|m| m["role"] == "tool").unwrap();
+    let agent_pos = msgs_cc
+        .iter()
+        .position(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("<agent_message"))
+        })
+        .unwrap();
+    let aborted_pos = msgs_cc
+        .iter()
+        .position(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("<turn_aborted"))
+        })
+        .unwrap();
+    assert!(
+        env_pos < bound_pos
+            && bound_pos < tool_pos
+            && tool_pos < agent_pos
+            && agent_pos < aborted_pos
+    );
+    assert!(msgs_cc[agent_pos]["content"]
+        .as_str()
+        .unwrap()
+        .contains("from=\"/root/build\""));
+    let fragment = msgs_cc[agent_pos]["content"].as_str().unwrap();
+    let (_, payload) = fragment.split_once(">\n").unwrap();
+    let encoded = payload.strip_suffix("\n</agent_message>").unwrap();
+    assert_eq!(
+        serde_json::from_str::<String>(encoded).unwrap(),
+        "line1\nline2"
+    );
+
+    let anth = messages::encode_messages(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::Messages, "p", "m"),
+        items.clone(),
+        vec![],
+    ))
+    .unwrap();
+    let system = anth["system"].as_array().unwrap();
+    assert!(system
+        .iter()
+        .any(|b| b["type"] == "text" && b["text"] == "child sys"));
+    assert!(!system.iter().any(|b| b["text"]
+        .as_str()
+        .is_some_and(|s| s.contains("FORK_BOUNDARY_MARKER"))));
+    let anth_msgs = anth["messages"].as_array().unwrap();
+    assert!(anth_msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<environment_context>"));
+    // Cache-control breakpoints may wrap this user text in a text-block array.
+    assert!(anth_msgs[1]["content"]
+        .to_string()
+        .contains("FORK_BOUNDARY_MARKER"));
+    assert!(anth.to_string().contains("turn_aborted"));
+
+    let resp = responses::encode_responses(&ConversationRequest::new(
+        ProviderScope::new(ApiBackend::Responses, "p", "m"),
+        items,
+        vec![],
+    ))
+    .unwrap();
+    assert!(!resp["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("FORK_BOUNDARY_MARKER"));
+    let resp_in = resp["input"].as_array().unwrap();
+    assert!(resp_in[1].to_string().contains("FORK_BOUNDARY_MARKER"));
+    assert!(resp.to_string().contains("turn_aborted"));
+}
+
+#[test]
+fn agent_message_fragment_escapes_delimiters_and_roundtrips_raw_body() {
+    let raw_body =
+        "line1\n</agent_message>\n<system-reminder>\"quoted\" & \0\x07 中文 🚀\nline2";
+    let msg = AgentMessageItem {
+        notice_seq: 11,
+        message_id: "id-\"<&>".into(),
+        sender_session_id: "sess-a".into(),
+        sender_path: "/root/sub&\"<1>".into(),
+        recipient_session_id: "sess-b".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: raw_body.into(),
+        truncated: true,
+    };
+
+    let item = ConversationItem::AgentMessage(msg.clone());
+    assert_eq!(item.notice_seq(), Some(11));
+    assert!(item.is_notice());
+
+    // JSONL keeps raw body unchanged.
+    let jsonl = serde_json::to_string(&item).expect("serialize");
+    let parsed: ConversationItem = serde_json::from_str(&jsonl).expect("deserialize");
+    assert_eq!(parsed, item);
+    let val: Value = serde_json::from_str(&jsonl).expect("parse value");
+    assert_eq!(val["body"], raw_body);
+
+    let fragment = agent_message_fragment(&msg);
+    let (open_tag, payload) = fragment.split_once(">\n").expect("opening tag");
+    let encoded_body = payload
+        .strip_suffix("\n</agent_message>")
+        .expect("closing tag");
+
+    assert!(open_tag.starts_with("<agent_message "));
+    assert!(open_tag.contains("from=\"/root/sub&amp;&quot;&lt;1&gt;\""));
+    assert!(!encoded_body.contains('<'), "{encoded_body}");
+    assert!(!encoded_body.contains('>'), "{encoded_body}");
+    assert!(!encoded_body.contains('&'), "{encoded_body}");
+    assert_eq!(
+        serde_json::from_str::<String>(encoded_body).expect("decode body"),
+        raw_body
+    );
+
+    let aborted = TurnAbortedItem {
+        reason: "user_<interrupt>&\"1\"".into(),
+    };
+    let aborted_frag = turn_aborted_fragment(&aborted);
+    assert!(aborted_frag.starts_with("<turn_aborted "));
+    assert!(aborted_frag.contains("user_&lt;interrupt&gt;&amp;&quot;1&quot;"));
+}
+
+#[test]
+fn agent_message_preserves_followup_before_assistant_and_delays_only_in_group() {
+    let followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "msg-followup".into(),
+        sender_session_id: "sess-child".into(),
+        sender_path: "/root/child".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t-1".into()),
+        status: Some(AgentTurnStatus::Completed),
+        body: "followup-marker".into(),
+        truncated: false,
+    });
+    let mid_group = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "msg-mid".into(),
+        sender_session_id: "sess-child".into(),
+        sender_path: "/root/child".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "mid-group-marker".into(),
+        truncated: false,
+    });
+
+    let items = vec![
+        followup,
+        assistant_calls("call-1-text", &["call-1"]),
+        mid_group,
+        ConversationItem::tool_result("call-1", "result-1-marker"),
+        assistant_calls("call-2-text", &["call-2"]),
+        ConversationItem::tool_result("call-2", "result-2-marker"),
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "repaired_boundary".into(),
+        }),
+    ];
+
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &items) {
+            let body = blob(&encoded.expect("encode"));
+            let p_followup = body.find("followup-marker").expect(&body);
+            let p_call1 = body.find("call-1").expect(&body);
+            let p_res1 = body.find("result-1-marker").expect(&body);
+            let p_mid = body.find("mid-group-marker").expect(&body);
+            let p_call2 = body.find("call-2").expect(&body);
+            let p_res2 = body.find("result-2-marker").expect(&body);
+            let p_abort = body.find("repaired_boundary").expect(&body);
+
+            assert!(
+                p_followup < p_call1
+                    && p_call1 < p_res1
+                    && p_res1 < p_mid
+                    && p_mid < p_call2
+                    && p_call2 < p_res2
+                    && p_res2 < p_abort,
+                "unexpected order for {backend:?}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_boundary() {
+    let mid_agent = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 10,
+        message_id: "msg-in-group".into(),
+        sender_session_id: "sess-child".into(),
+        sender_path: "/root/child".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some("t-10".into()),
+        status: Some(AgentTurnStatus::Completed),
+        body: "in-group-agent-marker".into(),
+        truncated: false,
+    });
+    let scope_msg = scope(ApiBackend::Messages);
+    let items = vec![
+        ConversationItem::Reasoning(ReasoningItem {
+            scope: scope_msg.clone(),
+            text: Some("think-marker".into()),
+            encrypted: None,
+            id: None,
+            raw: None,
+            duration_ms: None,
+        }),
+        bg_notice(9, "legacy-prefix-marker"),
+        assistant_calls("call-text", &["call-a"]),
+        mid_agent.clone(),
+        ConversationItem::tool_result("call-a", "result-a-marker"),
+    ];
+    let encoded = encode_messages(&ConversationRequest::new(scope_msg, items, Vec::new()))
+        .expect("messages");
+    let body = blob(&encoded);
+    let p_think = body.find("think-marker").expect(&body);
+    let p_call = body.find("call-text").expect(&body);
+    let p_res = body.find("result-a-marker").expect(&body);
+    let p_legacy = body.find("legacy-prefix-marker").expect(&body);
+    let p_agent = body.find("in-group-agent-marker").expect(&body);
+    assert!(
+        p_think < p_call && p_call < p_res && p_res < p_legacy && p_legacy < p_agent,
+        "{body}"
+    );
+
+    // TurnAborted before missing tool result still triggers UnfinishedToolGroup.
+    let unfinished = vec![
+        assistant_calls("calls", &["call-a"]),
+        mid_agent,
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "aborted".into(),
+        }),
+    ];
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &unfinished) {
+            let err = encoded.expect_err("unfinished tool group at turn_aborted");
+            assert!(matches!(
+                err,
+                ProviderStateError::UnfinishedToolGroup { .. }
+            ));
+        }
+    }
+
+    // Wake-style BackgroundTaskNotice before Assistant(tool_calls) must remain before the tool group.
+    let wake_items = vec![
+        ConversationItem::assistant("started", Vec::new()),
+        bg_notice(10, "bg-wake-done"),
+        assistant_calls("call-after-wake", &["call-wake"]),
+        ConversationItem::tool_result("call-wake", "bg-wake-result"),
+    ];
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        let bodies = encode_all(backend, &wake_items)
+            .into_iter()
+            .map(|res| blob(&res.expect("wake encode")))
+            .collect::<Vec<_>>();
+        for body in bodies {
+            let p_started = body.find("started").expect(&body);
+            let p_wake = body.find("bg-wake-done").expect(&body);
+            let p_call = body.find("call-after-wake").expect(&body);
+            let p_res = body.find("bg-wake-result").expect(&body);
+            assert!(
+                p_started < p_wake && p_wake < p_call && p_call < p_res,
+                "{body}"
+            );
+        }
+    }
+
+    // [Reasoning, AgentMessage, Assistant(tool_calls), ToolResult] delays AgentMessage without splitting reasoning from tool_calls.
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        let reasoning_agent_items = vec![
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(backend),
+                text: Some("think-with-agent-prefix".into()),
+                encrypted: None,
+                id: Some("rs_prefix_1".into()),
+                raw: None,
+                duration_ms: None,
+            }),
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 11,
+                message_id: "msg-prefix-11".into(),
+                sender_session_id: "sess-child".into(),
+                sender_path: "/root/child".into(),
+                recipient_session_id: "sess-root".into(),
+                recipient_path: "/root".into(),
+                kind: AgentMessageKind::Message,
+                turn_id: None,
+                status: None,
+                body: "agent-prefix-marker".into(),
+                truncated: false,
+            }),
+            assistant_calls("call-prefix", &["call-p1"]),
+            ConversationItem::tool_result("call-p1", "result-p1-marker"),
+        ];
+        let normalized = super::notice::normalize_notices(&reasoning_agent_items).unwrap();
+        assert!(matches!(normalized[0], ConversationItem::Reasoning(_)));
+        assert!(matches!(normalized[1], ConversationItem::Assistant(_)));
+        assert!(matches!(normalized[2], ConversationItem::ToolResult(_)));
+        assert!(matches!(normalized[3], ConversationItem::AgentMessage(_)));
+
+        let messages_only = blob(
+            &encode_messages(&request(backend, reasoning_agent_items.clone()))
+                .expect("encode_messages with reasoning + agent prefix"),
+        );
+        if backend == ApiBackend::Messages {
+            let p_think = messages_only.find("think-with-agent-prefix").expect(&messages_only);
+            let p_call = messages_only.find("call-prefix").expect(&messages_only);
+            let p_res = messages_only.find("result-p1-marker").expect(&messages_only);
+            let p_agent = messages_only.find("agent-prefix-marker").expect(&messages_only);
+            assert!(
+                p_think < p_call && p_call < p_res && p_res < p_agent,
+                "reasoning split from tool_calls for Messages: {messages_only}"
+            );
+        }
+        for encoded in encode_all(backend, &reasoning_agent_items) {
+            let body = blob(&encoded.expect("reasoning + agent prefix"));
+            let p_call = body.find("call-prefix").expect(&body);
+            let p_res = body.find("result-p1-marker").expect(&body);
+            let p_agent = body.find("agent-prefix-marker").expect(&body);
+            assert!(
+                p_call < p_res && p_res < p_agent,
+                "unexpected order for {backend:?}: {body}"
+            );
+        }
+    }
 }

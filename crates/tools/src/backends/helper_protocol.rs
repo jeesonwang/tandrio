@@ -8,20 +8,20 @@ use protocol::ExecutionOwner;
 
 use super::SandboxRequirement;
 
-pub const TOOL_PREPARE: &str = "nanobuild_helper_prepare";
-pub const TOOL_START: &str = "nanobuild_helper_start";
-pub const TOOL_STATUS: &str = "nanobuild_helper_status";
-pub const TOOL_OUTPUT: &str = "nanobuild_helper_output";
-pub const TOOL_STATE: &str = "nanobuild_helper_state";
-pub const TOOL_KILL: &str = "nanobuild_helper_kill";
-pub const TOOL_RELEASE: &str = "nanobuild_helper_release";
-pub const TOOL_HEARTBEAT: &str = "nanobuild_helper_heartbeat";
+pub const TOOL_PREPARE: &str = "tandrio_helper_prepare";
+pub const TOOL_START: &str = "tandrio_helper_start";
+pub const TOOL_STATUS: &str = "tandrio_helper_status";
+pub const TOOL_OUTPUT: &str = "tandrio_helper_output";
+pub const TOOL_STATE: &str = "tandrio_helper_state";
+pub const TOOL_KILL: &str = "tandrio_helper_kill";
+pub const TOOL_RELEASE: &str = "tandrio_helper_release";
+pub const TOOL_HEARTBEAT: &str = "tandrio_helper_heartbeat";
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const JOB_ARG_PREFIX: &str = "nbjob1_";
-pub const HELPER_SERVER_NAME: &str = "nanobuild-acp-helper";
-pub const HELPER_ROOT_ENV: &str = "NANOBUILD_HELPER_ROOT";
+pub const HELPER_SERVER_NAME: &str = "tandrio-acp-helper";
+pub const HELPER_ROOT_ENV: &str = "TANDRIO_HELPER_ROOT";
 
 /// Opaque job handle. The token is unguessable. Binding is the connection
 /// lease, execution owner, namespace, and that token together.
