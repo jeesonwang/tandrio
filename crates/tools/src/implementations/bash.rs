@@ -732,12 +732,25 @@ fn spawn_external_waiter(
         let completion = match completion {
             Ok(completion) => completion,
             Err(_) => {
-                let mut text = output.lock().expect("task output");
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+                let final_text = {
+                    let mut text = output.lock().expect("task output");
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str("command completion unconfirmed");
+                    text.clone()
+                };
+                if !final_text.is_empty() {
+                    tasks.append_log_chunk(&id, final_text.as_bytes());
                 }
-                text.push_str("command completion unconfirmed");
-                drop(text);
+                if let Some(store) = tasks.log_store() {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                        Ok(Ok(()))
+                    ) {
+                        store.mark_incomplete(&id, "writer_flush_unconfirmed");
+                    }
+                }
                 drop(out_tx);
                 tasks.mark_external_unconfirmed(&id);
                 return;
@@ -753,15 +766,28 @@ fn spawn_external_waiter(
             }
             text.push_str("command output delivery failed");
         }
-        *output.lock().expect("task output") = text;
+        *output.lock().expect("task output") = text.clone();
         let cleanup_unconfirmed = handle.release().await.is_err();
         if cleanup_unconfirmed {
-            let mut text = output.lock().expect("task output");
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+            let final_text = {
+                let mut text = output.lock().expect("task output");
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("command cleanup unconfirmed");
+                text.clone()
+            };
+            if !final_text.is_empty() {
+                tasks.append_log_chunk(&id, final_text.as_bytes());
             }
-            text.push_str("command cleanup unconfirmed");
-            drop(text);
+            if let Some(store) = tasks.log_store() {
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                    Ok(Ok(()))
+                ) {
+                    store.mark_incomplete(&id, "writer_flush_unconfirmed");
+                }
+            }
             drop(out_tx);
             tasks.mark_external_cleanup_unconfirmed(
                 &id,
@@ -775,8 +801,21 @@ fn spawn_external_waiter(
             );
             return;
         }
+        if !text.is_empty() {
+            tasks.append_log_chunk(&id, text.as_bytes());
+        }
+        if let Some(store) = tasks.log_store() {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+                Ok(Ok(()))
+            ) {
+                store.mark_incomplete(&id, "writer_flush_unconfirmed");
+            }
+        }
         let reason = if stopped {
-            tasks.stop_reason(&id).unwrap_or(TerminationReason::UserStopped)
+            tasks
+                .stop_reason(&id)
+                .unwrap_or(TerminationReason::UserStopped)
         } else if timed_out || completion.exit.timed_out {
             TerminationReason::TimedOut
         } else if completion.exit.cancelled {
@@ -870,7 +909,13 @@ impl BashTool {
         timeout_ms: Option<u64>,
     ) -> ToolRunResult {
         let terminal_id = handle.terminal_label();
-        let deadline_at = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let effective_timeout_ms = timeout_ms.or_else(|| {
+            u64::try_from(self.background_max_runtime.as_millis())
+                .ok()
+                .filter(|&ms| ms > 0)
+        });
+        let deadline_at =
+            effective_timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
         let id = self.tasks.register_external_reserved(
             reservation,
             args.command.clone(),
@@ -1092,7 +1137,10 @@ impl BashTool {
                         supervisor_cancel.cancel();
                         spawned.wait_completion().await
                     }
-                    BlockStep::Deadline => spawned.wait_completion().await,
+                    BlockStep::Deadline => {
+                        spawned.request_kill();
+                        spawned.wait_completion().await
+                    }
                     BlockStep::Background => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
                         return self.register_external_background(
@@ -1114,13 +1162,9 @@ impl BashTool {
                         self.finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
                             .await
                     }
-                    Err(err) => self.retain_unconfirmed(
-                        spawned,
-                        live.clone(),
-                        &args.command,
-                        summary,
-                        err,
-                    ),
+                    Err(err) => {
+                        self.retain_unconfirmed(spawned, live.clone(), &args.command, summary, err)
+                    }
                 };
             }
             let exit = match spawned.wait_completion().await {
@@ -1184,6 +1228,7 @@ enum WaitHandoff {
     Background,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_background_waiter(
     id: String,
     mut guard: ChildOwnershipGuard,
@@ -1440,11 +1485,7 @@ impl Tool for BashTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
         if !self.can_background_bash && args.block_until_ms.is_some() {
-            return ToolRunResult::new(
-                false,
-                "background bash is disabled for this role",
-                summary,
-            );
+            return ToolRunResult::new(false, "background bash is disabled for this role", summary);
         }
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);

@@ -849,12 +849,21 @@ impl SubagentProjection {
                 self.wire(root, a, cache, allowance).await?
             }
         };
-        let (parent_wire, parent_wire_extra) = if a.parent_history_path == root.session_path() {
+        let (parent_wire, parent_wire_extra) = if a.parent_history_path == root.session_path()
+            && a.parent_native_id == root.session_id()
+        {
             (root.session_id(), None)
         } else {
             let parent = children
                 .values()
-                .find(|c| c.association.history_path.as_ref() == Some(&a.parent_history_path))
+                .find(|c| {
+                    (a.parent_history_path != root.session_path()
+                        && c.association.history_path.as_ref() == Some(&a.parent_history_path))
+                        || (a.parent_history_path == root.session_path()
+                            && (c.association.agent_id == a.parent_native_id
+                                || c.association.native_id.as_deref()
+                                    == Some(a.parent_native_id.as_str())))
+                })
                 .ok_or_else(failure)?;
             let allowance = "child-".len() + root.session_id().len() + 1 + 64;
             let extra = parent.wire.len().saturating_sub(allowance);

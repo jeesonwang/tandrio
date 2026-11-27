@@ -20,10 +20,9 @@ use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
-    handle_exit_with_warnings,
-    reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
-    session_busy, session_is_empty, settle_idle_permissions, start_rewind, SessionReplacePhase,
-    SessionReplaceRequest,
+    handle_exit_with_warnings, reject_rewind_message, remember_exit_after_cancel, request_cancel,
+    request_session_replace, session_busy, session_is_empty, settle_idle_permissions, start_rewind,
+    SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -392,10 +391,11 @@ impl SessionRuntime {
                     .await
                 {
                     Ok(page) => {
-                        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
-                            owner_session_id,
-                            page,
-                        }));
+                        let _ =
+                            view.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+                                owner_session_id,
+                                page,
+                            }));
                     }
                     Err(err) => {
                         view.system(&format!("task log page error: {err}"), SystemKind::Error);
@@ -500,21 +500,19 @@ impl SessionRuntime {
                     return None;
                 }
                 settle_idle_permissions(self, view);
-                let has_root_ask = self.active_ask.as_ref().is_some_and(PermissionAsk::is_root_ask)
+                let has_root_ask = self
+                    .active_ask
+                    .as_ref()
+                    .is_some_and(PermissionAsk::is_root_ask)
                     || self.queued_asks.iter().any(PermissionAsk::is_root_ask);
                 if self.compact_rx.is_some() {
                     if queue_edit_aborted {
                         restore_edit_stash(view, &edit_stash);
                     }
                     drop_root_permission_asks(self, view);
-                    if let Some(code) = handle_ctrl_c(
-                        &self.handle,
-                        &mut self.cancel_wait,
-                        true,
-                        true,
-                        false,
-                        None,
-                    ) {
+                    if let Some(code) =
+                        handle_ctrl_c(&self.handle, &mut self.cancel_wait, true, true, false, None)
+                    {
                         return Some(code);
                     }
                     view.set_cancelling();

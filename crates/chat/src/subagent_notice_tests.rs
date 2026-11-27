@@ -759,10 +759,7 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
     };
     let original = std::fs::read(&path).unwrap();
     crate::persist_fault::fail_short_append_for(path.clone());
-    let failure = chat
-        .append_agent_message_owned(payload)
-        .await
-        .unwrap_err();
+    let failure = chat.append_agent_message_owned(payload).await.unwrap_err();
     assert!(failure.to_string().contains("injected short write"));
     let partial = std::fs::read(&path).unwrap();
     assert!(partial.starts_with(&original) && partial.len() > original.len());
@@ -1150,7 +1147,10 @@ async fn background_task_notice_deduplicates_on_delivery_id_and_reconciles_on_re
         .unwrap();
 
     let d1 = bg_draft("delivery-1", "task-1", "Task 1 completed");
-    let r1 = chat.append_background_task_notice(d1.clone()).await.unwrap();
+    let r1 = chat
+        .append_background_task_notice(d1.clone())
+        .await
+        .unwrap();
     assert_eq!(r1.notice_seq, 1);
 
     // Append twice with same delivery_id -> second returns existing notice_seq without duplicating JSONL line
@@ -1388,7 +1388,10 @@ async fn append_agent_message_dedups_by_message_id_and_turn_result_and_upgrades_
     //    and never double-counts post-anchor AgentMessage items in tail.
     let ledger_chat = open_chat().await;
     ledger_chat.push_user_message("ask".into()).await.unwrap();
-    let built = ledger_chat.build_request(Vec::new(), scope()).await.unwrap();
+    let built = ledger_chat
+        .build_request(Vec::new(), scope())
+        .await
+        .unwrap();
     let anchor: RequestAnchor = built.anchor.clone();
     assert_eq!(anchor.notice_seq, 0);
 
@@ -1592,7 +1595,15 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
     assert!(!assembled.contains(&peer_msg));
 
     let overlaid = overlay_live_envelope(assembled, &fork_none_items);
-    assert_eq!(&overlaid[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+    assert_eq!(
+        &overlaid[0..4],
+        &[
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            fork_boundary.clone()
+        ]
+    );
     assert_eq!(&overlaid[4], &followup_2);
 
     // Repeated compaction + drop_extra_compaction_reminders + fit_skeleton_working_tail
@@ -1607,19 +1618,27 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
             .count(),
         1
     );
-    assert_eq!(&deduped[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+    assert_eq!(
+        &deduped[0..4],
+        &[
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            fork_boundary.clone()
+        ]
+    );
 
-    let after_drop = drop_extra_compaction_reminders(deduped.clone(), &["AGENTS:", "<fork_context"]);
+    let after_drop =
+        drop_extra_compaction_reminders(deduped.clone(), &["AGENTS:", "<fork_context"]);
     assert!(after_drop.contains(&fork_boundary));
-    assert!(!after_drop.iter().any(|i| matches!(i, ConversationItem::SystemReminder(r) if r.content == "AGENTS: rule")));
+    assert!(!after_drop
+        .iter()
+        .any(|i| matches!(i, ConversationItem::SystemReminder(r) if r.content == "AGENTS: rule")));
 
     // Second compaction cycle
-    let assembled_2 = assemble_compacted_history_with(
-        &deduped,
-        "summary 2",
-        CompactAssembleOptions::default(),
-    )
-    .unwrap();
+    let assembled_2 =
+        assemble_compacted_history_with(&deduped, "summary 2", CompactAssembleOptions::default())
+            .unwrap();
     let overlaid_2 = overlay_live_envelope(assembled_2, &deduped);
     assert_eq!(
         overlaid_2
@@ -1628,7 +1647,15 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
             .count(),
         1
     );
-    assert_eq!(&overlaid_2[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+    assert_eq!(
+        &overlaid_2[0..4],
+        &[
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            fork_boundary.clone()
+        ]
+    );
 
     // fit_skeleton_working_tail (called by shrink_assembled_history) preserves
     // [System, User(env), SessionMeta*, SystemReminder(<fork_context...>)]
@@ -1658,9 +1685,22 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
     .map(|i| crate::usage::estimate_items_tokens(std::slice::from_ref(i)))
     .sum();
     let shrunk = fit_skeleton_working_tail(shrunk_input, budget);
-    assert_eq!(&shrunk[0..5], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone(), followup_2.clone()]);
-    assert!(!shrunk.iter().any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-old")));
-    assert!(shrunk.iter().any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-new")));
+    assert_eq!(
+        &shrunk[0..5],
+        &[
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            fork_boundary.clone(),
+            followup_2.clone()
+        ]
+    );
+    assert!(!shrunk
+        .iter()
+        .any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-old")));
+    assert!(shrunk
+        .iter()
+        .any(|i| matches!(i, ConversationItem::ToolResult(t) if t.tool_call_id == "c-new")));
 
     // Rewind merge + overlay_live_envelope preserves a single fork_boundary.
     let rewind_merged = overlay_live_envelope(
@@ -1674,7 +1714,15 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
             .count(),
         1
     );
-    assert_eq!(&rewind_merged[0..4], &[sys.clone(), env.clone(), meta.clone(), fork_boundary.clone()]);
+    assert_eq!(
+        &rewind_merged[0..4],
+        &[
+            sys.clone(),
+            env.clone(),
+            meta.clone(),
+            fork_boundary.clone()
+        ]
+    );
 
     // B. fork_turns="all": skips stale inherited pre-fork User / Followup items!
     let pre_fork_user = ConversationItem::user("stale parent prompt");
@@ -1706,10 +1754,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
 
     let mut fork_all_with_child_task = fork_all_before_child_task;
     fork_all_with_child_task.push(followup_1.clone());
-    assert_eq!(
-        last_turn_anchor_index(&fork_all_with_child_task),
-        Some(7)
-    );
+    assert_eq!(last_turn_anchor_index(&fork_all_with_child_task), Some(7));
     assert!(is_compactable(&fork_all_with_child_task));
 }
 
@@ -1943,7 +1988,9 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
                     .iter()
                     .position(|item| item == target)
                     .unwrap_or_else(|| {
-                        panic!("missing {target:?} in {label} (fork_all={with_fork_all}): {history:?}")
+                        panic!(
+                            "missing {target:?} in {label} (fork_all={with_fork_all}): {history:?}"
+                        )
                     })
             };
             let p_f1 = pos(&f1);
@@ -1965,7 +2012,10 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
             );
             if with_fork_all {
                 assert_eq!(
-                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    history
+                        .iter()
+                        .filter(|i| is_fork_boundary_reminder(i))
+                        .count(),
                     1,
                     "expected 1 fork_context reminder ({label})"
                 );
@@ -1980,7 +2030,10 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
                 );
             } else {
                 assert_eq!(
-                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    history
+                        .iter()
+                        .filter(|i| is_fork_boundary_reminder(i))
+                        .count(),
                     0
                 );
                 assert_eq!(&history[0..3], &[sys.clone(), env.clone(), meta.clone()]);
@@ -2063,18 +2116,13 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
 
     let mut overlaid = overlay_live_envelope(assembled, &items);
     assert_eq!(
-        overlaid.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+        overlaid
+            .iter()
+            .filter(|i| is_fork_boundary_reminder(i))
+            .count(),
         1
     );
-    assert_eq!(
-        &overlaid[0..4],
-        &[
-            sys,
-            env,
-            meta,
-            gc_fork_boundary
-        ]
-    );
+    assert_eq!(&overlaid[0..4], &[sys, env, meta, gc_fork_boundary]);
     assert!(!overlaid.contains(&inherited_child_fork_boundary));
     assert_eq!(
         last_turn_anchor_index(&overlaid),
@@ -2096,10 +2144,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         truncated: false,
     });
     overlaid.push(gc_followup_2);
-    assert_eq!(
-        last_turn_anchor_index(&overlaid),
-        Some(overlaid.len() - 1)
-    );
+    assert_eq!(last_turn_anchor_index(&overlaid), Some(overlaid.len() - 1));
 }
 
 #[test]
@@ -2175,7 +2220,10 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
     .unwrap();
     let compacted_1 = overlay_live_envelope(assembled_1, &pre_compact_1);
     assert!(compacted_1.contains(&f1));
-    assert!(!compacted_1.contains(&mid_msg), "m2 must be folded into summary");
+    assert!(
+        !compacted_1.contains(&mid_msg),
+        "m2 must be folded into summary"
+    );
     assert!(compacted_1.contains(&kept_tool));
 
     // (a) Same-turn work continues after Compaction 1 (`asst1b`, `tool1b`), then rewind_history is inspected.
@@ -2435,7 +2483,9 @@ fn background_task_notice_truncation_caps_oversized_entries_and_zero_tail_budget
     ];
     let compacted = fit_skeleton_working_tail(skeleton, 5);
     assert!(
-        !compacted.iter().any(|i| matches!(i, ConversationItem::Assistant(_))),
+        !compacted
+            .iter()
+            .any(|i| matches!(i, ConversationItem::Assistant(_))),
         "oversized keepable assistant must be omitted when max_tokens <= protected: {compacted:?}"
     );
 }
@@ -2489,7 +2539,14 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
     let a3 = ConversationItem::assistant("a3", Vec::new());
 
     // Compact 1 after User(1):
-    let pre_1 = vec![sys.clone(), env.clone(), meta.clone(), u1.clone(), a1.clone(), t1.clone()];
+    let pre_1 = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        u1.clone(),
+        a1.clone(),
+        t1.clone(),
+    ];
     let archive_1 = merge_rewind_history(&[], &pre_1);
     let c1 = overlay_live_envelope(
         assemble_compacted_history_with(
@@ -2661,7 +2718,8 @@ async fn spawn_forked_derives_next_prompt_index_from_items() {
 }
 
 #[tokio::test]
-async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after_committed_rewrite() {
+async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after_committed_rewrite()
+{
     use crate::persist_fault::fail_reopen_after_rewrite_for;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2708,10 +2766,9 @@ async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after
 
     fail_reopen_after_rewrite_for(path_compact.clone());
     fail_reopen_after_rewrite_for(path_compact);
-    let compact_err = chat_compact
-        .snapshot_for_compact()
-        .await
-        .expect_err("committed rewrite that fails reopen must poison and fail snapshot_for_compact");
+    let compact_err = chat_compact.snapshot_for_compact().await.expect_err(
+        "committed rewrite that fails reopen must poison and fail snapshot_for_compact",
+    );
     assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
 }
 
@@ -2746,7 +2803,10 @@ async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_acros
         .await
         .unwrap();
     chat_sample.push_user_message("ask".into()).await.unwrap();
-    let built = chat_sample.build_request(Vec::new(), scope()).await.unwrap();
+    let built = chat_sample
+        .build_request(Vec::new(), scope())
+        .await
+        .unwrap();
     fail_reopen_after_rewrite_for(path_sample.clone());
     fail_reopen_after_rewrite_for(path_sample.clone());
     let sample_err = chat_sample
@@ -2801,7 +2861,10 @@ async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_acros
     let compact_err = chat_compact
         .commit_compact(
             snap,
-            vec![ConversationItem::system("sys"), ConversationItem::user("summary")],
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("summary"),
+            ],
             CompactCommitBudget {
                 context_window: 10_000,
                 estimate: Arc::new(|_| 10),

@@ -3404,11 +3404,8 @@ mod tests {
         let first = ready_changes(&parent).await;
         assert_eq!(file(&first, "shared.txt").additions, Some(1));
         let config = parent.snapshot_for_subagent().await.expect("child config");
-        let factory = crate::ChildSessionFactory::new(
-            parent.permission(),
-            cwd.join("children"),
-        )
-        .with_changes(parent.changes_ledger().expect("ledger"));
+        let factory = crate::ChildSessionFactory::new(parent.permission(), cwd.join("children"))
+            .with_changes(parent.changes_ledger().expect("ledger"));
         let make_req = |path: &str, cfg| crate::SpawnRequest {
             parent_config: cfg,
             parent_origins: crate::subagents::SubagentOrigins::default(),

@@ -33,17 +33,14 @@ pub use factory::{
 #[allow(unused_imports)]
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
 #[allow(unused_imports)]
-pub use manager::{
-    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, WaitTestHooks,
-};
+pub use manager::{AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, WaitTestHooks};
 pub use permission::ChildPermissionHandle;
 #[allow(unused_imports)]
 pub use store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 pub use taint::{
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, InMemoryTurnEffectRecorder,
-    ProvisionalTaintGuard, SessionCheckpointTaint, TurnEffectKey, TurnEffectKind,
-    TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint,
-    SUBAGENT_TAINT_REASON,
+    ProvisionalTaintGuard, SessionCheckpointTaint, TurnEffectKey, TurnEffectKind, TurnEffectRecord,
+    TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, SUBAGENT_TAINT_REASON,
 };
 #[allow(unused_imports)]
 pub use tree::{

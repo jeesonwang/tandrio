@@ -77,6 +77,11 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::OperationStarted { .. }
                 | SessionEvent::OperationFinished { .. }
                 | SessionEvent::CompactionCompleted { .. }
+                | SessionEvent::TaskStarted { .. }
+                | SessionEvent::TaskCompleted { .. }
+                | SessionEvent::BackgroundWakeStarted { .. }
+                | SessionEvent::ForegroundBashSpawned { .. }
+                | SessionEvent::ForegroundBashCleared { .. }
         )
     {
         return EventProcessingEstimate {
@@ -290,9 +295,11 @@ pub(crate) fn estimate_with_source(
                 .unwrap_or(false)
             {
                 first_metadata = first_metadata
-                    .saturating_add(chat::projection_value_bound(&a.snapshot.task_line, limit));
+                    .saturating_add(chat::projection_value_bound(&a.snapshot.task_line, limit))
+                    .saturating_add(chat::projection_value_bound(&a.snapshot.message, limit));
                 wire_metadata = wire_metadata
-                    .saturating_add(chat::projection_wire_bound(&a.snapshot.task_line, limit));
+                    .saturating_add(chat::projection_wire_bound(&a.snapshot.task_line, limit))
+                    .saturating_add(chat::projection_wire_bound(&a.snapshot.message, limit));
             }
         }
     }

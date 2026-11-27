@@ -472,6 +472,7 @@ impl EventProcessingAdmission {
         )
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn notice_workspace(
         &self,
         agent: &str,
@@ -603,7 +604,12 @@ fn correlation_bytes(correlation: &super::AgentEventCorrelation) -> usize {
     correlation
         .root_session_id
         .len()
-        .saturating_add(correlation.parent_session_id.as_ref().map_or(0, String::len))
+        .saturating_add(
+            correlation
+                .parent_session_id
+                .as_ref()
+                .map_or(0, String::len),
+        )
         .saturating_add(correlation.session_id.len())
         .saturating_add(correlation.agent_path.len())
         .saturating_add(correlation.turn_id.as_ref().map_or(0, String::len))
@@ -655,6 +661,7 @@ impl ChildCompletionAdmission {
         self.processing.clone()
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn nested(
         parent: Arc<Self>,
         agent_id: &str,

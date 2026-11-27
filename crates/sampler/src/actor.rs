@@ -401,6 +401,7 @@ fn sync_runtime(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_discovered_windows(
     current: &mut SamplerConfig,
     generation: u64,

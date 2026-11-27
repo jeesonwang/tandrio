@@ -230,10 +230,7 @@ fn subagent_lines(snaps: &[AgentSnapshot], now: DateTime<Utc>) -> Option<Vec<Str
         .iter()
         .filter(|snap| {
             snap.canonical_path != "/root"
-                && matches!(
-                    snap.status,
-                    AgentStatus::PendingInit | AgentStatus::Running
-                )
+                && matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running)
         })
         .collect();
     if alive.is_empty() {
@@ -296,10 +293,7 @@ pub(crate) fn subagent_clock_signature(
     let mut live = false;
     for snap in snaps {
         if snap.canonical_path == "/root"
-            || !matches!(
-                snap.status,
-                AgentStatus::PendingInit | AgentStatus::Running
-            )
+            || !matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running)
         {
             continue;
         }
@@ -798,14 +792,7 @@ mod tests {
                 None,
                 None,
             ),
-            agent(
-                "quiet-1",
-                AgentStatus::Running,
-                Some(""),
-                None,
-                None,
-                None,
-            ),
+            agent("quiet-1", AgentStatus::Running, Some(""), None, None, None),
         ];
         let changes = empty_changes();
         let frame = show(40, &subagents, &[], false, &changes, &[]);

@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use protocol::{
-    validate_provider_state_limits, ApiBackend, ConversationItem,
-    ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
-    StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
-    MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
+    ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage,
+    ToolCall, MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 
 const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";

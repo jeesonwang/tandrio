@@ -60,6 +60,7 @@ pub struct TreeNode {
     pub effective_tool_scope: ToolScope,
     pub status: AgentStatus,
     pub resumable: bool,
+    pub history_only: bool,
     pub reload_failure: Option<ReloadConfigError>,
     pub creation_config: Option<PersistedChildConfig>,
     pub session_path: Option<String>,
@@ -99,6 +100,7 @@ impl TreeNode {
             effective_tool_scope: ToolScope::All,
             status: AgentStatus::Completed,
             resumable: true,
+            history_only: false,
             reload_failure: None,
             creation_config: None,
             session_path: None,
@@ -147,6 +149,7 @@ impl TreeNode {
             effective_tool_scope,
             status: AgentStatus::PendingInit,
             resumable: false,
+            history_only: false,
             reload_failure: None,
             creation_config: None,
             session_path: None,
@@ -185,6 +188,7 @@ impl TreeNode {
             effective_tool_scope: record.creation_config.effective_tool_scope.clone(),
             status: record.status,
             resumable: record.resumable,
+            history_only: record.history_only,
             reload_failure: record.reload_failure,
             creation_config: Some(record.creation_config.clone()),
             session_path: record.snapshot.session_path.clone(),
@@ -733,9 +737,10 @@ impl ExecutionPool {
         inner.next_permit_id = inner.next_permit_id.saturating_add(1);
         inner.active_count += 1;
         inner.active_permits.insert(permit_id);
-        inner
-            .turn_permits
-            .insert((session_id.to_string(), next_turn_id.to_string()), permit_id);
+        inner.turn_permits.insert(
+            (session_id.to_string(), next_turn_id.to_string()),
+            permit_id,
+        );
         Ok(ExecutionPermit {
             pool: Arc::clone(self),
             permit_id,
@@ -889,17 +894,17 @@ impl TreeAdmissionFence {
         guard.barriers = guard.barriers.saturating_sub(1);
         if guard.barriers == 0 && !guard.permanently_closed {
             if self.tracker.is_empty() {
-                guard.prior_barrier_cancels.retain(|tok| !tok.is_cancelled());
+                guard
+                    .prior_barrier_cancels
+                    .retain(|tok| !tok.is_cancelled());
             }
             // Only rotate barrier_cancel when it was actually cancelled during this barrier.
             // If a barrier exited early before cancel_barriers(), keep the active token so
             // any pre-barrier admitted operations or waiters are never orphaned.
             if guard.barrier_cancel.is_cancelled() {
                 if !self.tracker.is_empty() {
-                    let prev = std::mem::replace(
-                        &mut guard.barrier_cancel,
-                        CancellationToken::new(),
-                    );
+                    let prev =
+                        std::mem::replace(&mut guard.barrier_cancel, CancellationToken::new());
                     guard.prior_barrier_cancels.push(prev);
                 } else {
                     guard.barrier_cancel = CancellationToken::new();
@@ -1012,7 +1017,9 @@ impl TreeState {
             admission_mode: AdmissionMode::Open,
             barrier_holders: 0,
             reserved_slots: Arc::new(AtomicUsize::new(0)),
-            execution_pool: Arc::new(ExecutionPool::new(1usize.saturating_add(max_resident_subagents))),
+            execution_pool: Arc::new(ExecutionPool::new(
+                1usize.saturating_add(max_resident_subagents),
+            )),
             nodes_by_session,
             path_to_session,
             runtimes_by_session,
@@ -1026,7 +1033,10 @@ impl TreeState {
         root_session_id: impl Into<String>,
         max_resident_subagents: usize,
     ) -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self::new(root_session_id, max_resident_subagents)))
+        Arc::new(Mutex::new(Self::new(
+            root_session_id,
+            max_resident_subagents,
+        )))
     }
 
     pub fn root_session_id(&self) -> &str {
@@ -1409,19 +1419,20 @@ impl TreeState {
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
 
-        let is_active_on_current_runtime = self.runtimes_by_session.get(session_id).is_some_and(
-            |rt| rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id),
-        );
-        let same_runtime_idle_latest = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
-            rt.runtime_gen == runtime_gen && rt.active_turn_id.is_none()
-        });
+        let is_active_on_current_runtime =
+            self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+                rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id)
+            });
+        let same_runtime_idle_latest = self
+            .runtimes_by_session
+            .get(session_id)
+            .is_some_and(|rt| rt.runtime_gen == runtime_gen && rt.active_turn_id.is_none());
         let unloaded_latest = !self.runtimes_by_session.contains_key(session_id);
-        let is_finished_latest_on_same_runtime =
-            (same_runtime_idle_latest || unloaded_latest)
-                && self.nodes_by_session.get(session_id).is_some_and(|node| {
-                    node.last_turn_id.as_deref() == Some(turn_id)
-                        && node.status != AgentStatus::Shutdown
-                });
+        let is_finished_latest_on_same_runtime = (same_runtime_idle_latest || unloaded_latest)
+            && self.nodes_by_session.get(session_id).is_some_and(|node| {
+                node.last_turn_id.as_deref() == Some(turn_id)
+                    && node.status != AgentStatus::Shutdown
+            });
 
         let superseded_or_retired =
             !(is_active_on_current_runtime || is_finished_latest_on_same_runtime);
@@ -1482,12 +1493,9 @@ impl TreeState {
         let is_active_turn = active_turn_id.as_deref() == Some(finished_turn_id);
         let turn_key = (session_id.to_string(), finished_turn_id.to_string());
         let already_terminal_on_same_runtime = active_turn_id.is_none()
-            && self
-                .admitted_turns
-                .get(&turn_key)
-                .is_some_and(|admitted| {
-                    admitted.runtime_gen == runtime_gen && admitted.result_delivered
-                })
+            && self.admitted_turns.get(&turn_key).is_some_and(|admitted| {
+                admitted.runtime_gen == runtime_gen && admitted.result_delivered
+            })
             && self.nodes_by_session.get(session_id).is_some_and(|node| {
                 node.last_turn_id.as_deref() == Some(finished_turn_id)
                     && node.status != AgentStatus::Shutdown
@@ -1504,7 +1512,10 @@ impl TreeState {
             }
             admitted.claim_next_handled = true;
             admitted.turn_finished = true;
-            (admitted.result_delivered, admitted.origin_message_id.clone())
+            (
+                admitted.result_delivered,
+                admitted.origin_message_id.clone(),
+            )
         };
 
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
@@ -1535,11 +1546,10 @@ impl TreeState {
             let (origin_message_id, initiator_session_id, next_task_line) =
                 followup_meta.expect("checked Some");
             let next_turn_id = uuid::Uuid::now_v7().to_string();
-            if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
-                session_id,
-                finished_turn_id,
-                &next_turn_id,
-            ) {
+            if let Ok(new_permit) =
+                self.execution_pool
+                    .handoff_or_acquire(session_id, finished_turn_id, &next_turn_id)
+            {
                 if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
                     rt.active_turn_id = Some(next_turn_id.clone());
                 }
@@ -1647,28 +1657,27 @@ impl TreeState {
                 && !rt.stopping
                 && rt.active_turn_id.as_deref() == Some(turn_id)
         });
-        let followup_meta = if allow_handoff && self.admission_mode == AdmissionMode::Open && rt_matches
-        {
-            self.nodes_by_session.get(session_id).and_then(|node| {
-                node.inbox.first_pending_followup().map(|env| {
-                    (
-                        env.draft.message_id.clone(),
-                        env.draft.sender_session_id.clone(),
-                        task_line_from(&env.draft.body),
-                    )
+        let followup_meta =
+            if allow_handoff && self.admission_mode == AdmissionMode::Open && rt_matches {
+                self.nodes_by_session.get(session_id).and_then(|node| {
+                    node.inbox.first_pending_followup().map(|env| {
+                        (
+                            env.draft.message_id.clone(),
+                            env.draft.sender_session_id.clone(),
+                            task_line_from(&env.draft.body),
+                        )
+                    })
                 })
-            })
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         if let Some((origin_message_id, initiator_session_id, next_task_line)) = followup_meta {
             let next_turn_id = uuid::Uuid::now_v7().to_string();
-            if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
-                session_id,
-                turn_id,
-                &next_turn_id,
-            ) {
+            if let Ok(new_permit) =
+                self.execution_pool
+                    .handoff_or_acquire(session_id, turn_id, &next_turn_id)
+            {
                 self.admitted_turns
                     .remove(&(session_id.to_string(), turn_id.to_string()));
                 if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
@@ -2074,24 +2083,16 @@ mod tests {
         seed_resident_child(&mut tree, "g", "g", AgentStatus::Completed, 0);
 
         // b has pending Followup -> must NOT be evicted.
-        tree.nodes_by_session
-            .get_mut("b")
-            .unwrap()
-            .inbox
-            .enqueue(
-                msg_draft("follow-b", AgentMessageKind::Followup, "b"),
-                DeliveryTiming::Queue,
-            );
+        tree.nodes_by_session.get_mut("b").unwrap().inbox.enqueue(
+            msg_draft("follow-b", AgentMessageKind::Followup, "b"),
+            DeliveryTiming::Queue,
+        );
 
         // e has only Note/Message backlog -> note backlog does NOT block eviction.
-        tree.nodes_by_session
-            .get_mut("e")
-            .unwrap()
-            .inbox
-            .enqueue(
-                msg_draft("note-e", AgentMessageKind::Message, "e"),
-                DeliveryTiming::Note,
-            );
+        tree.nodes_by_session.get_mut("e").unwrap().inbox.enqueue(
+            msg_draft("note-e", AgentMessageKind::Message, "e"),
+            DeliveryTiming::Note,
+        );
 
         // f has permission_waiting_count = 1 -> must NOT be evicted.
         tree.runtimes_by_session
@@ -2154,7 +2155,10 @@ mod tests {
             .get_mut("h")
             .unwrap()
             .in_flight_delivery_count = 0;
-        tree.runtimes_by_session.get_mut("h").unwrap().mark_stopping();
+        tree.runtimes_by_session
+            .get_mut("h")
+            .unwrap()
+            .mark_stopping();
         assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
         tree.runtimes_by_session.get_mut("h").unwrap().stopping = false;
         tree.runtimes_by_session
@@ -2231,7 +2235,9 @@ mod tests {
         drop(permit_a);
         assert_eq!(tree.active_turn_count(), 2);
         assert_eq!(
-            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            tree.runtimes_by_session["child-1"]
+                .active_turn_id
+                .as_deref(),
             Some(turn_b_id.as_str())
         );
 
@@ -2262,9 +2268,14 @@ mod tests {
         assert_eq!(disp2, TerminalDisposition::Duplicate);
 
         // Turn B is STILL running with its execution slot intact and NOT LRU eligible!
-        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
         assert_eq!(
-            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            tree.nodes_by_session["child-1"].status,
+            AgentStatus::Running
+        );
+        assert_eq!(
+            tree.runtimes_by_session["child-1"]
+                .active_turn_id
+                .as_deref(),
             Some(turn_b_id.as_str())
         );
         assert_eq!(tree.active_turn_count(), 2);
@@ -2340,9 +2351,14 @@ mod tests {
             ),
             TerminalDisposition::StaleGeneration
         );
-        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
         assert_eq!(
-            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            tree.nodes_by_session["child-1"].status,
+            AgentStatus::Running
+        );
+        assert_eq!(
+            tree.runtimes_by_session["child-1"]
+                .active_turn_id
+                .as_deref(),
             Some("turn-c")
         );
         assert_eq!(tree.active_turn_count(), 2);
@@ -2701,10 +2717,15 @@ mod tests {
             .expect("must still chain queued followup after early record_turn_terminal");
         assert_eq!(next.origin_message_id.as_deref(), Some("m-queue"));
         assert_eq!(
-            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            tree.runtimes_by_session["child-1"]
+                .active_turn_id
+                .as_deref(),
             Some(next.turn_id.as_str())
         );
-        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
+        assert_eq!(
+            tree.nodes_by_session["child-1"].status,
+            AgentStatus::Running
+        );
         assert_eq!(tree.active_turn_count(), 1);
         drop(permit_a);
         assert_eq!(tree.active_turn_count(), 1);
@@ -2721,7 +2742,9 @@ mod tests {
             )
             .is_none());
         assert_eq!(
-            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            tree.runtimes_by_session["child-1"]
+                .active_turn_id
+                .as_deref(),
             Some(next.turn_id.as_str())
         );
         assert_eq!(tree.active_turn_count(), 1);
@@ -2799,7 +2822,10 @@ mod tests {
             next.is_none(),
             "TurnOutcome::Error with unconsumed origin_message_id must not infinitely re-chain"
         );
-        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Errored);
+        assert_eq!(
+            tree.nodes_by_session["child-1"].status,
+            AgentStatus::Errored
+        );
         drop(permit);
     }
 }

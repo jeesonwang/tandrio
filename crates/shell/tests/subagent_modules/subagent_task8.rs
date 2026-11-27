@@ -190,7 +190,8 @@ async fn subagent_e2e_spawn_send_wait_unload() {
         loop {
             if permission.previews().iter().any(|preview| {
                 preview.source_agent_path.as_deref() == Some(beta.as_str())
-                    && preview.source_session_id.as_deref() == Some(beta_running.session_id.as_str())
+                    && preview.source_session_id.as_deref()
+                        == Some(beta_running.session_id.as_str())
                     && preview.summary.contains(&beta)
             }) {
                 return;
@@ -312,8 +313,7 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     let finished = timeout(Duration::from_secs(15), async {
         loop {
             let row = snap(&control, &alpha).await;
-            if row.status == AgentStatus::Completed
-                && row.message.as_deref() == Some("ALPHA-SEG-3")
+            if row.status == AgentStatus::Completed && row.message.as_deref() == Some("ALPHA-SEG-3")
             {
                 return row;
             }

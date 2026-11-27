@@ -57,17 +57,15 @@ pub(crate) fn effective_header_version(
     version_floor: u32,
     has_v4_metadata: bool,
 ) -> u32 {
-    if version_floor >= JSONL_SCHEMA_VERSION
-        || has_v4_metadata
-        || items.iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
-            )
-        })
-    {
+    let has_v4_items = items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+        )
+    });
+    if has_v4_metadata || has_v4_items {
         JSONL_SCHEMA_VERSION
-    } else if version_floor == ROUTE_SCHEMA_VERSION
+    } else if version_floor >= ROUTE_SCHEMA_VERSION
         || items
             .iter()
             .any(|item| matches!(item, ConversationItem::Route(_)))
@@ -1703,60 +1701,75 @@ fn fill_missing_tool_results_inner(
         }
         if let Some(batch) = tool_batches[index].as_ref() {
             let mut occupied = std::collections::HashSet::new();
-            let mut insert_at = index + 1;
+            let mut scan = index + 1;
+            let mut last_result_end = index + 1;
+            let mut saw_following_content = false;
             loop {
-                match items.get(insert_at) {
+                match items.get(scan) {
                     Some(
                         ConversationItem::Reasoning(_)
                         | ConversationItem::BackendToolCall(_)
                         | ConversationItem::SessionMeta(_)
-                        | ConversationItem::Route(_)
-                        | ConversationItem::BackgroundTaskNotice(_)
+                        | ConversationItem::Route(_),
+                    ) => {
+                        scan += 1;
+                    }
+                    Some(
+                        ConversationItem::BackgroundTaskNotice(_)
                         | ConversationItem::AgentMessage(_),
                     ) => {
-                        insert_at += 1;
+                        saw_following_content = true;
+                        scan += 1;
                     }
                     Some(ConversationItem::ToolResult(_)) => {
-                        if let Some(binding) = tool_result_bindings[insert_at].as_ref() {
+                        if let Some(binding) = tool_result_bindings[scan].as_ref() {
                             if binding.batch_id == batch.batch_id {
                                 occupied.insert((binding.assistant_offset, binding.raw_index));
                             }
                         }
-                        insert_at += 1;
+                        last_result_end = scan + 1;
+                        scan += 1;
                     }
-                    _ => break,
+                    Some(_) => {
+                        saw_following_content = true;
+                        break;
+                    }
+                    None => break,
                 }
             }
-            let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = batch
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.selected && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
-                })
-                .filter_map(|entry| {
-                    let display_id = entry.display_id.clone()?;
-                    let binding = crate::ToolResultBinding {
-                        version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
-                        batch_id: batch.batch_id.clone(),
-                        assistant_offset: entry.assistant_offset,
-                        raw_index: entry.raw_index,
-                        display_id,
-                        provider_call_id: entry.provider_call_id.clone(),
-                        source: crate::ToolResultSource::Synthetic,
-                    };
-                    Some((
-                        ConversationItem::tool_result(
-                            entry.provider_call_id.clone(),
-                            "interrupted",
-                        ),
-                        Some(binding),
-                    ))
-                })
-                .collect();
-            if !synthesized.is_empty() {
-                repairs.push((insert_at, synthesized));
+            if include_trailing || saw_following_content {
+                let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = batch
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.selected
+                            && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
+                    })
+                    .filter_map(|entry| {
+                        let display_id = entry.display_id.clone()?;
+                        let binding = crate::ToolResultBinding {
+                            version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
+                            batch_id: batch.batch_id.clone(),
+                            assistant_offset: entry.assistant_offset,
+                            raw_index: entry.raw_index,
+                            display_id,
+                            provider_call_id: entry.provider_call_id.clone(),
+                            source: crate::ToolResultSource::Synthetic,
+                        };
+                        Some((
+                            ConversationItem::tool_result(
+                                entry.provider_call_id.clone(),
+                                "interrupted",
+                            ),
+                            Some(binding),
+                        ))
+                    })
+                    .collect();
+                if !synthesized.is_empty() {
+                    repairs.push((last_result_end, synthesized));
+                }
             }
-            index = insert_at;
+            index = scan;
             continue;
         }
         if assistant.tool_calls.is_empty() {
@@ -1784,8 +1797,7 @@ fn fill_missing_tool_results_inner(
                     scan += 1;
                 }
                 Some(
-                    ConversationItem::BackgroundTaskNotice(_)
-                    | ConversationItem::AgentMessage(_),
+                    ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_),
                 ) => {
                     saw_following_content = true;
                     scan += 1;
@@ -3581,7 +3593,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_session_artifacts_deletes_tasks_sidecar_before_jsonl_and_preserves_jsonl_on_sidecar_failure() {
+    async fn remove_session_artifacts_deletes_tasks_sidecar_before_jsonl_and_preserves_jsonl_on_sidecar_failure(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("session_with_tasks.jsonl");
         std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
@@ -3600,11 +3613,20 @@ mod tests {
             std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
             let res = remove_session_artifacts(&session).await;
-            assert!(res.is_err(), "expected remove_session_artifacts to fail when tasks sidecar cannot be deleted");
+            assert!(
+                res.is_err(),
+                "expected remove_session_artifacts to fail when tasks sidecar cannot be deleted"
+            );
 
             // On failure, session.jsonl and .meta.json MUST be preserved intact!
-            assert!(session.exists(), "session.jsonl must remain intact when tasks deletion fails");
-            assert!(meta.exists(), ".meta.json must remain intact when tasks deletion fails");
+            assert!(
+                session.exists(),
+                "session.jsonl must remain intact when tasks deletion fails"
+            );
+            assert!(
+                meta.exists(),
+                ".meta.json must remain intact when tasks deletion fails"
+            );
 
             // Restore write permission on tasks_dir so cleanup can proceed
             std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4611,5 +4633,54 @@ mod tests {
         let loaded = read_jsonl_transcript(&path).unwrap();
         assert_eq!(loaded.items, items);
         assert_eq!(loaded.tool_result_bindings[2].as_ref(), Some(&binding));
+    }
+
+    #[tokio::test]
+    async fn v4_non_acp_session_without_watermark_rewrites_and_reloads_after_dropping_v4_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("non_acp_v4.jsonl");
+        let agent_msg = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "m1".into(),
+            sender_session_id: "s1".into(),
+            sender_path: "/root".into(),
+            recipient_session_id: "s2".into(),
+            recipient_path: "/root/worker".into(),
+            kind: protocol::AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "hello".into(),
+            truncated: false,
+        });
+        let initial = vec![
+            ConversationItem::system("sys"),
+            agent_msg,
+            ConversationItem::assistant("done", vec![]),
+        ];
+        write_jsonl_file_atomic(&path, &initial).await.unwrap();
+        let loaded = read_jsonl_transcript(&path).unwrap();
+        assert_eq!(loaded.version, JSONL_SCHEMA_VERSION);
+        assert!(loaded.watermark.is_none());
+
+        let compacted = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::assistant("compacted summary", vec![]),
+        ];
+        write_jsonl_file_atomic_keeping_raw_v4(
+            &path,
+            &compacted,
+            &[],
+            V4WriteView {
+                version_floor: JSONL_SCHEMA_VERSION,
+                watermark: None,
+                tool_batches: &[None, None],
+                tool_result_bindings: &[None, None],
+            },
+        )
+        .await
+        .unwrap();
+        let reloaded = read_jsonl_transcript(&path).unwrap();
+        assert!(reloaded.version < JSONL_SCHEMA_VERSION);
+        assert_eq!(reloaded.items, compacted);
     }
 }

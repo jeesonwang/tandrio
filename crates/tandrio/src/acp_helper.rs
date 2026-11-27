@@ -92,15 +92,16 @@ async fn serve(roots: Vec<PathBuf>) -> Result<(), String> {
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|err| format!("helper handshake failed: {err}"))?;
-    running
+    let wait_result = running
         .waiting()
         .await
-        .map_err(|err| format!("helper connection closed: {err}"))?;
+        .map_err(|err| format!("helper connection closed: {err}"));
     let cleanup = Arc::clone(&app);
     let confirmed =
         tokio::task::spawn_blocking(move || cleanup.reap_until(Duration::from_secs(30)))
             .await
             .map_err(|_| "helper cleanup supervisor unavailable".to_string())?;
+    wait_result?;
     if !confirmed {
         return Err("helper cleanup unconfirmed".into());
     }
@@ -529,7 +530,12 @@ impl App {
             if let Some(job) = jobs.get_mut(&id.token) {
                 if binding_ok(job, &id, &app.lease_id).is_ok() && job.owned_runner {
                     job.runner_exited = true;
-                    if job.execution == ExecutionState::Starting {
+                    if job.execution == ExecutionState::Starting
+                        || (job.execution == ExecutionState::Running && group_absent(job.group))
+                    {
+                        if job.execution == ExecutionState::Running {
+                            job.group = None;
+                        }
                         job.execution = ExecutionState::Settled;
                     }
                 }
@@ -700,7 +706,16 @@ impl App {
     fn cleanup_token(&self, token: &str) -> Result<(), HelperFailure> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(job) = jobs.get_mut(token) {
-            if matches!(
+            if job.execution == ExecutionState::Running && job.owned_runner && job.runner_exited {
+                job.kill_requested = true;
+                signal_recorded(job.group);
+                if group_absent(job.group) {
+                    job.group = None;
+                    job.execution = ExecutionState::Settled;
+                } else {
+                    return Err(HelperFailure::CleanupUnconfirmed);
+                }
+            } else if matches!(
                 job.execution,
                 ExecutionState::Starting | ExecutionState::Running
             ) || job.owned_runner && !job.runner_exited
@@ -1394,6 +1409,17 @@ async fn drain(reader: Option<impl tokio::io::AsyncRead + Unpin>, path: PathBuf,
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn group_absent(recorded: Option<i32>) -> bool {
+    let Some(pid) = spawn_group(recorded) else {
+        return true;
+    };
+    helper_signal_targets(pid).into_iter().all(|target| {
+        let rc = unsafe { libc::kill(target, 0) };
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 #[cfg(unix)]

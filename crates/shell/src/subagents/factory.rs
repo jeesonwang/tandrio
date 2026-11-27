@@ -269,6 +269,7 @@ impl FactoryDelivery {
 pub struct ChildSessionFactory {
     turn_admission: Option<crate::session::ChildTurnAdmission>,
     resident_budget: Option<Arc<protocol::ContentBudget>>,
+    #[allow(dead_code)]
     diagnostic_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
     sessions_dir: PathBuf,
@@ -301,6 +302,7 @@ impl ChildSessionFactory {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_diagnostic_budget(
         mut self,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -444,20 +446,23 @@ impl ChildSessionFactory {
     ) -> Result<SpawnedChild, SubagentError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
-            return Err(SubagentError::Runtime("injected child create failure".into()));
+            return Err(SubagentError::Runtime(
+                "injected child create failure".into(),
+            ));
         }
 
         let role = resolve_role(&req.role_catalog, req.agent_type.as_deref())?;
-        let (route, thinking_level, route_from_catalog) = resolve_child_route_and_effort_with_source(
-            &req.parent_config.route,
-            req.parent_config.thinking_level,
-            &req.parent_config.routes,
-            &role,
-            req.fork_turns,
-            req.model.as_deref(),
-            req.reasoning_effort.as_deref(),
-            req.default_thinking_level,
-        )?;
+        let (route, thinking_level, route_from_catalog) =
+            resolve_child_route_and_effort_with_source(
+                &req.parent_config.route,
+                req.parent_config.thinking_level,
+                &req.parent_config.routes,
+                &role,
+                req.fork_turns,
+                req.model.as_deref(),
+                req.reasoning_effort.as_deref(),
+                req.default_thinking_level,
+            )?;
 
         chat::ensure_private_session_dir(&self.sessions_dir)
             .map_err(|err| SubagentError::Persistence(err.to_string()))?;
@@ -610,10 +615,7 @@ impl ChildSessionFactory {
                 handle,
             };
             if let Some(handle) = parked.handle.as_ref() {
-                handle
-                    .shutdown()
-                    .await
-                    .map_err(SubagentError::Runtime)?;
+                handle.shutdown().await.map_err(SubagentError::Runtime)?;
             }
             drop(parked);
         }
@@ -630,7 +632,9 @@ impl ChildSessionFactory {
         if let Some(ref live_root) = req.live_root_policy {
             let tightened = tighten_session_policy(
                 &req.config.policy,
-                &live_root.read().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &live_root
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
             );
             req.config.policy = tightened.clone();
             req.config.reload_spec.policy = PersistedSessionPolicy::from_policy(&tightened);
@@ -720,7 +724,11 @@ impl ChildSessionFactory {
         let remote = self.inherited.as_ref().is_some_and(|inherited| {
             !matches!(inherited.workspace.namespace(), "native" | "local")
         });
-        config.policy.policy = config.policy.policy.clone().with_workspace_path_mode(remote);
+        config.policy.policy = config
+            .policy
+            .policy
+            .clone()
+            .with_workspace_path_mode(remote);
         let resident = self
             .resident_budget
             .as_ref()
@@ -946,13 +954,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::subagents::fork::preview_child_agent_surface;
     use crate::session::{AgentInboxDrainer, NextAgentTurn, RouteSnapshot, TurnOutcome};
     use crate::subagents::config::{
         default_child_role, ConfigRef, ConfigSourceRef, PersistedAgentDefinition,
         PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
         DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
+    use crate::subagents::fork::preview_child_agent_surface;
 
     struct RecordingPermission {
         last_preview: Mutex<Option<PermissionPreview>>,
@@ -1163,7 +1171,7 @@ mod tests {
             178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
             130,
         ];
-        std::fs::write(&img1, &tiny_png).unwrap();
+        std::fs::write(&img1, tiny_png).unwrap();
 
         let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Events(vec![
             SamplingEvent::Completed {
@@ -1313,7 +1321,12 @@ mod tests {
             .unwrap();
 
         let _ = handle
-            .drain_agent_inbox(true, Some("turn-1".to_string()), Some("msg-init".to_string()), None)
+            .drain_agent_inbox(
+                true,
+                Some("turn-1".to_string()),
+                Some("msg-init".to_string()),
+                None,
+            )
             .await
             .unwrap();
         let outcome = finished_rx.await.unwrap();
@@ -1416,7 +1429,7 @@ mod tests {
         let img1 = parent_img_dir.join("img1.png");
         std::fs::write(
             &img1,
-            &[
+            [
                 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
                 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99,
                 224, 81, 178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68,
@@ -1678,7 +1691,10 @@ mod tests {
             None,
         );
         assert_eq!(defs_none, prev_none_defs);
-        assert_eq!(items_none[0], ConversationItem::system(prev_none_sys.clone()));
+        assert_eq!(
+            items_none[0],
+            ConversationItem::system(prev_none_sys.clone())
+        );
         for coord in AGENT_COORDINATION_TOOLS {
             assert!(!defs_none.iter().any(|t| t.name == *coord));
             assert!(!prev_none_sys.contains(coord));
@@ -1727,7 +1743,10 @@ mod tests {
             Some(slot),
         );
         assert_eq!(defs_some, prev_some_defs);
-        assert_eq!(items_some[0], ConversationItem::system(prev_some_sys.clone()));
+        assert_eq!(
+            items_some[0],
+            ConversationItem::system(prev_some_sys.clone())
+        );
         for coord in AGENT_COORDINATION_TOOLS {
             assert!(defs_some.iter().any(|t| t.name == *coord));
             assert!(prev_some_sys.contains(coord));
@@ -1756,12 +1775,12 @@ mod tests {
         let real_ws_dir = cwd_dir.path().join("assets");
         std::fs::create_dir_all(&real_ws_dir).unwrap();
         let real_ws_img = real_ws_dir.join("diagram.png");
-        std::fs::write(&real_ws_img, &tiny_png).unwrap();
+        std::fs::write(&real_ws_img, tiny_png).unwrap();
 
         let outside_nested = outside_dir.path().join("secret_dir");
         std::fs::create_dir_all(&outside_nested).unwrap();
         let outside_img = outside_nested.join("secret.png");
-        std::fs::write(&outside_img, &tiny_png).unwrap();
+        std::fs::write(&outside_img, tiny_png).unwrap();
 
         let evil_link = cwd_dir.path().join("sub_link");
         std::os::unix::fs::symlink(outside_dir.path(), &evil_link).unwrap();
@@ -1777,7 +1796,9 @@ mod tests {
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
                     content: "look at escaped image".to_string(),
-                    images: vec![ImageRef::path(escaped_ws_img.to_string_lossy().into_owned())],
+                    images: vec![ImageRef::path(
+                        escaped_ws_img.to_string_lossy().into_owned(),
+                    )],
                     prompt_index: Some(1),
                     skill_invocation: None,
                     created_at: None,

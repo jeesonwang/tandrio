@@ -319,7 +319,11 @@ fn render_builtin_prompt(registered_tools: &BTreeSet<String>, can_background_bas
         return BUILTIN_SYSTEM_PROMPT.to_string();
     }
     if BUILTIN_SYSTEM_PROMPT.contains("\n\n## Git\n") {
-        BUILTIN_SYSTEM_PROMPT.replacen("\n\n## Git\n", &format!("\n\n{tools_section}\n\n## Git\n"), 1)
+        BUILTIN_SYSTEM_PROMPT.replacen(
+            "\n\n## Git\n",
+            &format!("\n\n{tools_section}\n\n## Git\n"),
+            1,
+        )
     } else {
         format!("{BUILTIN_SYSTEM_PROMPT}\n\n{tools_section}")
     }

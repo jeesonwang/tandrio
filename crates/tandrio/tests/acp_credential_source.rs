@@ -1,9 +1,9 @@
 use acp::{AuthError, CatalogAccess, ConnectionAuth, CredentialSource, CONFIGURED_CREDENTIALS};
 use clap::Parser;
-use tandrio::{acp_auth::AppCredentialSource, Cli, EnvSnapshot};
 use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope};
 use sampler::{SamplerHandle, SamplingAccessError, SamplingEvent, SamplingPermit};
 use std::{sync::Arc, time::Duration};
+use tandrio::{acp_auth::AppCredentialSource, Cli, EnvSnapshot};
 use tokio::time::timeout;
 fn cli() -> Cli {
     Cli::try_parse_from(["tandrio"]).unwrap()
@@ -843,8 +843,8 @@ fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stay
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\napi=\"messages\"\nbase_url=\"https://example.invalid/v1\"\napi_key_env=\"TANDRIO_TASK2_ABSENT\"\nenv_http_headers={X-Auth=\"TANDRIO_TASK2_HEADER_ABSENT\"}\nmodels=[{id=\"m\",context_window=12345,max_completion_tokens=456}]\n").unwrap();
     let acp_cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
-    let cfg = tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path()))
-        .unwrap();
+    let cfg =
+        tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path())).unwrap();
     assert_eq!(cfg.auth, protocol::AuthScheme::XApiKey);
     assert!(cfg.api_key.is_none());
     assert_eq!(cfg.route_name, "alpha");
@@ -864,7 +864,6 @@ fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stay
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert!(
-        tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path()))
-            .is_err()
+        tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path())).is_err()
     );
 }

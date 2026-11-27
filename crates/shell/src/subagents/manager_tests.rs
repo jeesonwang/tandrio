@@ -7,9 +7,9 @@ use agent::{AgentDefinition, RoleCatalog};
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
-    AgentMessageKind, ApiBackend, AuthScheme, BackgroundTaskNoticeDraft,
-    BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus, ConversationItem,
-    ConversationResponse, ProviderScope, ThinkingLevel,
+    AgentMessageKind, ApiBackend, AuthScheme, BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry,
+    BackgroundTaskNoticeStatus, ConversationItem, ConversationResponse, ProviderScope,
+    ThinkingLevel,
 };
 use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use tokio::sync::Notify;
@@ -20,18 +20,17 @@ use tools::{
 };
 
 use super::{
-    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate,
-    WaitTestHooks,
+    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate, WaitTestHooks,
 };
-use crate::SpawnPause;
 use crate::session::{AgentInboxDrainer, RouteSnapshot, SessionRef};
-use crate::subagents::SubagentBoot;
 use crate::subagents::config::{
     ChildConfigResolver, ChildSessionConfig, PersistedChildConfig, ReloadConfigError,
 };
 use crate::subagents::factory::ChildSessionFactory;
 use crate::subagents::store::SubagentStore;
 use crate::subagents::taint::{TurnEffectKind, TurnEffectState};
+use crate::subagents::SubagentBoot;
+use crate::SpawnPause;
 use crate::{AgentHost, SessionCommand, SessionHandle, SessionWiring};
 
 fn test_route(model_id: &str) -> RouteSnapshot {
@@ -140,10 +139,7 @@ struct TreeHarness {
 fn completed_text_response(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse::with_items(vec![ConversationItem::assistant(
-            text,
-            vec![],
-        )]),
+        response: ConversationResponse::with_items(vec![ConversationItem::assistant(text, vec![])]),
     }])
 }
 
@@ -218,37 +214,32 @@ impl TreeHarness {
         let handles_for_observer = Arc::clone(&child_handles);
         let count_for_observer = Arc::clone(&created_count);
 
-        let factory = ChildSessionFactory::new(
-            root_handle.permission(),
-            store.directory().to_path_buf(),
-        )
-        .with_sampler_factory(move |cfg| {
-            let key = cfg.role.name.clone();
-            let mut map = queues_for_factory.lock().unwrap();
-            let next_batch = map
-                .get_mut(&key)
-                .and_then(VecDeque::pop_front)
-                .or_else(|| {
-                    map.get_mut("default")
+        let factory =
+            ChildSessionFactory::new(root_handle.permission(), store.directory().to_path_buf())
+                .with_sampler_factory(move |cfg| {
+                    let key = cfg.role.name.clone();
+                    let mut map = queues_for_factory.lock().unwrap();
+                    let next_batch = map
+                        .get_mut(&key)
                         .and_then(VecDeque::pop_front)
+                        .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
+                        .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
+                    let (sampler, probe) = scripted_handle(next_batch);
+                    probes_for_factory
+                        .lock()
+                        .unwrap()
+                        .entry(key)
+                        .or_default()
+                        .push(probe);
+                    sampler
                 })
-                .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
-            let (sampler, probe) = scripted_handle(next_batch);
-            probes_for_factory
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .push(probe);
-            sampler
-        })
-        .on_created(move |handle| {
-            count_for_observer.fetch_add(1, Ordering::SeqCst);
-            handles_for_observer
-                .lock()
-                .unwrap()
-                .insert(handle.session_id(), handle.session_ref());
-        });
+                .on_created(move |handle| {
+                    count_for_observer.fetch_add(1, Ordering::SeqCst);
+                    handles_for_observer
+                        .lock()
+                        .unwrap()
+                        .insert(handle.session_id(), handle.session_ref());
+                });
 
         let manager = AgentTreeManager::new(
             &root_handle,
@@ -380,10 +371,7 @@ async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides
 
     // Release gate -> first spawn succeeds with resident count == 1.
     gate.release.notify_waiters();
-    let res1 = spawn1
-        .await
-        .unwrap()
-        .expect("first spawn should succeed");
+    let res1 = spawn1.await.unwrap().expect("first spawn should succeed");
     assert_eq!(
         res1,
         AgentSpawnResult {
@@ -392,7 +380,13 @@ async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides
     );
     assert_eq!(h.manager.resident_subagent_count(), 1);
     assert_eq!(h.manager.reserved_slots(), 0);
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Repeat with first spawn Future dropped at BeforeFactoryReturn gate.
     let gate2 = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
@@ -424,12 +418,7 @@ async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides
         .lock()
         .unwrap()
         .keys()
-        .find(|sid| {
-            *sid != &h
-                .manager
-                .resolve_target(&h.root_id, "/root/build")
-                .unwrap()
-        })
+        .find(|sid| *sid != &h.manager.resolve_target(&h.root_id, "/root/build").unwrap())
         .cloned()
         .expect("provisional child handle created before gate");
     let provisional_exit = h.child_handles.lock().unwrap()[&provisional_sid].actor_exit_probe();
@@ -451,9 +440,7 @@ async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides
             && !provisional_meta.exists()
             && h.manager.reserved_slots() == 0
             && h.manager.resident_subagent_count() == 1
-            && h.manager
-                .resolve_target(&h.root_id, "/root/build")
-                .is_ok()
+            && h.manager.resolve_target(&h.root_id, "/root/build").is_ok()
             && h.manager
                 .resolve_target(&h.root_id, "/root/build_drop")
                 .is_err();
@@ -570,9 +557,18 @@ async fn retry_joins_inflight_and_recovers_accepted_receipt() {
     gate_spawn.release.notify_waiters();
     h.manager.set_test_gate(None);
 
-    let res2 = attempt2.await.unwrap().expect("waiter gets accepted receipt");
+    let res2 = attempt2
+        .await
+        .unwrap()
+        .expect("waiter gets accepted receipt");
     assert_eq!(res2.task_name, "/root/build");
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
 
     // 2. Send idempotency: overlap two sends with same caller + call_id, drop first reply, retry after traffic + eviction.
@@ -697,9 +693,15 @@ async fn retry_joins_inflight_and_recovers_accepted_receipt() {
         .iter()
         .filter(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
         .count();
-    assert_eq!(subagent_taints, 1, "expected exactly 1 taint, got {taints:?}");
+    assert_eq!(
+        subagent_taints, 1,
+        "expected exactly 1 taint, got {taints:?}"
+    );
 
-    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+    let build_jsonl = h
+        .manager
+        .store_directory()
+        .join(format!("{build_sid}.jsonl"));
     let items = super::read_transcript_file(h.manager.store_directory(), &build_jsonl).unwrap();
     let note_matches = items
         .iter()
@@ -711,12 +713,18 @@ async fn retry_joins_inflight_and_recovers_accepted_receipt() {
             )
         })
         .count();
-    assert_eq!(note_matches, 1, "expected exactly 1 note item in build transcript");
+    assert_eq!(
+        note_matches, 1,
+        "expected exactly 1 note item in build transcript"
+    );
 
     // Also test child caller TurnEffectRecorder deduplication on child wake retries.
     let gate_child_send = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
     h.manager.set_test_gate(Some(gate_child_send.clone()));
-    let other3_sid = h.manager.resolve_target(&h.root_id, "/root/other_3").unwrap();
+    let other3_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/other_3")
+        .unwrap();
     let m_c1 = h.manager.clone();
     let o1 = other3_sid.clone();
     let cc1 = cancel.clone();
@@ -733,26 +741,20 @@ async fn retry_joins_inflight_and_recovers_accepted_receipt() {
         .await
     });
     gate_child_send.entered.notified().await;
-    let c_t2 = h
-        .manager
-        .send_agent_message(
-            &other3_sid,
-            "/root/other_2",
-            AgentMessageMode::Note,
-            "sibling note".to_string(),
-            Some("wake-turn-1"),
-            "child-call-1",
-            &cancel,
-        );
+    let c_t2 = h.manager.send_agent_message(
+        &other3_sid,
+        "/root/other_2",
+        AgentMessageMode::Note,
+        "sibling note".to_string(),
+        Some("wake-turn-1"),
+        "child-call-1",
+        &cancel,
+    );
     gate_child_send.release.notify_waiters();
     h.manager.set_test_gate(None);
     let (r_c1, r_c2) = tokio::join!(c_t1, c_t2);
     assert_eq!(r_c1.unwrap().unwrap(), r_c2.unwrap());
-    let rec = h
-        .manager
-        .store()
-        .read_record(&other3_sid)
-        .unwrap();
+    let rec = h.manager.store().read_record(&other3_sid).unwrap();
     let accepted_effects: Vec<_> = rec
         .turn_effects
         .iter()
@@ -789,7 +791,13 @@ async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_va
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
 
     h.manager
@@ -807,7 +815,13 @@ async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_va
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/other",
+        AgentStatus::Completed,
+    )
+    .await;
     assert!(!h.manager.snapshot(&build_sid).unwrap().resident);
 
     // 1. Two concurrent steer sends to evicted /root/build contend on per-node reload_lock.
@@ -872,7 +886,13 @@ async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_va
     );
     assert_eq!(h.manager.reserved_slots(), 0);
     assert_eq!(h.manager.resident_subagent_count(), 1);
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // 2. Force-closing a child actor channel causes next command observing "session actor closed"
     //    to release its slot, mark Errored, and persist AgentRecord.
@@ -1007,8 +1027,17 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         )
         .await
         .unwrap();
-    wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
-    let build_sid = h_a.manager.resolve_target(&h_a.root_id, "/root/build").unwrap();
+    wait_for_status(
+        &h_a.manager,
+        &h_a.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
+    let build_sid = h_a
+        .manager
+        .resolve_target(&h_a.root_id, "/root/build")
+        .unwrap();
 
     // 2. From /root/build, spawn /root/build/recovery (blocked on barrier).
     h_a.manager
@@ -1075,7 +1104,13 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         )
         .await
         .unwrap();
-    wait_for_status(&h_a.manager, &h_a.root_id, "/root/c", AgentStatus::Completed).await;
+    wait_for_status(
+        &h_a.manager,
+        &h_a.root_id,
+        "/root/c",
+        AgentStatus::Completed,
+    )
+    .await;
     assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
     assert_eq!(
         h_a.manager.snapshot(&gc_sid).unwrap().status,
@@ -1111,7 +1146,13 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         )
         .await
         .unwrap();
-    wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h_a.manager,
+        &h_a.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
 
     let build_probes = h_a.child_probes.lock().unwrap()["default"].clone();
     // Reloaded probe is the last one spawned for "default" (index 5).
@@ -1134,9 +1175,7 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         .expect("grandchild TurnResult must be present in reloaded sampling request");
     let q_pos = agent_msgs
         .iter()
-        .position(|m| {
-            m.kind == AgentMessageKind::Followup && m.body == "new queued followup"
-        })
+        .position(|m| m.kind == AgentMessageKind::Followup && m.body == "new queued followup")
         .expect("new queued followup must be present in reloaded sampling request");
     assert!(
         gc_pos < q_pos,
@@ -1223,7 +1262,13 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         )
         .await
         .unwrap();
-    wait_for_status(&h_b.manager, &h_b.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h_b.manager,
+        &h_b.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Wait until /root's JSONL receives /root/build's TurnResult without starting a /root model turn.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1255,7 +1300,10 @@ async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_id
         .unwrap();
     submitted.accepted.await.unwrap().unwrap();
     let outcome = submitted.completion.await.unwrap();
-    assert!(matches!(outcome, crate::session::TurnOutcome::Completed { .. }));
+    assert!(matches!(
+        outcome,
+        crate::session::TurnOutcome::Completed { .. }
+    ));
 
     let root_reqs = h_b.root_probe.captured_requests();
     assert_eq!(root_reqs.len(), 1);
@@ -1379,10 +1427,20 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     // Drain /root's activity from build completion first.
-    let _ = h.manager.wait_agent(&h.root_id, Some(50), &cancel).await.unwrap();
+    let _ = h
+        .manager
+        .wait_agent(&h.root_id, Some(50), &cancel)
+        .await
+        .unwrap();
 
     // 1. send_agent_message("/root", "steer" | "queue") -> InvalidArguments.
     for bad_mode in [AgentMessageMode::Steer, AgentMessageMode::Queue] {
@@ -1415,7 +1473,9 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     let wait_root = h.root_id.clone();
     let wait_cancel = cancel.clone();
     let wait_task = tokio::spawn(async move {
-        wait_mgr.wait_agent(&wait_root, Some(2_000), &wait_cancel).await
+        wait_mgr
+            .wait_agent(&wait_root, Some(2_000), &wait_cancel)
+            .await
     });
     sub_gate.entered.notified().await;
 
@@ -1444,7 +1504,9 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     assert!(!wait_note.timed_out);
     assert!(wait_note.message.contains("/root/build"));
     assert!(
-        !wait_note.message.contains("SECRET_NOTE_BODY_DO_NOT_CONSUME"),
+        !wait_note
+            .message
+            .contains("SECRET_NOTE_BODY_DO_NOT_CONSUME"),
         "wait_agent must summarize activity without consuming/echoing message body"
     );
     // Body is still intact in /root's JSONL!
@@ -1499,7 +1561,9 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     let interrupted = wait_task2.await.unwrap().unwrap();
     assert!(!interrupted.timed_out);
     assert!(
-        interrupted.message.contains("Wait interrupted by new input."),
+        interrupted
+            .message
+            .contains("Wait interrupted by new input."),
         "unexpected interrupted message: {}",
         interrupted.message
     );
@@ -1531,7 +1595,10 @@ async fn wait_agent_subscribes_before_check_honors_parent_input_without_consumin
     );
 
     // Once parent_input clears, a subsequent wait_agent on /root STILL observes note_res2!
-    h.root_handle.session_ref().parent_input().set_pending(false);
+    h.root_handle
+        .session_ref()
+        .parent_input()
+        .set_pending(false);
     h.manager.set_wait_hooks(WaitTestHooks::default());
     let after_clear = h
         .manager
@@ -1588,7 +1655,13 @@ async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_s
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
 
     // 1. Historical / already-recorded AgentMessage IDs must NOT accumulate in sampled_before_push.
@@ -1618,7 +1691,13 @@ async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_s
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     assert_eq!(
         h.manager.sampled_before_push_len(&build_sid),
         0,
@@ -1832,7 +1911,11 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
     blocker_note.await.unwrap().unwrap();
     assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
     let snap = h.manager.snapshot(&build_sid).unwrap();
-    assert_eq!(snap.status, AgentStatus::Completed, "unexpected snap: {snap:?}");
+    assert_eq!(
+        snap.status,
+        AgentStatus::Completed,
+        "unexpected snap: {snap:?}"
+    );
 
     // Retrying with the same call_id succeeds freshly (ops_table rolled back cleanly).
     h.manager
@@ -1847,7 +1930,13 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // 2. Post-accept / before-commit drop of WakeIdle (Queue) at AfterAcceptBeforeCommit.
     let gate_post_wake = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
@@ -1875,7 +1964,13 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
     gate_post_wake.release.notify_waiters();
     h.manager.set_test_gate(None);
 
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while h.manager.in_flight_delivery_count(&build_sid) != 0 {
         assert!(tokio::time::Instant::now() < deadline);
@@ -1897,7 +1992,10 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         .await
         .unwrap();
     assert!(cached_wake.accepted);
-    assert_eq!(h.child_probes.lock().unwrap()["default"].len(), reqs_before_retry);
+    assert_eq!(
+        h.child_probes.lock().unwrap()["default"].len(),
+        reqs_before_retry
+    );
 
     // 3. Idle Note dropped before accept (BeforeInitialSubmit) AND after accept (AfterAcceptBeforeCommit).
     let gate_pre_note = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
@@ -1981,8 +2079,12 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         .await
         .unwrap();
     assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
-    let build_items = super::read_transcript_file(h.manager.store_directory(), &build_jsonl).unwrap();
+    let build_jsonl = h
+        .manager
+        .store_directory()
+        .join(format!("{build_sid}.jsonl"));
+    let build_items =
+        super::read_transcript_file(h.manager.store_directory(), &build_jsonl).unwrap();
     let post_note_count = build_items
         .iter()
         .filter(|item| {
@@ -2015,7 +2117,13 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/third", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/third",
+        AgentStatus::Completed,
+    )
+    .await;
     assert_eq!(h.manager.resident_subagent_count(), 2);
 
     h.manager.on_host_shutdown_flush().await.unwrap();
@@ -2078,8 +2186,7 @@ async fn finalize_spawn_commit_holds_fence_across_record_write_and_early_termina
 
     // Trigger concurrent host shutdown flush -> must block on fence until finalize_spawn_commit finishes!
     let m_shut = h.manager.clone();
-    let shutdown_task =
-        tokio::spawn(async move { m_shut.on_host_shutdown_flush().await });
+    let shutdown_task = tokio::spawn(async move { m_shut.on_host_shutdown_flush().await });
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert!(
         !shutdown_task.is_finished(),
@@ -2137,7 +2244,13 @@ async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_li
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     assert_eq!(h.created_count.load(Ordering::SeqCst), 1);
 
@@ -2323,7 +2436,10 @@ async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_li
     h.root_handle.shutdown().await.unwrap();
     h.root_handle.shutdown_history().await.unwrap();
 
-    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+    let build_jsonl = h
+        .manager
+        .store_directory()
+        .join(format!("{build_sid}.jsonl"));
     let loaded_b = ChatStateHandle::load(build_jsonl, "sys".into())
         .await
         .unwrap();
@@ -2384,7 +2500,13 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
 
@@ -2483,7 +2605,13 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
             assert!(matches!(res, Err(SubagentError::Cancelled)));
         }
 
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build",
+            AgentStatus::Completed,
+        )
+        .await;
         let retry = h
             .manager
             .send_agent_message(
@@ -2560,7 +2688,13 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
             })
             .unwrap();
         s_rx.await.unwrap().unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build",
+            AgentStatus::Completed,
+        )
+        .await;
 
         let reqs_mid = h.child_probes.lock().unwrap()["default"][0]
             .captured_requests()
@@ -2582,7 +2716,13 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
             )
             .await
             .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build",
+            AgentStatus::Completed,
+        )
+        .await;
 
         let reqs_final = h.child_probes.lock().unwrap()["default"][0]
             .captured_requests()
@@ -2633,7 +2773,13 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
 
     // Part A: Explicit cancel of first `WakeIdle` at `BeforeInitialSubmit` while a concurrent
@@ -2684,7 +2830,13 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     let first_res = first_wake_a.await.unwrap();
     assert!(matches!(first_res, Err(SubagentError::Cancelled)));
 
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let snap_a = h.manager.snapshot(&build_sid).unwrap();
     assert_eq!(snap_a.message.as_deref(), Some("followup-a-done"));
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
@@ -2760,7 +2912,13 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     drain_gate.release.notify_waiters();
     blocker_note.await.unwrap().unwrap();
 
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let snap_b = h.manager.snapshot(&build_sid).unwrap();
     assert_eq!(snap_b.message.as_deref(), Some("followup-b-done"));
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
@@ -2825,7 +2983,13 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
 
     let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
@@ -2879,7 +3043,13 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
     first_wake.abort();
     let _ = first_wake.await;
 
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let snap = h.manager.snapshot(&build_sid).unwrap();
     assert_eq!(snap.message.as_deref(), Some("handoff-survived-drop"));
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
@@ -2894,7 +3064,9 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
             _ => None,
         })
         .collect();
-    assert!(all_bodies.iter().any(|b| b == "concurrent-followup-mid-taint"));
+    assert!(all_bodies
+        .iter()
+        .any(|b| b == "concurrent-followup-mid-taint"));
     assert!(
         !all_bodies.iter().any(|b| b == "dropped-mid-taint-first"),
         "aborted first WakeIdle must not execute: {all_bodies:?}"
@@ -2917,7 +3089,13 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
         .await
         .unwrap();
     assert!(retry.accepted);
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     assert_eq!(
         h.manager.snapshot(&build_sid).unwrap().message.as_deref(),
         Some("retry-after-abort-ok")
@@ -2932,9 +3110,7 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
 async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     use std::collections::HashSet;
 
-    use protocol::{
-        AgentMessageItem, ToolCall, TurnAbortedItem,
-    };
+    use protocol::{AgentMessageItem, ToolCall, TurnAbortedItem};
     use tools::{AgentControl, AgentPath, TaskPhase};
 
     use crate::subagents::{child_control_for, root_control, AgentControlSlot};
@@ -3007,7 +3183,10 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     assert!(slot.bind(root_ctrl.clone()).is_err());
 
     // Start a live /root turn so list_agents observes /root as Running, then Completed.
-    let root_prompt = h.root_handle.submit_prompt("root work".to_string()).unwrap();
+    let root_prompt = h
+        .root_handle
+        .submit_prompt("root work".to_string())
+        .unwrap();
     root_started.notified().await;
 
     // 1. /root/build runs child /root/build/recovery; /root runs sibling /root/builder.
@@ -3024,7 +3203,13 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     )
     .await
     .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     let build_ctrl = child_control_for(
         &h.manager,
@@ -3071,8 +3256,17 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     )
     .await
     .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/builder", AgentStatus::Completed).await;
-    let builder_sid = h.manager.resolve_target(&h.root_id, "/root/builder").unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/builder",
+        AgentStatus::Completed,
+    )
+    .await;
+    let builder_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/builder")
+        .unwrap();
 
     let listed_running = slot.list_agents(None).await.unwrap();
     let names: Vec<&str> = listed_running
@@ -3082,7 +3276,12 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         .collect();
     assert_eq!(
         names,
-        vec!["/root", "/root/build", "/root/build/recovery", "/root/builder"]
+        vec![
+            "/root",
+            "/root/build",
+            "/root/build/recovery",
+            "/root/builder"
+        ]
     );
     assert_eq!(listed_running.agents[0].agent_status, AgentStatus::Running);
 
@@ -3090,7 +3289,10 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     root_release.notify_waiters();
     let _ = root_prompt.completion.await.unwrap();
     let listed_completed = slot.list_agents(None).await.unwrap();
-    assert_eq!(listed_completed.agents[0].agent_status, AgentStatus::Completed);
+    assert_eq!(
+        listed_completed.agents[0].agent_status,
+        AgentStatus::Completed
+    );
 
     // Calling list_agents(Some("recovery")) from /root/build resolves -> "/root/build/recovery".
     let rel_list = build_ctrl.list_agents(Some("recovery")).await.unwrap();
@@ -3142,7 +3344,12 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     );
     assert!(matches!(
         rec_ctrl
-            .interrupt_agent("/root/build/recovery", Some("wake-rec"), "c-int-self", &cancel)
+            .interrupt_agent(
+                "/root/build/recovery",
+                Some("wake-rec"),
+                "c-int-self",
+                &cancel
+            )
             .await,
         Err(SubagentError::InvalidArguments(_))
     ));
@@ -3176,7 +3383,12 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
 
     // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
     let int_res = builder_ctrl
-        .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
+        .interrupt_agent(
+            "/root/build/recovery",
+            Some("wake-builder"),
+            "c-int-eff",
+            &cancel,
+        )
         .await
         .unwrap();
     assert_eq!(int_res.previous_status, AgentStatus::Running);
@@ -3196,7 +3408,12 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
 
     // Idempotent retry with same call_id returns previous_status = Running without re-interrupting.
     let retry_int = builder_ctrl
-        .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
+        .interrupt_agent(
+            "/root/build/recovery",
+            Some("wake-builder"),
+            "c-int-eff",
+            &cancel,
+        )
         .await
         .unwrap();
     assert_eq!(retry_int.previous_status, AgentStatus::Running);
@@ -3313,7 +3530,9 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
 
     let parsed = slot.read_transcript("/root/build/recovery").unwrap();
     assert_eq!(parsed.len(), 2);
-    assert!(matches!(&parsed[0], ConversationItem::AgentMessage(m) if m.body == "schema v4 agent message"));
+    assert!(
+        matches!(&parsed[0], ConversationItem::AgentMessage(m) if m.body == "schema v4 agent message")
+    );
     assert!(matches!(&parsed[1], ConversationItem::TurnAborted(a) if a.reason == "interrupted"));
 
     // Persisted task snapshot & log page still accessible after terminate_agent unloaded recovery.
@@ -3349,8 +3568,8 @@ async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
 
     use tools::AgentControl;
 
-    use crate::subagents::root_control;
     use crate::session::ShutdownTestHold;
+    use crate::subagents::root_control;
 
     let h = TreeHarness::new_with_actor_batches(
         2,
@@ -3385,8 +3604,17 @@ async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/pinned", AgentStatus::Completed).await;
-    let pinned_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/pinned",
+        AgentStatus::Completed,
+    )
+    .await;
+    let pinned_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/pinned")
+        .unwrap();
 
     root_ctrl
         .spawn_agent(
@@ -3402,7 +3630,13 @@ async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     assert_eq!(h.manager.resident_subagent_count(), 2);
 
@@ -3636,7 +3870,13 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
     assert!(!root_ctrl.has_open_agents());
     assert!(!h
@@ -3699,7 +3939,13 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build",
+        AgentStatus::Completed,
+    )
+    .await;
     let build_reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
     let build_tool_outputs: String = build_reqs
         .iter()
@@ -3730,7 +3976,13 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/alpha",
+        AgentStatus::Completed,
+    )
+    .await;
     let alpha_sid = h.manager.resolve_target(&h.root_id, "/root/alpha").unwrap();
 
     h.begin_root_checkpoint(3);
@@ -3754,7 +4006,13 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         .await
         .unwrap();
     assert_eq!(eff_int.previous_status, AgentStatus::Running);
-    wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Interrupted).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/alpha",
+        AgentStatus::Interrupted,
+    )
+    .await;
     assert!(
         !h.root_handle
             .open_checkpoint_taints()
@@ -3770,7 +4028,12 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
             .iter()
             .map(|s| s.canonical_path.as_str())
             .collect::<Vec<_>>(),
-        vec!["/root", "/root/alpha", "/root/build", "/root/build/recovery"]
+        vec![
+            "/root",
+            "/root/alpha",
+            "/root/build",
+            "/root/build/recovery"
+        ]
     );
 
     // 3. list_agents must NOT bump LRU!
@@ -3793,7 +4056,10 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         .iter()
         .find(|t| t.owner_agent_path.as_deref() == Some("/root/build"))
         .expect("build background task");
-    assert!(matches!(build_task.phase, TaskPhase::Starting | TaskPhase::Running));
+    assert!(matches!(
+        build_task.phase,
+        TaskPhase::Starting | TaskPhase::Running
+    ));
     assert_eq!(
         root_ctrl
             .kill_tree_task(Some(&alpha_sid), &build_task.id)
@@ -3818,10 +4084,8 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
     {
         let linked_transcript = h.manager.store_directory().join("sym-transcript.jsonl");
         std::os::unix::fs::symlink(&rec_path, &linked_transcript).unwrap();
-        h.manager.set_session_path_for_test(
-            &rec_sid,
-            Some(linked_transcript.display().to_string()),
-        );
+        h.manager
+            .set_session_path_for_test(&rec_sid, Some(linked_transcript.display().to_string()));
         assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
         h.manager
             .set_session_path_for_test(&rec_sid, Some(rec_path));
@@ -3929,7 +4193,10 @@ async fn terminate_agent_with_queued_followup_clears_open_agents() {
         .await
         .unwrap();
     worker_started.notified().await;
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
 
     let queued = root_ctrl
         .send_agent_message(
@@ -4030,8 +4297,17 @@ async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_evictio
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
-    let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/parent",
+        AgentStatus::Completed,
+    )
+    .await;
+    let parent_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/parent")
+        .unwrap();
     let parent_ctrl = h.manager.control_for_session(&parent_sid).unwrap();
 
     parent_ctrl
@@ -4063,7 +4339,11 @@ async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_evictio
     // Evict /root/parent/dormant while keeping /root/parent resident.
     let mut keep_parent = HashSet::new();
     keep_parent.insert(parent_sid.clone());
-    assert!(h.manager.evict_lru_victim(&keep_parent, &cancel).await.unwrap());
+    assert!(h
+        .manager
+        .evict_lru_victim(&keep_parent, &cancel)
+        .await
+        .unwrap());
     assert!(!h.manager.snapshot(&dormant_sid).unwrap().resident);
 
     // Spawn /root/parent/caller (Running) and then /root/other (Completed, newer LRU than /root/parent).
@@ -4103,7 +4383,13 @@ async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_evictio
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/other",
+        AgentStatus::Completed,
+    )
+    .await;
     let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
 
     assert!(
@@ -4182,9 +4468,10 @@ async fn overlapping_noop_interrupt_wakes_waiter_without_error_or_taint() {
                 release: Arc::clone(&worker_release),
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: ConversationResponse::with_items(vec![
-                        ConversationItem::assistant("worker-finished-before-cancel", vec![]),
-                    ]),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "worker-finished-before-cancel",
+                        vec![],
+                    )]),
                 }],
             }]],
         )],
@@ -4240,7 +4527,13 @@ async fn overlapping_noop_interrupt_wakes_waiter_without_error_or_taint() {
 
     // Complete the worker normally before the owner resumes to verify `!still_running`.
     worker_release.notify_waiters();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     int_gate.release.notify_waiters();
     let res1 = int1_task.await.unwrap().unwrap();
@@ -4279,18 +4572,11 @@ fn make_tool_call(id: &str, name: &str, args: serde_json::Value) -> protocol::To
 fn calls_response(calls: Vec<protocol::ToolCall>) -> ScriptedResponse {
     ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
-        response: ConversationResponse::with_items(vec![ConversationItem::assistant(
-            "",
-            calls,
-        )]),
+        response: ConversationResponse::with_items(vec![ConversationItem::assistant("", calls)]),
     }])
 }
 
-async fn prompt_outcome(
-    handle: &SessionHandle,
-    prompt_id: &str,
-    text: &str,
-) -> crate::TurnOutcome {
+async fn prompt_outcome(handle: &SessionHandle, prompt_id: &str, text: &str) -> crate::TurnOutcome {
     let (tx, rx) = tokio::sync::oneshot::channel();
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.to_string(),
@@ -4493,7 +4779,10 @@ async fn build_three_level_tree_fixture(
     )
     .await;
     let out_a = prompt_outcome(&f.root_handle, "boot-a", "spawn a").await;
-    assert!(matches!(out_a, crate::TurnOutcome::Completed { .. }), "{out_a:?}");
+    assert!(
+        matches!(out_a, crate::TurnOutcome::Completed { .. }),
+        "{out_a:?}"
+    );
     wait_for_status(
         &f.manager,
         &f.root_handle.session_id(),
@@ -4502,7 +4791,10 @@ async fn build_three_level_tree_fixture(
     )
     .await;
     let out_b = prompt_outcome(&f.root_handle, "boot-b", "spawn b").await;
-    assert!(matches!(out_b, crate::TurnOutcome::Completed { .. }), "{out_b:?}");
+    assert!(
+        matches!(out_b, crate::TurnOutcome::Completed { .. }),
+        "{out_b:?}"
+    );
     wait_for_status(
         &f.manager,
         &f.root_handle.session_id(),
@@ -4675,14 +4967,20 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
             &CancellationToken::new(),
         )
         .await;
-    assert!(frozen_spawn.is_err(), "admissions must freeze first: {frozen_spawn:?}");
+    assert!(
+        frozen_spawn.is_err(),
+        "admissions must freeze first: {frozen_spawn:?}"
+    );
 
     inflight_gate.release.notify_waiters();
     let inflight_res = tokio::time::timeout(Duration::from_secs(2), inflight_task)
         .await
         .expect("in-flight spawn must unblock on delete")
         .unwrap();
-    assert!(inflight_res.is_err(), "in-flight unaccepted spawn must cancel: {inflight_res:?}");
+    assert!(
+        inflight_res.is_err(),
+        "in-flight unaccepted spawn must cancel: {inflight_res:?}"
+    );
 
     // While leaf1 is still held, /root/a and /root must NOT start stopping!
     tokio::select! {
@@ -4742,8 +5040,14 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
         .expect("retry join finish")
         .unwrap()
         .expect("shutdown_tree_with_report returns report");
-    assert_eq!(joined_report.unconfirmed_agent_paths, vec!["/root".to_string()]);
-    assert!(f1.root_path.exists(), "root JSONL must NOT be deleted after root failure");
+    assert_eq!(
+        joined_report.unconfirmed_agent_paths,
+        vec!["/root".to_string()]
+    );
+    assert!(
+        f1.root_path.exists(),
+        "root JSONL must NOT be deleted after root failure"
+    );
     assert!(
         f1.manager.store_directory().exists(),
         "child directory must NOT be deleted after root failure"
@@ -4754,11 +5058,12 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
     let hold2_started = Arc::new(Notify::new());
     let hold2_rel = Arc::new(Notify::new());
     hold2_rel.notify_one();
-    f1.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-        started: hold2_started,
-        release: hold2_rel,
-        fail_with: None,
-    }));
+    f1.root_handle
+        .set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: hold2_started,
+            release: hold2_rel,
+            fail_with: None,
+        }));
     let failed_child_artifact = f1
         .manager
         .store_directory()
@@ -4800,8 +5105,14 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
             }
         }
     }
-    f1.root_handle.delete().await.expect("final retry delete must succeed");
-    assert!(!f1.root_path.exists(), "root JSONL must be deleted after final retry");
+    f1.root_handle
+        .delete()
+        .await
+        .expect("final retry delete must succeed");
+    assert!(
+        !f1.root_path.exists(),
+        "root JSONL must be deleted after final retry"
+    );
     assert_store_deleted_except_lock_anchors(f1.manager.store_directory());
 
     // Scenario 2: Independent leaf failure -> all siblings attempted, ancestor & leaf reported, clear & retry -> only failed paths retried.
@@ -4889,12 +5200,19 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
                 .contains(&"/root/b".to_string()),
         "sibling subtree /root/b/* must still confirm: {report_leaf_fail:?}"
     );
-    assert!(l2_probe.exited() && b_probe.exited(), "sibling actors must stop cleanly");
+    assert!(
+        l2_probe.exited() && b_probe.exited(),
+        "sibling actors must stop cleanly"
+    );
     assert!(f2.root_path.exists() && f2.manager.store_directory().exists());
 
     // Clear leaf1 fault -> retry delete() on same coordinator confirms /root/a/leaf1 & /root/a and removes all files.
-    f2.manager.set_child_shutdown_test_hold(f2_leaf1.session_id(), None);
-    f2.root_handle.delete().await.expect("retry after leaf fix must succeed");
+    f2.manager
+        .set_child_shutdown_test_hold(f2_leaf1.session_id(), None);
+    f2.root_handle
+        .delete()
+        .await
+        .expect("retry after leaf fix must succeed");
     assert!(!f2.root_path.exists());
     assert_store_deleted_except_lock_anchors(f2.manager.store_directory());
 
@@ -4959,19 +5277,30 @@ async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_report
             fail_with: Some("leaf1 fail".to_string()),
         }),
     );
-    f3.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-        started: Arc::new(Notify::new()),
-        release: rel_root,
-        fail_with: Some("root fail".to_string()),
-    }));
+    f3.root_handle
+        .set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: rel_root,
+            fail_with: Some("root fail".to_string()),
+        }));
     let report_both = f3.root_handle.shutdown_tree_with_report().await.unwrap();
-    assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a/leaf1".to_string()));
-    assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a".to_string()));
-    assert!(report_both.unconfirmed_agent_paths.contains(&"/root".to_string()));
-    assert!(f3_b_probe.exited(), "sibling /root/b must still attempt and confirm");
+    assert!(report_both
+        .unconfirmed_agent_paths
+        .contains(&"/root/a/leaf1".to_string()));
+    assert!(report_both
+        .unconfirmed_agent_paths
+        .contains(&"/root/a".to_string()));
+    assert!(report_both
+        .unconfirmed_agent_paths
+        .contains(&"/root".to_string()));
+    assert!(
+        f3_b_probe.exited(),
+        "sibling /root/b must still attempt and confirm"
+    );
     assert!(f3.root_path.exists() && f3.manager.store_directory().exists());
 
-    f3.manager.set_child_shutdown_test_hold(f3_leaf1.session_id(), None);
+    f3.manager
+        .set_child_shutdown_test_hold(f3_leaf1.session_id(), None);
     f3.root_handle.set_shutdown_test_hold(None);
     f3.root_handle
         .delete()
@@ -5003,7 +5332,11 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
                     }),
                 ),
                 make_tool_call("c-list", "list_agents", serde_json::json!({})),
-                make_tool_call("c-wait", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+                make_tool_call(
+                    "c-wait",
+                    "wait_agent",
+                    serde_json::json!({"timeout_ms": 50}),
+                ),
             ]),
             completed_text_response("queries-no-taint"),
             // Prompt 2: active spawn_agent(/root/a) which spawns /root/a/leaf -> TAINTS prompt 2!
@@ -5032,7 +5365,11 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
                     serde_json::json!({"target": "/root/a"}),
                 ),
                 make_tool_call("c-list-2", "list_agents", serde_json::json!({})),
-                make_tool_call("c-wait-2", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+                make_tool_call(
+                    "c-wait-2",
+                    "wait_agent",
+                    serde_json::json!({"timeout_ms": 50}),
+                ),
                 make_tool_call(
                     "c-edit-bar",
                     "write_file",
@@ -5131,8 +5468,13 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
         refused.message.contains("Rewind refused"),
         "expected rewind refusal on prompt 2, got: {refused:?}"
     );
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/a", AgentStatus::Running)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/a",
+        AgentStatus::Running,
+    )
+    .await;
     wait_for_status(
         &f.manager,
         &f.root_handle.session_id(),
@@ -5205,14 +5547,16 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
         last_point.taints
     );
     let rew4 = rewind_outcome(&f.root_handle, Some(last_point.prompt_index)).await;
-    assert_eq!(rew4.message, "rewound", "rewind after noop interrupt must succeed: {rew4:?}");
+    assert_eq!(
+        rew4.message, "rewound",
+        "rewind after noop interrupt must succeed: {rew4:?}"
+    );
 
     f.root_handle.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreground_only_bash(
-) {
+async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreground_only_bash() {
     let mut catalog = RoleCatalog::builtin();
     catalog
         .register(agent::AgentRole {
@@ -5291,7 +5635,11 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
                 "load_skill",
                 serde_json::json!({"skill": "review"}),
             ),
-            make_tool_call("gc-fg", "bash", serde_json::json!({"command": "echo gc-fg-ok"})),
+            make_tool_call(
+                "gc-fg",
+                "bash",
+                serde_json::json!({"command": "echo gc-fg-ok"}),
+            ),
             make_tool_call(
                 "gc-bg-0",
                 "bash",
@@ -5340,7 +5688,10 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     .await;
 
     let spawn_out = prompt_outcome(&f.root_handle, "p-spawn-worker", "spawn worker").await;
-    assert!(matches!(spawn_out, crate::TurnOutcome::Completed { .. }), "{spawn_out:?}");
+    assert!(
+        matches!(spawn_out, crate::TurnOutcome::Completed { .. }),
+        "{spawn_out:?}"
+    );
     let root_reqs = f.root_probe.captured_requests();
     let root_sys = match root_reqs[0].items.first() {
         Some(ConversationItem::System(s)) => s.content.as_str(),
@@ -5363,7 +5714,9 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     f.sync_child_paths().await;
     let worker_ref = f.child_ref("/root/worker");
     let (xfer_tx, xfer_rx) = tokio::sync::oneshot::channel();
-    worker_ref.send(SessionCommand::BackgroundActiveBash { respond_to: xfer_tx });
+    worker_ref.send(SessionCommand::BackgroundActiveBash {
+        respond_to: xfer_tx,
+    });
     let xfer_res = xfer_rx.await.unwrap();
     assert!(
         xfer_res.is_err(),
@@ -5392,13 +5745,23 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     let gc_reqs = f.child_probes.lock().unwrap()["default"][0].captured_requests();
     for (label, req) in [("worker", &child_reqs[0]), ("grandchild", &gc_reqs[0])] {
         let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(!tool_names.contains(&"load_skill"), "{label} must omit load_skill: {tool_names:?}");
+        assert!(
+            !tool_names.contains(&"load_skill"),
+            "{label} must omit load_skill: {tool_names:?}"
+        );
         assert!(
             !tool_names.contains(&"get_task_output"),
             "{label} must omit get_task_output: {tool_names:?}"
         );
-        assert!(!tool_names.contains(&"kill_task"), "{label} must omit kill_task: {tool_names:?}");
-        let bash_spec = req.tools.iter().find(|t| t.name == "bash").expect("bash tool present");
+        assert!(
+            !tool_names.contains(&"kill_task"),
+            "{label} must omit kill_task: {tool_names:?}"
+        );
+        let bash_spec = req
+            .tools
+            .iter()
+            .find(|t| t.name == "bash")
+            .expect("bash tool present");
         assert!(
             bash_spec
                 .parameters
@@ -5420,7 +5783,10 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
             !sys.contains("<skill_catalog>"),
             "{label} system prompt must omit <skill_catalog>"
         );
-        assert!(!sys.contains("SECRET_SKILL_BODY"), "{label} must not see skill body");
+        assert!(
+            !sys.contains("SECRET_SKILL_BODY"),
+            "{label} must not see skill body"
+        );
     }
 
     assert!(
@@ -5439,7 +5805,10 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     let has_skill_body = worker_snap_req
         .iter()
         .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
-    assert!(has_fg_ok && has_xfer_fg_ok, "foreground bash output missing in worker transcript");
+    assert!(
+        has_fg_ok && has_xfer_fg_ok,
+        "foreground bash output missing in worker transcript"
+    );
     assert!(
         !has_skill_body,
         "denied load_skill must never reach handler or return skill body"
@@ -5449,7 +5818,10 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     let has_gc_fg_ok = gc_snap_req
         .iter()
         .any(|item| format!("{item:?}").contains("gc-fg-ok"));
-    assert!(has_gc_fg_ok, "foreground bash output missing in grandchild transcript");
+    assert!(
+        has_gc_fg_ok,
+        "foreground bash output missing in grandchild transcript"
+    );
 
     f.root_handle.shutdown().await.unwrap();
 }
@@ -5469,9 +5841,10 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
                 release: Arc::clone(&root_turn_release),
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: ConversationResponse::with_items(vec![
-                        ConversationItem::assistant("root-turn-1", vec![]),
-                    ]),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "root-turn-1",
+                        vec![],
+                    )]),
                 }],
             },
             ScriptedResponse::Events(vec![SamplingEvent::Error {
@@ -5569,25 +5942,48 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
         async move { prompt_outcome(&h, "r-p1", "first root prompt").await }
     });
     root_turn_started.notified().await;
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root",
+        AgentStatus::Running,
+    )
+    .await;
     root_turn_release.notify_waiters();
     let r1_out = r1_task.await.unwrap();
     assert!(matches!(r1_out, crate::TurnOutcome::Completed { .. }));
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Completed)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root",
+        AgentStatus::Completed,
+    )
+    .await;
 
     let r2_out = prompt_outcome(&f.root_handle, "r-p2", "error root prompt").await;
-    assert!(matches!(r2_out, crate::TurnOutcome::Error { .. }), "{r2_out:?}");
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Errored)
-        .await;
+    assert!(
+        matches!(r2_out, crate::TurnOutcome::Error { .. }),
+        "{r2_out:?}"
+    );
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root",
+        AgentStatus::Errored,
+    )
+    .await;
 
     let r3_task = tokio::spawn({
         let h = Arc::clone(&f.root_handle);
         async move { prompt_outcome(&h, "r-p3", "cancel root prompt").await }
     });
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root",
+        AgentStatus::Running,
+    )
+    .await;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     f.root_handle.send(SessionCommand::Cancel {
         drop_queue: true,
@@ -5596,7 +5992,10 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
     });
     let _ = cancel_rx.await;
     let r3_out = r3_task.await.unwrap();
-    assert!(matches!(r3_out, crate::TurnOutcome::Cancelled), "{r3_out:?}");
+    assert!(
+        matches!(r3_out, crate::TurnOutcome::Cancelled),
+        "{r3_out:?}"
+    );
     wait_for_status(
         &f.manager,
         &f.root_handle.session_id(),
@@ -5622,8 +6021,13 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
     )
     .await
     .unwrap();
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/lead",
+        AgentStatus::Completed,
+    )
+    .await;
 
     ctrl.spawn_agent(
         "peer_idle",
@@ -5680,8 +6084,13 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
         AgentStatus::Completed,
     )
     .await;
-    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
-        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/lead",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Verify zero new user prompt_index created by child wake on root!
     let root_items = f.root_chat.items().await.unwrap();
@@ -5689,7 +6098,10 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
         .iter()
         .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
         .count();
-    assert_eq!(user_prompt_count, 3, "only the 3 explicit user prompts may exist on /root");
+    assert_eq!(
+        user_prompt_count, 3,
+        "only the 3 explicit user prompts may exist on /root"
+    );
 
     // Inspect /root/lead persisted AgentRecord turn_effects:
     // Exactly 3 accepted operations under the wake turn_id (SpawnAgent, SendAgentMessage, InterruptAgent),
@@ -5699,18 +6111,26 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
         .resolve_target(&f.root_handle.session_id(), "/root/lead")
         .unwrap();
     let store = SubagentStore::open(&f.root_path).unwrap();
-    let lead_record = store
-        .read_record(&lead_sid)
-        .expect("lead record exists");
+    let lead_record = store.read_record(&lead_sid).expect("lead record exists");
     let accepted: Vec<_> = lead_record
         .turn_effects
         .iter()
         .filter(|e| e.state == TurnEffectState::Accepted)
         .collect();
-    assert_eq!(accepted.len(), 3, "expected 3 accepted turn effects, got {accepted:?}");
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SpawnAgent));
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SendAgentMessage));
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::InterruptAgent));
+    assert_eq!(
+        accepted.len(),
+        3,
+        "expected 3 accepted turn effects, got {accepted:?}"
+    );
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::SpawnAgent));
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::SendAgentMessage));
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::InterruptAgent));
     let turn_ids: std::collections::BTreeSet<_> =
         accepted.iter().map(|e| e.turn_id.clone()).collect();
     assert_eq!(
@@ -5762,30 +6182,30 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
         completed_text_response("root-still-live-after-shutdown-subagents"),
     ]);
 
-    let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_obs = Arc::clone(&child_refs);
-    let child_batches: Arc<Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::from([
-            (
-                "worker".to_string(),
-                VecDeque::from(vec![vec![
-                    calls_response(vec![make_tool_call(
-                        "c-bg-bash",
-                        "bash",
-                        serde_json::json!({
-                            "command": "printf '%01024d' 0",
-                            "block_until_ms": 0
-                        }),
-                    )]),
-                    completed_text_response("worker-bg-launched"),
-                ]]),
-            ),
-            (
-                "default".to_string(),
-                VecDeque::from(vec![vec![completed_text_response("victim-ok")]]),
-            ),
-        ])));
+    let child_batches: Arc<
+        Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::from([
+        (
+            "worker".to_string(),
+            VecDeque::from(vec![vec![
+                calls_response(vec![make_tool_call(
+                    "c-bg-bash",
+                    "bash",
+                    serde_json::json!({
+                        "command": "printf '%01024d' 0",
+                        "block_until_ms": 0
+                    }),
+                )]),
+                completed_text_response("worker-bg-launched"),
+            ]]),
+        ),
+        (
+            "default".to_string(),
+            VecDeque::from(vec![vec![completed_text_response("victim-ok")]]),
+        ),
+    ])));
     let queues = Arc::clone(&child_batches);
     let custom_bounds = WaitBounds {
         min_ms: 50,
@@ -5836,7 +6256,10 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
     assert_eq!(root_snap.reload_spec.max_resident_subagents, 3);
 
     let out1 = prompt_outcome(&root_handle, "p-spawn", "spawn children").await;
-    assert!(matches!(out1, crate::TurnOutcome::Completed { .. }), "{out1:?}");
+    assert!(
+        matches!(out1, crate::TurnOutcome::Completed { .. }),
+        "{out1:?}"
+    );
 
     let manager = root_handle
         .cleanup_coordinator()
@@ -5877,7 +6300,10 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
                 break t.clone();
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker bash task");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for worker bash task"
+        );
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
     let page = root_handle
@@ -5928,7 +6354,8 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
 }
 
 #[tokio::test]
-async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstopped_ancestors_usable() {
+async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstopped_ancestors_usable(
+) {
     let leaf_calls = vec![
         calls_response(vec![make_tool_call(
             "call-leaf",
@@ -6022,16 +6449,19 @@ async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstop
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snaps = f.root_handle.agent_snapshots().await.unwrap();
-        let leaf_done = snaps.iter().any(|s| {
-            s.canonical_path == "/root/a/leaf" && s.status == AgentStatus::Completed
-        });
-        let b_done = snaps.iter().any(|s| {
-            s.canonical_path == "/root/b" && s.status == AgentStatus::Completed
-        });
+        let leaf_done = snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/a/leaf" && s.status == AgentStatus::Completed);
+        let b_done = snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/b" && s.status == AgentStatus::Completed);
         if leaf_done && b_done {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for tree settle: {snaps:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for tree settle: {snaps:?}"
+        );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     f.sync_child_paths().await;
@@ -6090,7 +6520,10 @@ async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstop
     let wait_a_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snaps = f.root_handle.agent_snapshots().await.unwrap();
-        let a_snap = snaps.iter().find(|s| s.canonical_path == "/root/a").unwrap();
+        let a_snap = snaps
+            .iter()
+            .find(|s| s.canonical_path == "/root/a")
+            .unwrap();
         let fresh_snap = snaps.iter().find(|s| s.canonical_path == "/root/fresh");
         if a_snap.status == AgentStatus::Completed
             && fresh_snap.is_some_and(|s| s.status == AgentStatus::Completed)
@@ -6107,7 +6540,8 @@ async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstop
     let fresh_ref = f.child_ref("/root/fresh");
 
     // Clear leaf failure and run clean shutdown_subagents() -> stops /root/a/leaf, /root/a, /root/fresh while keeping /root live.
-    f.manager.set_child_shutdown_test_hold(leaf_ref.session_id(), None);
+    f.manager
+        .set_child_shutdown_test_hold(leaf_ref.session_id(), None);
     f.root_handle
         .shutdown_subagents()
         .await
@@ -6141,7 +6575,10 @@ async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstop
     let after_clean_ref = f.child_ref("/root/after_clean");
     assert!(!after_clean_ref.actor_exit_probe().exited());
 
-    f.root_handle.delete().await.expect("delete must stop post-clean child and /root");
+    f.root_handle
+        .delete()
+        .await
+        .expect("delete must stop post-clean child and /root");
     assert!(after_clean_ref.actor_exit_probe().exited());
     assert!(f.root_handle.actor_exit_probe().exited());
 }
@@ -6271,7 +6708,9 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
         .expect_err("delete() joining dirty FullTree must fail without running a second pass");
     assert!(del_err.contains("dirty-fulltree"), "{del_err}");
     assert!(!h3.actor_exit_probe().exited());
-    h3.delete().await.expect("explicit retry delete after clear must succeed");
+    h3.delete()
+        .await
+        .expect("explicit retry delete after clear must succeed");
     assert!(h3.actor_exit_probe().exited());
 
     // 4. Single timeout deadline is shared when delete() joins an active DescendantsOnly run.
@@ -6347,7 +6786,10 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     w4_release.notify_one();
-    let del_timeout_err = del_task.await.unwrap().expect_err("must hit shared 140ms budget");
+    let del_timeout_err = del_task
+        .await
+        .unwrap()
+        .expect_err("must hit shared 140ms budget");
     let elapsed = t0.elapsed();
     assert!(del_timeout_err.contains("timed out"), "{del_timeout_err}");
     assert!(
@@ -6379,7 +6821,10 @@ async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission(
     ];
     let f = HostTreeFixture::new(
         root_scripts,
-        vec![("default", vec![vec![completed_text_response("child-after")]])],
+        vec![(
+            "default",
+            vec![vec![completed_text_response("child-after")]],
+        )],
         |w, _| w,
     )
     .await;
@@ -6456,7 +6901,8 @@ async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission(
 }
 
 #[tokio::test]
-async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_subagents_or_rewind() {
+async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_subagents_or_rewind()
+{
     let f = HostTreeFixture::new(
         vec![
             completed_text_response("turn-1-ok"),
@@ -6548,7 +6994,10 @@ async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_su
         .await
         .expect("shutdown_subagents must not hang on orphaned T1")
         .expect("shutdown_subagents clean after cancelling orphaned spawn");
-    assert_eq!(paused_spawn.await.unwrap(), Err(SubagentError::ShuttingDown));
+    assert_eq!(
+        paused_spawn.await.unwrap(),
+        Err(SubagentError::ShuttingDown)
+    );
 
     // 4. Also verify a second parked spawn + successful /rewind works without deadlock.
     let gate2 = SpawnTestGate::new(SpawnPause::BeforeTaint);
@@ -6582,7 +7031,10 @@ async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_su
     .await
     .expect("second rewind must not hit 5s Barrier deadlock");
     assert_eq!(rw2.message, "rewound", "{rw2:?}");
-    assert_eq!(paused_spawn2.await.unwrap(), Err(SubagentError::ShuttingDown));
+    assert_eq!(
+        paused_spawn2.await.unwrap(),
+        Err(SubagentError::ShuttingDown)
+    );
     f.manager.set_test_gate(None);
     assert!(!f.manager.has_open_agents());
 
@@ -6663,7 +7115,10 @@ async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits(
         )
         .await
         .unwrap();
-    let child_sid = h.manager.resolve_target(&h.root_id, &spawned.task_name).unwrap();
+    let child_sid = h
+        .manager
+        .resolve_target(&h.root_id, &spawned.task_name)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), seg1_started.notified())
         .await
         .unwrap();
@@ -6747,8 +7202,7 @@ async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits(
         .expect("timed out waiting for SubagentUpdated")
     }
 
-    let saw_queued_update =
-        wait_task_line_event(&mut events, &child_sid, "queued-task-line").await;
+    let saw_queued_update = wait_task_line_event(&mut events, &child_sid, "queued-task-line").await;
     assert!(saw_queued_update);
 
     while events.try_recv().is_ok() {}
@@ -6827,7 +7281,10 @@ async fn wake_idle_pre_accept_rollback_restores_prev_task_line() {
         )
         .await
         .unwrap();
-    let child_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let child_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         if h.manager.snapshot(&child_sid).unwrap().status == AgentStatus::Completed {
@@ -6899,13 +7356,29 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
         )
         .await
         .unwrap();
-    let shut_sid = h.manager.resolve_target(&h.root_id, "/root/shut_worker").unwrap();
+    let shut_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/shut_worker")
+        .unwrap();
     let shut_gen = h.manager.runtime_gen_for_test(&shut_sid).unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/shut_worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/shut_worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
-    let report = h.manager.terminate_agent("/root/shut_worker").await.unwrap();
+    let report = h
+        .manager
+        .terminate_agent("/root/shut_worker")
+        .await
+        .unwrap();
     assert!(report.is_clean(), "{report:?}");
-    assert_eq!(h.manager.snapshot(&shut_sid).unwrap().status, AgentStatus::Shutdown);
+    assert_eq!(
+        h.manager.snapshot(&shut_sid).unwrap().status,
+        AgentStatus::Shutdown
+    );
     assert!(!h.manager.snapshot(&shut_sid).unwrap().resumable);
 
     let settled = h.manager.turn_settled_notify_for_test();
@@ -6913,7 +7386,8 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
     tokio::pin!(notified);
     notified.as_mut().enable();
 
-    h.manager.purge_dead_child_runtime_for_test(&shut_sid, shut_gen);
+    h.manager
+        .purge_dead_child_runtime_for_test(&shut_sid, shut_gen);
 
     tokio::time::timeout(Duration::from_millis(500), notified)
         .await
@@ -6943,9 +7417,18 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
         )
         .await
         .unwrap();
-    let hang_sid = h.manager.resolve_target(&h.root_id, "/root/hang_worker").unwrap();
+    let hang_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/hang_worker")
+        .unwrap();
     let hang_gen = h.manager.runtime_gen_for_test(&hang_sid).unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/hang_worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/hang_worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
     h.manager.set_test_gate(Some(wake_gate.clone()));
@@ -6986,16 +7469,23 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
     });
     // Wait until interrupt_agent has entered turn_settled.notified() wait.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(!int_task.is_finished(), "interrupt_agent should be waiting on turn_settled");
+    assert!(
+        !int_task.is_finished(),
+        "interrupt_agent should be waiting on turn_settled"
+    );
 
     let removed_handle = h.manager.remove_live_handle_for_test(&hang_sid);
-    h.manager.purge_dead_child_runtime_for_test(&hang_sid, hang_gen);
+    h.manager
+        .purge_dead_child_runtime_for_test(&hang_sid, hang_gen);
 
     let int_res = tokio::time::timeout(Duration::from_millis(500), int_task)
         .await
         .expect("interrupt_agent must wake when purge_dead_child_runtime notifies turn_settled")
         .unwrap();
-    assert!(int_res.is_ok(), "expected clean interrupt wake, got {int_res:?}");
+    assert!(
+        int_res.is_ok(),
+        "expected clean interrupt wake, got {int_res:?}"
+    );
 
     wake_cancel.cancel();
     wake_gate.release.notify_waiters();
@@ -7007,8 +7497,7 @@ async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurrecting_shutdown(
-) {
+async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurrecting_shutdown() {
     let h = TreeHarness::new_with_actor_batches(
         1,
         WaitBounds::default(),
@@ -7100,7 +7589,10 @@ async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurre
         .unwrap()
         .unwrap();
     assert!(
-        matches!(reload_res, Err(SubagentError::NotResumable(_)) | Err(SubagentError::ShuttingDown)),
+        matches!(
+            reload_res,
+            Err(SubagentError::NotResumable(_)) | Err(SubagentError::ShuttingDown)
+        ),
         "reload raced with terminate_agent must fail, got {reload_res:?}"
     );
     let term_res = tokio::time::timeout(Duration::from_secs(2), term_task)
@@ -7123,7 +7615,13 @@ async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurre
     assert!(!h.manager.has_live_handle_for_test(&a_sid));
     assert_eq!(h.manager.resident_subagent_count(), 0);
     assert_eq!(h.manager.reserved_slots(), 0);
-    let reloaded_ref = h.child_handles.lock().unwrap().get(&a_sid).cloned().unwrap();
+    let reloaded_ref = h
+        .child_handles
+        .lock()
+        .unwrap()
+        .get(&a_sid)
+        .cloned()
+        .unwrap();
     let exit_probe = reloaded_ref.actor_exit_probe();
     let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !exit_probe.exited() {
@@ -7138,8 +7636,7 @@ async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurre
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_shutdown_record(
-) {
+async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_shutdown_record() {
     let h = TreeHarness::new(
         4,
         WaitBounds::default(),
@@ -7167,8 +7664,17 @@ async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_
         )
         .await
         .unwrap();
-    let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
+    let parent_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/parent")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/parent",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Pause child spawn right after inserting uncommitted node into nodes_by_session (ReservedPlaceholder).
     let spawn_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
@@ -7218,7 +7724,11 @@ async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_
             .collect()
     };
     let meta_sids = agent_meta_sids();
-    assert_eq!(meta_sids.len(), 2, "unexpected agent meta files: {meta_sids:?}");
+    assert_eq!(
+        meta_sids.len(),
+        2,
+        "unexpected agent meta files: {meta_sids:?}"
+    );
     for sid in meta_sids {
         let rec = h.manager.store().read_record(&sid).unwrap();
         if sid == parent_sid {
@@ -7238,10 +7748,17 @@ async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_
         .await
         .unwrap()
         .unwrap();
-    assert!(child_res.is_err(), "child spawn of terminated parent must fail: {child_res:?}");
+    assert!(
+        child_res.is_err(),
+        "child spawn of terminated parent must fail: {child_res:?}"
+    );
 
     let remaining = agent_meta_sids();
-    assert_eq!(remaining.len(), 1, "no orphaned Shutdown record may remain: {remaining:?}");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "no orphaned Shutdown record may remain: {remaining:?}"
+    );
     h.manager.shutdown_descendants().await.unwrap();
 }
 
@@ -7271,8 +7788,17 @@ async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_
         )
         .await
         .unwrap();
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Case 1: rollback_or_handoff_idle_send -> rollback_unstarted_turn notifies turn_settled.
     let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
@@ -7309,7 +7835,10 @@ async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_
     tokio::time::timeout(Duration::from_millis(500), notified1)
         .await
         .expect("rollback_unstarted_turn must notify turn_settled");
-    assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
 
     // Case 2: dispatch_handoff_wake with missing target_ref restores status, notifies turn_settled,
     // and emits SubagentUpdated so observers don't stay stuck on Running.
@@ -7382,7 +7911,10 @@ async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_
     .await
     .expect("timed out waiting for SubagentUpdated after dispatch_handoff_wake rollback");
     assert!(saw_restored_event);
-    assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
     if let Some(handle) = removed_handle {
         let _ = handle.shutdown().await;
     }
@@ -7415,8 +7947,17 @@ async fn persist_shutdown_node_write_failure_adds_path_to_unconfirmed_agent_path
         )
         .await
         .unwrap();
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
     // Wait for background route_turn_terminal_shared record write to settle before corrupting .meta.json.
     let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
     let settle_dl = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -7479,8 +8020,17 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
         )
         .await
         .unwrap();
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Terminate /root/worker so it is unloaded and list_tree_tasks hits the disk fallback.
     let term = h.manager.terminate_agent("/root/worker").await.unwrap();
@@ -7523,8 +8073,10 @@ async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
     let sym_dir = h.manager.store_directory().join("symdir");
     std::os::unix::fs::symlink(outside_dir.path(), &sym_dir).unwrap();
     let escaped_session_path = sym_dir.join("escape.jsonl");
-    h.manager
-        .set_session_path_for_test(&worker_sid, Some(escaped_session_path.display().to_string()));
+    h.manager.set_session_path_for_test(
+        &worker_sid,
+        Some(escaped_session_path.display().to_string()),
+    );
 
     let res = h.manager.list_tree_tasks().await;
     assert!(
@@ -7568,10 +8120,19 @@ async fn idle_non_wake_drain_never_consumes_uncommitted_wake_followup() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // 1. Pause DrainAgentInbox { wake_if_idle: false } inside drain_gate for an idle Note.
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
     h.manager
         .set_drain_gate_for(&worker_sid, Some(drain_gate.clone()));
@@ -7767,7 +8328,10 @@ async fn finalize_spawn_commit_error_rolls_back_without_self_deadlock() {
     assert!(res.is_err(), "expected commit failure: {res:?}");
 
     // Full rollback must have cleaned up nodes, handles, reserved slots, and disk records!
-    assert!(h.manager.resolve_target(&h.root_id, "/root/broken_commit").is_err());
+    assert!(h
+        .manager
+        .resolve_target(&h.root_id, "/root/broken_commit")
+        .is_err());
     assert!(!h.manager.has_open_agents());
     assert_eq!(h.manager.reserved_slots(), 0);
     let snaps = h.manager.snapshots().await.unwrap();
@@ -7891,7 +8455,10 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
             completed_text_response("turn-1-ok"),
             completed_text_response(&"valid summary ".repeat(50)),
         ],
-        vec![("default", vec![vec![completed_text_response("worker-result-1")]])],
+        vec![(
+            "default",
+            vec![vec![completed_text_response("worker-result-1")]],
+        )],
         |w, _| w,
     )
     .await;
@@ -7904,7 +8471,13 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
         }
     );
     let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
-    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &f.manager,
+        &root_sid,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Wait until worker's TurnResult is flushed to root_chat.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -8099,7 +8672,13 @@ async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime
     // 3. While inside AdmissionMode::Barrier, finish worker's turn 1!
     // finish_turn_and_claim_next sees Barrier and leaves the queued Followup in worker.inbox!
     turn1_release.notify_waiters();
-    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &f.manager,
+        &root_sid,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // 4. Exit TreeBarrierScope via RewindAdmission.restore().
     (adm.restore)();
@@ -8161,7 +8740,13 @@ async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime
         .unwrap();
     // Shut down the underlying child SessionActor behind the scenes so DrainAgentInbox returns
     // Err("session shut down") when w1 rolls back and hands off to w2!
-    let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
+    let child_ref = f
+        .child_refs
+        .lock()
+        .unwrap()
+        .get(&worker_sid)
+        .unwrap()
+        .clone();
     child_ref
         .command_sender()
         .send(SessionCommand::Shutdown {})
@@ -8180,7 +8765,10 @@ async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime
     loop {
         let snap = f.manager.snapshot(&worker_sid).unwrap();
         if !snap.resident {
-            assert!(snap.resumable, "purged dead runtime must stay resumable: {snap:?}");
+            assert!(
+                snap.resumable,
+                "purged dead runtime must stay resumable: {snap:?}"
+            );
             break;
         }
         assert!(
@@ -8303,10 +8891,8 @@ async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_r
             final_text: "ok".into()
         }
     );
-    custom_handle
-        .rewind_state()
-        .unwrap()
-        .set_admission(Some(crate::session::rewind_state::RewindAdmission {
+    custom_handle.rewind_state().unwrap().set_admission(Some(
+        crate::session::rewind_state::RewindAdmission {
             close: Arc::new(move || {
                 cc.fetch_add(1, Ordering::SeqCst);
             }),
@@ -8316,7 +8902,8 @@ async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_r
             cancel_uncommitted: Arc::new(|| {
                 Box::pin(async { Err("in-flight subagent attempt did not finish".into()) })
             }),
-        }));
+        },
+    ));
     let rw_err = rewind_outcome(&custom_handle, Some(1)).await;
     assert!(rw_err
         .message
@@ -8473,7 +9060,13 @@ async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stal
         }
     );
     let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
-    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &f.manager,
+        &root_sid,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
     f.root_handle.rewind_state().unwrap().begin_prompt(99);
 
@@ -8523,7 +9116,13 @@ async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stal
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
     f.manager
         .set_drain_gate_for(&worker_sid, Some(drain_gate.clone()));
-    let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
+    let child_ref = f
+        .child_refs
+        .lock()
+        .unwrap()
+        .get(&worker_sid)
+        .unwrap()
+        .clone();
     let (noop_tx, _noop_rx) = tokio::sync::oneshot::channel();
     child_ref
         .command_sender()
@@ -8554,10 +9153,11 @@ async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stal
         .admission()
         .expect("rewind admission");
     (adm.close)();
-    let cancel_res =
-        tokio::time::timeout(Duration::from_millis(500), (adm.cancel_uncommitted)())
-            .await
-            .expect("dispatch_handoff_wake stalled fence.wait() instead of aborting on barrier_cancel!");
+    let cancel_res = tokio::time::timeout(Duration::from_millis(500), (adm.cancel_uncommitted)())
+        .await
+        .expect(
+            "dispatch_handoff_wake stalled fence.wait() instead of aborting on barrier_cancel!",
+        );
     assert!(cancel_res.is_ok(), "{cancel_res:?}");
 
     // 5. Release drain_gate and restore barrier -> TreeBarrierScope::drop wakes Followup #2!
@@ -8607,8 +9207,17 @@ async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity
         )
         .await
         .unwrap();
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
     // Consume initial TurnResult activity on root; check worker's own activity_log via idle Note.
     let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
     h.manager.set_test_gate(Some(gate.clone()));
@@ -8807,7 +9416,9 @@ async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_ini
     );
     let live_sids = h.manager.live_handle_sids_for_test();
     assert!(
-        live_sids.iter().all(|sid| sid == &h.root_id || sid == &lead_sid),
+        live_sids
+            .iter()
+            .all(|sid| sid == &h.root_id || sid == &lead_sid),
         "caller_shutting_down leaked child actor in live_handles: {live_sids:?}"
     );
     h.manager.shutdown_descendants().await.unwrap();
@@ -8886,7 +9497,13 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
     let spawned = spawn_task.await.unwrap().unwrap();
     assert_eq!(spawned.task_name, "/root/early_err");
 
-    wait_for_status(&h.manager, &h.root_id, "/root/early_err", AgentStatus::Errored).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/early_err",
+        AgentStatus::Errored,
+    )
+    .await;
     h.manager.shutdown_descendants().await.unwrap();
 }
 
@@ -9012,7 +9629,10 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         )
         .await
         .unwrap();
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
     let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
 
     // Wait until worker is actively running.
@@ -9050,8 +9670,14 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         let r_id = h.root_id.clone();
         let c_int = cancel.clone();
         let mut int_fut = Box::pin(async move {
-            mgr.interrupt_agent(&r_id, "/root/worker", Some("u2"), "c-post-cancel-drop", &c_int)
-                .await
+            mgr.interrupt_agent(
+                &r_id,
+                "/root/worker",
+                Some("u2"),
+                "c-post-cancel-drop",
+                &c_int,
+            )
+            .await
         });
         tokio::select! {
             _ = &mut int_fut => panic!("interrupt_agent should block waiting on Cancel ack while actor is held"),
@@ -9062,7 +9688,13 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
 
     h.manager.set_child_taint_test_hold(&worker_sid, None);
     hold_release.notify_waiters();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Interrupted,
+    )
+    .await;
 
     let retry = h
         .manager
@@ -9172,9 +9804,18 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
         .interrupt_agent(&h.root_id, "/root/worker", Some("u2"), "c-t2-int", &cancel)
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Interrupted,
+    )
+    .await;
 
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
     let msg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let last_turn_message = loop {
         if let Some(msg) = h.manager.last_turn_message_for_test(&worker_sid) {
@@ -9188,8 +9829,7 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
     assert_eq!(
         last_turn_message.as_deref(),
         Some("turn2-partial"),
-        "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {:?}",
-        last_turn_message
+        "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {last_turn_message:?}"
     );
     h.manager.shutdown_descendants().await.unwrap();
 }
@@ -9221,15 +9861,21 @@ async fn undelivered_result_reason_persists_across_boot_load() {
         )
         .await
         .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
 
-    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
     h.manager
         .set_undelivered_reason_and_persist_for_test(&worker_sid, Some("parent queue full".into()));
-    let (rec_reason, restored_reason) = h
-        .manager
-        .reload_boot_and_node_for_test(&worker_sid)
-        .await;
+    let (rec_reason, restored_reason) = h.manager.reload_boot_and_node_for_test(&worker_sid).await;
     assert_eq!(rec_reason.as_deref(), Some("parent queue full"));
     assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
     h.manager.shutdown_descendants().await.unwrap();
@@ -9276,14 +9922,23 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
         if h.manager.first_early_terminal_sid_for_test().is_some() {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for early_terminal");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for early_terminal"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     h.manager.set_test_gate(None);
     gate.release.notify_waiters();
 
     spawn_task.await.unwrap().unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/early", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/early",
+        AgentStatus::Completed,
+    )
+    .await;
     assert!(h.manager.pending_initial_turns_empty_for_test());
     h.manager.shutdown_descendants().await.unwrap();
 }
@@ -9401,13 +10056,7 @@ async fn send_note_inner_does_not_leak_in_flight_delivery_count_when_live_handle
     let w_sid = h.manager.resolve_target(&h.root_id, "/root/w").unwrap();
 
     // Remove live handle while runtime still appears resident to trigger missing target_ref race.
-    let removed = h
-        .manager
-        .shared
-        .live_handles
-        .lock()
-        .unwrap()
-        .remove(&w_sid);
+    let removed = h.manager.shared.live_handles.lock().unwrap().remove(&w_sid);
     let err = h
         .manager
         .send_agent_message(
@@ -9440,8 +10089,8 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
     let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
     h.begin_root_checkpoint(1);
 
-    let path_guard = super::TreeState::reserve_path(&h.manager.shared.tree, &h.root_id, "dropcheck")
-        .unwrap();
+    let path_guard =
+        super::TreeState::reserve_path(&h.manager.shared.tree, &h.root_id, "dropcheck").unwrap();
     let slot_guard = h
         .manager
         .shared
@@ -9460,7 +10109,15 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
             .unwrap(),
     );
     let key = super::IdempotencyKey::new(&h.root_id, "c-drop-spawn");
-    let fp = super::OpFingerprint::spawn(&h.root_id, "dropcheck", "m", None, ForkTurns::None, None, None);
+    let fp = super::OpFingerprint::spawn(
+        &h.root_id,
+        "dropcheck",
+        "m",
+        None,
+        ForkTurns::None,
+        None,
+        None,
+    );
     let op_guard = match super::TreeState::begin_op(&h.manager.shared.tree, key, fp).unwrap() {
         super::OpAdmission::Owner(guard) => guard,
         other => panic!("unexpected op admission: {other:?}"),
@@ -9601,12 +10258,19 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
             let free = s1.is_some() && s2.is_some();
             drop(s1);
             drop(s2);
-            (state.path_to_session.contains_key("/root/dropcheck"), free, free)
+            (
+                state.path_to_session.contains_key("/root/dropcheck"),
+                free,
+                free,
+            )
         };
         if !has_path && slot1_free && slot2_free {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "dropped rollback_now did not finish");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped rollback_now did not finish"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     h.manager.shutdown_descendants().await.unwrap();
@@ -9650,7 +10314,10 @@ async fn concurrent_non_permanent_shutdown_descendants_do_not_deadlock() {
 
     let (r1, r2) = tokio::time::timeout(
         Duration::from_secs(5),
-        futures::join_all_helper_pair(h.manager.shutdown_descendants(), h.manager.shutdown_descendants()),
+        futures::join_all_helper_pair(
+            h.manager.shutdown_descendants(),
+            h.manager.shutdown_descendants(),
+        ),
     )
     .await
     .expect("concurrent non-permanent shutdown_descendants must not deadlock");
@@ -9725,7 +10392,8 @@ async fn offline_task_query_serializes_with_reload_lock() {
     let guard = reload_lock.lock().await;
     let mgr = h.manager.clone();
     let sid_clone = w1_sid.clone();
-    let mut query_fut = Box::pin(async move { mgr.kill_tree_task(Some(&sid_clone), "missing-task").await });
+    let mut query_fut =
+        Box::pin(async move { mgr.kill_tree_task(Some(&sid_clone), "missing-task").await });
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut query_fut)
             .await
@@ -9744,7 +10412,13 @@ async fn purge_dead_child_runtime_ignores_stale_gen_and_stopping_runtime() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("ok"), completed_text_response("ok2")])],
+        vec![(
+            "worker",
+            vec![
+                completed_text_response("ok"),
+                completed_text_response("ok2"),
+            ],
+        )],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9970,7 +10644,13 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
     h.manager.set_test_gate(None);
     spawn_gate.release.notify_waiters();
     pending_spawn.await.unwrap().unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/pending", AgentStatus::Completed).await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/pending",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // Shutdown caller is also rejected.
     {
@@ -9990,13 +10670,19 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(send_shut, SubagentError::ShuttingDown), "{send_shut:?}");
+    assert!(
+        matches!(send_shut, SubagentError::ShuttingDown),
+        "{send_shut:?}"
+    );
     let int_shut = h
         .manager
         .interrupt_agent(&pending_sid, "/root/w", None, "c-shut-int", &cancel)
         .await
         .unwrap_err();
-    assert!(matches!(int_shut, SubagentError::ShuttingDown), "{int_shut:?}");
+    assert!(
+        matches!(int_shut, SubagentError::ShuttingDown),
+        "{int_shut:?}"
+    );
 
     h.manager.shutdown_descendants().await.unwrap();
 }
@@ -10028,7 +10714,13 @@ async fn idle_note_cancel_when_concurrent_drain_already_flushed_commits_taint() 
         )
         .await
         .unwrap();
-    wait_for_status(&h2.manager, &h2.root_id, build2_path, AgentStatus::Completed).await;
+    wait_for_status(
+        &h2.manager,
+        &h2.root_id,
+        build2_path,
+        AgentStatus::Completed,
+    )
+    .await;
     let b2_sid = h2.manager.resolve_target(&h2.root_id, build2_path).unwrap();
 
     // Open prompt 9 and keep root taint clean before sending Note from /root to /root/build2.
@@ -10156,7 +10848,8 @@ async fn idle_note_cancel_after_purge_and_reload_still_serializes_with_new_gen_d
     // via a Queue message whose DrainAgentInbox parks while holding node-level drain_lock.
     super::purge_dead_child_runtime(&h.manager.shared, &w_sid, gen1);
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-    h.manager.set_drain_gate_for(&w_sid, Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&w_sid, Some(drain_gate.clone()));
     h.manager.set_test_gate(None);
     let mgr_reload = h.manager.clone();
     let root_reload = h.root_id.clone();
@@ -10220,7 +10913,9 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
             tools::ToolScope::All,
         );
         pending.status = AgentStatus::PendingInit;
-        state.nodes_by_session.insert("pending-caller".into(), pending);
+        state
+            .nodes_by_session
+            .insert("pending-caller".into(), pending);
 
         let mut shut = super::TreeNode::new_child(
             h.root_id.clone(),
@@ -10233,7 +10928,9 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
             tools::ToolScope::All,
         );
         shut.status = AgentStatus::Shutdown;
-        state.nodes_by_session.insert("shutdown-caller".into(), shut);
+        state
+            .nodes_by_session
+            .insert("shutdown-caller".into(), shut);
 
         let mut tomb = super::TreeNode::new_child(
             h.root_id.clone(),
@@ -10249,9 +10946,10 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
         tomb.resumable = false;
         tomb.uninitialized_tombstone = true;
         state.nodes_by_session.insert("tomb-caller".into(), tomb);
-        state
-            .path_to_session
-            .insert("/root/tomb".into(), crate::subagents::PathEntry::Committed("tomb-caller".into()));
+        state.path_to_session.insert(
+            "/root/tomb".into(),
+            crate::subagents::PathEntry::Committed("tomb-caller".into()),
+        );
     }
 
     let cancel = CancellationToken::new();
@@ -10373,15 +11071,18 @@ async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
             body: format!("body-{id}"),
             truncated: false,
         };
-        let s1 = node.inbox.enqueue(mk_draft("msg-1"), super::DeliveryTiming::Note);
-        let s2 = node.inbox.enqueue(mk_draft("msg-2"), super::DeliveryTiming::Note);
+        let s1 = node
+            .inbox
+            .enqueue(mk_draft("msg-1"), super::DeliveryTiming::Note);
+        let s2 = node
+            .inbox
+            .enqueue(mk_draft("msg-2"), super::DeliveryTiming::Note);
         (s1, s2)
     };
 
-    let drainer = super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), root_gen);
-    let drain_task = tokio::spawn(async move {
-        drainer.drain_ready(false, false, "").await
-    });
+    let drainer =
+        super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), root_gen);
+    let drain_task = tokio::spawn(async move { drainer.drain_ready(false, false, "").await });
 
     tokio::time::timeout(Duration::from_secs(2), blocked.notified())
         .await
@@ -10448,9 +11149,7 @@ async fn stale_gen1_drain_ready_waiting_on_drain_lock_rejects_after_purge_and_re
     // Hold TreeNode::drain_lock while gen1 worker starts drain_ready (passes pre-lock check, then blocks on drain_lock).
     let held = drain_lock.lock().await;
     let drainer_gen1 = super::NodeInboxDrainer::for_session(&h.manager.shared, w_sid.clone(), gen1);
-    let drain_task = tokio::spawn(async move {
-        drainer_gen1.drain_ready(false, false, "").await
-    });
+    let drain_task = tokio::spawn(async move { drainer_gen1.drain_ready(false, false, "").await });
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Purge gen1 runtime and trigger gen2 reload + enqueue via send_agent_message(Queue) while gen1 is parked on drain_lock.
@@ -10496,10 +11195,9 @@ async fn stale_gen1_drain_ready_waiting_on_drain_lock_rejects_after_purge_and_re
     }
     drop(held);
 
-    let err = drain_task
-        .await
-        .unwrap()
-        .expect_err("stale gen1 drainer waking after purge+reload must reject instead of stealing gen2 inbox");
+    let err = drain_task.await.unwrap().expect_err(
+        "stale gen1 drainer waking after purge+reload must reject instead of stealing gen2 inbox",
+    );
     assert!(
         err.contains("stale session runtime"),
         "unexpected error for stale gen1 drain_ready: {err}"
@@ -10571,13 +11269,8 @@ async fn interrupt_agent_dropped_after_cancel_keeps_fence_until_provisional_effe
     let mgr = h.manager.clone();
     let root_id = h.root_id.clone();
     let intr_cancel = cancel.clone();
-    let mut intr_fut = Box::pin(mgr.interrupt_agent(
-        &root_id,
-        "/root/w",
-        Some("u2"),
-        "c-intr-i8",
-        &intr_cancel,
-    ));
+    let mut intr_fut =
+        Box::pin(mgr.interrupt_agent(&root_id, "/root/w", Some("u2"), "c-intr-i8", &intr_cancel));
     let _ = tokio::time::timeout(Duration::from_millis(5), &mut intr_fut).await;
     drop(intr_fut);
     child_release.notify_waiters();

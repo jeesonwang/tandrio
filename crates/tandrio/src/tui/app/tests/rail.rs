@@ -1254,7 +1254,10 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
         clipboard.texts()
     );
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view_stack.is_empty(), "mouse-up opened a subagent");
+    assert!(
+        v.subagent_view_stack.is_empty(),
+        "mouse-up opened a subagent"
+    );
     assert!(v.text_selection.is_none());
 
     v.draw().expect("settled layout");
@@ -2349,9 +2352,5 @@ fn rail_note_on_idle_agent_keeps_rail_closed_and_nested_running_agent_renders() 
     v.draw().expect("draw nested running");
     assert!(rail_is_open(&v), "{}", v.test_backend());
     assert!(buffer_has(&v, "Subagents 1"), "{}", v.test_backend());
-    assert!(
-        buffer_has(&v, "Investigate crash"),
-        "{}",
-        v.test_backend()
-    );
+    assert!(buffer_has(&v, "Investigate crash"), "{}", v.test_backend());
 }

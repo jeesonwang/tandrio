@@ -165,26 +165,30 @@ pub async fn run_headless_with_event_observer(
     }
     drop(events);
     let mut exit_code = code;
-    match tree_result {
+    let root_confirmed = match &tree_result {
         Ok(report) => {
             if !report.is_clean() {
-                write_tree_cleanup_diagnostics(stderr, &report);
+                write_tree_cleanup_diagnostics(stderr, report);
                 if exit_code == 0 {
                     exit_code = 1;
                 }
             }
+            !report.unconfirmed_agent_paths.iter().any(|p| p == "/root")
         }
         Err(err) => {
             let _ = writeln!(stderr, "session shutdown failed: {err}");
             if exit_code == 0 {
                 exit_code = 1;
             }
+            false
         }
-    }
-    if let Err(err) = handle.shutdown_history().await {
-        let _ = writeln!(stderr, "history cleanup failed: {err}");
-        if exit_code == 0 {
-            exit_code = 1;
+    };
+    if root_confirmed {
+        if let Err(err) = handle.shutdown_history().await {
+            let _ = writeln!(stderr, "history cleanup failed: {err}");
+            if exit_code == 0 {
+                exit_code = 1;
+            }
         }
     }
     exit_code

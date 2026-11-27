@@ -1184,7 +1184,11 @@ mod tests {
             None,
         )
         .await;
-        assert!(txn_res.is_ok(), "prepare_rewind_transaction failed: {:?}", txn_res.err());
+        assert!(
+            txn_res.is_ok(),
+            "prepare_rewind_transaction failed: {:?}",
+            txn_res.err()
+        );
 
         // Verify mixed [BackgroundTask, Subagent] still blocks on Subagent
         let mut mixed_point = RewindPoint::new(1);

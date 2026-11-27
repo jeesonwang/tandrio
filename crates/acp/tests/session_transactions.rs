@@ -765,3 +765,208 @@ async fn sdk_delete_confirms_running_root_and_resident_child_writers() {
         assert_eq!(rig.session_count(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_fork_history_only_child_stays_non_resumable_even_when_route_available() {
+    let home = tempfile::tempdir().unwrap();
+    let storage = chat::SessionStorageLayout {
+        root: home.path().into(),
+    };
+    let route = shell::RouteSnapshot {
+        route_name: "fixture".into(),
+        model_id: "model-a".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "model-a".into(),
+            context_window: 32_000,
+            max_completion_tokens: 4_000,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: false,
+        parallel_tool_calls: None,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    };
+    let handles = Arc::new(Mutex::new(Vec::<Arc<shell::SessionHandle>>::new()));
+    let turn_started = Arc::new(tokio::sync::Notify::new());
+    let turn_release = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    struct RoutedFactory {
+        shell: acp::ShellSessionFactory,
+        storage: chat::SessionStorageLayout,
+        handles: Arc<Mutex<Vec<Arc<shell::SessionHandle>>>>,
+    }
+    #[async_trait::async_trait]
+    impl acp::SessionFactory for RoutedFactory {
+        fn storage(&self) -> Option<chat::SessionStorageLayout> {
+            Some(self.storage.clone())
+        }
+        async fn prepare(
+            &self,
+            start: &acp::SessionStart,
+            bindings: &acp::SessionBindings,
+        ) -> acp::AcpResult<()> {
+            self.shell.prepare(start, bindings).await
+        }
+        async fn create(
+            &self,
+            start: acp::SessionStart,
+            bindings: acp::SessionBindings,
+        ) -> acp::AcpResult<acp::RuntimeSession> {
+            let runtime = self.shell.create(start, bindings).await?;
+            self.handles.lock().unwrap().push(runtime.handle.clone());
+            Ok(runtime)
+        }
+        async fn catalog(
+            &self,
+            context: &acp::FactoryContext,
+        ) -> acp::AcpResult<Vec<shell::RouteSnapshot>> {
+            self.shell.catalog(context).await
+        }
+    }
+
+    let calls_ref = Arc::clone(&calls);
+    let started_ref = Arc::clone(&turn_started);
+    let release_ref = Arc::clone(&turn_release);
+    let shell = acp::ShellSessionFactory::new(storage.clone())
+        .with_route(route)
+        .with_subagents()
+        .with_sampler_factory(move || {
+            let first = calls_ref.fetch_add(1, Ordering::SeqCst) == 0;
+            let events = vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("historical answer", vec![]),
+            }];
+            let response = if first {
+                sampler::ScriptedResponse::Gated {
+                    started: started_ref.clone(),
+                    release: release_ref.clone(),
+                    events,
+                }
+            } else {
+                sampler::ScriptedResponse::Events(events)
+            };
+            sampler::scripted_handle(vec![response]).0
+        });
+    let factory = Arc::new(RoutedFactory {
+        shell,
+        storage,
+        handles: Arc::clone(&handles),
+    });
+    let mut rig = AcpTestRig::start_with_write_gate(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+        "test",
+        None,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let source = handles.lock().unwrap()[0].clone();
+    rig.begin_call_id(
+        "parent-checkpoint",
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"hold"}]}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), turn_started.notified())
+        .await
+        .unwrap();
+    let control = source.subagent_control().unwrap();
+    let child = control
+        .spawn_agent(
+            "worker",
+            "child source".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-tx-hist",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !control.snapshots().await.unwrap().iter().any(|a| {
+            a.canonical_path == child.task_name && a.status == tools::AgentStatus::Completed
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    turn_release.notify_one();
+    assert!(rig.wait_id("parent-checkpoint").await["result"].is_object());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.gateway().lifecycle().session(&id).unwrap().is_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let fork = rig
+        .call(
+            "session/fork",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    let fork_id = fork["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{fork}"))
+        .to_string();
+    let close = rig
+        .call("session/close", json!({"sessionId":fork_id}))
+        .await;
+    assert!(close.get("result").is_some(), "{close}");
+
+    let resumed = rig
+        .call(
+            "session/resume",
+            json!({"sessionId":fork_id,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    let resumed_handle = handles.lock().unwrap().last().unwrap().clone();
+    let resumed_ctrl = resumed_handle.subagent_control().unwrap();
+    let rows: Vec<_> = resumed_ctrl
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.session_id != row.root_session_id)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(!row.resident && !row.resumable && row.reload_failure.is_none());
+    let send_err = resumed_ctrl
+        .send_agent_message(
+            &row.canonical_path,
+            "must stay read-only".into(),
+            tools::AgentMessageMode::Queue,
+            None,
+            "call-tx-hist-send",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("history_only fork child must not become resumable even with available route");
+    assert!(matches!(send_err, tools::SubagentError::NotResumable(_)));
+}

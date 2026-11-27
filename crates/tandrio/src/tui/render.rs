@@ -1218,7 +1218,9 @@ fn subagent_row_header(status: tools::AgentStatus) -> HeaderPresentation {
     let colored = running
         || matches!(
             status,
-            tools::AgentStatus::Completed | tools::AgentStatus::Errored | tools::AgentStatus::Shutdown
+            tools::AgentStatus::Completed
+                | tools::AgentStatus::Errored
+                | tools::AgentStatus::Shutdown
         );
     HeaderPresentation {
         expanded: false,

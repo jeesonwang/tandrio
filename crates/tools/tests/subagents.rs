@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use tools::{
-    is_auto_allow, SubagentError, ToolBridge, ToolContext, ToolRunResult, MAX_DISPLAY_BYTES,
-    AGENT_COORDINATION_TOOLS,
+    is_auto_allow, SubagentError, ToolBridge, ToolContext, ToolRunResult, AGENT_COORDINATION_TOOLS,
+    MAX_DISPLAY_BYTES,
 };
 
 fn ctx() -> ToolContext {
@@ -37,7 +37,6 @@ fn required_names(parameters: &Value) -> Vec<String> {
         })
         .collect()
 }
-
 
 fn parse_success(result: &ToolRunResult) -> Value {
     assert!(result.ok, "{}", result.prompt_text);
@@ -78,7 +77,6 @@ fn object_keys(value: &Value) -> Vec<&str> {
     keys.sort_unstable();
     keys
 }
-
 
 #[tokio::test]
 async fn mvp_bridge_auto_allow_and_child_file_op_lock_share_parent() {
@@ -199,8 +197,8 @@ fn agent_path_resolves_arbitrary_depth_and_rejects_traversal_and_raw_ids() {
 async fn coordination_tools_validate_args_and_wait_bounds() {
     use tools::{
         AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
-        AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult,
-        ForkTurns, KillOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport, WaitBounds,
+        AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
+        KillOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport, WaitBounds,
         AGENT_COORDINATION_TOOLS,
     };
 
@@ -356,11 +354,17 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             timeout_ms: u64,
             _cancel: &CancellationToken,
         ) -> Result<AgentWaitResult, SubagentError> {
-            self.calls.lock().unwrap().push(RecordedCall::Wait { timeout_ms });
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::Wait { timeout_ms });
             Ok(self.wait.lock().unwrap().clone())
         }
 
-        async fn terminate_agent(&self, _target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+        async fn terminate_agent(
+            &self,
+            _target_path: &str,
+        ) -> Result<TreeCleanupReport, SubagentError> {
             Ok(TreeCleanupReport::default())
         }
 
@@ -425,7 +429,9 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         .find(|s| s.name == "send_agent_message")
         .expect("send_agent_message");
     assert!(required_names(&send_spec.parameters).contains(&"mode".to_string()));
-    assert!(properties(&send_spec.parameters)["mode"].get("default").is_none());
+    assert!(properties(&send_spec.parameters)["mode"]
+        .get("default")
+        .is_none());
 
     let before = fake.calls().len();
     let missing_mode = bridge
@@ -590,7 +596,10 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         assert!(!non_path_list.ok, "{non_path_prefix}");
         assert_eq!(non_path_list.summary, "not_found", "{non_path_prefix}");
         let err_body: Value = serde_json::from_str(&non_path_list.prompt_text).unwrap();
-        assert_eq!(err_body["error"], "not_found", "{non_path_prefix}: {err_body}");
+        assert_eq!(
+            err_body["error"], "not_found",
+            "{non_path_prefix}: {err_body}"
+        );
     }
     for malformed_prefix in ["/other/foo", "/root//bar"] {
         let bad_list = bridge
@@ -645,7 +654,10 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             .call(ctx(), "wait_agent", json!({"timeout_ms": 500}), "c-wait-1")
             .await,
     );
-    assert_eq!(fake.calls().last(), Some(&RecordedCall::Wait { timeout_ms: 10_000 }));
+    assert_eq!(
+        fake.calls().last(),
+        Some(&RecordedCall::Wait { timeout_ms: 10_000 })
+    );
     assert_eq!(wait_res["timed_out"], false);
     assert!(
         wait_res["message"].as_str().unwrap().contains("10000"),
@@ -782,11 +794,9 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         assert!(!no_coord.allows(name), "{name} must be excluded");
     }
     assert!(no_coord.allows("read_file"));
-    let allow_no_coord = ToolScope::AllowSet(BTreeSet::from([
-        "read_file".into(),
-        "spawn_agent".into(),
-    ]))
-    .without_coordination();
+    let allow_no_coord =
+        ToolScope::AllowSet(BTreeSet::from(["read_file".into(), "spawn_agent".into()]))
+            .without_coordination();
     assert!(allow_no_coord.allows("read_file"));
     assert!(!allow_no_coord.allows("spawn_agent"));
 
@@ -818,7 +828,12 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         bash_props["timeout"]
     );
     let get_out = fg_bridge
-        .call(ctx(), "get_task_output", json!({"task_ids": ["t1"]}), "c-out")
+        .call(
+            ctx(),
+            "get_task_output",
+            json!({"task_ids": ["t1"]}),
+            "c-out",
+        )
         .await;
     assert!(!get_out.ok);
     let kill_res = fg_bridge
@@ -841,4 +856,3 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         ))
     );
 }
-

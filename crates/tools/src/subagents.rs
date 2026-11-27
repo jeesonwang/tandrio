@@ -343,9 +343,7 @@ impl ToolScope {
             | (Self::Exclude(excluded), Self::AllowSet(allowed)) => {
                 Self::AllowSet(allowed.difference(excluded).cloned().collect())
             }
-            (Self::Exclude(a), Self::Exclude(b)) => {
-                Self::Exclude(a.union(b).cloned().collect())
-            }
+            (Self::Exclude(a), Self::Exclude(b)) => Self::Exclude(a.union(b).cloned().collect()),
         }
     }
 
@@ -360,7 +358,9 @@ impl ToolScope {
             .collect();
         match self {
             Self::All => Self::Exclude(coord),
-            Self::AllowSet(allowed) => Self::AllowSet(allowed.difference(&coord).cloned().collect()),
+            Self::AllowSet(allowed) => {
+                Self::AllowSet(allowed.difference(&coord).cloned().collect())
+            }
             Self::Exclude(excluded) => Self::Exclude(excluded.union(&coord).cloned().collect()),
         }
     }
@@ -549,8 +549,10 @@ pub trait AgentControl: Send + Sync {
         Err(SubagentError::Runtime("unsupported".into()))
     }
 
-    async fn list_agents(&self, path_prefix: Option<&str>)
-        -> Result<AgentListResult, SubagentError>;
+    async fn list_agents(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> Result<AgentListResult, SubagentError>;
 
     async fn wait_agent(
         &self,
@@ -666,7 +668,9 @@ pub struct SendAgentMessageArgs {
         description = "Message text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
     )]
     pub message: String,
-    #[schemars(description = "Delivery mode: 'steer', 'queue', or 'note'. Required with no default.")]
+    #[schemars(
+        description = "Delivery mode: 'steer', 'queue', or 'note'. Required with no default."
+    )]
     pub mode: AgentMessageMode,
 }
 
@@ -760,6 +764,7 @@ fn normalize_optional_trimmed(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[allow(clippy::result_large_err)]
 fn require_call_id(ctx: &ToolContext) -> Result<&str, ToolRunResult> {
     match ctx.call_id.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => Ok(id),
@@ -1028,9 +1033,7 @@ impl Tool for WaitAgentTool {
 
 fn success_bounded_wait(mut result: AgentWaitResult) -> ToolRunResult {
     match serde_json::to_string(&result) {
-        Ok(text) if text.len() <= MAX_DISPLAY_BYTES => {
-            ToolRunResult::new(true, text, "wait_agent")
-        }
+        Ok(text) if text.len() <= MAX_DISPLAY_BYTES => ToolRunResult::new(true, text, "wait_agent"),
         Ok(_) => {
             let timed_out = result.timed_out;
             cap_message_to_json_budget(&mut result.message, MAX_DISPLAY_BYTES, |msg| {

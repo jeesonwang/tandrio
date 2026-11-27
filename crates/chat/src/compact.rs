@@ -103,7 +103,9 @@ pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
     items[search_start..]
         .iter()
         .rposition(|item| match item {
-            ConversationItem::User(user) if !user.interjection && !item.is_environment_context() => {
+            ConversationItem::User(user)
+                if !user.interjection && !item.is_environment_context() =>
+            {
                 !has_fork_boundary || user.prompt_index.is_some()
             }
             ConversationItem::AgentMessage(msg) if msg.kind == AgentMessageKind::Followup => {
@@ -126,8 +128,9 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::BackgroundTaskNotice(_)
-        | ConversationItem::AgentMessage(_) => anchor.is_some_and(|index| i < index),
+        ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_) => {
+            anchor.is_some_and(|index| i < index)
+        }
         ConversationItem::TurnAborted(_) => true,
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
@@ -391,7 +394,10 @@ fn truncate_background_task_notice(
         empty.summary.clear();
         protocol::background_task_notice_fragment(&empty).len()
     };
-    truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(summary_overhead));
+    truncate_notice_field(
+        &mut item.summary,
+        max_bytes.saturating_sub(summary_overhead),
+    );
 
     if protocol::background_task_notice_fragment(item).len() <= max_bytes {
         return;
@@ -437,13 +443,18 @@ fn truncate_background_task_notice(
         }
     }
 
-    if protocol::background_task_notice_fragment(item).len() > max_bytes || item.summary.len() > max_bytes {
+    if protocol::background_task_notice_fragment(item).len() > max_bytes
+        || item.summary.len() > max_bytes
+    {
         let summary_overhead = {
             let mut empty = item.clone();
             empty.summary.clear();
             protocol::background_task_notice_fragment(&empty).len()
         };
-        truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(summary_overhead));
+        truncate_notice_field(
+            &mut item.summary,
+            max_bytes.saturating_sub(summary_overhead),
+        );
     }
 }
 
@@ -684,13 +695,13 @@ pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> 
             if *i <= anchor_idx || *i >= cont_idx {
                 return true;
             }
-            match item {
+            !matches!(
+                item,
                 ConversationItem::Assistant(_)
-                | ConversationItem::ToolResult(_)
-                | ConversationItem::Reasoning(_)
-                | ConversationItem::BackendToolCall(_) => false,
-                _ => true,
-            }
+                    | ConversationItem::ToolResult(_)
+                    | ConversationItem::Reasoning(_)
+                    | ConversationItem::BackendToolCall(_)
+            )
         })
         .map(|(_, item)| item)
         .collect()
@@ -2389,7 +2400,9 @@ mod tests {
         assert!(dropped.contains(&bg_item));
         assert!(dropped.contains(&subagent_item));
         // assistant was dropped because it's not keepable in working tail between user and continuation
-        assert!(!dropped.iter().any(|i| matches!(i, ConversationItem::Assistant(_))));
+        assert!(!dropped
+            .iter()
+            .any(|i| matches!(i, ConversationItem::Assistant(_))));
 
         // 5. merge_rewind_history: preserves BackgroundTaskNotice in archive and live
         let archive = vec![
@@ -2425,13 +2438,14 @@ mod tests {
             body: big_body,
             truncated: false,
         });
-        let bg_notice = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
-            notice_seq: 2,
-            delivery_id: "del-big".into(),
-            entries: vec![],
-            remaining_pending: 0,
-            summary: "bg-summary-".repeat(2_000),
-        });
+        let bg_notice =
+            ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+                notice_seq: 2,
+                delivery_id: "del-big".into(),
+                entries: vec![],
+                remaining_pending: 0,
+                summary: "bg-summary-".repeat(2_000),
+            });
 
         let small_budget = 600;
         let fitted = fit_conversation_to_budget(

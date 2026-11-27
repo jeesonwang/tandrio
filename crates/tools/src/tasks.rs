@@ -226,6 +226,13 @@ impl TaskStatus {
         )
     }
 
+    pub fn is_waiting_for_completion(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Running | TaskStatus::Terminating | TaskStatus::CleanupPending { .. }
+        )
+    }
+
     pub fn as_line(&self) -> String {
         match self {
             TaskStatus::Running => "running".into(),
@@ -409,6 +416,7 @@ impl BackgroundTask {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_handles(
         command: String,
         pgid: i32,
@@ -630,6 +638,7 @@ impl TaskRegistry {
         self.register_reserved_full(reservation, command, pgid, output, description, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_reserved_full(
         &self,
         mut reservation: TaskReservation,
@@ -842,7 +851,7 @@ impl TaskRegistry {
                     .unwrap_or(0);
                 *task.finished_at_ms.lock().expect("finished at") = Some(finished_at_ms);
 
-                let legacy_status = legacy_status_override.unwrap_or_else(|| match &final_reason {
+                let legacy_status = legacy_status_override.unwrap_or(match &final_reason {
                     TerminationReason::Exited(c) => TaskStatus::Exited(*c),
                     TerminationReason::Signaled(s) => TaskStatus::Signaled(*s),
                     TerminationReason::TimedOut
@@ -969,6 +978,7 @@ impl TaskRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_external_reserved(
         &self,
         mut reservation: TaskReservation,
@@ -1301,12 +1311,12 @@ impl TaskRegistry {
             if !task.needs_model_delivery.swap(true, Ordering::AcqRel) {
                 inner.undelivered_count += 1;
             }
-        } else {
-            if inner.log_store.as_ref().map_or(true, |s| {
-                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, true)
-            }) {
-                inner.undelivered_count += 1;
-            }
+        } else if inner
+            .log_store
+            .as_ref()
+            .is_none_or(|s| s.record_snapshot(id).is_none() || s.set_delivery_pending(id, true))
+        {
+            inner.undelivered_count += 1;
         }
         if let Some(store) = &inner.log_store {
             store.set_delivery_pending(id, true);
@@ -1319,12 +1329,12 @@ impl TaskRegistry {
             if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
                 inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
             }
-        } else {
-            if inner.log_store.as_ref().map_or(true, |s| {
-                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, false)
-            }) {
-                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
-            }
+        } else if inner
+            .log_store
+            .as_ref()
+            .is_none_or(|s| s.record_snapshot(id).is_none() || s.set_delivery_pending(id, false))
+        {
+            inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
         }
         if let Some(store) = &inner.log_store {
             store.set_delivery_pending(id, false);
@@ -1338,7 +1348,7 @@ impl TaskRegistry {
 
     pub async fn wait(&self, id: &str, timeout_ms: u64) -> Option<TaskSnapshot> {
         if let Some(snapshot) = self.snapshot(id) {
-            if !snapshot.status.is_running() {
+            if !snapshot.status.is_waiting_for_completion() {
                 return Some(snapshot);
             }
         }
@@ -1385,7 +1395,7 @@ impl TaskRegistry {
                 .iter()
                 .filter(|id| {
                     self.snapshot(id)
-                        .is_some_and(|snap| snap.status.is_running())
+                        .is_some_and(|snap| snap.status.is_waiting_for_completion())
                 })
                 .cloned()
                 .collect();
@@ -1489,7 +1499,9 @@ impl TaskRegistry {
         }
 
         if let Some(handle) = standalone_handle {
-            let reason = self.stop_reason(id).unwrap_or(TerminationReason::UserStopped);
+            let reason = self
+                .stop_reason(id)
+                .unwrap_or(TerminationReason::UserStopped);
             return match terminate_external_handle(&handle, SHUTDOWN_BUDGET).await {
                 Ok(()) => {
                     self.commit_terminal(id, reason, false, false, None);

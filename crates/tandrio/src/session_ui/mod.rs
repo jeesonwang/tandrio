@@ -62,6 +62,8 @@ pub(crate) use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_eve
 #[cfg(test)]
 pub(crate) use overlay_build::reload_model_catalog;
 #[allow(unused_imports)]
+pub(crate) use overlay_build::show_rewind_report;
+#[allow(unused_imports)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
     model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
@@ -80,15 +82,12 @@ pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
     bind_view_session_images, confirm_delete, current_agent_should_drop_permissions,
     drop_agent_permission_asks_for_session, handle_exit_with_warnings, host_session_factory,
-    install_prepared_session, permission_should_drop, queue_permission_ask,
-    reject_compact_message, session_busy, settle_idle_permissions,
-    show_queued_permission, start_session_replace, PreparedSession, ReplaceBusy,
-    SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
-    UninstalledHandleGuard,
+    install_prepared_session, permission_should_drop, queue_permission_ask, reject_compact_message,
+    session_busy, settle_idle_permissions, show_queued_permission, start_session_replace,
+    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
+    SessionReplaceRequest, UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
-#[allow(unused_imports)]
-pub(crate) use overlay_build::show_rewind_report;
 
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {

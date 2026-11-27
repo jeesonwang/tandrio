@@ -5010,7 +5010,10 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
         .id
         .clone();
     let _ = v.handle_crossterm(key_code(KeyCode::Enter));
-    let long_log = (0..30).map(|i| format!("log line {i}")).collect::<Vec<_>>().join("\n");
+    let long_log = (0..30)
+        .map(|i| format!("log line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
         owner_session_id: Some("sess-root".into()),
         page: tools::TaskLogPage {
@@ -5070,7 +5073,9 @@ fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
         needs_model_delivery: false,
         origin_branch_active: false,
     };
-    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: vec![task] }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![task],
+    }));
     let _ = v.handle_crossterm(key_code(KeyCode::Enter));
     v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
         owner_session_id: Some("sess-root".into()),
@@ -5109,7 +5114,9 @@ fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
 #[test]
 fn opening_delete_or_rewind_dismisses_tasks_and_prioritizes_key_handling() {
     let mut v = TuiView::headless_for_test(90, 24);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Tasks));
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
@@ -5120,7 +5127,9 @@ fn opening_delete_or_rewind_dismisses_tasks_and_prioritizes_key_handling() {
     );
 
     // Even if Tasks and Delete are simultaneously present, Enter/Esc must route to Delete first.
-    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Tasks));
     assert!(v.overlay_open(OverlayKind::Delete));
     let ev = v.handle_crossterm(key_code(KeyCode::Esc));
@@ -5132,13 +5141,17 @@ fn opening_delete_or_rewind_dismisses_tasks_and_prioritizes_key_handling() {
 fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permission_priority() {
     // 1. Opening Delete / Rewind dismisses mcps, skills, resume, and each other.
     let mut v = TuiView::headless_for_test(90, 24);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: Vec::new() }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Mcps));
     v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
     assert!(v.overlay_open(OverlayKind::Delete));
     assert!(!v.overlay_open(OverlayKind::Mcps));
 
-    v.overlay(OverlayCommand::Open(OverlayOpen::Skills { items: Vec::new() }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Skills));
     v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
         target: 1,
@@ -5158,12 +5171,16 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
 
     // 2. If a modal (e.g. Mcps) and Delete coexist simultaneously, frame hides modal so Delete card is visible,
     //    Paste & PageUp do not leak into the modal, and LeftDown routes to Delete instead of modal.
-    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: Vec::new() }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Mcps) && v.overlay_open(OverlayKind::Delete));
     v.draw().unwrap();
     assert!(buffer_has(&v, "Delete this session permanently?"));
     assert!(!buffer_has(&v, "MCP Servers"));
-    assert!(v.handle_crossterm(Event::Paste("leak-query".into())).is_none());
+    assert!(v
+        .handle_crossterm(Event::Paste("leak-query".into()))
+        .is_none());
     assert!(v.overlays.modal_list.query.is_empty());
     let card = v.geometry.card_layout.as_ref().unwrap().outer;
     let click_ev = v.handle_crossterm(Event::Mouse(crossterm::event::MouseEvent {
@@ -5178,7 +5195,10 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
         row: card.y + 1,
         modifiers: KeyModifiers::NONE,
     }));
-    assert!(click_ev.is_none(), "click on Delete must not close or leak to modal");
+    assert!(
+        click_ev.is_none(),
+        "click on Delete must not close or leak to modal"
+    );
     assert!(v.overlay_open(OverlayKind::Delete));
 
     // 3. On a tiny terminal (< 20 cols) with modal open underneath, permission card still scrolls on wheel.
@@ -5186,7 +5206,8 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
     small.overlay(OverlayCommand::Open(OverlayOpen::Help {
         session_id: "s".into(),
     }));
-    let long_cmd = "echo line1 && echo line2 && echo line3 && echo line4 && echo line5 && echo line6";
+    let long_cmd =
+        "echo line1 && echo line2 && echo line3 && echo line4 && echo line5 && echo line6";
     small.set_permission_ask(Some(("bash", long_cmd)));
     small.draw().unwrap();
     // First ScrollDown expands the collapsed permission card; second scrolls its body.

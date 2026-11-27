@@ -266,11 +266,13 @@ struct OutputBudgetCheck<'a> {
 
 /// A preallocated source is consumed on either failure; callers only need its
 /// classification, not another large owned event in the error value.
+#[allow(dead_code)]
 pub(crate) enum ReservedSendError {
     Closed,
     Budget,
 }
 impl ReservedSendError {
+    #[allow(dead_code)]
     pub(crate) fn is_budget(&self) -> bool {
         matches!(self, Self::Budget)
     }
@@ -3385,6 +3387,7 @@ impl WeakSessionEventSender {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prepare_notice_source(
         &self,
         workspace: Option<&Arc<protocol::ContentWorkspace>>,
@@ -3412,6 +3415,7 @@ impl WeakSessionEventSender {
 
     /// The caller has paid the independent outer clone before constructing it.
     /// Its exact source token carries the same processing workspace onward.
+    #[allow(dead_code)]
     pub(crate) fn send_prepaid(
         &self,
         event: SessionEvent,
@@ -3483,6 +3487,7 @@ impl WeakSessionEventSender {
 
     /// Carry the caller's source reservation without inheriting a processing
     /// workspace. Ordinary events still run their normal Prepared estimator.
+    #[allow(dead_code)]
     pub(crate) fn send_reserved(
         &self,
         event: SessionEvent,

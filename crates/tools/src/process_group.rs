@@ -111,18 +111,14 @@ pub fn spawn_pgid_leader_with_pipes(
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
 
-    let stdout = child.stdout.take().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            "missing stdout pipe from spawned child",
-        )
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            "missing stderr pipe from spawned child",
-        )
-    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout pipe from spawned child"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr pipe from spawned child"))?;
 
     let stdout_fd = OwnedFd::from(stdout);
     let stderr_fd = OwnedFd::from(stderr);
@@ -291,15 +287,12 @@ pub async fn terminate_controlled_pgid(
     let pgid = guard.pgid();
     let leader_pid = guard.leader_pid();
 
-    match pgid_has_live_members(pgid, leader_pid) {
-        Ok(false) => {
-            return PgidCleanupOutcome {
-                cleanup_unconfirmed: false,
-                pgid,
-                live_descendants_killed: false,
-            };
-        }
-        Ok(true) | Err(_) => {}
+    if let Ok(false) = pgid_has_live_members(pgid, leader_pid) {
+        return PgidCleanupOutcome {
+            cleanup_unconfirmed: false,
+            pgid,
+            live_descendants_killed: false,
+        };
     }
 
     if !grace_already_elapsed {
@@ -354,16 +347,13 @@ pub async fn terminate_controlled_pgid(
 
 pub fn reap_leader(guard: &mut ChildOwnershipGuard) -> io::Result<ExitStatus> {
     if guard.reaped {
-        return Err(io::Error::new(io::ErrorKind::Other, "already reaped"));
+        return Err(io::Error::other("already reaped"));
     }
     guard.reaped = true;
     if let Some(mut child) = guard.child.take() {
         child.wait()
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "child process handle missing or consumed",
-        ))
+        Err(io::Error::other("child process handle missing or consumed"))
     }
 }
 

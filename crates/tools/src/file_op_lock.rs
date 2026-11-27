@@ -132,7 +132,7 @@ impl FileOpLock {
             Some(path) => inner
                 .active_writers
                 .iter()
-                .any(|(&id, active_path)| active_path == path && held(id)),
+                .any(|(&id, active_path)| Path::new(path).starts_with(active_path) && held(id)),
             None => false,
         }
     }
@@ -159,7 +159,10 @@ impl FileOpLock {
         let id = self.alloc_id();
         let mut inner = self.lock_inner();
         let blocked = inner.conflicts_with_active(&kind)
-            || inner.wait_queue.iter().any(|w| w.kind.conflicts_with(&kind));
+            || inner
+                .wait_queue
+                .iter()
+                .any(|w| w.kind.conflicts_with(&kind));
         if blocked {
             let (tx, rx) = oneshot::channel();
             inner.wait_queue.push_back(QueuedWaiter { id, kind, tx });
@@ -202,6 +205,9 @@ impl FileOpLock {
     }
 
     pub async fn wait_for_shared_path(&self, path: &str) -> FileOpLockGuard {
+        if self.held_by_current_task(Some(path)) {
+            return self.guard(0, false);
+        }
         self.reserve_shared_path(path).wait().await
     }
 
@@ -302,7 +308,10 @@ pub struct FileOpLockReleaser {
 
 impl FileOpLockReleaser {
     pub fn release_if_active(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed_reader = inner.active_path_readers.remove(&self.id).is_some();
         let removed_writer = inner.active_writers.remove(&self.id).is_some();
         let removed_exclusive = if inner.exclusive_owner == Some(self.id) {
@@ -359,11 +368,12 @@ impl LockInner {
             }
             WaitKind::WritePath(p) => {
                 self.active_writers.values().any(|w| paths_overlap(w, p))
-                    || self.active_path_readers.values().any(|r| paths_overlap(r, p))
+                    || self
+                        .active_path_readers
+                        .values()
+                        .any(|r| paths_overlap(r, p))
             }
-            WaitKind::SharedPath(p) => {
-                self.active_writers.values().any(|w| paths_overlap(w, p))
-            }
+            WaitKind::SharedPath(p) => self.active_writers.values().any(|w| paths_overlap(w, p)),
         }
     }
 
@@ -375,7 +385,10 @@ impl LockInner {
             }
             let cand_kind = &self.wait_queue[i].kind;
             let blocked = self.conflicts_with_active(cand_kind)
-                || self.wait_queue.range(..i).any(|ahead| ahead.kind.conflicts_with(cand_kind));
+                || self
+                    .wait_queue
+                    .range(..i)
+                    .any(|ahead| ahead.kind.conflicts_with(cand_kind));
             if blocked {
                 if matches!(cand_kind, WaitKind::Exclusive) {
                     break;
@@ -1232,9 +1245,10 @@ mod tests {
         drop((g_b, g_c));
         drop(g_a);
 
-        let g_blocked = tokio::time::timeout(std::time::Duration::from_millis(50), p_blocked.wait())
-            .await
-            .expect("p_blocked acquires after g_a dropped");
+        let g_blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(50), p_blocked.wait())
+                .await
+                .expect("p_blocked acquires after g_a dropped");
         drop(g_blocked);
     }
 
@@ -1245,9 +1259,10 @@ mod tests {
 
         let p_sibling = mgr.reserve_write_path("/ws/src2/main.rs");
         assert!(p_sibling.is_ready());
-        let g_sibling = tokio::time::timeout(std::time::Duration::from_millis(50), p_sibling.wait())
-            .await
-            .expect("sibling acquires immediately");
+        let g_sibling =
+            tokio::time::timeout(std::time::Duration::from_millis(50), p_sibling.wait())
+                .await
+                .expect("sibling acquires immediately");
         drop(g_sibling);
 
         let p_nested = mgr.reserve_write_path("/ws/src/main.rs");

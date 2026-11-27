@@ -690,12 +690,7 @@ mod tests {
                 ("/queue", "Review queued prompts", "/queue ", ""),
                 ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
                 ("/settings", "Change session preferences", "/settings ", ""),
-                (
-                    "/tasks",
-                    "List and manage background tasks",
-                    "/tasks ",
-                    ""
-                ),
+                ("/tasks", "List and manage background tasks", "/tasks ", ""),
                 ("/exit", "Quit the application", "/exit ", ""),
             ]
         );

@@ -132,11 +132,7 @@ impl NodeInbox {
 
     pub fn peek_body(&self, message_id: Option<&str>) -> Option<String> {
         if let Some(id) = message_id {
-            if let Some(found) = self
-                .pending
-                .iter()
-                .find(|env| env.draft.message_id == id)
-            {
+            if let Some(found) = self.pending.iter().find(|env| env.draft.message_id == id) {
                 return Some(found.draft.body.clone());
             }
         }
@@ -242,7 +238,8 @@ impl NodeActivityLog {
     /// Never skips held `Queue` items, `inbox_seq == None` (sibling summaries), or newer undelivered mail.
     pub fn mark_delivered_seen_for_messages(&mut self, delivered_message_ids: &[String]) {
         if !delivered_message_ids.is_empty() {
-            let incoming: HashSet<&str> = delivered_message_ids.iter().map(String::as_str).collect();
+            let incoming: HashSet<&str> =
+                delivered_message_ids.iter().map(String::as_str).collect();
             for ev in &self.events {
                 if ev.activity_seq <= self.cursor {
                     continue;
@@ -352,9 +349,18 @@ mod tests {
     #[test]
     fn inbox_timing_holds_queue_until_turn_end_and_close_requires_steer_to_continue() {
         let mut inbox = NodeInbox::default();
-        let s1 = inbox.enqueue(draft("m-note", AgentMessageKind::Message), DeliveryTiming::Note);
-        let s2 = inbox.enqueue(draft("m-queue", AgentMessageKind::Followup), DeliveryTiming::Queue);
-        let s3 = inbox.enqueue(draft("m-steer", AgentMessageKind::Followup), DeliveryTiming::Steer);
+        let s1 = inbox.enqueue(
+            draft("m-note", AgentMessageKind::Message),
+            DeliveryTiming::Note,
+        );
+        let s2 = inbox.enqueue(
+            draft("m-queue", AgentMessageKind::Followup),
+            DeliveryTiming::Queue,
+        );
+        let s3 = inbox.enqueue(
+            draft("m-steer", AgentMessageKind::Followup),
+            DeliveryTiming::Steer,
+        );
 
         assert_eq!(inbox.pending_followup_count(), 2);
         assert!(inbox.has_pending_followup());
@@ -574,8 +580,14 @@ mod tests {
         let mut log = NodeActivityLog::default();
 
         let s1 = inbox.enqueue(draft("m1", AgentMessageKind::Message), DeliveryTiming::Note);
-        let s2 = inbox.enqueue(draft("m2", AgentMessageKind::Followup), DeliveryTiming::Queue);
-        let s3 = inbox.enqueue(draft("m3", AgentMessageKind::Followup), DeliveryTiming::Steer);
+        let s2 = inbox.enqueue(
+            draft("m2", AgentMessageKind::Followup),
+            DeliveryTiming::Queue,
+        );
+        let s3 = inbox.enqueue(
+            draft("m3", AgentMessageKind::Followup),
+            DeliveryTiming::Steer,
+        );
 
         let a1 = log.push(
             Some(s1),

@@ -1140,7 +1140,9 @@ async fn child_explicit_discovery_does_not_keep_disk_skills() {
     let finished_flag = Arc::clone(&finished);
     let child_cwd = cwd.clone();
     let create = tokio::spawn(async move {
-        let result = factory.create(child_spawn_req(child_config(child_cwd))).await;
+        let result = factory
+            .create(child_spawn_req(child_config(child_cwd)))
+            .await;
         finished_flag.store(true, Ordering::SeqCst);
         result
     });
@@ -1173,14 +1175,11 @@ async fn child_explicit_discovery_does_not_keep_disk_skills() {
     let mut failing = child_config(cwd.clone());
     failing.skills.paths = vec!["~".into()];
     failing.reload_spec.skills = failing.skills.clone();
-    let failed = ChildSessionFactory::new(
-        parent.permission(),
-        dir.path().join("failed-children"),
-    )
-    .with_inherited(parent.inheritance().expect("inheritance"))
-    .with_sampler_factory(|_| scripted_handle(vec![]).0)
-    .create(child_spawn_req(failing))
-    .await;
+    let failed = ChildSessionFactory::new(parent.permission(), dir.path().join("failed-children"))
+        .with_inherited(parent.inheritance().expect("inheritance"))
+        .with_sampler_factory(|_| scripted_handle(vec![]).0)
+        .create(child_spawn_req(failing))
+        .await;
     if let Ok((handle, _)) = failed {
         let names: Vec<_> = handle
             .skills_status()
@@ -2385,7 +2384,10 @@ async fn workspace_scope_handles_session_preserves_distinct_child_discovery_back
     let factory = ChildSessionFactory::new(parent.permission(), root.join("children"))
         .with_inherited(inherited)
         .with_sampler_factory(|_| scripted_handle(vec![]).0);
-    let (child, _) = factory.create(child_spawn_req(child_config(cwd))).await.unwrap();
+    let (child, _) = factory
+        .create(child_spawn_req(child_config(cwd)))
+        .await
+        .unwrap();
     let history = child.items().await.unwrap();
     let text = history
         .iter()
@@ -2612,9 +2614,10 @@ async fn workspace_scope_synthetic_never_becomes_authorized_in_descendants() {
         inherited.authorized_workspace, None,
         "legacy fallback must remain unknown"
     );
-    let grandchild_factory = ChildSessionFactory::new(child.permission(), root.join("grandchildren"))
-        .with_inherited(inherited)
-        .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let grandchild_factory =
+        ChildSessionFactory::new(child.permission(), root.join("grandchildren"))
+            .with_inherited(inherited)
+            .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
     let (grandchild, _) = grandchild_factory
         .create(child_spawn_req(child_config(root)))
         .await

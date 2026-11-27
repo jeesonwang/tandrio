@@ -411,10 +411,9 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
     let mut invalidate = false;
     for item in items {
         let (key, notice_seq) = match item {
-            ConversationItem::BackgroundTaskNotice(notice) => (
-                bg_task_notice_key(&notice.delivery_id),
-                notice.notice_seq,
-            ),
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                (bg_task_notice_key(&notice.delivery_id), notice.notice_seq)
+            }
             ConversationItem::AgentMessage(msg) => (
                 agent_message_dedup_key(
                     msg.kind,

@@ -54,10 +54,7 @@ pub fn resolve_can_background_bash(
     parent_can_background_bash && role.can_background_bash && effective_scope.allows("bash")
 }
 
-pub fn tighten_scope_for_background_bash(
-    scope: ToolScope,
-    can_background_bash: bool,
-) -> ToolScope {
+pub fn tighten_scope_for_background_bash(scope: ToolScope, can_background_bash: bool) -> ToolScope {
     if can_background_bash {
         scope
     } else {
@@ -221,16 +218,14 @@ fn find_route_by_token(
     let fallback = [parent_route.clone()];
     let candidates: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
 
-    if let Some(route) = candidates.iter().find(|r| {
-        !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token
-    }) {
+    if let Some(route) = candidates
+        .iter()
+        .find(|r| !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token)
+    {
         return Ok(route.clone());
     }
 
-    let by_model: Vec<&RouteSnapshot> = candidates
-        .iter()
-        .filter(|r| r.model_id == token)
-        .collect();
+    let by_model: Vec<&RouteSnapshot> = candidates.iter().filter(|r| r.model_id == token).collect();
     if by_model.len() == 1 {
         return Ok(by_model[0].clone());
     }
@@ -404,12 +399,11 @@ pub(crate) fn build_child_config_for_spawn_with_source(
             selector: format!("provider:{}", route.route_name),
             revision: definition_fingerprint(""),
         };
-        reload_spec.credential_refs =
-            if route.endpoint.auth_scheme == protocol::AuthScheme::None {
-                Vec::new()
-            } else {
-                vec![CredentialRef::Unavailable]
-            };
+        reload_spec.credential_refs = if route.endpoint.auth_scheme == protocol::AuthScheme::None {
+            Vec::new()
+        } else {
+            vec![CredentialRef::Unavailable]
+        };
     }
     reload_spec.role_name = role.name.clone();
     reload_spec.role_instructions = role.instructions.clone();
@@ -448,6 +442,7 @@ pub(crate) struct ChildBridgeOverrides {
     pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_child_tool_bridge_and_agent(
     config: &ChildSessionConfig,
     file_op_lock: FileOpLock,
@@ -473,8 +468,7 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (Agent, Arc<ToolBridge>) {
-    let effective_can_bg =
-        config.can_background_bash && config.effective_tool_scope.allows("bash");
+    let effective_can_bg = config.can_background_bash && config.effective_tool_scope.allows("bash");
     let effective_scope = tighten_scope_for_max_resident(
         tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
         config.reload_spec.max_resident_subagents,
@@ -555,6 +549,7 @@ pub(crate) fn preview_child_agent_surface_with(
 
 /// Builds a preview `ToolBridge` + `Agent` to compute the child's exact system prompt,
 /// `<environment_context>`, and `ToolSpec` definitions before `spawn_forked`.
+#[allow(dead_code)]
 pub(crate) fn preview_child_agent_surface(
     config: &ChildSessionConfig,
     agent_path: &str,
@@ -585,12 +580,8 @@ pub fn build_child_initial_items(
         return Ok(items);
     }
 
-    let boundary = agent::render_fork_boundary_message(
-        agent_path,
-        child_session_id,
-        role_name,
-        initial_task,
-    );
+    let boundary =
+        agent::render_fork_boundary_message(agent_path, child_session_id, role_name, initial_task);
     items.push(ConversationItem::system_reminder(boundary));
 
     for item in parent_items {
@@ -857,8 +848,9 @@ pub fn preflight_child_request(
     let mut dry_run_items = filtered_full.items;
     replace_path_images_with_dry_run_url(&mut dry_run_items);
     let reasoning = reasoning_request_for_route(route, thinking_level);
-    let dry_run_req = ConversationRequest::new(provider_scope.clone(), dry_run_items, tool_defs.to_vec())
-        .with_reasoning(reasoning);
+    let dry_run_req =
+        ConversationRequest::new(provider_scope.clone(), dry_run_items, tool_defs.to_vec())
+            .with_reasoning(reasoning);
     dry_run_encode(route, &dry_run_req)?;
 
     // 2. Validate that the minimum non-compactable skeleton fits within the child's context_window.
@@ -933,10 +925,7 @@ fn reasoning_request_for_route(
     }
 }
 
-fn dry_run_encode(
-    route: &RouteSnapshot,
-    req: &ConversationRequest,
-) -> Result<(), SubagentError> {
+fn dry_run_encode(route: &RouteSnapshot, req: &ConversationRequest) -> Result<(), SubagentError> {
     let max_tokens = Some(route.endpoint.max_completion_tokens);
     let encoded = match route.endpoint.api_backend {
         ApiBackend::ChatCompletions => {
@@ -1071,8 +1060,8 @@ mod tests {
     use chat::ChatStateHandle;
     use protocol::{
         AgentMessageDraft, AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme,
-        ConversationItem, ImageRef, RouteItem, SessionMetaItem, ThinkingLevel, ToolCall,
-        ToolSpec, TurnAbortedItem, UserItem,
+        ConversationItem, ImageRef, RouteItem, SessionMetaItem, ThinkingLevel, ToolCall, ToolSpec,
+        TurnAbortedItem, UserItem,
     };
     use sampler::EndpointUpdate;
     use tools::{
@@ -1083,6 +1072,7 @@ mod tests {
     use super::*;
     use crate::session::RouteSnapshot;
 
+    #[allow(clippy::too_many_arguments)]
     fn test_route(
         route_name: &str,
         model_id: &str,
@@ -1128,7 +1118,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fork_all_places_system_reminder_boundary_retains_unclosed_calls_strips_meta_route_prompt_index_and_copies_images() {
+    async fn fork_all_places_system_reminder_boundary_retains_unclosed_calls_strips_meta_route_prompt_index_and_copies_images(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let parent_jsonl = dir.path().join("parent-1.jsonl");
         let parent_img_dir = chat::image_dir_for(&parent_jsonl);
@@ -1140,7 +1131,7 @@ mod tests {
             178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
             130,
         ];
-        std::fs::write(&img1_path, &tiny_png).unwrap();
+        std::fs::write(&img1_path, tiny_png).unwrap();
 
         let sub_dir = dir.path().join("subagents").join("parent-1");
         std::fs::create_dir_all(&sub_dir).unwrap();
@@ -1222,9 +1213,9 @@ mod tests {
         match &initial_items[2] {
             ConversationItem::SystemReminder(rem) => {
                 assert!(rem.content.starts_with("<fork_context"));
-                assert!(rem
-                    .content
-                    .contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"));
+                assert!(rem.content.contains(
+                    "以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"
+                ));
                 assert!(rem.content.contains(child_id));
                 assert!(rem.content.contains("/root/build"));
                 assert!(rem.content.contains("worker"));
@@ -1234,12 +1225,12 @@ mod tests {
         }
 
         // Stripped items: parent System, parent env User, SessionMeta, Route.
-        assert!(!initial_items
-            .iter()
-            .any(|item| matches!(item, ConversationItem::System(s) if s.content == "PARENT-SYSTEM")));
-        assert!(!initial_items
-            .iter()
-            .any(|item| matches!(item, ConversationItem::User(u) if u.content.contains("parent-env"))));
+        assert!(!initial_items.iter().any(
+            |item| matches!(item, ConversationItem::System(s) if s.content == "PARENT-SYSTEM")
+        ));
+        assert!(!initial_items.iter().any(
+            |item| matches!(item, ConversationItem::User(u) if u.content.contains("parent-env"))
+        ));
         assert!(!initial_items
             .iter()
             .any(|item| matches!(item, ConversationItem::SessionMeta(_))));
@@ -1327,7 +1318,8 @@ mod tests {
     }
 
     #[test]
-    fn role_tool_scope_strips_coordination_when_can_delegate_false_tightens_policy_and_enforces_model_effort_precedence() {
+    fn role_tool_scope_strips_coordination_when_can_delegate_false_tightens_policy_and_enforces_model_effort_precedence(
+    ) {
         let leaf_none_tools = AgentRole {
             name: "leaf".to_string(),
             description: "Leaf role".to_string(),
@@ -1374,7 +1366,11 @@ mod tests {
             ApiBackend::Responses,
             true,
             Some(ThinkingLevel::Medium),
-            &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+            &[
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ],
             128_000,
             true,
         );
@@ -1574,7 +1570,8 @@ mod tests {
     }
 
     #[test]
-    fn preflight_rejects_oversized_skeleton_and_accepts_oversized_inherited_history_for_compaction() {
+    fn preflight_rejects_oversized_skeleton_and_accepts_oversized_inherited_history_for_compaction()
+    {
         let route_tiny = test_route(
             "openai",
             "tiny-model",
@@ -1794,8 +1791,12 @@ mod tests {
             None,
             None,
         );
-        let (exp_sys, _, exp_defs) =
-            preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(Arc::clone(&slot)));
+        let (exp_sys, _, exp_defs) = preview_child_agent_surface(
+            &explorer_cfg,
+            "/root/e",
+            &catalog,
+            Some(Arc::clone(&slot)),
+        );
         for coord in AGENT_COORDINATION_TOOLS {
             assert!(!exp_defs.iter().any(|t| t.name == *coord));
             assert!(!exp_sys.contains(coord));
@@ -1853,8 +1854,12 @@ mod tests {
             &catalog,
             Some(Arc::clone(&slot)),
         );
-        let coord_caps =
-            build_child_capabilities(&coord_child_cfg, "/root/coord_child", &coord_bridge, &catalog);
+        let coord_caps = build_child_capabilities(
+            &coord_child_cfg,
+            "/root/coord_child",
+            &coord_bridge,
+            &catalog,
+        );
         assert!(coord_caps.available_roles.is_empty());
         assert!(coord_caps.available_models.is_empty());
         assert!(!coord_agent.system_prompt.contains("- Available roles:"));
@@ -1882,7 +1887,9 @@ mod tests {
             None,
         );
         assert!(!zero_child_cfg.effective_tool_scope.allows("spawn_agent"));
-        assert!(zero_child_cfg.effective_tool_scope.allows("send_agent_message"));
+        assert!(zero_child_cfg
+            .effective_tool_scope
+            .allows("send_agent_message"));
         let (zero_agent, zero_bridge) = build_child_tool_bridge_and_agent(
             &zero_child_cfg,
             FileOpLock::new(),
@@ -1964,7 +1971,10 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert!(!nd_coord_names.contains("spawn_agent"), "{nd_coord_names:?}");
+        assert!(
+            !nd_coord_names.contains("spawn_agent"),
+            "{nd_coord_names:?}"
+        );
         for kept in ["send_agent_message", "wait_agent", "list_agents"] {
             assert!(
                 nd_coord_names.contains(kept),

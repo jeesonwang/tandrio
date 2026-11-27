@@ -197,11 +197,7 @@ fn sdk_keys() -> BTreeSet<MethodKey> {
         }
     }
     for version in [1, 2] {
-        for method in [
-            "_tandrio/queue",
-            "_tandrio/steer",
-            "_tandrio/tasks/kill",
-        ] {
+        for method in ["_tandrio/queue", "_tandrio/steer", "_tandrio/tasks/kill"] {
             expected.insert(MethodKey::new(version, "agent", method, "request"));
         }
     }

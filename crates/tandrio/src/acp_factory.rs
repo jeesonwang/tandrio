@@ -371,7 +371,7 @@ impl SessionFactory for TandrioSessionFactory {
                 "session workspace manifest could not be persisted",
             ));
         }
-        runtime_from_handle(handle, bindings.workspace)
+        runtime_from_handle(handle, bindings.workspace).await
     }
 
     async fn catalog(&self, context: &FactoryContext) -> acp::AcpResult<Vec<RouteSnapshot>> {
@@ -522,14 +522,20 @@ fn child_sampler(config: &ChildSessionConfig, access: Arc<dyn SamplingAccess>) -
     SamplerHandle::spawn_with_access(built, access)
 }
 
-fn runtime_from_handle(
+async fn runtime_from_handle(
     handle: SessionHandle,
     workspace: protocol::WorkspaceIdentity,
 ) -> acp::AcpResult<RuntimeSession> {
     let session_id = handle.session_id();
     let path = handle.session_path();
-    let journal = chat::ProjectionJournal::open(&path)
-        .map_err(|error| ProtocolError::internal(error.to_string()))?;
+    let journal = match chat::ProjectionJournal::open(&path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            let _ = handle.shutdown().await;
+            let _ = handle.shutdown_history().await;
+            return Err(ProtocolError::internal(error.to_string()));
+        }
+    };
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs().to_string())
@@ -708,7 +714,14 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         }
     };
     let config_file = crate::config::config_path(&state_dir);
-    let text = std::fs::read_to_string(&config_file).ok();
+    let text = match std::fs::read_to_string(&config_file) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!("invalid ACP configuration: {error}");
+            return 2;
+        }
+    };
     let acp_cfg = match load_acp_config(text.as_deref(), &state_dir, config_file.parent()) {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -961,19 +974,40 @@ fn connection_ended(message: &str) -> bool {
         || lower.contains("broken pipe")
 }
 
+fn push_secret(secrets: &mut Vec<String>, value: &str) {
+    if value.len() >= 6 && !secrets.iter().any(|existing| existing == value) {
+        secrets.push(value.to_string());
+    }
+}
+
 fn secret_values(cfg: &AppConfig) -> Vec<String> {
     let mut secrets = Vec::new();
-    if let Some(key) = cfg.api_key.clone().filter(|key| key.len() >= 6) {
-        secrets.push(key);
+    if let Some(key) = &cfg.api_key {
+        push_secret(&mut secrets, key);
     }
     for (_, value) in &cfg.headers {
-        if value.len() >= 6 {
-            secrets.push(value.clone());
-        }
+        push_secret(&mut secrets, value);
     }
     for (_, value) in &cfg.query_params {
-        if value.len() >= 6 {
-            secrets.push(value.clone());
+        push_secret(&mut secrets, value);
+    }
+    for provider in &cfg.catalog.providers {
+        if let Some(key) = &provider.api_key {
+            push_secret(&mut secrets, key);
+        }
+        for (_, value) in &provider.headers {
+            push_secret(&mut secrets, value);
+        }
+        for (_, value) in &provider.query_params {
+            push_secret(&mut secrets, value);
+        }
+    }
+    for server in cfg.mcp_servers.values() {
+        for value in server.headers.values() {
+            push_secret(&mut secrets, value);
+        }
+        for value in server.env.values() {
+            push_secret(&mut secrets, value);
         }
     }
     secrets

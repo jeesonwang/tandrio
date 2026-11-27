@@ -1625,10 +1625,7 @@ printf '%s\n' '---' 'name: remote-demo-skill' 'description: Remote workspace ski
         json!(PathBuf::from(&docker)), args, json!(root), json!(root)).unwrap();
     drop(config);
 
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -1756,10 +1753,7 @@ async fn remote_helper_executes_without_client_terminal_and_keeps_shell_state() 
         json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_tandrio-acp-helper"))),
         json!(helper_root)).unwrap();
     drop(config);
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -1833,10 +1827,7 @@ async fn remote_helper_background_process_is_reaped_on_session_close() {
         json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_tandrio-acp-helper"))),
         json!(helper_root)).unwrap();
     drop(config);
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -1930,10 +1921,7 @@ async fn remote_helper_v2_streams_terminal_and_completes() {
         json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_tandrio-acp-helper"))),
         json!(helper_root)).unwrap();
     drop(config);
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -2057,10 +2045,7 @@ async fn native_v2_terminal_stream_preserves_binary_bytes() {
     }]},"finish_reason":"tool_calls"}]}).to_string());
     let mock = Mock::spawn_with([bash, Script::Text("native completed".into())]).await;
     write_config(state.path(), &mock.url, "native-test-secret");
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -2203,10 +2188,7 @@ async fn remote_helper_runs_and_reaps_commands_in_isolated_linux_namespace() {
         json!(PathBuf::from(&docker)), service_args, json!(root), json!(root),
         json!(PathBuf::from(&docker)), helper_args).unwrap();
     drop(config);
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     let init = agent
         .call(
             "initialize",
@@ -2414,10 +2396,7 @@ async fn v1_client_terminal_uses_remote_helper_in_isolated_linux_namespace() {
     write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'linux-v1'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nargs = {}\n",
         json!(PathBuf::from(&docker)), service_args, json!(root), json!(root), json!(PathBuf::from(&docker)), helper_args).unwrap();
     drop(config);
-    let mut agent = Agent::spawn(
-        &PathBuf::from(env!("CARGO_BIN_EXE_tandrio")),
-        state.path(),
-    );
+    let mut agent = Agent::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_tandrio")), state.path());
     agent.docker_terminal = Some(DockerTerminalClient {
         docker: docker.into(),
         container: container.clone(),

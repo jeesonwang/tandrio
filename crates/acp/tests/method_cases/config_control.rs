@@ -646,9 +646,7 @@ pub async fn run(flavor: ProtocolFlavor) -> Report {
         )
         .await;
         let opened = off.open().await;
-        assert!(opened["result"]["_meta"]["tandrio"]
-            .get("models")
-            .is_none());
+        assert!(opened["result"]["_meta"]["tandrio"].get("models").is_none());
         let before = public_config(&off.state().await);
         let denied = off
             .call(

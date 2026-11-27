@@ -502,7 +502,9 @@ fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
     assert!(action_text(&v, 80).contains("Ctrl+B Background"));
 
     // Modal open hides hint
-    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: Vec::new(),
+    }));
     assert_no_actions(&v, &["Ctrl+B Background"]);
     v.close_modal();
     assert!(action_text(&v, 80).contains("Ctrl+B Background"));

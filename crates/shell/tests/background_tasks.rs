@@ -24,7 +24,8 @@ use protocol::{
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
     format_runtime_compaction_reminder, AgentHost, DeliveryState, FollowUpRoute, RewindReport,
-    SessionCommand, SessionEvent, SessionHandle, SessionTaskCoordinator, SessionWiring, TurnOutcome,
+    SessionCommand, SessionEvent, SessionHandle, SessionTaskCoordinator, SessionWiring,
+    TurnOutcome,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -158,7 +159,12 @@ async fn item1_mode_matrix_block_until_zero_events() {
 
     let mut ev = s.handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&s.handle, "p1", "run bg").await;
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "started bg".into() });
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "started bg".into()
+        }
+    );
 
     let mut saw_started = false;
     let mut saw_delta = false;
@@ -186,7 +192,10 @@ async fn item1_mode_matrix_block_until_zero_events() {
 
     assert!(saw_started, "TaskStarted must be emitted");
     assert!(saw_delta, "ToolOutputDelta must contain output");
-    assert!(saw_completed, "TaskCompleted must be emitted with Exited(0)");
+    assert!(
+        saw_completed,
+        "TaskCompleted must be emitted with Exited(0)"
+    );
 }
 
 #[tokio::test]
@@ -206,7 +215,12 @@ async fn item1_mode_matrix_block_until_zero() {
 
     let mut ev = s.handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&s.handle, "p1", "run b0").await;
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "b0 started".into() });
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "b0 started".into()
+        }
+    );
 
     let mut saw_completed = false;
     let _ = timeout(Duration::from_secs(5), async {
@@ -220,7 +234,10 @@ async fn item1_mode_matrix_block_until_zero() {
     })
     .await;
 
-    assert!(saw_completed, "TaskCompleted must be emitted after block_until_ms=0 handoff");
+    assert!(
+        saw_completed,
+        "TaskCompleted must be emitted after block_until_ms=0 handoff"
+    );
 }
 
 #[tokio::test]
@@ -243,8 +260,16 @@ async fn item1_mode_matrix_block_until_positive_no_120s_timeout() {
     let outcome = prompt_and_wait(&s.handle, "p1", "run bpos").await;
     let elapsed = start.elapsed();
 
-    assert!(elapsed < Duration::from_secs(2), "Turn should finish without 120s timeout");
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "bpos started".into() });
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "Turn should finish without 120s timeout"
+    );
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "bpos started".into()
+        }
+    );
 
     let mut saw_completed = false;
     let _ = timeout(Duration::from_secs(5), async {
@@ -258,7 +283,10 @@ async fn item1_mode_matrix_block_until_positive_no_120s_timeout() {
     })
     .await;
 
-    assert!(saw_completed, "TaskCompleted must be emitted after block_until_ms handoff");
+    assert!(
+        saw_completed,
+        "TaskCompleted must be emitted after block_until_ms handoff"
+    );
 }
 
 #[tokio::test]
@@ -278,7 +306,12 @@ async fn item1_mode_matrix_explicit_timeout() {
 
     let mut ev = s.handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&s.handle, "p1", "run bg timeout").await;
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "started with timeout".into() });
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "started with timeout".into()
+        }
+    );
 
     let mut saw_timed_out = false;
     let _ = timeout(Duration::from_secs(5), async {
@@ -292,7 +325,10 @@ async fn item1_mode_matrix_explicit_timeout() {
     })
     .await;
 
-    assert!(saw_timed_out, "TaskCompleted must report TimedOut when timeout exceeded");
+    assert!(
+        saw_timed_out,
+        "TaskCompleted must report TimedOut when timeout exceeded"
+    );
 }
 
 #[test]
@@ -302,9 +338,18 @@ fn item1_mode_matrix_schema_omits_background_and_is_background() {
         .get("properties")
         .and_then(|p| p.as_object())
         .expect("BashArgs schema must have properties");
-    assert!(props.contains_key("block_until_ms"), "schema must expose block_until_ms");
-    assert!(!props.contains_key("background"), "schema must omit background");
-    assert!(!props.contains_key("is_background"), "schema must omit is_background");
+    assert!(
+        props.contains_key("block_until_ms"),
+        "schema must expose block_until_ms"
+    );
+    assert!(
+        !props.contains_key("background"),
+        "schema must omit background"
+    );
+    assert!(
+        !props.contains_key("is_background"),
+        "schema must omit is_background"
+    );
 }
 
 // ============================================================================
@@ -318,7 +363,11 @@ async fn item2_all_terminal_reasons_exited_zero() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c1", "bash", r#"{"command":"exit 0","block_until_ms":0}"#)],
+                vec![tool_call(
+                    "c1",
+                    "bash",
+                    r#"{"command":"exit 0","block_until_ms":0}"#,
+                )],
             ),
             completed_text("t1 started"),
         ],
@@ -350,7 +399,11 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c2", "bash", r#"{"command":"exit 42","block_until_ms":0}"#)],
+                vec![tool_call(
+                    "c2",
+                    "bash",
+                    r#"{"command":"exit 42","block_until_ms":0}"#,
+                )],
             ),
             completed_text("t2 started"),
         ],
@@ -382,7 +435,11 @@ async fn item2_all_terminal_reasons_signaled() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c_sig", "bash", r#"{"command":"kill -9 $$","block_until_ms":0}"#)],
+                vec![tool_call(
+                    "c_sig",
+                    "bash",
+                    r#"{"command":"kill -9 $$","block_until_ms":0}"#,
+                )],
             ),
             completed_text("sig started"),
         ],
@@ -414,7 +471,11 @@ async fn item2_all_terminal_reasons_user_stopped() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c3", "bash", r#"{"command":"sleep 30","block_until_ms":0}"#)],
+                vec![tool_call(
+                    "c3",
+                    "bash",
+                    r#"{"command":"sleep 30","block_until_ms":0}"#,
+                )],
             ),
             completed_text("t3 started"),
         ],
@@ -427,7 +488,10 @@ async fn item2_all_terminal_reasons_user_stopped() {
 
     let tasks = s.handle.tasks().expect("tasks registry");
     let snaps = tasks.record_snapshots();
-    let t3 = snaps.iter().find(|t| t.command.contains("sleep 30")).expect("task 3 snapshot");
+    let t3 = snaps
+        .iter()
+        .find(|t| t.command.contains("sleep 30"))
+        .expect("task 3 snapshot");
     let t3_id = t3.id.clone();
 
     let outcome = tasks.kill(&t3_id).await;
@@ -436,7 +500,12 @@ async fn item2_all_terminal_reasons_user_stopped() {
     let mut saw_t3 = false;
     let _ = timeout(Duration::from_secs(5), async {
         while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { task_id, termination, .. } = event {
+            if let SessionEvent::TaskCompleted {
+                task_id,
+                termination,
+                ..
+            } = event
+            {
                 if task_id == t3_id {
                     assert_eq!(termination, TerminationReason::UserStopped);
                     saw_t3 = true;
@@ -454,7 +523,11 @@ async fn item2_model_stopped_via_kill_task_tool() {
     let s = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", r#"{"command":"sleep 30","block_until_ms":0}"#)],
+            vec![tool_call(
+                "c1",
+                "bash",
+                r#"{"command":"sleep 30","block_until_ms":0}"#,
+            )],
         ),
         completed_text("bg started"),
     ])
@@ -479,7 +552,11 @@ async fn item2_natural_exit_vs_kill_task_race_single_convergence_and_already_exi
     let s = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", r#"{"command":"printf 'fast\n'","block_until_ms":0}"#)],
+            vec![tool_call(
+                "c1",
+                "bash",
+                r#"{"command":"printf 'fast\n'","block_until_ms":0}"#,
+            )],
         ),
         completed_text("fast started"),
     ])
@@ -496,7 +573,12 @@ async fn item2_natural_exit_vs_kill_task_race_single_convergence_and_already_exi
     let mut completed_count = 0;
     let _ = timeout(Duration::from_secs(5), async {
         while let Some(event) = ev.recv().await {
-            if let SessionEvent::TaskCompleted { task_id: id, termination, .. } = event {
+            if let SessionEvent::TaskCompleted {
+                task_id: id,
+                termination,
+                ..
+            } = event
+            {
                 if id == task_id {
                     assert_eq!(termination, TerminationReason::Exited(0));
                     completed_count += 1;
@@ -580,7 +662,10 @@ async fn item3_user_stopped_drain_completes_within_budget() {
     let elapsed = start.elapsed();
 
     assert_eq!(outcome, KillOutcome::Killed);
-    assert!(elapsed < Duration::from_secs(2), "UserStopped drain must finish under 2s");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "UserStopped drain must finish under 2s"
+    );
 
     let snap = tasks.record_snapshot(&task_id).unwrap();
     assert_eq!(snap.termination, Some(TerminationReason::UserStopped));
@@ -598,25 +683,36 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
     );
     let ctx = tools::ToolContext::new(s.cwd.clone(), tokio_util::sync::CancellationToken::new());
     for _ in 0..32 {
-        let result = tools::Tool::run(&tool, &ctx, tools::implementations::bash::BashArgs {
-            command: "sleep 30".into(), timeout: None, description: None, block_until_ms: Some(0),
-        }).await;
+        let result = tools::Tool::run(
+            &tool,
+            &ctx,
+            tools::implementations::bash::BashArgs {
+                command: "sleep 30".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
         assert!(result.ok, "{}", result.prompt_text);
     }
 
     assert_eq!(tasks.running_snapshots().len(), 32);
 
     let start = tokio::time::Instant::now();
-    let report = s.handle.shutdown_with_report().await.expect("shutdown report");
+    let report = s
+        .handle
+        .shutdown_with_report()
+        .await
+        .expect("shutdown report");
     let elapsed = start.elapsed();
 
     assert!(
         elapsed < Duration::from_millis(2500),
-        "32-task shutdown took {:?}, expected < 2500ms",
-        elapsed
+        "32-task shutdown took {elapsed:?}, expected < 2500ms"
     );
     assert_eq!(tasks.running_snapshots().len(), 0);
-    assert_eq!(report.timed_out, false);
+    assert!(!report.timed_out);
     let snaps = tasks.record_snapshots();
     assert_eq!(snaps.len(), 32);
     assert!(
@@ -640,7 +736,11 @@ async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
     let s2 = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", &serde_json::json!({"command": cmd, "block_until_ms": 0}).to_string())],
+            vec![tool_call(
+                "c1",
+                "bash",
+                &serde_json::json!({"command": cmd, "block_until_ms": 0}).to_string(),
+            )],
         ),
         completed_text("sleep launched"),
     ])
@@ -692,9 +792,16 @@ async fn item3_setsid_cleanup_unconfirmed_detected_without_hang() {
     tasks.mark_cleanup_unconfirmed(&task_id);
 
     let snap = tasks.record_snapshot(&task_id).unwrap();
-    assert!(snap.cleanup_unconfirmed, "cleanup_unconfirmed must be recorded on snapshot");
+    assert!(
+        snap.cleanup_unconfirmed,
+        "cleanup_unconfirmed must be recorded on snapshot"
+    );
 
-    let report = s.handle.shutdown_with_report().await.expect("shutdown report");
+    let report = s
+        .handle
+        .shutdown_with_report()
+        .await
+        .expect("shutdown report");
     assert!(
         report.cleanup_unconfirmed_task_ids.contains(&task_id),
         "Shutdown report must include unconfirmed task id"
@@ -731,11 +838,17 @@ async fn item4_task_started_before_task_completed_and_zero_lost_deltas() {
         while let Some(event) = ev.recv().await {
             match event {
                 SessionEvent::TaskStarted { .. } => {
-                    assert!(!saw_completed, "TaskStarted must arrive before TaskCompleted");
+                    assert!(
+                        !saw_completed,
+                        "TaskStarted must arrive before TaskCompleted"
+                    );
                     saw_started = true;
                 }
                 SessionEvent::ToolOutputDelta { text, .. } => {
-                    assert!(!saw_completed, "ToolOutputDelta must arrive before TaskCompleted");
+                    assert!(
+                        !saw_completed,
+                        "ToolOutputDelta must arrive before TaskCompleted"
+                    );
                     received_deltas.push(text);
                 }
                 SessionEvent::TaskCompleted { termination, .. } => {
@@ -787,7 +900,11 @@ async fn item5_idle_wake_no_user_item_and_no_prompt_index() {
     }
 
     let tasks = s.handle.tasks().unwrap();
-    let id = tasks.insert_test_task("echo wake", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let id = tasks.insert_test_task(
+        "echo wake",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
 
     let wake_turn_id = timeout(Duration::from_secs(5), async {
@@ -820,10 +937,19 @@ async fn item5_idle_wake_no_user_item_and_no_prompt_index() {
     .await;
 
     let items = s.handle.items().await.unwrap();
-    let user_count = items.iter().filter(|i| matches!(i, ConversationItem::User(_))).count();
-    let notice_count = items.iter().filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))).count();
+    let user_count = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::User(_)))
+        .count();
+    let notice_count = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .count();
 
-    assert_eq!(user_count, 1, "Only the real initial user item should exist");
+    assert_eq!(
+        user_count, 1,
+        "Only the real initial user item should exist"
+    );
     assert_eq!(notice_count, 1, "One BackgroundTaskNotice must exist");
 }
 
@@ -856,7 +982,11 @@ async fn item5_busy_deferral_and_real_user_preempts_synthetic_wake() {
     gate.notified().await;
 
     let tasks = s.handle.tasks().unwrap();
-    let id = tasks.insert_test_task("task-busy", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let id = tasks.insert_test_task(
+        "task-busy",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
 
     let (tx2, rx2) = oneshot::channel();
@@ -875,12 +1005,19 @@ async fn item5_busy_deferral_and_real_user_preempts_synthetic_wake() {
     let _ = rx2.await.unwrap();
 
     let items = s.handle.items().await.unwrap();
-    let notice_pos = items.iter().position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)));
-    let user2_pos = items.iter().position(|i| matches!(i, ConversationItem::User(u) if u.content == "second real prompt"));
+    let notice_pos = items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)));
+    let user2_pos = items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::User(u) if u.content == "second real prompt"));
 
     assert!(notice_pos.is_some(), "Notice must be persisted");
     assert!(user2_pos.is_some(), "Prompt 2 must be persisted");
-    assert!(notice_pos.unwrap() < user2_pos.unwrap(), "Notice injected before real prompt 2");
+    assert!(
+        notice_pos.unwrap() < user2_pos.unwrap(),
+        "Notice injected before real prompt 2"
+    );
 }
 
 #[tokio::test]
@@ -916,7 +1053,8 @@ async fn item5_multi_task_overflow_splits_batch_keeping_remainder_pending() {
     // Wake 1 should deliver 16 tasks
     let wake_1 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
+            {
                 return (turn_id, task_ids);
             }
         }
@@ -940,7 +1078,8 @@ async fn item5_multi_task_overflow_splits_batch_keeping_remainder_pending() {
     // Wake 2 should deliver remaining 2 tasks
     let wake_2 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
+            {
                 return (turn_id, task_ids);
             }
         }
@@ -981,7 +1120,11 @@ async fn item5_auto_wake_disabled_injects_notice_on_next_user_turn() {
     prompt_and_wait(&s.handle, "p1", "first").await;
 
     let tasks = s.handle.tasks().unwrap();
-    let id = tasks.insert_test_task("task-no-wake", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let id = tasks.insert_test_task(
+        "task-no-wake",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
 
     let mut saw_wake = false;
@@ -999,8 +1142,13 @@ async fn item5_auto_wake_disabled_injects_notice_on_next_user_turn() {
     prompt_and_wait(&s.handle, "p2", "second").await;
 
     let items = s.handle.items().await.unwrap();
-    let notice = items.iter().find(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)));
-    assert!(notice.is_some(), "BackgroundTaskNotice must be delivered on next user turn");
+    let notice = items
+        .iter()
+        .find(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)));
+    assert!(
+        notice.is_some(),
+        "BackgroundTaskNotice must be delivered on next user turn"
+    );
 }
 
 #[test]
@@ -1023,7 +1171,10 @@ fn item5_parallel_tool_group_ordering_normalizes_notices_after_group() {
     });
 
     let items = vec![
-        ConversationItem::assistant("", vec![tool_call("c1", "t", "{}"), tool_call("c2", "t", "{}")]),
+        ConversationItem::assistant(
+            "",
+            vec![tool_call("c1", "t", "{}"), tool_call("c2", "t", "{}")],
+        ),
         notice.clone(),
         ConversationItem::tool_result("c1", "ok"),
         ConversationItem::tool_result("c2", "ok"),
@@ -1034,7 +1185,10 @@ fn item5_parallel_tool_group_ordering_normalizes_notices_after_group() {
     assert!(matches!(&normalized[0], ConversationItem::Assistant(_)));
     assert!(matches!(&normalized[1], ConversationItem::ToolResult(tr) if tr.tool_call_id == "c1"));
     assert!(matches!(&normalized[2], ConversationItem::ToolResult(tr) if tr.tool_call_id == "c2"));
-    assert!(matches!(&normalized[3], ConversationItem::BackgroundTaskNotice(_)));
+    assert!(matches!(
+        &normalized[3],
+        ConversationItem::BackgroundTaskNotice(_)
+    ));
 }
 
 // ============================================================================
@@ -1047,7 +1201,11 @@ async fn item6_get_task_output_timeout_running_stays_pending() {
     let mut coordinator = SessionTaskCoordinator::new();
     let registry = TaskRegistry::new();
 
-    let task_id = registry.insert_test_task("sleep 10", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let task_id = registry.insert_test_task(
+        "sleep 10",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
 
     coordinator.on_task_started(
         tools::TaskStartEvent {
@@ -1063,7 +1221,10 @@ async fn item6_get_task_output_timeout_running_stays_pending() {
         false,
     );
 
-    assert!(matches!(coordinator.get_task(&task_id).unwrap().delivery, DeliveryState::Pending));
+    assert!(matches!(
+        coordinator.get_task(&task_id).unwrap().delivery,
+        DeliveryState::Pending
+    ));
 }
 
 #[tokio::test]
@@ -1071,7 +1232,11 @@ async fn item6_chat_persistence_error_unreserves_without_dropping() {
     let mut coordinator = SessionTaskCoordinator::new();
     let registry = TaskRegistry::new();
 
-    let task_id = registry.insert_test_task("echo 1", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let task_id = registry.insert_test_task(
+        "echo 1",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     coordinator.on_task_started(
         tools::TaskStartEvent {
             id: task_id.clone(),
@@ -1090,13 +1255,21 @@ async fn item6_chat_persistence_error_unreserves_without_dropping() {
         snapshot: registry.record_snapshot(&task_id).unwrap(),
     });
 
-    let (draft, reserved_ids) = coordinator.reserve_next_batch(16, 16384).expect("reserve batch");
+    let (draft, reserved_ids) = coordinator
+        .reserve_next_batch(16, 16384)
+        .expect("reserve batch");
     assert_eq!(reserved_ids, vec![task_id.clone()]);
-    assert!(matches!(coordinator.get_task(&task_id).unwrap().delivery, DeliveryState::Reserved { .. }));
+    assert!(matches!(
+        coordinator.get_task(&task_id).unwrap().delivery,
+        DeliveryState::Reserved { .. }
+    ));
 
     coordinator.rollback_reservation(&reserved_ids, &draft.delivery_id);
 
-    assert!(matches!(coordinator.get_task(&task_id).unwrap().delivery, DeliveryState::Pending));
+    assert!(matches!(
+        coordinator.get_task(&task_id).unwrap().delivery,
+        DeliveryState::Pending
+    ));
     let record = coordinator.get_task(&task_id).unwrap();
     assert_eq!(record.failed_delivery_id, Some(draft.delivery_id));
 }
@@ -1141,7 +1314,11 @@ async fn item6_cancel_pauses_auto_wake_until_next_user_prompt() {
     let _ = rx1.await;
 
     let tasks = s.handle.tasks().unwrap();
-    let id = tasks.insert_test_task("task-cancel", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let id = tasks.insert_test_task(
+        "task-cancel",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     tasks.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
 
     let mut saw_wake = false;
@@ -1158,7 +1335,9 @@ async fn item6_cancel_pauses_auto_wake_until_next_user_prompt() {
 
     prompt_and_wait(&s.handle, "p2", "resuming").await;
     let items = s.handle.items().await.unwrap();
-    assert!(items.iter().any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))));
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_))));
 }
 
 // ============================================================================
@@ -1173,7 +1352,11 @@ async fn item7_log_pagination_above_64_kib() {
     let tasks = s.handle.tasks().unwrap();
     let store = tasks.log_store().expect("log store");
 
-    let task_id = tasks.insert_test_task("large-output", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let task_id = tasks.insert_test_task(
+        "large-output",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
     store.register_task(&task_id, None);
 
     let chunk = vec![b'x'; 8192];
@@ -1205,7 +1388,10 @@ fn item7_capacity_limits_active_32_and_undelivered_256() {
     for _ in 0..32 {
         reservations.push(registry.reserve_capacity().expect("reservation"));
     }
-    assert!(matches!(registry.reserve_capacity(), Err(CapacityError::TooManyActive(32))));
+    assert!(matches!(
+        registry.reserve_capacity(),
+        Err(CapacityError::TooManyActive(32))
+    ));
 
     reservations.pop();
     assert!(registry.reserve_capacity().is_ok());
@@ -1217,7 +1403,7 @@ fn item7_capacity_limits_active_32_and_undelivered_256() {
         let id = registry2.register_reserved(
             res,
             format!("cmd {i}"),
-            1000 + i as i32,
+            1000 + i,
             Arc::new(Mutex::new(String::new())),
             None,
         );
@@ -1225,7 +1411,10 @@ fn item7_capacity_limits_active_32_and_undelivered_256() {
         tasks.push(id);
     }
     assert_eq!(registry2.undelivered_count(), 256);
-    assert!(matches!(registry2.reserve_capacity(), Err(CapacityError::TooManyUndelivered(256))));
+    assert!(matches!(
+        registry2.reserve_capacity(),
+        Err(CapacityError::TooManyUndelivered(256))
+    ));
 
     registry2.mark_delivered(&tasks[0]);
     assert_eq!(registry2.undelivered_count(), 255);
@@ -1237,20 +1426,32 @@ fn item7_max_completed_tasks_64_memory_pruning_protects_pending_and_reserved() {
     let registry = TaskRegistry::new();
 
     for i in 0..60 {
-        let id = registry.insert_test_task(&format!("delivered {i}"), Arc::new(Mutex::new(String::new())), TaskStatus::Exited(0));
+        let id = registry.insert_test_task(
+            &format!("delivered {i}"),
+            Arc::new(Mutex::new(String::new())),
+            TaskStatus::Exited(0),
+        );
         registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
         registry.mark_delivered(&id);
     }
 
     let mut pending_ids = Vec::new();
     for i in 0..10 {
-        let id = registry.insert_test_task(&format!("pending {i}"), Arc::new(Mutex::new(String::new())), TaskStatus::Exited(0));
+        let id = registry.insert_test_task(
+            &format!("pending {i}"),
+            Arc::new(Mutex::new(String::new())),
+            TaskStatus::Exited(0),
+        );
         registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
         pending_ids.push(id);
     }
 
     for i in 0..10 {
-        let id = registry.insert_test_task(&format!("more delivered {i}"), Arc::new(Mutex::new(String::new())), TaskStatus::Exited(0));
+        let id = registry.insert_test_task(
+            &format!("more delivered {i}"),
+            Arc::new(Mutex::new(String::new())),
+            TaskStatus::Exited(0),
+        );
         registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
         registry.mark_delivered(&id);
     }
@@ -1269,7 +1470,9 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
     let cwd = dir.path().to_path_buf();
     let session_path = cwd.join("session.jsonl");
 
-    let chat1 = ChatStateHandle::spawn(session_path.clone(), "sys".into()).await.unwrap();
+    let chat1 = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (sampler1, _) = scripted_handle(vec![completed_text("ok")]);
     let h1 = AgentHost::new_session_with_handles(
         cwd.clone(),
@@ -1282,7 +1485,11 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
 
     let tasks1 = h1.tasks().unwrap();
     let store1 = tasks1.log_store().unwrap();
-    let task_id = tasks1.insert_test_task("long-job", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let task_id = tasks1.insert_test_task(
+        "long-job",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
     store1.register_task(&task_id, None);
     store1.append_chunk(&task_id, b"partial logs before crash\n");
     store1.sync_meta().await.unwrap();
@@ -1290,8 +1497,14 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
 
     let recovered = tools::task_logs::TaskLogStore::recover_persisted_tasks(&session_path)
         .expect("recover tasks");
-    let snap = recovered.iter().find(|t| t.id == task_id).expect("recovered task snapshot");
-    assert_eq!(snap.termination, Some(TerminationReason::InterruptedOnRestart));
+    let snap = recovered
+        .iter()
+        .find(|t| t.id == task_id)
+        .expect("recovered task snapshot");
+    assert_eq!(
+        snap.termination,
+        Some(TerminationReason::InterruptedOnRestart)
+    );
 }
 
 #[tokio::test]
@@ -1332,7 +1545,10 @@ async fn item7_child_parent_session_isolation() {
         }
     })
     .await;
-    assert!(!saw_parent_event, "Child task completed event must not leak to parent session");
+    assert!(
+        !saw_parent_event,
+        "Child task completed event must not leak to parent session"
+    );
 }
 
 // ============================================================================
@@ -1345,7 +1561,11 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
     let mut coordinator = SessionTaskCoordinator::new();
     let registry = TaskRegistry::new();
 
-    let t1_id = registry.insert_test_task("task 1", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let t1_id = registry.insert_test_task(
+        "task 1",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     coordinator.on_task_started(
         tools::TaskStartEvent {
             id: t1_id.clone(),
@@ -1364,7 +1584,9 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
         snapshot: registry.record_snapshot(&t1_id).unwrap(),
     });
 
-    let (draft, reserved_ids) = coordinator.reserve_next_batch(16, 16384).expect("reserve next batch");
+    let (draft, reserved_ids) = coordinator
+        .reserve_next_batch(16, 16384)
+        .expect("reserve next batch");
     assert_eq!(reserved_ids, vec![t1_id.clone()]);
 
     coordinator.commit_batch_delivered(
@@ -1374,9 +1596,16 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
         Some(2),
         &registry,
     );
-    assert!(matches!(coordinator.get_task(&t1_id).unwrap().delivery, DeliveryState::Delivered { .. }));
+    assert!(matches!(
+        coordinator.get_task(&t1_id).unwrap().delivery,
+        DeliveryState::Delivered { .. }
+    ));
 
-    let t2_id = registry.insert_test_task("task 2", Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+    let t2_id = registry.insert_test_task(
+        "task 2",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
     coordinator.on_task_started(
         tools::TaskStartEvent {
             id: t2_id.clone(),
@@ -1391,18 +1620,18 @@ async fn item8_rewind_cross_branch_discard_and_proof_reset() {
         false,
     );
 
-    let surviving_items = vec![
-        ConversationItem::user("first prompt"),
-    ];
+    let surviving_items = vec![ConversationItem::user("first prompt")];
 
-    coordinator.on_rewind_committed(
-        2,
-        &surviving_items,
-        &registry,
-    );
+    coordinator.on_rewind_committed(2, &surviving_items, &registry);
 
-    assert!(matches!(coordinator.get_task(&t2_id).unwrap().delivery, DeliveryState::DiscardedBranch));
-    assert!(matches!(coordinator.get_task(&t1_id).unwrap().delivery, DeliveryState::Pending));
+    assert!(matches!(
+        coordinator.get_task(&t2_id).unwrap().delivery,
+        DeliveryState::DiscardedBranch
+    ));
+    assert!(matches!(
+        coordinator.get_task(&t1_id).unwrap().delivery,
+        DeliveryState::Pending
+    ));
 }
 
 #[tokio::test]
@@ -1411,7 +1640,11 @@ async fn item8_rewind_256_boundary_non_failing() {
     let registry = TaskRegistry::new();
 
     for i in 0..256 {
-        let id = registry.insert_test_task(&format!("task {i}"), Arc::new(Mutex::new("out".into())), TaskStatus::Running);
+        let id = registry.insert_test_task(
+            &format!("task {i}"),
+            Arc::new(Mutex::new("out".into())),
+            TaskStatus::Running,
+        );
         coordinator.on_task_started(
             tools::TaskStartEvent {
                 id: id.clone(),
@@ -1441,16 +1674,15 @@ async fn item8_rewind_256_boundary_non_failing() {
     coordinator.on_rewind_committed(2, &surviving_items, &registry);
 
     assert_eq!(registry.undelivered_count(), 256);
-    assert!(matches!(registry.reserve_capacity(), Err(CapacityError::TooManyUndelivered(256))));
+    assert!(matches!(
+        registry.reserve_capacity(),
+        Err(CapacityError::TooManyUndelivered(256))
+    ));
 }
 
 #[tokio::test]
 async fn item8_checkpoint_taint_background_task_non_blocking() {
-    let s = spawn_session(vec![
-        completed_text("turn 1"),
-        completed_text("turn 2"),
-    ])
-    .await;
+    let s = spawn_session(vec![completed_text("turn 1"), completed_text("turn 2")]).await;
 
     prompt_and_wait(&s.handle, "p1", "first").await;
     prompt_and_wait(&s.handle, "p2", "second").await;
@@ -1460,7 +1692,9 @@ async fn item8_checkpoint_taint_background_task_non_blocking() {
     if let Some(p) = points.last_mut() {
         p.taints.push(CheckpointTaint::BackgroundTask);
     }
-    chat::rewind::rewrite_points_atomic(&points_path, &points).await.unwrap();
+    chat::rewind::rewrite_points_atomic(&points_path, &points)
+        .await
+        .unwrap();
 
     let report = rewind_and_wait(&s.handle, Some(2)).await;
     assert_eq!(report.message, "rewound");
@@ -1471,9 +1705,23 @@ async fn item8_checkpoint_taint_background_task_non_blocking() {
 fn item8_compaction_prioritization() {
     let registry = TaskRegistry::new();
 
-    let t_running = registry.insert_test_task("running-cmd", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
-    let t_completed = registry.insert_test_task("completed-cmd", Arc::new(Mutex::new(String::new())), TaskStatus::Exited(0));
-    registry.commit_terminal(&t_completed, TerminationReason::Exited(0), false, false, None);
+    let t_running = registry.insert_test_task(
+        "running-cmd",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
+    let t_completed = registry.insert_test_task(
+        "completed-cmd",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Exited(0),
+    );
+    registry.commit_terminal(
+        &t_completed,
+        TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
 
     let snaps = registry.record_snapshots();
     let reminder = format_runtime_compaction_reminder(&snaps, &[]).expect("compaction reminder");
@@ -1513,7 +1761,11 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
     let s = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("call-ui-123", "bash", r#"{"command":"sleep 30"}"#)],
+            vec![tool_call(
+                "call-ui-123",
+                "bash",
+                r#"{"command":"sleep 30"}"#,
+            )],
         ),
         completed_text("done"),
     ])
@@ -1533,35 +1785,65 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
     });
 
     let spawned_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+        match timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
             Some(SessionEvent::ForegroundBashSpawned { call_id }) => break call_id,
             _ => continue,
         }
     };
-    assert_eq!(spawned_call_id, "call-ui-123", "ForegroundBashSpawned must carry real call_id");
+    assert_eq!(
+        spawned_call_id, "call-ui-123",
+        "ForegroundBashSpawned must carry real call_id"
+    );
 
-    let task_id = s.handle.background_active_bash().await.expect("background_active_bash ok");
+    let task_id = s
+        .handle
+        .background_active_bash()
+        .await
+        .expect("background_active_bash ok");
     assert!(!task_id.is_empty());
 
     let cleared_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+        match timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
             Some(SessionEvent::ForegroundBashCleared { call_id }) => break call_id,
             _ => continue,
         }
     };
-    assert_eq!(cleared_call_id, "call-ui-123", "ForegroundBashCleared must be emitted on transfer");
+    assert_eq!(
+        cleared_call_id, "call-ui-123",
+        "ForegroundBashCleared must be emitted on transfer"
+    );
 
     let list = s.handle.list_tasks().await.expect("list_tasks ok");
     assert!(list.iter().any(|t| t.id == task_id));
 
     let fake_child_task_id = "task-child-session-999";
-    let kill_res = s.handle.kill_task_from_ui(fake_child_task_id).await.expect("kill ok");
+    let kill_res = s
+        .handle
+        .kill_task_from_ui(fake_child_task_id)
+        .await
+        .expect("kill ok");
     assert_eq!(kill_res, tools::KillOutcome::NotFound);
 
-    let log_res = s.handle.read_task_log_page(fake_child_task_id, 0, 1024).await;
-    assert!(log_res.is_err(), "cannot read task log for child/foreign session");
+    let log_res = s
+        .handle
+        .read_task_log_page(fake_child_task_id, 0, 1024)
+        .await;
+    assert!(
+        log_res.is_err(),
+        "cannot read task log for child/foreign session"
+    );
 
-    let kill_own = s.handle.kill_task_from_ui(&task_id).await.expect("kill own ok");
+    let kill_own = s
+        .handle
+        .kill_task_from_ui(&task_id)
+        .await
+        .expect("kill own ok");
     assert_eq!(kill_own, tools::KillOutcome::Killed);
 
     let outcome = timeout(Duration::from_secs(8), prompt_rx)
@@ -1593,7 +1875,7 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map_or(false, |s| s.starts_with("shell-"))
+                .is_some_and(|s| s.starts_with("shell-"))
         })
         .collect();
 
@@ -1624,7 +1906,10 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
     });
 
     let spawned_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+        match timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
             Some(SessionEvent::ForegroundBashSpawned { call_id }) => break call_id,
             _ => continue,
         }
@@ -1641,7 +1926,7 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
-                        .map_or(false, |s| s.starts_with("shell-"))
+                        .is_some_and(|s| s.starts_with("shell-"))
                         && !before_files.contains(p)
                 })
                 .collect();
@@ -1652,15 +1937,26 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let state_file_path = state_file_path.expect("exactly one private_state_file should exist for running bash");
-    assert!(state_file_path.exists(), "private_state_file must exist while running in foreground");
+    let state_file_path =
+        state_file_path.expect("exactly one private_state_file should exist for running bash");
+    assert!(
+        state_file_path.exists(),
+        "private_state_file must exist while running in foreground"
+    );
 
     // Live background transfer
-    let task_id = s.handle.background_active_bash().await.expect("background_active_bash must succeed");
+    let task_id = s
+        .handle
+        .background_active_bash()
+        .await
+        .expect("background_active_bash must succeed");
     assert!(!task_id.is_empty());
 
     let cleared_call_id = loop {
-        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+        match timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
             Some(SessionEvent::ForegroundBashCleared { call_id }) => break call_id,
             _ => continue,
         }
@@ -1668,11 +1964,17 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
     assert_eq!(cleared_call_id, "call-e2e-transfer");
 
     // While task is running in background, private_state_file survives (not cleaned up yet)
-    assert!(state_file_path.exists(), "private_state_file must survive transfer while background task runs");
+    assert!(
+        state_file_path.exists(),
+        "private_state_file must survive transfer while background task runs"
+    );
 
     // Verify task is in list_tasks
     let tasks = s.handle.list_tasks().await.expect("list_tasks ok");
-    let task = tasks.iter().find(|t| t.id == task_id).expect("task in list");
+    let task = tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .expect("task in list");
     assert_eq!(task.phase, tools::TaskPhase::Running);
 
     // Read task log page: inspect output (must contain "live_marker" and not restarted)
@@ -1686,15 +1988,25 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(saw_output, "read_task_log_page must contain output from before transfer");
+    assert!(
+        saw_output,
+        "read_task_log_page must contain output from before transfer"
+    );
 
     // Kill task from UI
-    let kill_outcome = s.handle.kill_task_from_ui(&task_id).await.expect("kill_task_from_ui ok");
+    let kill_outcome = s
+        .handle
+        .kill_task_from_ui(&task_id)
+        .await
+        .expect("kill_task_from_ui ok");
     assert_eq!(kill_outcome, tools::KillOutcome::Killed);
 
     // Wait for TaskCompleted event
     let (completed_task_id, term) = loop {
-        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+        match timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
             Some(SessionEvent::TaskCompleted {
                 task_id: cid,
                 termination,
@@ -1715,11 +2027,22 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(file_cleaned_up, "private_state_file must be cleanly deleted after task kill");
+    assert!(
+        file_cleaned_up,
+        "private_state_file must be cleanly deleted after task kill"
+    );
 
     // Turn outcome completes normally
-    let outcome = timeout(Duration::from_secs(5), prompt_rx).await.expect("prompt timeout").unwrap();
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "done".into() });
+    let outcome = timeout(Duration::from_secs(5), prompt_rx)
+        .await
+        .expect("prompt timeout")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
 }
 
 #[tokio::test]
@@ -1727,29 +2050,60 @@ async fn reopening_session_restores_tasks_and_log_pages() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let path = cwd.join("restore-session.jsonl");
-    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
-    let first = AgentHost::new_session_with_handles(cwd.clone(), AgentDefinition::builtin(), sampler, chat,
-        Arc::new(AtomicPermission::allow_all()), test_wiring());
+    let first = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
     let registry = first.tasks().unwrap();
-    let id = registry.insert_test_task("completed job", Arc::new(Mutex::new("hello".into())), TaskStatus::Running);
+    let id = registry.insert_test_task(
+        "completed job",
+        Arc::new(Mutex::new("hello".into())),
+        TaskStatus::Running,
+    );
     registry.append_log_chunk(&id, b"durable output");
     registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
     registry.mark_delivered(&id);
     first.shutdown().await.unwrap();
     first.shutdown_history().await.unwrap();
 
-    let chat = ChatStateHandle::load(path.clone(), "sys".into()).await.unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
-    let second = AgentHost::new_session_with_handles(cwd, AgentDefinition::builtin(), sampler, chat,
-        Arc::new(AtomicPermission::allow_all()), test_wiring());
+    let second = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
     let entries = second.list_tasks().await.unwrap();
-    assert_eq!(entries.iter().find(|entry| entry.id == id).unwrap().termination, Some(TerminationReason::Exited(0)));
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .termination,
+        Some(TerminationReason::Exited(0))
+    );
     let page = second.read_task_log_page(&id, 0, 100).await.unwrap();
     assert_eq!(page.content, "durable output");
     // A subsequent metadata write must retain the recovered task.
     let second_registry = second.tasks().unwrap();
-    let other = second_registry.insert_test_task("other", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let other = second_registry.insert_test_task(
+        "other",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
     second_registry.commit_terminal(&other, TerminationReason::Exited(0), false, false, None);
     second.shutdown().await.unwrap();
     second.shutdown_history().await.unwrap();
@@ -1762,29 +2116,70 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let path = cwd.join("pending-session.jsonl");
-    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
-    chat.push_item(ConversationItem::indexed_user("start", 1)).await.unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::indexed_user("start", 1))
+        .await
+        .unwrap();
     chat.push_item(ConversationItem::Assistant(protocol::AssistantItem {
-        content: String::new(), created_at: None, display: None,
-        tool_calls: vec![tool_call("bash-call", "bash", "{\"command\":\"job\",\"block_until_ms\":0}")],
-    })).await.unwrap();
+        content: String::new(),
+        created_at: None,
+        display: None,
+        tool_calls: vec![tool_call(
+            "bash-call",
+            "bash",
+            "{\"command\":\"job\",\"block_until_ms\":0}",
+        )],
+    }))
+    .await
+    .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
-    let first = AgentHost::new_session_with_handles(cwd.clone(), AgentDefinition::builtin(), sampler, chat,
-        Arc::new(AtomicPermission::allow_all()), test_wiring().with_background_task_auto_wake(false));
+    let first = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
     let registry = first.tasks().unwrap();
     let reservation = registry.reserve_capacity().unwrap();
-    let id = registry.register_reserved_full(reservation, "job".into(), 1, Arc::new(Mutex::new(String::new())), None, Some("bash-call".into()), None);
+    let id = registry.register_reserved_full(
+        reservation,
+        "job".into(),
+        1,
+        Arc::new(Mutex::new(String::new())),
+        None,
+        Some("bash-call".into()),
+        None,
+    );
     registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
     first.shutdown().await.unwrap();
     first.shutdown_history().await.unwrap();
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let (sampler, _) = scripted_handle(vec![completed_text("answer")]);
-    let second = AgentHost::new_session_with_handles(cwd, AgentDefinition::builtin(), sampler, chat,
-        Arc::new(AtomicPermission::allow_all()), test_wiring().with_background_task_auto_wake(false));
+    let second = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring().with_background_task_auto_wake(false),
+    );
     let records = second.list_tasks().await.unwrap();
-    assert!(records.iter().find(|entry| entry.id == id).unwrap().needs_model_delivery);
-    assert_eq!(second.tasks_coordinator().lock().unwrap().pending_count(), 1);
+    assert!(
+        records
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .needs_model_delivery
+    );
+    assert_eq!(
+        second.tasks_coordinator().lock().unwrap().pending_count(),
+        1
+    );
     prompt_and_wait(&second, "next", "continue").await;
     let items = second.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(notice) if notice.entries.iter().any(|entry| entry.task_id == id))));
@@ -1795,26 +2190,60 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
 async fn notice_retry_after_meta_failure_does_not_consume_new_completion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("retry.jsonl");
-    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let registry = TaskRegistry::new();
     let mut coordinator = SessionTaskCoordinator::new();
-    let a = registry.insert_test_task("a", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
-    let a_snap = registry.commit_terminal(&a, TerminationReason::Exited(0), false, false, None).unwrap();
-    coordinator.on_task_completed(tools::TaskCompleteEvent { id: a.clone(), snapshot: a_snap });
+    let a = registry.insert_test_task(
+        "a",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
+    let a_snap = registry
+        .commit_terminal(&a, TerminationReason::Exited(0), false, false, None)
+        .unwrap();
+    coordinator.on_task_completed(tools::TaskCompleteEvent {
+        id: a.clone(),
+        snapshot: a_snap,
+    });
     let (draft, ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
     let meta = chat::usage::meta_path_for(&path);
-    if meta.exists() { std::fs::remove_file(&meta).unwrap(); }
+    if meta.exists() {
+        std::fs::remove_file(&meta).unwrap();
+    }
     std::fs::create_dir(&meta).unwrap();
-    assert!(chat.append_background_task_notice(draft.clone()).await.is_err());
+    assert!(chat
+        .append_background_task_notice(draft.clone())
+        .await
+        .is_err());
     coordinator.rollback_reservation(&ids, &draft.delivery_id);
     std::fs::remove_dir(&meta).unwrap();
-    let b = registry.insert_test_task("b", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
-    let b_snap = registry.commit_terminal(&b, TerminationReason::Exited(0), false, false, None).unwrap();
-    coordinator.on_task_completed(tools::TaskCompleteEvent { id: b.clone(), snapshot: b_snap });
+    let b = registry.insert_test_task(
+        "b",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
+    let b_snap = registry
+        .commit_terminal(&b, TerminationReason::Exited(0), false, false, None)
+        .unwrap();
+    coordinator.on_task_completed(tools::TaskCompleteEvent {
+        id: b.clone(),
+        snapshot: b_snap,
+    });
     let (retry, retried_ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
     assert_eq!(retried_ids, vec![a]);
-    let receipt = chat.append_background_task_notice(retry.clone()).await.unwrap();
-    coordinator.commit_batch_delivered(&retried_ids, &retry.delivery_id, receipt.notice_seq, None, &registry);
+    let receipt = chat
+        .append_background_task_notice(retry.clone())
+        .await
+        .unwrap();
+    coordinator.commit_batch_delivered(
+        &retried_ids,
+        &retry.delivery_id,
+        receipt.notice_seq,
+        None,
+        &registry,
+    );
     assert_eq!(coordinator.pending_count(), 1);
     let (new_draft, new_ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
     assert_eq!(new_ids, vec![b.clone()]);

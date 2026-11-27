@@ -282,8 +282,7 @@ impl RewindState {
 
     /// Marks the open parent checkpoint and returns its id. Does not create a checkpoint.
     pub fn mark_open_subagent(&self, reason: &str) -> Result<u64, String> {
-        self.mark_open_subagent_with_epoch(reason)
-            .map(|(id, _)| id)
+        self.mark_open_subagent_with_epoch(reason).map(|(id, _)| id)
     }
 
     /// Drops subagent marks from the open checkpoint. A missing checkpoint is success.

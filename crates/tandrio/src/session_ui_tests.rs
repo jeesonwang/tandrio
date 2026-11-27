@@ -19,12 +19,12 @@ use crate::session_ui::{
 };
 use crate::settings_menu::SettingId;
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind, TuiView};
-use crossterm::event::{KeyCode, KeyModifiers};
 use crate::ui::{
     ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
 };
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
+use crossterm::event::{KeyCode, KeyModifiers};
 use mcp::{McpServerInfo, McpServerStatus};
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ImageRef, ImageSpan,
@@ -8823,31 +8823,35 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
         Arc::new(AtomicPermission::deny_by_default()),
     );
     let clear_task = tokio::spawn(async move {
-        handle_clear(&old_handle, false, || async {
-            Ok(dummy_handle())
-        })
-        .await
+        handle_clear(&old_handle, false, || async { Ok(dummy_handle()) }).await
     });
 
     let mut saw_confirm_shutdown = false;
     let mut respond_to_clear = None;
     for _ in 0..10 {
-        match timeout(Duration::from_millis(100), cmd_rx.recv()).await {
-            Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) => {
-                saw_confirm_shutdown = true;
-                respond_to_clear = Some(respond_to);
-                break;
-            }
-            _ => {}
+        if let Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) =
+            timeout(Duration::from_millis(100), cmd_rx.recv()).await
+        {
+            saw_confirm_shutdown = true;
+            respond_to_clear = Some(respond_to);
+            break;
         }
     }
-    assert!(saw_confirm_shutdown, "handle_clear must send ConfirmShutdownWithReport to outgoing session");
+    assert!(
+        saw_confirm_shutdown,
+        "handle_clear must send ConfirmShutdownWithReport to outgoing session"
+    );
     sleep(Duration::from_millis(50)).await;
-    assert!(!clear_task.is_finished(), "handle_clear must await outgoing session shutdown before completing");
-    let _ = respond_to_clear.unwrap().send(Ok(tools::ShutdownCleanupReport {
-        cleanup_unconfirmed_task_ids: vec!["orphan-clear-task".into()],
-        timed_out: false,
-    }));
+    assert!(
+        !clear_task.is_finished(),
+        "handle_clear must await outgoing session shutdown before completing"
+    );
+    let _ = respond_to_clear
+        .unwrap()
+        .send(Ok(tools::ShutdownCleanupReport {
+            cleanup_unconfirmed_task_ids: vec!["orphan-clear-task".into()],
+            timed_out: false,
+        }));
     let res = timeout(Duration::from_secs(2), clear_task)
         .await
         .expect("clear_task within timeout")
@@ -8931,22 +8935,29 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
     let mut saw_confirm_shutdown = false;
     let mut respond_to_replace = None;
     for _ in 0..10 {
-        match timeout(Duration::from_millis(100), cmd_rx.recv()).await {
-            Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) => {
-                saw_confirm_shutdown = true;
-                respond_to_replace = Some(respond_to);
-                break;
-            }
-            _ => {}
+        if let Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) =
+            timeout(Duration::from_millis(100), cmd_rx.recv()).await
+        {
+            saw_confirm_shutdown = true;
+            respond_to_replace = Some(respond_to);
+            break;
         }
     }
-    assert!(saw_confirm_shutdown, "install_prepared_session must send ConfirmShutdownWithReport to outgoing session");
+    assert!(
+        saw_confirm_shutdown,
+        "install_prepared_session must send ConfirmShutdownWithReport to outgoing session"
+    );
     sleep(Duration::from_millis(50)).await;
-    assert!(!install_task.is_finished(), "install_prepared_session must await outgoing session shutdown");
-    let _ = respond_to_replace.unwrap().send(Ok(tools::ShutdownCleanupReport {
-        cleanup_unconfirmed_task_ids: vec!["orphan-replace-task".into()],
-        timed_out: false,
-    }));
+    assert!(
+        !install_task.is_finished(),
+        "install_prepared_session must await outgoing session shutdown"
+    );
+    let _ = respond_to_replace
+        .unwrap()
+        .send(Ok(tools::ShutdownCleanupReport {
+            cleanup_unconfirmed_task_ids: vec!["orphan-replace-task".into()],
+            timed_out: false,
+        }));
     let (final_handle, final_view) = timeout(Duration::from_secs(2), install_task)
         .await
         .expect("install_task within timeout")
@@ -8960,7 +8971,8 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
 }
 
 #[tokio::test]
-async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_not_echo_fake_user_on_wake() {
+async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_not_echo_fake_user_on_wake(
+) {
     let mut rt = test_runtime();
     let mut view = RecordingView::new();
 
@@ -8984,24 +8996,28 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
 
     rt.apply_task_event(&event, &mut view);
     let count2 = view.systems.lock().unwrap().len();
-    assert_eq!(count2, 1, "duplicate TaskCompleted must be deduplicated by reported_completed_tasks");
+    assert_eq!(
+        count2, 1,
+        "duplicate TaskCompleted must be deduplicated by reported_completed_tasks"
+    );
 
-    let restored_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
-        notice_seq: 1,
-        delivery_id: "del-1".into(),
-        remaining_pending: 0,
-        summary: "bg-task-restored completed".into(),
-        entries: vec![protocol::BackgroundTaskNoticeEntry {
-            task_id: "bg-task-restored".into(),
-            label: "test".into(),
-            status: protocol::BackgroundTaskNoticeStatus::Completed,
-            exit_code: Some(0),
-            signal: None,
-            duration_ms: Some(50),
-            output_note: None,
-            cleanup_unconfirmed: false,
-        }],
-    });
+    let restored_item =
+        ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+            notice_seq: 1,
+            delivery_id: "del-1".into(),
+            remaining_pending: 0,
+            summary: "bg-task-restored completed".into(),
+            entries: vec![protocol::BackgroundTaskNoticeEntry {
+                task_id: "bg-task-restored".into(),
+                label: "test".into(),
+                status: protocol::BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(50),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            }],
+        });
     rt.seed_completed_tasks(&[restored_item.clone()]);
     assert!(rt.reported_completed_tasks.contains("bg-task-restored"));
 
@@ -9019,14 +9035,21 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
         correlation: None,
     };
     rt.apply_task_event(&event_restored, &mut view);
-    assert_eq!(view.systems.lock().unwrap().len(), 1, "restored task must not emit completion line again");
+    assert_eq!(
+        view.systems.lock().unwrap().len(),
+        1,
+        "restored task must not emit completion line again"
+    );
 
     let mut transcript = crate::tui::TranscriptModel::default();
     transcript.replace_items(&[restored_item]);
     let entries = transcript.entries();
     assert_eq!(entries.len(), 1);
     assert!(
-        matches!(entries[0], crate::tui::TranscriptEntry::BackgroundTaskNotice { .. }),
+        matches!(
+            entries[0],
+            crate::tui::TranscriptEntry::BackgroundTaskNotice { .. }
+        ),
         "restored BackgroundTaskNotice must become TranscriptEntry::BackgroundTaskNotice"
     );
     assert!(
@@ -9039,8 +9062,15 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
         task_ids: vec!["bg-task-1".into()],
     };
     rt.apply_prompt_lifecycle(&wake_event, &mut view);
-    assert_eq!(view.turn_begun.load(Ordering::SeqCst), 1, "wake must begin turn");
-    assert!(view.users.lock().unwrap().is_empty(), "wake must NOT call echo_user");
+    assert_eq!(
+        view.turn_begun.load(Ordering::SeqCst),
+        1,
+        "wake must begin turn"
+    );
+    assert!(
+        view.users.lock().unwrap().is_empty(),
+        "wake must NOT call echo_user"
+    );
 }
 
 #[tokio::test]
@@ -9091,12 +9121,16 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![active_task_clone.clone()]));
                 }
-                SessionCommand::KillSessionTask { task_id, respond_to } => {
+                SessionCommand::KillSessionTask {
+                    task_id,
+                    respond_to,
+                } => {
                     killed_clone.lock().unwrap().push(task_id.clone());
                     if task_id == "task-active-1" {
                         let _ = respond_to.send(Ok(tools::KillOutcome::Killed));
                     } else {
-                        let _ = respond_to.send(Err(format!("task {task_id} not found in active session")));
+                        let _ = respond_to
+                            .send(Err(format!("task {task_id} not found in active session")));
                     }
                 }
                 _ => {}
@@ -9109,13 +9143,17 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     assert_eq!(res, None);
 
     // Verify view received OverlayCommand::Open(OverlayOpen::Tasks { .. })
-    let opens = view.tasks_overlays.lock().unwrap();
-    assert_eq!(opens.len(), 1, "OpenTasks must open tasks overlay");
-    assert_eq!(opens[0].len(), 1);
-    assert_eq!(opens[0][0].id, "task-active-1");
-    assert_eq!(opens[0][0].owner_session_id.as_deref(), Some(active_session_id));
-    assert!(opens[0].iter().all(|t| t.id != "subagent-task"));
-    drop(opens);
+    {
+        let opens = view.tasks_overlays.lock().unwrap();
+        assert_eq!(opens.len(), 1, "OpenTasks must open tasks overlay");
+        assert_eq!(opens[0].len(), 1);
+        assert_eq!(opens[0][0].id, "task-active-1");
+        assert_eq!(
+            opens[0][0].owner_session_id.as_deref(),
+            Some(active_session_id)
+        );
+        assert!(opens[0].iter().all(|t| t.id != "subagent-task"));
+    }
     assert!(view.overlay_open(OverlayKind::Tasks));
 
     // 2. Verify subagent tasks are isolated: only tasks for the active session are listed
@@ -9123,7 +9161,11 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     assert_eq!(tasks.len(), 1);
     for t in &tasks {
         if let Some(owner) = &t.owner_session_id {
-            assert_eq!(owner, &rt.handle.session_id(), "tasks must only belong to active session");
+            assert_eq!(
+                owner,
+                &rt.handle.session_id(),
+                "tasks must only belong to active session"
+            );
         }
     }
 
@@ -9138,8 +9180,16 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         )
         .await;
     assert_eq!(kill_res, None);
-    assert!(killed_tasks.lock().unwrap().contains(&"subagent-task".to_string()));
-    assert!(view.systems.lock().unwrap().iter().any(|s| s.contains("kill task error")));
+    assert!(killed_tasks
+        .lock()
+        .unwrap()
+        .contains(&"subagent-task".to_string()));
+    assert!(view
+        .systems
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.contains("kill task error")));
 
     let kill_active = rt
         .dispatch_input(
@@ -9151,7 +9201,10 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         )
         .await;
     assert_eq!(kill_active, None);
-    assert!(killed_tasks.lock().unwrap().contains(&"task-active-1".to_string()));
+    assert!(killed_tasks
+        .lock()
+        .unwrap()
+        .contains(&"task-active-1".to_string()));
 
     // 4. Verify live overlay refresh on TaskStarted / TaskCompleted when panel is open
     let start_event = SessionEvent::TaskStarted {
@@ -9166,7 +9219,10 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     };
     rt.apply_task_lifecycle_event(&start_event, &mut view).await;
     let count_refreshes = view.tasks_overlays.lock().unwrap().len();
-    assert!(count_refreshes >= 2, "TaskStarted while Tasks panel is open must trigger live refresh");
+    assert!(
+        count_refreshes >= 2,
+        "TaskStarted while Tasks panel is open must trigger live refresh"
+    );
 
     // Close tasks overlay
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Tasks));
@@ -9174,7 +9230,11 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
 
     // When panel is closed, TaskStarted does NOT trigger overlay refresh
     rt.apply_task_lifecycle_event(&start_event, &mut view).await;
-    assert_eq!(view.tasks_overlays.lock().unwrap().len(), count_refreshes, "TaskStarted while panel closed must not refresh overlay");
+    assert_eq!(
+        view.tasks_overlays.lock().unwrap().len(),
+        count_refreshes,
+        "TaskStarted while panel closed must not refresh overlay"
+    );
 }
 
 #[tokio::test]
@@ -9229,7 +9289,12 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
                         origin_branch_active: true,
                     }]));
                 }
-                SessionCommand::ReadTaskLogPage { task_id, offset, length: _, respond_to } => {
+                SessionCommand::ReadTaskLogPage {
+                    task_id,
+                    offset,
+                    length: _,
+                    respond_to,
+                } => {
                     let _ = respond_to.send(Ok(tools::TaskLogPage {
                         task_id,
                         offset,
@@ -9243,7 +9308,10 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
                         integrity_note: None,
                     }));
                 }
-                SessionCommand::KillSessionTask { task_id, respond_to } => {
+                SessionCommand::KillSessionTask {
+                    task_id,
+                    respond_to,
+                } => {
                     killed_clone.lock().unwrap().push(task_id);
                     let _ = respond_to.send(Ok(tools::KillOutcome::Killed));
                 }
@@ -9268,14 +9336,20 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
     // 3. Dispatch BackgroundActiveBash in SessionUI
     let res = rt.dispatch_input(ev.unwrap(), &mut view).await;
     assert_eq!(res, None);
-    assert!(transfer_called.load(Ordering::SeqCst), "SessionHandle::background_active_bash must be called");
+    assert!(
+        transfer_called.load(Ordering::SeqCst),
+        "SessionHandle::background_active_bash must be called"
+    );
 
     // Simulate ForegroundBashCleared after transfer
     let clear_ev = SessionEvent::ForegroundBashCleared {
         call_id: "call-bg-1".into(),
     };
     view.apply_event(&clear_ev);
-    assert!(!view.can_ctrl_b_background(), "can_ctrl_b_background is false once cleared");
+    assert!(
+        !view.can_ctrl_b_background(),
+        "can_ctrl_b_background is false once cleared"
+    );
 
     // 4. Inspect via /tasks overlay
     let _ = rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
@@ -9303,9 +9377,11 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
             &mut view,
         )
         .await;
-    assert!(killed.lock().unwrap().contains(&"task-ctrl-b-1".to_string()));
+    assert!(killed
+        .lock()
+        .unwrap()
+        .contains(&"task-ctrl-b-1".to_string()));
 }
-
 
 #[tokio::test]
 async fn opening_tasks_surfaces_actor_failure_instead_of_empty_list() {
@@ -9314,11 +9390,22 @@ async fn opening_tasks_surfaces_actor_failure_instead_of_empty_list() {
     let (tx, rx) = mpsc::unbounded_channel();
     drop(rx);
     let (_events, events_rx) = session_event_channel();
-    rt.handle = SessionHandle::from_parts(tx, events_rx, "closed".into(), PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/closed.jsonl"), Arc::new(AtomicPermission::deny_by_default()));
+    rt.handle = SessionHandle::from_parts(
+        tx,
+        events_rx,
+        "closed".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/closed.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
     rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
     assert!(view.tasks_overlays.lock().unwrap().is_empty());
-    assert!(view.systems.lock().unwrap().iter().any(|text| text.contains("failed to list background tasks")));
+    assert!(view
+        .systems
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|text| text.contains("failed to list background tasks")));
 }
 
 fn test_active_route() -> shell::RouteSnapshot {
@@ -9372,7 +9459,9 @@ fn seed_session_file(path: &std::path::Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
     let dir = tempfile::tempdir().expect("dir");
-    let session_path = dir.path().join("11111111-1111-4111-8111-111111111111.jsonl");
+    let session_path = dir
+        .path()
+        .join("11111111-1111-4111-8111-111111111111.jsonl");
     seed_session_file(&session_path);
     let (parent_sampler, _parent_probe) = scripted_handle(vec![completed_text("ok")]);
     let child_plan = vec![
@@ -9515,8 +9604,12 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     let dir = tempfile::tempdir().expect("dir");
-    let old_path = dir.path().join("22222222-2222-4222-8222-222222222221.jsonl");
-    let new_path = dir.path().join("22222222-2222-4222-8222-222222222222.jsonl");
+    let old_path = dir
+        .path()
+        .join("22222222-2222-4222-8222-222222222221.jsonl");
+    let new_path = dir
+        .path()
+        .join("22222222-2222-4222-8222-222222222222.jsonl");
     seed_session_file(&old_path);
     seed_session_file(&new_path);
 
@@ -9636,7 +9729,12 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     let _ = old_handle.shutdown_tree_with_report().await;
 }
 
-fn root_ask(name: &str) -> (crate::permission_ui::PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+fn root_ask(
+    name: &str,
+) -> (
+    crate::permission_ui::PermissionAsk,
+    oneshot::Receiver<PermissionDecision>,
+) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
         name: name.into(),
@@ -9660,7 +9758,10 @@ fn subagent_ask(
     name: &str,
     path: &str,
     sid: &str,
-) -> (crate::permission_ui::PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+) -> (
+    crate::permission_ui::PermissionAsk,
+    oneshot::Receiver<PermissionDecision>,
+) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
         name: name.into(),
@@ -9691,7 +9792,9 @@ async fn ctrl_c_running_root_cancels_root_ask_only_and_promotes_child_ask() {
     crate::session_ui::queue_permission_ask(&mut rt, &mut view, r_ask);
     crate::session_ui::queue_permission_ask(&mut rt, &mut view, c_ask);
 
-    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    let code = rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
     assert!(code.is_none());
     assert_eq!(
         r_rx.try_recv().expect("root ask must be cancelled"),
@@ -9729,7 +9832,9 @@ async fn ctrl_c_running_root_preserves_active_child_ask() {
     let (c_ask, mut c_rx) = subagent_ask("bash", "/root/worker", "sid-worker");
     crate::session_ui::queue_permission_ask(&mut rt, &mut view, c_ask);
 
-    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    let code = rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
     assert!(code.is_none());
     assert!(
         c_rx.try_recv().is_err(),
@@ -9763,7 +9868,9 @@ async fn ctrl_c_idle_root_with_child_asks_cancels_only_active_child_ask_without_
     crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask_a);
     crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask_b);
 
-    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    let code = rt
+        .dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
     assert!(code.is_none());
     assert_eq!(
         rx_a.try_recv().expect("active child ask must be cancelled"),
@@ -9799,7 +9906,9 @@ async fn ctrl_c_idle_root_with_child_asks_cancels_only_active_child_ask_without_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_events() {
     let dir = tempfile::tempdir().expect("dir");
-    let session_path = dir.path().join("33333333-3333-4333-8333-333333333331.jsonl");
+    let session_path = dir
+        .path()
+        .join("33333333-3333-4333-8333-333333333331.jsonl");
     seed_session_file(&session_path);
     let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
     let wiring = test_wiring()
@@ -9898,7 +10007,9 @@ async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_ev
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_for_retry() {
     let dir = tempfile::tempdir().expect("dir");
-    let parent_path = dir.path().join("44444444-4444-4444-8444-444444444441.jsonl");
+    let parent_path = dir
+        .path()
+        .join("44444444-4444-4444-8444-444444444441.jsonl");
     seed_session_file(&parent_path);
     let started_child = Arc::new(tokio::sync::Notify::new());
     let release_child = Arc::new(tokio::sync::Notify::new());
@@ -9910,6 +10021,7 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
             release_for_task.notify_waiters();
         }
     });
+    #[allow(clippy::type_complexity)]
     let clear_child_hold: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
         Arc::new(Mutex::new(None));
     let clear_slot_for_hook = Arc::clone(&clear_child_hold);
@@ -9920,9 +10032,7 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
         .with_file_op_lock(tools::FileOpLock::new())
         .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
         .with_sampler_override(root_sampler)
-        .with_child_sampler_factory(|_| {
-            scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0
-        })
+        .with_child_sampler_factory(|_| scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0)
         .with_child_observer(move |child| {
             child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
                 started: Arc::clone(&started_child),
@@ -9992,7 +10102,10 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
     .await
     .expect("first failed delete should emit system error");
     assert_ui_still_running(&mut ui, "unconfirmed descendant delete must keep loop open").await;
-    assert!(parent_path.exists(), "parent artifact must remain on failed delete");
+    assert!(
+        parent_path.exists(),
+        "parent artifact must remain on failed delete"
+    );
 
     // 2. Clear child's failure hold and retry /delete -> succeeds cleanly with exit code 0!
     let clear = clear_child_hold.lock().unwrap().clone();
@@ -10006,13 +10119,18 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
         .expect("retry delete should finish UI")
         .expect("ui task");
     assert_eq!(code, 0);
-    assert!(!parent_path.exists(), "parent artifact must be removed on retry delete");
+    assert!(
+        !parent_path.exists(),
+        "parent artifact must be removed on retry delete"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let parent_path = dir.path().join("44444444-4444-4444-8444-444444444442.jsonl");
+    let parent_path = dir
+        .path()
+        .join("44444444-4444-4444-8444-444444444442.jsonl");
     seed_session_file(&parent_path);
     let started_child = Arc::new(tokio::sync::Notify::new());
     let release_child = Arc::new(tokio::sync::Notify::new());
@@ -10024,6 +10142,7 @@ async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
             release_for_task.notify_waiters();
         }
     });
+    #[allow(clippy::type_complexity)]
     let clear_child_hold: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
         Arc::new(Mutex::new(None));
     let clear_slot_for_hook = Arc::clone(&clear_child_hold);
@@ -10034,9 +10153,7 @@ async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
         .with_file_op_lock(tools::FileOpLock::new())
         .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
         .with_sampler_override(root_sampler)
-        .with_child_sampler_factory(|_| {
-            scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0
-        })
+        .with_child_sampler_factory(|_| scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0)
         .with_child_observer(move |child| {
             child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
                 started: Arc::clone(&started_child),
@@ -10081,7 +10198,8 @@ async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
         .expect("spawn child");
 
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, systems, _toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+    let (ui, input_tx, systems, _toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
     input_tx.send(InputEvent::Line("/delete".into())).unwrap();
     input_tx.send(InputEvent::DeleteConfirm).unwrap();
     drop(input_tx);
@@ -10258,11 +10376,16 @@ async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_ex
     assert_eq!(code, 1);
     let warnings = exit_warnings.lock().expect("exit_warnings");
     assert!(
-        warnings.iter().any(|w| w.contains("disk permission denied")),
+        warnings
+            .iter()
+            .any(|w| w.contains("disk permission denied")),
         "expected delete failure msg in exit_warnings, got {warnings:?}"
     );
     assert_eq!(
-        warnings.iter().filter(|w| w.contains("delete failed")).count(),
+        warnings
+            .iter()
+            .filter(|w| w.contains("delete failed"))
+            .count(),
         1,
         "empty session whose /delete just failed must not retry delete_detailed(): {warnings:?}"
     );
@@ -10285,7 +10408,10 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
     .expect("empty host session");
 
     let warnings = crate::session_ui::handle_exit_with_warnings(&handle, false).await;
-    assert!(warnings.is_empty(), "expected clean direct delete warnings={warnings:?}");
+    assert!(
+        warnings.is_empty(),
+        "expected clean direct delete warnings={warnings:?}"
+    );
     assert!(!empty_path.exists(), "empty session file must be deleted");
 
     // Empty session with failing shutdown emits delete failure warning via SessionView::add_exit_warnings.

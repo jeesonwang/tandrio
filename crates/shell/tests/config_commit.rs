@@ -167,7 +167,8 @@ async fn configuration_revalidates_catalog_and_keeps_real_snapshot() {
     let kit = spawn_kit(vec![]).await;
     kit.handle
         .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
-        .await;
+        .await
+        .unwrap();
     let state = submit(
         &kit,
         SessionConfigChange::Route {
@@ -229,7 +230,8 @@ async fn queued_config_is_committed_before_ready() {
             vec![route("alpha", "a"), route("beta", "b")],
             ThinkingLevel::Low,
         )
-        .await;
+        .await
+        .unwrap();
     submit(
         &kit,
         SessionConfigChange::Route {
@@ -393,7 +395,8 @@ async fn route_append_failure_keeps_previous_value_without_success_event() {
     let kit = spawn_kit(vec![]).await;
     kit.handle
         .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
-        .await;
+        .await
+        .unwrap();
     let before = kit.handle.config_snapshot().await.unwrap();
     chat::persist_fault::fail_atomic_replace_for(kit.handle.session_path());
     let failed = submit(
@@ -445,7 +448,8 @@ async fn queued_route_revalidates_catalog_and_cancellation_at_commit() {
             vec![route("alpha", "a"), route("beta", "b")],
             ThinkingLevel::Low,
         )
-        .await;
+        .await
+        .unwrap();
     submit(
         &kit,
         SessionConfigChange::Route {
@@ -484,7 +488,8 @@ async fn queued_route_revalidates_catalog_and_cancellation_at_commit() {
     });
     kit.handle
         .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
-        .await;
+        .await
+        .unwrap();
     cancel.cancel();
     release.notify_one();
     assert_eq!(stale_rx.await.unwrap().unwrap_err(), "unknown model");
@@ -566,7 +571,8 @@ async fn paused_configuration_writer_does_not_block_cancel_control() {
     );
     handle
         .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
-        .await;
+        .await
+        .unwrap();
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::SubmitConfig {
         change: SessionConfigChange::Route {
@@ -747,7 +753,8 @@ async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
             vec![route("alpha", "a"), route("beta", "b")],
             ThinkingLevel::Low,
         )
-        .await;
+        .await
+        .unwrap();
     handle.set_route("alpha".into(), "a".into()).await.unwrap();
     let (first_tx, first_rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
@@ -1018,7 +1025,8 @@ async fn same_endpoint_config_notification_reports_the_actual_retained_capabilit
     let kit = spawn_kit(vec![]).await;
     kit.handle
         .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
-        .await;
+        .await
+        .unwrap();
     submit(
         &kit,
         SessionConfigChange::Route {

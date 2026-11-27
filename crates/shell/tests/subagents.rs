@@ -26,9 +26,9 @@ use shell::{
     AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, ExtensionOps, FollowUpRoute,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    ReloadConfigError, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBoot, SubagentError, SubagentStore, TurnOutcome, ReloadRequest,
-    SpawnRequest, SUBAGENT_TAINT_REASON, AGENT_RECORD_VERSION,
+    ReloadConfigError, ReloadRequest, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring,
+    SpawnPause, SpawnRequest, SpawnTestGate, SubagentBoot, SubagentError, SubagentStore,
+    TurnOutcome, AGENT_RECORD_VERSION, SUBAGENT_TAINT_REASON,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
@@ -1056,9 +1056,8 @@ async fn child_boot_preserves_parent_permission() {
     std::fs::write(&parent_path, "").unwrap();
     let permission = Arc::new(CountingPermission::new());
     let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
-    let factory =
-        ChildSessionFactory::new(permission_handle.clone(), dir.path().join("children"))
-            .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(permission_handle.clone(), dir.path().join("children"))
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let mut children = Vec::new();
     for (idx, mode) in [
         agent::PermissionMode::Default,
@@ -1161,9 +1160,8 @@ async fn child_slots_and_extensions_are_isolated() {
     assert!(parent.extensions().same_runtime(&parent.extensions()));
     assert!(!parent.extension_snapshot().dirty);
 
-    let factory =
-        ChildSessionFactory::new(permission_handle, dir.path().join("children"))
-            .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(permission_handle, dir.path().join("children"))
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let (empty_child, _) = factory
         .create(spawn_req(
             plain_child_config(
@@ -1192,11 +1190,7 @@ async fn child_slots_and_extensions_are_isolated() {
     );
     let (busy_child, _) = factory
         .create(spawn_req(
-            plain_child_config(
-                cwd.clone(),
-                agent::PermissionMode::AcceptEdits,
-                child_mcp,
-            ),
+            plain_child_config(cwd.clone(), agent::PermissionMode::AcceptEdits, child_mcp),
             parent_path.clone(),
             "busy_child",
         ))
@@ -1218,11 +1212,7 @@ async fn child_slots_and_extensions_are_isolated() {
 
     let saved = plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new());
     let (created, spawned) = factory
-        .create(spawn_req(
-            saved.clone(),
-            parent_path,
-            "keep_child",
-        ))
+        .create(spawn_req(saved.clone(), parent_path, "keep_child"))
         .await
         .unwrap();
     let path = created.session_path();
@@ -1327,19 +1317,14 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
         wiring,
     );
 
-    let factory =
-        ChildSessionFactory::new(permission_handle, dir.path().join("children"))
-            .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let factory = ChildSessionFactory::new(permission_handle, dir.path().join("children"))
+        .with_sampler_factory(|_| scripted_handle(vec![]).0);
 
     let _parent_excl = parent.file_op_lock().unwrap().wait_for_exclusive().await;
 
     let (child, _) = factory
         .create(spawn_req(
-            plain_child_config(
-                cwd,
-                agent::PermissionMode::Default,
-                BTreeMap::new(),
-            ),
+            plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new()),
             parent_path,
             "lock_child",
         ))
@@ -1352,9 +1337,12 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
         .expect("child exclusive lock acquisition did not time out");
     drop(child_exclusive);
 
-    let _child_path = timeout(Duration::from_millis(100), child_lock.wait_for_path("child.txt"))
-        .await
-        .expect("child path lock acquisition did not time out");
+    let _child_path = timeout(
+        Duration::from_millis(100),
+        child_lock.wait_for_path("child.txt"),
+    )
+    .await
+    .expect("child path lock acquisition did not time out");
 
     child.shutdown().await.unwrap();
     parent.shutdown().await.unwrap();
@@ -2572,7 +2560,9 @@ async fn cancel_after_accept_sent_commits_registered_child_and_taint() {
             }),
         "accepted child must keep subagent taint"
     );
-    assert!(manager.resolve_target(&root_id, "/root/accept_in_flight").is_ok());
+    assert!(manager
+        .resolve_target(&root_id, "/root/accept_in_flight")
+        .is_ok());
     let _ = manager.shutdown_descendants().await.unwrap();
     assert!(!manager.has_open_agents());
     wait_until(|| {
@@ -2842,7 +2832,10 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
         )
         .await
         .expect_err("explorer spawn");
-    assert!(matches!(denied, SubagentError::InvalidArguments(_)), "{denied:?}");
+    assert!(
+        matches!(denied, SubagentError::InvalidArguments(_)),
+        "{denied:?}"
+    );
     assert!(!format!("{denied:?}").contains(SECRET));
     assert_eq!(fixture.factory.create_count(), creates_before_denied);
 
@@ -2874,7 +2867,10 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
             .to_string_lossy()
             .into_owned()
     };
-    assert_eq!(child_snap.session_path.as_deref(), Some(child_obs_path.as_str()));
+    assert_eq!(
+        child_snap.session_path.as_deref(),
+        Some(child_obs_path.as_str())
+    );
 
     let meta_path = fixture.store_dir.join(format!("{child_sid}.meta.json"));
     let raw = std::fs::read_to_string(&meta_path).expect("meta");
@@ -2926,7 +2922,9 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
         SubagentError::InvalidArguments(_)
     ));
     assert!(matches!(
-        manager.read_transcript("0193a2b4-1234-7000-8000-000000000001").unwrap_err(),
+        manager
+            .read_transcript("0193a2b4-1234-7000-8000-000000000001")
+            .unwrap_err(),
         SubagentError::NotFound
     ));
     assert!(matches!(
@@ -3177,7 +3175,9 @@ async fn cancel_during_spawn_leaks_no_child() {
         .expect("committed spawn");
     assert_eq!(spawned.task_name, "/root/committed_child");
     token.cancel();
-    assert!(manager.resolve_target(&root_id, "/root/committed_child").is_ok());
+    assert!(manager
+        .resolve_target(&root_id, "/root/committed_child")
+        .is_ok());
     assert!(manager.has_open_agents());
     assert!(!fixture
         .observed
@@ -3370,7 +3370,10 @@ async fn child_permission_waits_for_resident_publication_or_cancel() {
                 .unwrap()
                 .unwrap();
             assert!(
-                matches!(result, Err(SubagentError::ShuttingDown | SubagentError::Cancelled)),
+                matches!(
+                    result,
+                    Err(SubagentError::ShuttingDown | SubagentError::Cancelled)
+                ),
                 "{result:?}"
             );
             wait_until(|| permission.child_permission_waiters_for_test() == 0).await;
@@ -3577,7 +3580,10 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
                 .unwrap()
                 .unwrap();
             assert!(
-                matches!(result, Err(SubagentError::ShuttingDown | SubagentError::Cancelled)),
+                matches!(
+                    result,
+                    Err(SubagentError::ShuttingDown | SubagentError::Cancelled)
+                ),
                 "{result:?}"
             );
             wait_until(|| permission.child_permission_waiters_for_test() == 0).await;

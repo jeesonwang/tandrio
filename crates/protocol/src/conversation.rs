@@ -1262,10 +1262,7 @@ impl ConversationItem {
     }
 
     pub fn is_notice(&self) -> bool {
-        matches!(
-            self,
-            Self::BackgroundTaskNotice(_) | Self::AgentMessage(_)
-        )
+        matches!(self, Self::BackgroundTaskNotice(_) | Self::AgentMessage(_))
     }
 }
 

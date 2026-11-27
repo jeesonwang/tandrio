@@ -33,9 +33,7 @@ impl SubagentBoot {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|stem| !stem.is_empty())
-            .ok_or_else(|| {
-                SubagentError::Persistence("root session path has no file stem".into())
-            })?
+            .ok_or_else(|| SubagentError::Persistence("root session path has no file stem".into()))?
             .to_string();
 
         let store = SubagentStore::open(&root_path)?;
@@ -90,7 +88,9 @@ impl SubagentBoot {
 
         for record in &mut records {
             normalize_recovered(record, resolver).await;
-            store.write_record(record)?;
+            if !record.history_only {
+                store.write_record(record)?;
+            }
         }
 
         Ok(Self { store, records })
@@ -202,6 +202,20 @@ fn validate_loaded_record(
         )));
     }
 
+    if record.history_only
+        && (matches!(
+            record.status,
+            AgentStatus::PendingInit | AgentStatus::Running
+        ) || record.resumable
+            || record.snapshot.resumable
+            || record.snapshot.resident)
+    {
+        return Err(SubagentError::Persistence(format!(
+            "history-only subagent '{}' cannot be runnable or resumable",
+            record.session_id
+        )));
+    }
+
     if let Some(ref session_path) = record.snapshot.session_path {
         store.checked_transcript_path(Path::new(session_path))?;
     } else {
@@ -222,7 +236,10 @@ fn validate_loaded_record(
     Ok(())
 }
 
-fn validate_tree_graph(root_session_id: &str, records: &[AgentRecord]) -> Result<(), SubagentError> {
+fn validate_tree_graph(
+    root_session_id: &str,
+    records: &[AgentRecord],
+) -> Result<(), SubagentError> {
     let mut by_session: HashMap<&str, usize> = HashMap::with_capacity(records.len());
     let mut seen_paths: HashSet<&str> = HashSet::with_capacity(records.len());
 
@@ -284,7 +301,10 @@ fn validate_tree_graph(root_session_id: &str, records: &[AgentRecord]) -> Result
             format!("/root/{}", record.task_name)
         } else {
             let parent_idx = by_session[record.parent_session_id.as_str()];
-            format!("{}/{}", records[parent_idx].canonical_path, record.task_name)
+            format!(
+                "{}/{}",
+                records[parent_idx].canonical_path, record.task_name
+            )
         };
         if record.canonical_path != expected_path {
             return Err(SubagentError::Persistence(format!(
@@ -297,16 +317,21 @@ fn validate_tree_graph(root_session_id: &str, records: &[AgentRecord]) -> Result
     Ok(())
 }
 
-async fn normalize_recovered(
-    record: &mut AgentRecord,
-    resolver: &dyn ChildConfigResolver,
-) {
+async fn normalize_recovered(record: &mut AgentRecord, resolver: &dyn ChildConfigResolver) {
     let original_status = record.status;
     let original_resumable = record.resumable;
     let original_failure = record.reload_failure;
     let original_tombstone = record.uninitialized_tombstone;
 
     record.snapshot.resident = false;
+
+    if record.history_only {
+        record.resumable = false;
+        record.snapshot.resumable = false;
+        record.reload_failure = None;
+        record.snapshot.reload_failure = None;
+        return;
+    }
 
     if original_status == AgentStatus::PendingInit {
         record.uninitialized_tombstone = true;
@@ -384,8 +409,7 @@ mod tests {
     use sampler::EndpointUpdate;
     use skills::{DiscoveryRoots, SkillsConfig};
     use tools::{
-        AgentSnapshot, AgentStatus, ForkTurns, SessionPolicy, SubagentError, ToolScope,
-        WaitBounds,
+        AgentSnapshot, AgentStatus, ForkTurns, SessionPolicy, SubagentError, ToolScope, WaitBounds,
     };
 
     use super::*;
@@ -988,7 +1012,10 @@ mod tests {
         let run_fail = by_id(id_running_fail);
         assert_eq!(run_fail.status, AgentStatus::Interrupted);
         assert!(!run_fail.resumable);
-        assert_eq!(run_fail.reload_failure, Some(ReloadConfigError::ConfigChanged));
+        assert_eq!(
+            run_fail.reload_failure,
+            Some(ReloadConfigError::ConfigChanged)
+        );
         assert_eq!(
             run_fail.snapshot.reload_failure.as_deref(),
             Some("config_changed")
@@ -1049,10 +1076,7 @@ mod tests {
                 Ok(child_session_config_from_saved(saved))
             }
 
-            fn preflight_runtime(
-                &self,
-                cfg: &ChildSessionConfig,
-            ) -> Result<(), ReloadConfigError> {
+            fn preflight_runtime(&self, cfg: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
                 if cfg.route.model_id == "preflight-broken" {
                     return Err(ReloadConfigError::CredentialMissing);
                 }
@@ -1132,7 +1156,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn boot_legitimate_interrupted_record_runs_resolve_and_preflight_unlike_uninitialized_tombstone() {
+    async fn boot_legitimate_interrupted_record_runs_resolve_and_preflight_unlike_uninitialized_tombstone(
+    ) {
         struct PreflightFailResolver;
 
         #[async_trait]
@@ -1144,10 +1169,7 @@ mod tests {
                 Ok(child_session_config_from_saved(saved))
             }
 
-            fn preflight_runtime(
-                &self,
-                cfg: &ChildSessionConfig,
-            ) -> Result<(), ReloadConfigError> {
+            fn preflight_runtime(&self, cfg: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
                 if cfg.route.model_id == "preflight-broken" {
                     return Err(ReloadConfigError::CredentialMissing);
                 }

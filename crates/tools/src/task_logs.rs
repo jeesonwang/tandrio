@@ -124,7 +124,6 @@ fn open_log_file_append(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .mode(FILE_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -135,7 +134,6 @@ fn open_log_file_append(path: &Path) -> io::Result<File> {
 fn open_log_file_append(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(path)
 }
@@ -472,37 +470,34 @@ impl TaskLogStore {
 
                         let file = if let Some(f) = open_files.get_mut(&task_id) {
                             f
-                        } else {
-                            if let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) {
-                                match open_log_file_append(&path) {
-                                    Ok(f) => {
-                                        open_files.insert(task_id.clone(), f);
-                                        open_files.get_mut(&task_id).unwrap()
-                                    }
-                                    Err(_) => {
-                                        let mut l = ledger_worker.lock().unwrap();
-                                        if let Some(task) = l.tasks.get_mut(&task_id) {
-                                            task.writer_stopped = true;
-                                            task.log_availability = LogAvailability::Incomplete(
+                        } else if let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) {
+                            match open_log_file_append(&path) {
+                                Ok(f) => {
+                                    open_files.insert(task_id.clone(), f);
+                                    open_files.get_mut(&task_id).unwrap()
+                                }
+                                Err(_) => {
+                                    let mut l = ledger_worker.lock().unwrap();
+                                    if let Some(task) = l.tasks.get_mut(&task_id) {
+                                        task.writer_stopped = true;
+                                        task.log_availability = LogAvailability::Incomplete(
+                                            "disk_write_error".to_string(),
+                                        );
+                                        if let Some(ref mut snap) = task.snapshot {
+                                            snap.log_availability = LogAvailability::Incomplete(
                                                 "disk_write_error".to_string(),
                                             );
-                                            if let Some(ref mut snap) = task.snapshot {
-                                                snap.log_availability = LogAvailability::Incomplete(
-                                                    "disk_write_error".to_string(),
-                                                );
-                                            }
-                                            session_used_worker
-                                                .fetch_sub(data.len() as u64, Ordering::AcqRel);
-                                            task.total_log_bytes = task
-                                                .total_log_bytes
-                                                .saturating_sub(data.len() as u64);
                                         }
-                                        continue;
+                                        session_used_worker
+                                            .fetch_sub(data.len() as u64, Ordering::AcqRel);
+                                        task.total_log_bytes =
+                                            task.total_log_bytes.saturating_sub(data.len() as u64);
                                     }
+                                    continue;
                                 }
-                            } else {
-                                continue;
                             }
+                        } else {
+                            continue;
                         };
                         if file.write_all(&data).is_err() {
                             open_files.remove(&task_id);
@@ -1173,7 +1168,7 @@ impl TaskLogStore {
         let clamped_len = if requested_len == 0 {
             0
         } else {
-            requested_len.max(4).min(MAX_LOG_PAGE_BYTES)
+            requested_len.clamp(4, MAX_LOG_PAGE_BYTES)
         };
         if offset >= file_len {
             return Ok(TaskLogPage {
@@ -1202,11 +1197,7 @@ impl TaskLogStore {
             Ok(valid_str) => (valid_str.to_string(), end, None),
             Err(utf8_err) => {
                 let valid_up_to = utf8_err.valid_up_to();
-                if utf8_err.error_len().is_none() && !reached_file_end {
-                    let valid_str = std::str::from_utf8(&raw_buf[..valid_up_to]).unwrap();
-                    (valid_str.to_string(), offset + valid_up_to as u64, None)
-                } else if utf8_err.error_len().is_none() && reached_file_end && !task_snap.terminal
-                {
+                if utf8_err.error_len().is_none() && (!reached_file_end || !task_snap.terminal) {
                     let valid_str = std::str::from_utf8(&raw_buf[..valid_up_to]).unwrap();
                     (valid_str.to_string(), offset + valid_up_to as u64, None)
                 } else {

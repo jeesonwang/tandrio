@@ -246,7 +246,8 @@ async fn session_route_write_failure_keeps_endpoint() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     chat::persist_fault::fail_atomic_replace_for(kit.handle.session_path());
 
     let err = kit
@@ -286,7 +287,8 @@ async fn invalid_route_scope_is_rejected_before_route_persistence() {
             )],
             ThinkingLevel::Medium,
         )
-        .await;
+        .await
+        .unwrap();
 
     let result = timeout(
         Duration::from_secs(2),
@@ -330,7 +332,8 @@ async fn invalid_same_route_endpoint_keeps_committed_state() {
     );
     kit.handle
         .replace_routes(vec![route.clone()], ThinkingLevel::Medium)
-        .await;
+        .await
+        .unwrap();
     timeout(
         Duration::from_secs(2),
         kit.handle.set_route("alpha".into(), "alpha-model".into()),
@@ -344,7 +347,8 @@ async fn invalid_same_route_endpoint_keeps_committed_state() {
     route.endpoint.base_url = "not a url".into();
     kit.handle
         .replace_routes(vec![route], ThinkingLevel::Medium)
-        .await;
+        .await
+        .unwrap();
 
     let result = timeout(
         Duration::from_secs(2),
@@ -406,7 +410,8 @@ async fn session_route_sampler_closed_writes_compensating_route() {
     );
     kit.handle
         .replace_routes(vec![alpha, beta], ThinkingLevel::Medium)
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -490,7 +495,8 @@ async fn session_route_compensating_append_failure_skips_submit() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -570,7 +576,8 @@ async fn session_route_blocked_same_route_realigns_sampling() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -641,7 +648,8 @@ async fn session_route_set_effort_during_running_changes_next_request() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("acme".into(), "m-1".into())
         .await
@@ -722,7 +730,8 @@ async fn session_route_set_effort_current_level_does_not_append() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("acme".into(), "m-1".into())
         .await
@@ -763,7 +772,8 @@ async fn session_route_base_url_changes_provider_scope() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("acme".into(), "m-2".into())
         .await
@@ -1230,7 +1240,8 @@ async fn session_route_effort_align_clears_sampling_blocked() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1289,7 +1300,8 @@ async fn session_route_effort_during_rewind_applies_after_bind() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1383,7 +1395,8 @@ async fn session_route_rewind_before_second_route_restores_first_model() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1454,7 +1467,8 @@ async fn session_route_set_model_during_rewind_returns_busy() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1531,7 +1545,8 @@ async fn session_route_switch_recomputes_thinking_from_target() {
             ],
             ThinkingLevel::High,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1593,7 +1608,8 @@ async fn session_route_messages_effort_stamps_adaptive_and_off() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     kit.handle
         .set_route("anthropic".into(), "claude".into())
         .await
@@ -1646,7 +1662,8 @@ async fn session_route_unknown_model_writes_nothing() {
             )],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
 
     let err = kit.handle.set_route("acme".into(), "missing".into()).await;
 
@@ -1713,7 +1730,8 @@ async fn session_route_blocked_queue_completes_both_without_sampling() {
             ],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1845,7 +1863,8 @@ async fn session_route_same_model_applies_changed_endpoint() {
     moved.endpoint.base_url = "https://new.example/v1".into();
     handle
         .replace_routes(vec![moved], ThinkingLevel::Medium)
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     let rows_before = route_rows(&handle).await.len();
     handle
         .set_route("alpha".into(), "alpha-model".into())
@@ -1933,7 +1952,8 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     moved.thinking_map = thinking_map(&[(ThinkingLevel::Low, "low-wire")]);
     handle
         .replace_routes(vec![moved.clone()], ThinkingLevel::Medium)
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     let rows_before = route_rows(&handle).await.len();
     handle
         .set_route("alpha".into(), "alpha-model".into())
@@ -1960,7 +1980,8 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     same_url.thinking_map = thinking_map(&[(ThinkingLevel::High, "high-wire")]);
     handle
         .replace_routes(vec![same_url], ThinkingLevel::Medium)
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await
@@ -1991,7 +2012,8 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     off.thinking_map.clear();
     handle
         .replace_routes(vec![off], ThinkingLevel::Medium)
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("alpha".into(), "alpha-model".into())
         .await

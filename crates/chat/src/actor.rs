@@ -2219,8 +2219,9 @@ async fn append_prepared_item(
         let rewrite = persistence.rewrite(&next).await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             if !is_provider_output {
-                ledger.estimated_since_model =
-                    ledger.estimated_since_model.saturating_add(estimated_tokens);
+                ledger.estimated_since_model = ledger
+                    .estimated_since_model
+                    .saturating_add(estimated_tokens);
             }
             *items = next;
         }

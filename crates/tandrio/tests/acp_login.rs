@@ -141,11 +141,7 @@ fn terminal_worker_rejects_conflicts_and_dedupes_the_same_provider() {
             "--provider",
             "beta",
         ],
-        vec![
-            "tandrio",
-            "--pattern-worker",
-            tandrio::TERMINAL_LOGIN_ARG,
-        ],
+        vec!["tandrio", "--pattern-worker", tandrio::TERMINAL_LOGIN_ARG],
     ] {
         let owned: Vec<std::ffi::OsString> = args
             .into_iter()

@@ -166,7 +166,8 @@ pub(crate) struct SessionActor {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
-    shutdown_with_report_replies: Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
+    shutdown_with_report_replies:
+        Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
     shutdown_finished: bool,
     client_insert_pending: bool,
     phase: CoreTurnPhase,
@@ -364,7 +365,9 @@ impl SessionActor {
                     task_id: start.id,
                     tool_call_id: start.tool_call_id,
                     command: tools::clamp_display_text(&start.command, 4096),
-                    description: start.description.map(|text| tools::clamp_display_text(&text, 4096)),
+                    description: start
+                        .description
+                        .map(|text| tools::clamp_display_text(&text, 4096)),
                     cwd: start.cwd.map(|text| tools::clamp_display_text(&text, 4096)),
                     started_at_ms: start.started_at_ms,
                     correlation,
@@ -407,7 +410,7 @@ impl SessionActor {
                     .finished_at_ms
                     .unwrap_or(complete.snapshot.started_at_ms)
                     .saturating_sub(complete.snapshot.started_at_ms);
-                let summary = format!("{}: {:?}", label, termination);
+                let summary = format!("{label}: {termination:?}");
                 let _ = self.turn_ctx.events.send(SessionEvent::TaskCompleted {
                     session_id,
                     task_id: complete.id,
@@ -441,10 +444,14 @@ impl SessionActor {
         self.forward_task_lifecycle_event(event.clone());
         match event {
             tools::TaskLifecycleEvent::Started(start) => {
-                let current_prompt_index = self
-                    .running
-                    .as_ref()
-                    .and_then(|_run| self.turn_ctx.change_turn.lock().unwrap().parse::<u64>().ok());
+                let current_prompt_index = self.running.as_ref().and_then(|_run| {
+                    self.turn_ctx
+                        .change_turn
+                        .lock()
+                        .unwrap()
+                        .parse::<u64>()
+                        .ok()
+                });
                 let in_synthetic_wake = self
                     .running
                     .as_ref()
@@ -862,7 +869,10 @@ impl SessionActor {
         client_submission: Option<ClientSubmission>,
         accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
     ) {
-        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+        self.coordinator
+            .lock()
+            .unwrap()
+            .set_auto_wake_suppressed(false);
         if self.cancel_episode.is_some() {
             let rejection = client_submission.map_or(
                 chat::PromptInsertError::NotInserted,
@@ -2040,6 +2050,7 @@ impl SessionActor {
             if let Some(taint) = &self.turn_ctx.caller_taint {
                 taint.note_turn_finished(&turn_id);
             }
+            self.turn_ctx.events.finish_before_start(&turn_id);
             let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
                 prompt_id: turn_id.clone(),
                 outcome: settled.clone(),
@@ -2649,7 +2660,9 @@ impl SessionActor {
                         self.turn_ctx
                             .inbox_drainer
                             .as_ref()
-                            .and_then(|drainer| drainer.wake_prompt_text(origin_message_id.as_deref()))
+                            .and_then(|drainer| {
+                                drainer.wake_prompt_text(origin_message_id.as_deref())
+                            })
                             .unwrap_or_default()
                     } else {
                         String::new()
@@ -2930,7 +2943,10 @@ impl SessionActor {
             }
             return;
         }
-        if !self.start_turn(next.prompt_id, next.request, next.respond_to).await {
+        if !self
+            .start_turn(next.prompt_id, next.request, next.respond_to)
+            .await
+        {
             self.publish_queue_state();
             if self.turn_ctx.events.budget_failed() {
                 Box::pin(self.maybe_start_next()).await;
@@ -2976,7 +2992,10 @@ impl SessionActor {
     async fn flush_pending_task_notices_before_user_turn(&mut self) {
         self.drain_task_events();
         self.max_turns_exhausted = false;
-        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+        self.coordinator
+            .lock()
+            .unwrap()
+            .set_auto_wake_suppressed(false);
         flush_pending_task_notices(
             &self.coordinator,
             &self.turn_ctx.chat,
@@ -3015,9 +3034,18 @@ impl SessionActor {
             return;
         };
         let delivery_id = draft.delivery_id.clone();
-        match self.turn_ctx.chat.append_background_task_notice(draft).await {
+        match self
+            .turn_ctx
+            .chat
+            .append_background_task_notice(draft)
+            .await
+        {
             Ok(receipt) => {
-                let mut anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                let mut anchor = self
+                    .coordinator
+                    .lock()
+                    .unwrap()
+                    .last_committed_prompt_index();
                 if anchor.is_none() {
                     anchor = match self.turn_ctx.chat.items().await {
                         Ok(items) => chat::rewind::indexed_prompt_indices(&items).last().copied(),
@@ -3041,10 +3069,13 @@ impl SessionActor {
                     &self.turn_ctx.bridge.tasks,
                 );
                 let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
-                let _ = self.turn_ctx.events.send(SessionEvent::BackgroundWakeStarted {
-                    turn_id: turn_id.clone(),
-                    task_ids,
-                });
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::BackgroundWakeStarted {
+                        turn_id: turn_id.clone(),
+                        task_ids,
+                    });
                 let (dummy_tx, _) = oneshot::channel();
                 self.start_turn_input(
                     turn_id,
@@ -3057,7 +3088,10 @@ impl SessionActor {
                 self.publish_queue_state();
             }
             Err(err) => {
-                self.coordinator.lock().unwrap().rollback_reservation(&task_ids, &delivery_id);
+                self.coordinator
+                    .lock()
+                    .unwrap()
+                    .rollback_reservation(&task_ids, &delivery_id);
                 let _ = self.turn_ctx.events.send(SessionEvent::Error {
                     message: format!("failed to append background task notice: {err}"),
                 });
@@ -3508,7 +3542,10 @@ impl SessionActor {
         quiet_drop: bool,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     ) {
-        self.coordinator.lock().unwrap().set_auto_wake_suppressed(true);
+        self.coordinator
+            .lock()
+            .unwrap()
+            .set_auto_wake_suppressed(true);
         let quiet_drop = drop_queue && quiet_drop;
         if !drop_queue {
             self.queue_edit_hold = None;
@@ -3752,21 +3789,20 @@ impl SessionActor {
                 execution_permit: next.execution_permit,
             };
             let (dummy_tx, _) = oneshot::channel();
-            let queue_prepared = match self.prepare_queue_change(
-                Some((&turn_id, &request, false, false)),
-                false,
-            ) {
-                Ok(prepared) => prepared,
-                Err(()) => {
-                    let outcome = TurnOutcome::Error {
-                        message: "content budget exceeded".into(),
-                    };
-                    self.notify_unspawned_agent_wake_end(&request, &turn_id, &outcome);
-                    drop(old_permit);
-                    self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
-                    return false;
-                }
-            };
+            let queue_prepared =
+                match self.prepare_queue_change(Some((&turn_id, &request, false, false)), false) {
+                    Ok(prepared) => prepared,
+                    Err(()) => {
+                        let outcome = TurnOutcome::Error {
+                            message: "content budget exceeded".into(),
+                        };
+                        self.notify_unspawned_agent_wake_end(&request, &turn_id, &outcome);
+                        drop(old_permit);
+                        self.finish_worker(run.prompt_id.clone(), !pause_queue)
+                            .await;
+                        return false;
+                    }
+                };
             if self.turn_ctx.events.is_reliable() {
                 match self.turn_ctx.events.prepare_completion(&turn_id) {
                     Ok(prepared) => prepared.commit(),
@@ -3776,7 +3812,8 @@ impl SessionActor {
                         };
                         self.notify_unspawned_agent_wake_end(&request, &turn_id, &outcome);
                         drop(old_permit);
-                        self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
+                        self.finish_worker(run.prompt_id.clone(), !pause_queue)
+                            .await;
                         return false;
                     }
                 }
@@ -3810,7 +3847,8 @@ impl SessionActor {
                 self.finish_worker(run.prompt_id.clone(), true).await;
             }
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.finish_worker(run.prompt_id.clone(), !pause_queue).await;
+                self.finish_worker(run.prompt_id.clone(), !pause_queue)
+                    .await;
             }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
@@ -3943,7 +3981,10 @@ impl SessionActor {
         let _ = respond_to.send(self.child_snapshot());
     }
 
-    async fn answer_fork_snapshot(&self, respond_to: oneshot::Sender<Result<ForkSnapshot, String>>) {
+    async fn answer_fork_snapshot(
+        &self,
+        respond_to: oneshot::Sender<Result<ForkSnapshot, String>>,
+    ) {
         let is_mid_turn = self.running.is_some();
         let session_path = self.turn_ctx.chat.path();
         let child_config = match self.child_snapshot() {
@@ -4038,16 +4079,14 @@ impl SessionActor {
             origin_message_id,
             execution_permit,
         };
-        let queue_prepared = match self.prepare_queue_change(
-            Some((&turn_id, &request, false, false)),
-            false,
-        ) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                let _ = accept.send(Err("content budget exceeded".into()));
-                return;
-            }
-        };
+        let queue_prepared =
+            match self.prepare_queue_change(Some((&turn_id, &request, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    let _ = accept.send(Err("content budget exceeded".into()));
+                    return;
+                }
+            };
         let completion = match self.turn_ctx.events.prepare_completion(&turn_id) {
             Ok(prepared) => prepared,
             Err(()) => {
@@ -4088,6 +4127,7 @@ impl SessionActor {
         let _ = self.enqueue_prompt(turn_id, request, dummy_tx, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn answer_mark_subagent_taint(
         &self,
         reason: String,
@@ -4128,9 +4168,11 @@ impl SessionActor {
             let _ = respond_to.send(result);
             return;
         }
-        self.turn_ctx
-            .rewind
-            .clear_open_subagent_taint_unless_epoch(target_checkpoint, preserve, max_epoch);
+        self.turn_ctx.rewind.clear_open_subagent_taint_unless_epoch(
+            target_checkpoint,
+            preserve,
+            max_epoch,
+        );
         let _ = respond_to.send(Ok(0));
     }
 
@@ -4676,7 +4718,8 @@ impl SessionActor {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::BackgroundActiveBash { respond_to } => {
-                let _ = respond_to.send(Err(tools::TransferError::Other("session shut down".into())));
+                let _ =
+                    respond_to.send(Err(tools::TransferError::Other("session shut down".into())));
             }
             SessionCommand::DrainAgentInbox { accept, .. } => {
                 let _ = accept.send(Err("session shut down".into()));
@@ -6987,16 +7030,25 @@ impl SessionActor {
             }
         }
         self.refresh_live_epoch().await;
-        let snapshots = self.turn_ctx.bridge.tasks.log_store()
-            .map(|store| store.recovered_snapshots()).unwrap_or_default();
+        let snapshots = self
+            .turn_ctx
+            .bridge
+            .tasks
+            .log_store()
+            .map(|store| store.recovered_snapshots())
+            .unwrap_or_default();
         if !snapshots.is_empty() {
             match self.turn_ctx.chat.rewind_history().await {
                 Ok(items) => self.coordinator.lock().unwrap().restore_from_history(
-                    &snapshots, &items, &self.turn_ctx.bridge.tasks,
+                    &snapshots,
+                    &items,
+                    &self.turn_ctx.bridge.tasks,
                 ),
-                Err(error) => { let _ = self.turn_ctx.events.send(SessionEvent::Error {
-                    message: format!("failed to restore background task history: {error}"),
-                }); }
+                Err(error) => {
+                    let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                        message: format!("failed to restore background task history: {error}"),
+                    });
+                }
             }
         }
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
@@ -7168,7 +7220,10 @@ impl SessionActor {
                         continue;
                     }
                     self.max_turns_exhausted = false;
-                    self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+                    self.coordinator
+                        .lock()
+                        .unwrap()
+                        .set_auto_wake_suppressed(false);
                     let request = TurnRequest::Skill {
                         name,
                         args,
@@ -7591,7 +7646,10 @@ impl SessionActor {
                         .read_task_log_page(&task_id, offset, length);
                     let _ = respond_to.send(result);
                 }
-                Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                Some(SessionCommand::KillSessionTask {
+                    task_id,
+                    respond_to,
+                }) => {
                     let tasks = self.turn_ctx.bridge.tasks.clone();
                     tokio::spawn(async move {
                         if tasks.snapshot(&task_id).is_none()
@@ -7600,8 +7658,9 @@ impl SessionActor {
                             let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
                             return;
                         }
-                        let outcome =
-                            tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                        let outcome = tasks
+                            .kill_with_origin(&task_id, tools::StopOrigin::User)
+                            .await;
                         let _ = respond_to.send(Ok(outcome));
                     });
                 }
@@ -7856,7 +7915,10 @@ async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
 }
 
 fn is_user_queued_request(request: &TurnRequest) -> bool {
-    matches!(request, TurnRequest::Prompt { .. } | TurnRequest::Skill { .. })
+    matches!(
+        request,
+        TurnRequest::Prompt { .. } | TurnRequest::Skill { .. }
+    )
 }
 
 fn is_user_queued(prompt: &QueuedPrompt) -> bool {
@@ -9059,12 +9121,10 @@ mod tests {
             }),
             workspace: None,
         };
-        let agent = agent::AgentBuilder::new(
-            dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
-        )
-        .tools(bridge)
-        .build();
+        let agent =
+            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
+                .tools(bridge)
+                .build();
         let mut actor = SessionActor::new(
             agent,
             turn_ctx,
@@ -9315,12 +9375,10 @@ mod tests {
             event_correlation: None,
             workspace: None,
         };
-        let agent = agent::AgentBuilder::new(
-            dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
-        )
-        .tools(bridge)
-        .build();
+        let agent =
+            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
+                .tools(bridge)
+                .build();
         let mut actor = SessionActor::new(
             agent,
             turn_ctx,
@@ -9447,12 +9505,10 @@ mod tests {
             event_correlation: None,
             workspace: None,
         };
-        let agent = agent::AgentBuilder::new(
-            dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
-        )
-        .tools(bridge)
-        .build();
+        let agent =
+            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
+                .tools(bridge)
+                .build();
         let mut actor = SessionActor::new(
             agent,
             turn_ctx,
@@ -9545,7 +9601,9 @@ mod tests {
 
         let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
         cmd_tx
-            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .send(SessionCommand::ConfirmShutdown {
+                respond_to: shut_tx,
+            })
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
             .await
@@ -9556,6 +9614,7 @@ mod tests {
         let _ = task.await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_actor_for_test(
         jsonl: std::path::PathBuf,
         cwd: std::path::PathBuf,
@@ -9673,7 +9732,9 @@ mod tests {
             credential_refs: Vec::new(),
         };
         let mut initial_origins = SubagentOrigins::default();
-        initial_origins.providers.insert("p1".into(), p1_origin.clone());
+        initial_origins
+            .providers
+            .insert("p1".into(), p1_origin.clone());
         let (actor, cmd_tx, _, _, _ev_rx) = build_actor_for_test(
             jsonl,
             dir.path().to_path_buf(),
@@ -9707,7 +9768,9 @@ mod tests {
 
         let (snap_tx, snap_rx) = oneshot::channel();
         cmd_tx
-            .send(SessionCommand::SnapshotForFork { respond_to: snap_tx })
+            .send(SessionCommand::SnapshotForFork {
+                respond_to: snap_tx,
+            })
             .unwrap();
         let snap = snap_rx.await.unwrap().unwrap();
         assert_eq!(snap.origins.providers.get("p1"), Some(&p1_origin));
@@ -9715,7 +9778,9 @@ mod tests {
 
         let (shut_tx, shut_rx) = oneshot::channel();
         cmd_tx
-            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .send(SessionCommand::ConfirmShutdown {
+                respond_to: shut_tx,
+            })
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
             .await
@@ -9783,7 +9848,9 @@ mod tests {
 
         let (shut_tx, shut_rx) = oneshot::channel();
         cmd_tx
-            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .send(SessionCommand::ConfirmShutdown {
+                respond_to: shut_tx,
+            })
             .unwrap();
         // Give poll_rewind's select! loop a moment to receive ConfirmShutdown before releasing rewind_hold.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -9913,7 +9980,8 @@ mod tests {
                 },
             ])],
         );
-        actor.turn_ctx.inbox_drainer = Some(Arc::new(RecordingDrainer(actor.turn_ctx.chat.clone())));
+        actor.turn_ctx.inbox_drainer =
+            Some(Arc::new(RecordingDrainer(actor.turn_ctx.chat.clone())));
 
         let (acc_tx, acc_rx) = oneshot::channel();
         let (res_tx, _res_rx) = oneshot::channel();

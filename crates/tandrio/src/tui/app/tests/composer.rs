@@ -2683,7 +2683,9 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.focus = Focus::Input;
 
     // 2. Modal overlay open (/tasks)
-    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: Vec::new(),
+    }));
     assert!(v.modal_overlay_open());
     assert!(!v.can_ctrl_b_background());
     assert!(!action_str(&v).contains("Ctrl+B Background"));
@@ -2752,7 +2754,11 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
-    assert_eq!(v.input.cursor(), 4, "Ctrl+B must fall back cleanly to move_left");
+    assert_eq!(
+        v.input.cursor(),
+        4,
+        "Ctrl+B must fall back cleanly to move_left"
+    );
     v.clear_input();
 
     // 8. Subagent transcript view open

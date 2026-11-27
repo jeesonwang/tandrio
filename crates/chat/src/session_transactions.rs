@@ -2171,6 +2171,23 @@ fn fork_journal(
             }
             ConversationItem::AgentMessage(msg) => {
                 let old = msg.sender_session_id.clone();
+                let remap_known = |sid: &str| -> Option<String> {
+                    if sid == source_id {
+                        return Some(target_id.to_string());
+                    }
+                    if let Some(agent) = plan.agent(source_path, sid) {
+                        return Some(agent);
+                    }
+                    plan.nodes.values().find_map(|node| {
+                        if node.source_agent.as_deref() == Some(sid) {
+                            node.target_agent.clone()
+                        } else if node.source_native == sid {
+                            Some(node.target_native.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
                 if let Some(turn_id) = msg.turn_id.as_mut() {
                     if let Some((_, turns)) = plan.agents.get(&(source_path.into(), old.clone())) {
                         if let Some(turn) = turns.get(turn_id.as_str()) {
@@ -2178,7 +2195,7 @@ fn fork_journal(
                         }
                     }
                 }
-                msg.sender_session_id = plan.agent(source_path, &old).unwrap_or_else(|| {
+                msg.sender_session_id = remap_known(&old).unwrap_or_else(|| {
                     allocate(
                         plan,
                         source_path,
@@ -2199,8 +2216,7 @@ fn fork_journal(
                     ),
                     msg.sender_session_id.clone(),
                 );
-                if let Some(remapped_recipient) = plan.agent(source_path, &msg.recipient_session_id)
-                {
+                if let Some(remapped_recipient) = remap_known(&msg.recipient_session_id) {
                     msg.recipient_session_id = remapped_recipient;
                 }
             }

@@ -19,11 +19,7 @@ pub(super) async fn record_extension_responses(
     );
     rig.initialize().await;
     let session = rig.open_session().await;
-    let methods = [
-        "_tandrio/steer",
-        "_tandrio/tasks/kill",
-        "_tandrio/queue",
-    ];
+    let methods = ["_tandrio/steer", "_tandrio/tasks/kill", "_tandrio/queue"];
     let ids = [
         RpcId::String("71".into()),
         RpcId::Number(71),

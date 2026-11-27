@@ -795,7 +795,12 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
                 origin_branch_active: true,
             },
         });
-        coord.on_terminal_tool_result_persisted(&[id_a.clone()], "proof-call-turn-2", Some(2), &tasks);
+        coord.on_terminal_tool_result_persisted(
+            &[id_a.clone()],
+            "proof-call-turn-2",
+            Some(2),
+            &tasks,
+        );
 
         // Turn 2 starts Task B (pruned branch)
         coord.on_task_started(
@@ -851,31 +856,56 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
         let coord = coordinator.lock().unwrap();
         // Task B and Uncertain task must be marked DiscardedBranch with origin_branch_active = false
         let task_b = coord.get_task(&id_b).expect("task b exists");
-        assert!(!task_b.origin_branch_active, "expected task b origin_branch_active == false");
+        assert!(
+            !task_b.origin_branch_active,
+            "expected task b origin_branch_active == false"
+        );
         assert_eq!(task_b.delivery, shell::DeliveryState::DiscardedBranch);
-        assert!(!tasks.record_snapshot(&id_b).unwrap().origin_branch_active, "registry origin_branch_active must be false");
+        assert!(
+            !tasks.record_snapshot(&id_b).unwrap().origin_branch_active,
+            "registry origin_branch_active must be false"
+        );
 
         // Synthetic wake task must be marked DiscardedBranch because origin call id was pruned
         let task_wake = coord.get_task(&id_wake).expect("task wake exists");
-        assert!(!task_wake.origin_branch_active, "expected wake task origin_branch_active == false");
+        assert!(
+            !task_wake.origin_branch_active,
+            "expected wake task origin_branch_active == false"
+        );
         assert_eq!(task_wake.delivery, shell::DeliveryState::DiscardedBranch);
-        assert!(!tasks.record_snapshot(&id_wake).unwrap().origin_branch_active, "registry wake task origin_branch_active must be false");
+        assert!(
+            !tasks
+                .record_snapshot(&id_wake)
+                .unwrap()
+                .origin_branch_active,
+            "registry wake task origin_branch_active must be false"
+        );
 
         let task_unc = coord.get_task("b-task-uncertain").expect("task unc exists");
-        assert!(!task_unc.origin_branch_active, "expected uncertain task origin_branch_active == false");
+        assert!(
+            !task_unc.origin_branch_active,
+            "expected uncertain task origin_branch_active == false"
+        );
         assert_eq!(task_unc.delivery, shell::DeliveryState::DiscardedBranch);
 
         // Kept branch Task A had proof stripped -> reset to Pending!
         let task_a = coord.get_task(&id_a).expect("task a exists");
-        assert!(task_a.origin_branch_active, "expected task a origin_branch_active == true");
+        assert!(
+            task_a.origin_branch_active,
+            "expected task a origin_branch_active == true"
+        );
         assert_eq!(task_a.delivery, shell::DeliveryState::Pending);
-        assert!(tasks.record_snapshot(&id_a).unwrap().origin_branch_active, "registry kept task origin_branch_active must be true");
+        assert!(
+            tasks.record_snapshot(&id_a).unwrap().origin_branch_active,
+            "registry kept task origin_branch_active must be true"
+        );
     }
 
     // Verify format_runtime_compaction_reminder shows [discarded branch] for pruned tasks
     {
         let snapshots = tasks.record_snapshots();
-        let reminder = shell::format_runtime_compaction_reminder(&snapshots, &[]).expect("compaction reminder");
+        let reminder = shell::format_runtime_compaction_reminder(&snapshots, &[])
+            .expect("compaction reminder");
         assert!(reminder.contains(&id_b));
         assert!(reminder.contains(&id_wake));
         assert!(reminder.contains("[discarded branch]"));
@@ -915,24 +945,37 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             id: id_compact.clone(),
             snapshot: tasks.record_snapshot(&id_compact).unwrap(),
         });
-        coord.on_terminal_tool_result_persisted(&[id_compact.clone()], "surviving-compacted-proof", Some(1), &tasks);
+        coord.on_terminal_tool_result_persisted(
+            &[id_compact.clone()],
+            "surviving-compacted-proof",
+            Some(1),
+            &tasks,
+        );
 
         // on_rewind_committed against compacted items where indices shifted still matches proof by identity
         coord.on_rewind_committed(2, &compacted_items, &tasks);
         let task_c = coord.get_task(&id_compact).unwrap();
         assert!(task_c.origin_branch_active);
-        assert!(matches!(task_c.delivery, shell::DeliveryState::Delivered { .. }));
+        assert!(matches!(
+            task_c.delivery,
+            shell::DeliveryState::Delivered { .. }
+        ));
     }
 
     // Now unsuppress auto wake and verify re-delivery on surviving branch
     coordinator.lock().unwrap().set_auto_wake_suppressed(false);
-    let (draft, batch_ids) = coordinator.lock().unwrap().reserve_next_batch(10, 1000).expect("can reserve on surviving branch");
+    let (draft, batch_ids) = coordinator
+        .lock()
+        .unwrap()
+        .reserve_next_batch(10, 1000)
+        .expect("can reserve on surviving branch");
     assert_eq!(batch_ids, vec![id_a.as_str()]);
     assert_eq!(draft.entries[0].task_id, id_a.as_str());
 }
 
 #[tokio::test]
-async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_blocking_only_new_admissions() {
+async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_blocking_only_new_admissions(
+) {
     let spawned = spawn_allowed(vec![
         completed_text("turn 1"),
         completed_text("turn 2"),
@@ -983,7 +1026,12 @@ async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_bloc
                 origin_branch_active: true,
             },
         });
-        coord.on_terminal_tool_result_persisted(&["b-task-a".into()], "proof-call-turn-2", Some(2), &tasks);
+        coord.on_terminal_tool_result_persisted(
+            &["b-task-a".into()],
+            "proof-call-turn-2",
+            Some(2),
+            &tasks,
+        );
     }
     assert_eq!(coordinator.lock().unwrap().pending_count(), 0);
 
@@ -1006,11 +1054,7 @@ async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_bloc
 
 #[tokio::test]
 async fn rewind_with_background_task_taint_returns_advisory_taint_and_does_not_block() {
-    let spawned = spawn_allowed(vec![
-        completed_text("turn 1"),
-        completed_text("turn 2"),
-    ])
-    .await;
+    let spawned = spawn_allowed(vec![completed_text("turn 1"), completed_text("turn 2")]).await;
     prompt_and_wait(&spawned.handle, "p1", "one").await;
     prompt_and_wait(&spawned.handle, "p2", "two").await;
 
@@ -1019,15 +1063,20 @@ async fn rewind_with_background_task_taint_returns_advisory_taint_and_does_not_b
     if let Some(p) = points.last_mut() {
         p.taints.push(chat::rewind::CheckpointTaint::BackgroundTask);
     }
-    chat::rewind::rewrite_points_atomic(&points_path, &points).await.unwrap();
+    chat::rewind::rewrite_points_atomic(&points_path, &points)
+        .await
+        .unwrap();
 
     let report = rewind_and_wait(&spawned.handle, Some(2)).await;
     assert_eq!(report.message, "rewound");
-    assert!(report.taints.contains(&chat::rewind::CheckpointTaint::BackgroundTask));
+    assert!(report
+        .taints
+        .contains(&chat::rewind::CheckpointTaint::BackgroundTask));
 }
 
 #[tokio::test]
-async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_and_deletes_sidecar_first() {
+async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_and_deletes_sidecar_first(
+) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
 
@@ -1066,7 +1115,9 @@ async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_a
         .shutdown_with_report()
         .await
         .expect("shutdown report");
-    assert!(report.cleanup_unconfirmed_task_ids.contains(&task_id_shutdown));
+    assert!(report
+        .cleanup_unconfirmed_task_ids
+        .contains(&task_id_shutdown));
 
     // Subsequent or concurrent shutdown() preserves Result<(), String> compat:
     assert_eq!(handle_shutdown.shutdown().await, Ok(()));

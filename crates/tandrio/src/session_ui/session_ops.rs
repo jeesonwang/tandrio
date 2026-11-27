@@ -604,15 +604,22 @@ pub(crate) async fn handle_exit_with_warnings(
                     format!("session delete failed: {}", err.message)
                 };
                 let mut warnings = vec![delete_warning];
+                let mut root_confirmed = err.actor_exited;
                 if !err.actor_exited {
                     match handle.shutdown_tree_with_report().await {
-                        Ok(report) => warnings.extend(format_tree_cleanup_warnings(&report)),
+                        Ok(report) => {
+                            root_confirmed =
+                                !report.unconfirmed_agent_paths.iter().any(|p| p == "/root");
+                            warnings.extend(format_tree_cleanup_warnings(&report));
+                        }
                         Err(shut_err) => {
                             warnings.push(format!("session shutdown failed: {shut_err}"));
                         }
                     }
                 }
-                let _ = handle.shutdown_history().await;
+                if root_confirmed {
+                    let _ = handle.shutdown_history().await;
+                }
                 return warnings;
             }
         }
@@ -627,11 +634,16 @@ pub(crate) async fn shutdown_exit_with_warnings(
     if turn_running {
         wait_cancel_ack(handle).await;
     }
-    let warnings = match handle.shutdown_tree_with_report().await {
-        Ok(report) => format_tree_cleanup_warnings(&report),
-        Err(err) => vec![format!("session shutdown failed: {err}")],
+    let (warnings, root_confirmed) = match handle.shutdown_tree_with_report().await {
+        Ok(report) => {
+            let root_confirmed = !report.unconfirmed_agent_paths.iter().any(|p| p == "/root");
+            (format_tree_cleanup_warnings(&report), root_confirmed)
+        }
+        Err(err) => (vec![format!("session shutdown failed: {err}")], false),
     };
-    let _ = handle.shutdown_history().await;
+    if root_confirmed {
+        let _ = handle.shutdown_history().await;
+    }
     warnings
 }
 
@@ -971,10 +983,7 @@ mod tests {
                 .any(|w| w.contains("background task cleanup unconfirmed: task-9")),
             "{warnings:?}"
         );
-        assert!(
-            warnings.iter().any(|w| w.contains("boom")),
-            "{warnings:?}"
-        );
+        assert!(warnings.iter().any(|w| w.contains("boom")), "{warnings:?}");
         assert!(
             warnings.iter().any(|w| w == "session shutdown timed out"),
             "{warnings:?}"

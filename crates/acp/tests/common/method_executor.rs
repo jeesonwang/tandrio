@@ -81,11 +81,7 @@ impl LockedMethodSet {
         }
         // These are deliberately local declarations, outside official registries.
         for version in [1, 2] {
-            for method in [
-                "_tandrio/queue",
-                "_tandrio/steer",
-                "_tandrio/tasks/kill",
-            ] {
+            for method in ["_tandrio/queue", "_tandrio/steer", "_tandrio/tasks/kill"] {
                 keys.insert(MethodKey::new(version, "agent", method, "request"));
             }
         }

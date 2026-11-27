@@ -567,7 +567,8 @@ impl SessionView for TuiView {
     }
 
     fn foreground_bash_spawned(&mut self, call_id: &str) {
-        self.active_spawned_foreground_bashes.insert(call_id.to_string());
+        self.active_spawned_foreground_bashes
+            .insert(call_id.to_string());
         self.dirty = true;
     }
 

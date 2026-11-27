@@ -429,8 +429,21 @@ impl TranscriptModel {
                 self.apply_subagent_snapshot(snapshot, now);
             }
             SessionEvent::SubagentStatusChanged { patch } => {
-                let index = self.row_index(&patch.agent_id);
-                let Some(snapshot) = self.subagent_snapshots.get_mut(&patch.agent_id) else {
+                let key = if self.subagent_snapshots.contains_key(&patch.agent_id) {
+                    patch.agent_id.clone()
+                } else {
+                    let Some(found) = self
+                        .subagent_snapshots
+                        .iter()
+                        .find(|(_, s)| s.session_id == patch.agent_id)
+                        .map(|(path, _)| path.clone())
+                    else {
+                        return;
+                    };
+                    found
+                };
+                let index = self.row_index(&key);
+                let Some(snapshot) = self.subagent_snapshots.get_mut(&key) else {
                     return;
                 };
                 if snapshot.last_turn_id != patch.submission_id {
@@ -812,11 +825,7 @@ impl TranscriptModel {
         }
     }
 
-    fn apply_subagent_snapshot(
-        &mut self,
-        snapshot: &tools::AgentSnapshot,
-        now: DateTime<Local>,
-    ) {
+    fn apply_subagent_snapshot(&mut self, snapshot: &tools::AgentSnapshot, now: DateTime<Local>) {
         if snapshot.canonical_path == "/root" {
             return;
         }
@@ -2918,6 +2927,73 @@ mod tests {
         } if task == "original task" && activity == "shell")
         );
         assert_eq!(t.turn_started, Some(started));
+    }
+
+    #[test]
+    fn subagent_status_changed_resolves_uuid_session_id_into_canonical_path_row() {
+        let mut t = TranscriptModel::default();
+        let started = tick();
+        t.begin_turn(started);
+        let snapshot = tools::AgentSnapshot {
+            root_session_id: "root".into(),
+            session_id: "uuid-child-123".into(),
+            parent_session_id: "root".into(),
+            canonical_path: "/root/build".into(),
+            task_name: "build".into(),
+            role_name: "default".into(),
+            status: tools::AgentStatus::Running,
+            resident: true,
+            resumable: false,
+            last_turn_id: Some("turn-1".into()),
+            message: None,
+            result_truncated: false,
+            session_path: Some("build.jsonl".into()),
+            reload_failure: None,
+            task_line: Some("run build".into()),
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: Some(now().to_rfc3339()),
+        };
+        t.push_entry(subagent_row_entry(
+            EntryId(101),
+            None,
+            "/root/build".into(),
+            SubagentRowState {
+                submission_id: Some("turn-1".into()),
+                status: tools::AgentStatus::Running,
+                task_line: snapshot.task_line.clone(),
+                follow_up: None,
+                segment_started_at: snapshot.segment_started_at.clone(),
+            },
+            now(),
+        ));
+        t.apply_event(&SessionEvent::SubagentUpdated { snapshot }, now(), started);
+        t.apply_event(
+            &SessionEvent::SubagentStatusChanged {
+                patch: tools::SubagentStatusPatch {
+                    agent_id: "uuid-child-123".into(),
+                    submission_id: Some("turn-1".into()),
+                    status: tools::AgentStatus::Completed,
+                    resident: false,
+                    reloadable: true,
+                    message: Some("done via uuid".into()),
+                    result_truncated: false,
+                    cancellable: false,
+                },
+            },
+            now(),
+            started,
+        );
+        let saved = t.subagent_snapshots.get("/root/build").unwrap();
+        assert_eq!(saved.status, tools::AgentStatus::Completed);
+        assert_eq!(saved.message.as_deref(), Some("done via uuid"));
+        assert!(matches!(
+            &t.entries[t.row_index("/root/build").unwrap()],
+            TranscriptEntry::SubagentRow {
+                status: tools::AgentStatus::Completed,
+                ..
+            }
+        ));
     }
 
     #[test]

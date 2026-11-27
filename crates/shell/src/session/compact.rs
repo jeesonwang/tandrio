@@ -7,8 +7,8 @@ use std::time::Instant;
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
     fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_turn_anchor_index,
-    prepare_compact_history_excluding, prepare_lossy_history, ChatError, CompactAssembleError, CompactAssembleOptions,
-    CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
+    prepare_compact_history_excluding, prepare_lossy_history, ChatError, CompactAssembleError,
+    CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::{estimate_request_token_budget, SamplingPermit};
@@ -895,15 +895,8 @@ async fn compact_full_replace(
         let lost_notices: BTreeSet<u64> = items
             .iter()
             .filter_map(|item| {
-                if let Some(seq) = item_notice_seq(item) {
-                    if retained_notices.contains(&seq) && !fitted.contains(item) {
-                        Some(seq)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                item_notice_seq(item)
+                    .filter(|seq| retained_notices.contains(seq) && !fitted.contains(item))
             })
             .collect();
         if !lost_notices.is_empty() {
@@ -1097,7 +1090,10 @@ fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
     } else {
         ""
     };
-    format!("- `{}` {status_str}{annotation} (`{}`)", task.id, task.command)
+    format!(
+        "- `{}` {status_str}{annotation} (`{}`)",
+        task.id, task.command
+    )
 }
 
 fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
@@ -2195,7 +2191,8 @@ mod tests {
     }
 
     #[test]
-    fn compaction_runtime_reminder_prioritizes_active_and_undelivered_over_old_delivered_and_retains_notices() {
+    fn compaction_runtime_reminder_prioritizes_active_and_undelivered_over_old_delivered_and_retains_notices(
+    ) {
         use tools::{LogAvailability, TaskPhase, TerminationReason};
 
         // 25 completed delivered tasks
@@ -2205,7 +2202,7 @@ mod tests {
                 id: format!("b-delivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
-            owner_agent_path: None,
+                owner_agent_path: None,
                 command: format!("echo delivered-{i}"),
                 description: None,
                 cwd: None,
@@ -2228,7 +2225,7 @@ mod tests {
                 id: format!("b-running-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
-            owner_agent_path: None,
+                owner_agent_path: None,
                 command: format!("echo running-{i}"),
                 description: None,
                 cwd: None,
@@ -2251,7 +2248,7 @@ mod tests {
                 id: format!("b-undelivered-{i}"),
                 tool_call_id: None,
                 owner_session_id: None,
-            owner_agent_path: None,
+                owner_agent_path: None,
                 command: format!("echo undelivered-{i}"),
                 description: None,
                 cwd: None,
@@ -2301,8 +2298,15 @@ mod tests {
         assert!(reminder.contains("[discarded branch]"));
 
         // Count number of background task lines (lines starting with "- `b-")
-        let task_lines: Vec<_> = reminder.lines().filter(|l| l.trim_start().starts_with("- `b-")).collect();
-        assert_eq!(task_lines.len(), MAX_RUNTIME_TASKS, "expected capped at 20 tasks");
+        let task_lines: Vec<_> = reminder
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- `b-"))
+            .collect();
+        assert_eq!(
+            task_lines.len(),
+            MAX_RUNTIME_TASKS,
+            "expected capped at 20 tasks"
+        );
 
         // Verify BackgroundTaskNotice and AgentMessage retention helpers parity
         let sub_notice_item = ConversationItem::AgentMessage(protocol::AgentMessageItem {
@@ -2318,13 +2322,14 @@ mod tests {
             body: "subagent completed".into(),
             truncated: false,
         });
-        let bg_notice_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
-            delivery_id: "del-1".into(),
-            notice_seq: 42,
-            entries: vec![],
-            remaining_pending: 0,
-            summary: "1 task completed".into(),
-        });
+        let bg_notice_item =
+            ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+                delivery_id: "del-1".into(),
+                notice_seq: 42,
+                entries: vec![],
+                remaining_pending: 0,
+                summary: "1 task completed".into(),
+            });
         let items = vec![sub_notice_item.clone(), bg_notice_item.clone()];
         let mut retained = BTreeSet::new();
         retained.insert(41);
@@ -2383,7 +2388,11 @@ mod tests {
             })
             .cloned()
             .collect();
-        assert_eq!(req_notices_unretained.len(), 2, "both required when unretained");
+        assert_eq!(
+            req_notices_unretained.len(),
+            2,
+            "both required when unretained"
+        );
         assert!(req_notices_unretained.contains(&sub_notice_item));
         assert!(req_notices_unretained.contains(&bg_notice_item));
 
@@ -2421,7 +2430,10 @@ mod tests {
             })
             .cloned()
             .collect();
-        assert!(tail_dropped.is_empty(), "both dropped from tail when not retained");
+        assert!(
+            tail_dropped.is_empty(),
+            "both dropped from tail when not retained"
+        );
 
         // lost_notices parity: detected as lost when retained but absent from fitted
         let lost: BTreeSet<u64> = items
@@ -2432,19 +2444,19 @@ mod tests {
                     ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
                     _ => None,
                 };
-                if let Some(seq) = seq {
-                    if retained.contains(&seq) && !Vec::<ConversationItem>::new().contains(item) {
-                        Some(seq)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                seq.filter(|s| {
+                    retained.contains(s) && !Vec::<ConversationItem>::new().contains(item)
+                })
             })
             .collect();
-        assert!(lost.contains(&41), "subagent notice detected in lost_notices");
-        assert!(lost.contains(&42), "background task notice detected in lost_notices");
+        assert!(
+            lost.contains(&41),
+            "subagent notice detected in lost_notices"
+        );
+        assert!(
+            lost.contains(&42),
+            "background task notice detected in lost_notices"
+        );
     }
 
     #[test]

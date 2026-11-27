@@ -1497,29 +1497,26 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     let child_go = Arc::new(tokio::sync::Notify::new());
     let child_started_for_factory = child_started.clone();
     let child_go_for_factory = child_go.clone();
-    let factory = ChildSessionFactory::new(
-        handle.permission(),
-        store.directory().to_path_buf(),
-    )
-    .with_sampler_factory(move |_| {
-        let (sampler, _) = scripted_handle(vec![ScriptedResponse::AtRequestStart {
-            started: child_started_for_factory.clone(),
-            release: child_go_for_factory.clone(),
-            response: Box::new(ScriptedResponse::PreludeGate(PreludeGate {
-                started: Arc::new(tokio::sync::Notify::new()),
-                release: child_release_for_factory.clone(),
-                prelude: vec![SamplingEvent::TextDelta {
-                    request_id: String::new(),
-                    text: body.clone(),
-                }],
-                events: vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: ConversationResponse::assistant("child-done", vec![]),
-                }],
-            })),
-        }]);
-        sampler
-    });
+    let factory = ChildSessionFactory::new(handle.permission(), store.directory().to_path_buf())
+        .with_sampler_factory(move |_| {
+            let (sampler, _) = scripted_handle(vec![ScriptedResponse::AtRequestStart {
+                started: child_started_for_factory.clone(),
+                release: child_go_for_factory.clone(),
+                response: Box::new(ScriptedResponse::PreludeGate(PreludeGate {
+                    started: Arc::new(tokio::sync::Notify::new()),
+                    release: child_release_for_factory.clone(),
+                    prelude: vec![SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: body.clone(),
+                    }],
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("child-done", vec![]),
+                    }],
+                })),
+            }]);
+            sampler
+        });
     let manager = AgentTreeManager::new(
         &handle,
         factory,
@@ -1945,30 +1942,27 @@ async fn subagent_updated_budget_ends_child_with_error() {
     let description_for_child = description.clone();
     let child_lock_slot: Arc<Mutex<Option<tools::PendingFileOpLock>>> = Arc::new(Mutex::new(None));
     let child_lock_capture = Arc::clone(&child_lock_slot);
-    let factory = ChildSessionFactory::new(
-        handle.permission(),
-        store.directory().to_path_buf(),
-    )
-    .with_sampler_factory(move |_| {
-        let (sampler, _) = scripted_handle(vec![
-            completed_with_calls(vec![tool_call(
-                "bash-1",
-                "bash",
-                &serde_json::json!({
-                    "command": command,
-                    "description": description_for_child,
-                })
-                .to_string(),
-            )]),
-            completed_text("child-done"),
-        ]);
-        sampler
-    })
-    .on_created(move |child| {
-        if let Some(lock) = child.file_op_lock() {
-            *child_lock_capture.lock().unwrap() = Some(lock.reserve_exclusive());
-        }
-    });
+    let factory = ChildSessionFactory::new(handle.permission(), store.directory().to_path_buf())
+        .with_sampler_factory(move |_| {
+            let (sampler, _) = scripted_handle(vec![
+                completed_with_calls(vec![tool_call(
+                    "bash-1",
+                    "bash",
+                    &serde_json::json!({
+                        "command": command,
+                        "description": description_for_child,
+                    })
+                    .to_string(),
+                )]),
+                completed_text("child-done"),
+            ]);
+            sampler
+        })
+        .on_created(move |child| {
+            if let Some(lock) = child.file_op_lock() {
+                *child_lock_capture.lock().unwrap() = Some(lock.reserve_exclusive());
+            }
+        });
     let manager = AgentTreeManager::new(
         &handle,
         factory,

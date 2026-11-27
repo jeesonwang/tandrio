@@ -182,11 +182,13 @@ fn first_bool(
 fn get_bool(object: &Map<String, Value>, key: &str) -> Option<bool> {
     let value = object.get(key)?;
     value.as_bool().or_else(|| {
-        value.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        })
+        value
+            .as_str()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            })
     })
 }
 

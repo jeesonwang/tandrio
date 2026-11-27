@@ -82,8 +82,7 @@ use super::overlays::{
     permission as permission_overlay, queue as queue_overlay, rename as rename_overlay,
     resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
     skills as skills_overlay, status as status_overlay, subagents as subagents_overlay,
-    tasks as tasks_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, QueueState, RewindState,
+    tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -94,12 +93,12 @@ use super::todo_list::{
 use super::turn_status::TurnStatus;
 use super::{
     compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
-    AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
-    InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole,
-    SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
-    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,
-    ACCENT_SUCCESS, BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, RUNNING, SELECT_BG,
+    AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation, InputBox,
+    LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
+    StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus,
+    TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS,
+    BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
+    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, RUNNING, SELECT_BG,
     TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};

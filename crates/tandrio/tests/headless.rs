@@ -469,7 +469,10 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
         CancellationToken::new(),
     )
     .await;
-    assert_eq!(code, 1, "exit code 0 must map to 1 when cleanup_unconfirmed is non-empty");
+    assert_eq!(
+        code, 1,
+        "exit code 0 must map to 1 when cleanup_unconfirmed is non-empty"
+    );
     assert_eq!(String::from_utf8_lossy(&stdout), "all done\n");
     let err = String::from_utf8_lossy(&stderr);
     assert!(
@@ -494,14 +497,7 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
     cancel.cancel();
     let mut stdout2 = Vec::new();
     let mut stderr2 = Vec::new();
-    let code2 = run_headless(
-        handle2,
-        "run".into(),
-        &mut stdout2,
-        &mut stderr2,
-        cancel,
-    )
-    .await;
+    let code2 = run_headless(handle2, "run".into(), &mut stdout2, &mut stderr2, cancel).await;
     assert_eq!(code2, 1, "non-zero exit code stays non-zero");
     let err2 = String::from_utf8_lossy(&stderr2);
     assert!(
@@ -629,4 +625,3 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
         .is_some_and(|id| !id.is_empty()));
     assert_eq!(started_corr.tool_call_id.as_deref(), Some("c-bg-1"));
 }
-

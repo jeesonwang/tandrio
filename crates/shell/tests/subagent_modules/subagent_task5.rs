@@ -463,8 +463,10 @@ async fn unloaded_completed_reloads_from_store() {
     assert!(restored.resident);
     assert!(restored.resumable);
     assert_eq!(restored.status, AgentStatus::Running);
-    let models = fixture.seen_models.lock().expect("models");
-    assert_eq!(models.last().map(String::as_str), Some("switched-model"));
+    {
+        let models = fixture.seen_models.lock().expect("models");
+        assert_eq!(models.last().map(String::as_str), Some("switched-model"));
+    }
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
@@ -643,7 +645,10 @@ async fn close_all_aggregates_and_reopens() {
         .await
         .expect("descendant cleanup returns report");
     assert!(!report.is_clean(), "{report:?}");
-    assert!(report.unconfirmed_agent_paths.contains(&failed), "{report:?}");
+    assert!(
+        report.unconfirmed_agent_paths.contains(&failed),
+        "{report:?}"
+    );
     assert!(
         !report.unconfirmed_agent_paths.contains(&stopped),
         "{report:?}"
@@ -661,11 +666,17 @@ async fn close_all_aggregates_and_reopens() {
     let manager = fixture.manager();
     let id = spawn_ok(&manager, "close_me").await;
     wait_status(&manager, &id, AgentStatus::Completed).await;
-    let report = manager.shutdown_descendants().await.expect("shutdown_descendants");
+    let report = manager
+        .shutdown_descendants()
+        .await
+        .expect("shutdown_descendants");
     assert!(report.is_clean(), "{report:?}");
     assert!(!lookup_by_path(&manager, &id).await.resident);
     spawn_ok(&manager, "after_reopen").await;
-    let host_report = manager.on_host_shutdown_flush().await.expect("permanent flush");
+    let host_report = manager
+        .on_host_shutdown_flush()
+        .await
+        .expect("permanent flush");
     assert!(host_report.is_clean(), "{host_report:?}");
     let denied = spawn_raw(&manager, "after_shutdown", &CancellationToken::new())
         .await
@@ -768,8 +779,14 @@ async fn batch_stop_shares_one_budget() {
         "budget too fast: {elapsed:?}"
     );
     assert!(report.timed_out, "{report:?}");
-    assert!(report.unconfirmed_agent_paths.contains(&first), "{report:?}");
-    assert!(report.unconfirmed_agent_paths.contains(&second), "{report:?}");
+    assert!(
+        report.unconfirmed_agent_paths.contains(&first),
+        "{report:?}"
+    );
+    assert!(
+        report.unconfirmed_agent_paths.contains(&second),
+        "{report:?}"
+    );
     assert!(lookup_by_path(&manager, &first).await.resident);
     assert!(lookup_by_path(&manager, &second).await.resident);
     release_a.notify_waiters();
@@ -807,7 +824,10 @@ async fn batch_stop_untracks_finished_child_when_budget_is_spent() {
     );
     assert!(report.timed_out, "{report:?}");
     assert!(report.unconfirmed_agent_paths.contains(&slow), "{report:?}");
-    assert!(!report.unconfirmed_agent_paths.contains(&fast), "{report:?}");
+    assert!(
+        !report.unconfirmed_agent_paths.contains(&fast),
+        "{report:?}"
+    );
     assert!(!lookup_by_path(&manager, &fast).await.resident);
     assert!(lookup_by_path(&manager, &slow).await.resident);
     release.notify_one();
@@ -1125,7 +1145,10 @@ async fn uncommitted_reservation_without_mark_is_cancelled() {
         .expect("spawn finished")
         .expect("join");
     assert!(
-        matches!(result, Err(SubagentError::Cancelled | SubagentError::ShuttingDown)),
+        matches!(
+            result,
+            Err(SubagentError::Cancelled | SubagentError::ShuttingDown)
+        ),
         "{result:?}"
     );
     assert_eq!(manager.resident_subagent_count(), 0);
@@ -1431,8 +1454,7 @@ async fn subagent_store_recovery_and_reload() {
     other_parent.parent_session_id = "other-parent".into();
     other_parent.snapshot.parent_session_id = "other-parent".into();
     store.write_record(&other_parent).unwrap();
-    let wrong_parent =
-        SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    let wrong_parent = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(wrong_parent.is_err(), "unreachable parent must abort");
     store.remove_record(&bad_sid).unwrap();
 
@@ -1446,8 +1468,7 @@ async fn subagent_store_recovery_and_reload() {
         br#"{"version":99}"#,
     )
     .unwrap();
-    let unsupported =
-        SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    let unsupported = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(unsupported.is_err(), "unsupported metadata must abort");
     std::fs::remove_file(fixture.store_dir.join(format!("{bad_sid}.meta.json"))).unwrap();
 
@@ -1466,11 +1487,15 @@ async fn subagent_store_recovery_and_reload() {
     );
     assert_eq!(fixture.counting.bypass_sets(), bypass_before);
     assert_eq!(fixture.counting.accept_sets(), accept_before);
-    let manager = fixture.manager_with_boot(boot, Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>);
+    let manager =
+        fixture.manager_with_boot(boot, Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>);
     assert!(!manager.has_open_agents());
     let snaps = manager.snapshots().await.expect("snapshots");
     assert_eq!(snaps.len(), 76); // /root + 10 records + 65 fillers
-    assert!(snaps.iter().filter(|r| r.canonical_path != "/root").all(|r| !r.resident));
+    assert!(snaps
+        .iter()
+        .filter(|r| r.canonical_path != "/root")
+        .all(|r| !r.resident));
 
     assert_eq!(
         manager.snapshot(&sid_pending).expect("pending").status,
@@ -1484,10 +1509,38 @@ async fn subagent_store_recovery_and_reload() {
         good_snap.session_path.as_deref(),
         Some(child_path_display(&child_path).as_str())
     );
-    assert_failure(&manager, &fixture.handle.session_id(), "/root/ephemeral", &sid_ephemeral, "ephemeral_config").await;
-    assert_failure(&manager, &fixture.handle.session_id(), "/root/changed", &sid_changed, "config_changed").await;
-    assert_failure(&manager, &fixture.handle.session_id(), "/root/source_missing", &sid_source_missing, "source_missing").await;
-    assert_failure(&manager, &fixture.handle.session_id(), "/root/credential", &sid_credential, "credential_missing").await;
+    assert_failure(
+        &manager,
+        &fixture.handle.session_id(),
+        "/root/ephemeral",
+        &sid_ephemeral,
+        "ephemeral_config",
+    )
+    .await;
+    assert_failure(
+        &manager,
+        &fixture.handle.session_id(),
+        "/root/changed",
+        &sid_changed,
+        "config_changed",
+    )
+    .await;
+    assert_failure(
+        &manager,
+        &fixture.handle.session_id(),
+        "/root/source_missing",
+        &sid_source_missing,
+        "source_missing",
+    )
+    .await;
+    assert_failure(
+        &manager,
+        &fixture.handle.session_id(),
+        "/root/credential",
+        &sid_credential,
+        "credential_missing",
+    )
+    .await;
 
     let shutdown_send = manager
         .send_agent_message(
@@ -1506,7 +1559,11 @@ async fn subagent_store_recovery_and_reload() {
         "{shutdown_send:?}"
     );
     let wait = manager
-        .wait_agent(&fixture.handle.session_id(), Some(1), &CancellationToken::new())
+        .wait_agent(
+            &fixture.handle.session_id(),
+            Some(1),
+            &CancellationToken::new(),
+        )
         .await
         .expect("wait");
     assert!(wait.timed_out);
@@ -1620,7 +1677,11 @@ async fn assert_failure(
 ) {
     let snap = manager.snapshot(sid).expect("sid");
     assert!(!snap.resumable, "{canonical_path}");
-    assert_eq!(snap.reload_failure.as_deref(), Some(reason), "{canonical_path}");
+    assert_eq!(
+        snap.reload_failure.as_deref(),
+        Some(reason),
+        "{canonical_path}"
+    );
     let error = manager
         .send_agent_message(
             root_id,
@@ -1885,8 +1946,8 @@ async fn subagent_busy_accept_is_not_evicted() {
     let oldest = spawn_ok(&manager, "oldest").await;
     wait_status(&manager, &oldest, AgentStatus::Completed).await;
     *fixture.next_shutdown_hold.lock().expect("hold") = None;
-    let peer_started = Arc::new(Notify::new());
-    let peer_release = Arc::new(Notify::new());
+    let _peer_started = Arc::new(Notify::new());
+    let _peer_release = Arc::new(Notify::new());
     let mut peers = Vec::new();
     for index in 0..3 {
         let path = spawn_ok(&manager, &format!("peer_{index}")).await;
@@ -1915,7 +1976,10 @@ async fn subagent_busy_accept_is_not_evicted() {
         .await
         .expect("accept observe held");
     let spawn_manager = manager.clone();
-    let fifth = tokio::spawn(async move { spawn_raw(&spawn_manager, "fifth", &CancellationToken::new()).await });
+    let fifth =
+        tokio::spawn(
+            async move { spawn_raw(&spawn_manager, "fifth", &CancellationToken::new()).await },
+        );
     let mut shutdown_started = std::pin::pin!(started.notified());
     tokio::select! {
         _ = &mut shutdown_started => panic!("busy agent was shut down while its accept was in flight"),
@@ -2056,8 +2120,7 @@ async fn subagent_disk_only_resumable_record_accepts_send() {
     let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
         .await
         .expect("boot");
-    let manager =
-        fixture.manager_with_boot(boot, resolver.clone() as Arc<dyn ChildConfigResolver>);
+    let manager = fixture.manager_with_boot(boot, resolver.clone() as Arc<dyn ChildConfigResolver>);
     let disk = manager.snapshot(&target_sid).expect("disk record");
     assert!(!disk.resident);
     assert!(disk.resumable);

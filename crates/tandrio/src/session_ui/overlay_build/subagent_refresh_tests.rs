@@ -232,9 +232,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
         "live resolver must synchronize refreshed catalog routes after /model: {:?}",
         restored.routes
     );
-    let old_reloaded_after_model = resolver
-        .resolve(&before.creation_config)
-        .await;
+    let old_reloaded_after_model = resolver.resolve(&before.creation_config).await;
     if let Ok(old_resolved) = old_reloaded_after_model {
         assert!(
             old_resolved
@@ -574,43 +572,45 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
         name: "wait_agent".into(),
         arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
     };
-    let child_batches = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(vec![
-        // 1. c1 initial spawn
-        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("c1-init", Vec::new()),
-        }])],
-        // 2. c2 initial spawn
-        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("c2-init", Vec::new()),
-        }])],
-        // 3. c3 initial spawn (evicts LRU c1)
-        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("c3-init", Vec::new()),
-        }])],
-        // 4. c1 reloaded after /model refresh: spawns gc on added `b/b-model` and waits for gc
+    let child_batches = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
         vec![
-            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            // 1. c1 initial spawn
+            vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse::assistant("", vec![gc_spawn_call]),
-            }]),
-            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                response: ConversationResponse::assistant("c1-init", Vec::new()),
+            }])],
+            // 2. c2 initial spawn
+            vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse::assistant("", vec![gc_wait_call]),
-            }]),
-            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                response: ConversationResponse::assistant("c2-init", Vec::new()),
+            }])],
+            // 3. c3 initial spawn (evicts LRU c1)
+            vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
                 request_id: String::new(),
-                response: ConversationResponse::assistant("c1-after-gc", Vec::new()),
-            }]),
+                response: ConversationResponse::assistant("c3-init", Vec::new()),
+            }])],
+            // 4. c1 reloaded after /model refresh: spawns gc on added `b/b-model` and waits for gc
+            vec![
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("", vec![gc_spawn_call]),
+                }]),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("", vec![gc_wait_call]),
+                }]),
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("c1-after-gc", Vec::new()),
+                }]),
+            ],
+            // 5. gc
+            vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("gc-done", Vec::new()),
+            }])],
         ],
-        // 5. gc
-        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("gc-done", Vec::new()),
-        }])],
-    ])));
+    )));
     let root_responses = vec![
         // Prompt 1: spawn c1 -> wait c1 -> spawn c2 -> wait c2 -> spawn c3 -> wait c3 (evicts c1) -> done
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
@@ -785,7 +785,10 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
         accepted_to: None,
         client_submission: None,
     });
-    let o1 = timeout(Duration::from_secs(10), p1_rx).await.unwrap().unwrap();
+    let o1 = timeout(Duration::from_secs(10), p1_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(o1, shell::TurnOutcome::Completed { .. }), "{o1:?}");
 
     // 2. Refresh catalog on disk adding provider `b` while keeping `a` unchanged so c1 remains reloadable.
@@ -810,7 +813,10 @@ providers = [
         accepted_to: None,
         client_submission: None,
     });
-    let o2 = timeout(Duration::from_secs(10), p2_rx).await.unwrap().unwrap();
+    let o2 = timeout(Duration::from_secs(10), p2_rx)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(o2, shell::TurnOutcome::Completed { .. }), "{o2:?}");
 
     timeout(Duration::from_secs(5), handle.shutdown())
@@ -834,11 +840,13 @@ providers = [
         updated_cfg.subagent_origins().providers["b"].config_ref,
         "reloaded child spawning grandchild on refreshed catalog model must persist fresh file origin"
     );
-    let gc_reloaded = resolver
-        .resolve(&gc_rec.creation_config)
-        .await
-        .expect("grandchild spawned from reloaded child after /model refresh must remain reloadable");
-    assert_eq!(gc_reloaded.route.endpoint.base_url, "https://added-b.example/v1");
+    let gc_reloaded = resolver.resolve(&gc_rec.creation_config).await.expect(
+        "grandchild spawned from reloaded child after /model refresh must remain reloadable",
+    );
+    assert_eq!(
+        gc_reloaded.route.endpoint.base_url,
+        "https://added-b.example/v1"
+    );
     assert_eq!(
         gc_reloaded.route.endpoint.api_key.as_deref(),
         Some("updated-b-secret")

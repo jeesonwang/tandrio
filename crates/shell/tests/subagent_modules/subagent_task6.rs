@@ -25,9 +25,9 @@ use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    canonicalize_nearest_existing, AgentMessageMode, AgentSnapshot, AgentStatus,
-    AtomicPermission, FileOpLock, ForkTurns, PermissionDecision, PermissionGrant,
-    PermissionHandle, PermissionPreview, SubagentError,
+    canonicalize_nearest_existing, AgentMessageMode, AgentSnapshot, AgentStatus, AtomicPermission,
+    FileOpLock, ForkTurns, PermissionDecision, PermissionGrant, PermissionHandle,
+    PermissionPreview, SubagentError,
 };
 
 const ROOT_PHRASES: [&str; 9] = [
@@ -396,10 +396,7 @@ async fn subagent_parent_cancel_preserves_started_child() {
     .expect("wait timeout")
     .expect("wait");
     assert!(!waited.timed_out, "{waited:?}");
-    assert!(
-        waited.message.contains("kept_worker"),
-        "{waited:?}"
-    );
+    assert!(waited.message.contains("kept_worker"), "{waited:?}");
     let prompt_b = begin_prompt(&handle, "turn-b");
     timeout(Duration::from_secs(10), turn_b_started.notified())
         .await
@@ -574,7 +571,9 @@ async fn subagent_resume_loads_records() {
     write_parent_jsonl(&corrupt_path);
     let corrupt_store = SubagentStore::open(&corrupt_path).expect("corrupt store");
     std::fs::write(
-        corrupt_store.directory().join(format!("{}.meta.json", test_uuid(0x99))),
+        corrupt_store
+            .directory()
+            .join(format!("{}.meta.json", test_uuid(0x99))),
         "{ \"secret\": \"sk-corrupt-secret\"",
     )
     .unwrap();
@@ -603,9 +602,7 @@ async fn subagent_resume_loads_records() {
             let text = error.to_string();
             assert!(!text.contains("sk-corrupt-secret"), "{text}");
             assert!(
-                text.contains("persistence")
-                    || text.contains("subagent")
-                    || text.contains("EOF"),
+                text.contains("persistence") || text.contains("subagent") || text.contains("EOF"),
                 "{text}"
             );
         }
@@ -754,7 +751,10 @@ async fn subagent_resume_loads_records() {
     )
     .await;
     let resumed_control = resumed.agent_control().expect("resumed control");
-    let snaps = resumed_control.snapshots().await.expect("snaps before send");
+    let snaps = resumed_control
+        .snapshots()
+        .await
+        .expect("snaps before send");
     let row = snaps
         .iter()
         .find(|row| row.canonical_path == created.task_name)
@@ -917,7 +917,11 @@ async fn reload_failure_emits_when_cache_is_full() {
     let store = SubagentStore::open(&parent_path).expect("store");
     let config = seed_config(&cwd, &origin, &revision);
     let target_sid = test_uuid(0x1000);
-    std::fs::write(store.directory().join("target.jsonl"), "{\"schema_version\":4}\n").unwrap();
+    std::fs::write(
+        store.directory().join("target.jsonl"),
+        "{\"schema_version\":4}\n",
+    )
+    .unwrap();
     let mut target_record = seeded_record(
         parent_id,
         &target_sid,
@@ -999,7 +1003,9 @@ async fn reload_failure_emits_when_cache_is_full() {
     assert_eq!(kept.reload_failure.as_deref(), Some("config_changed"));
     assert!(!kept.resumable);
     assert!(
-        snaps.iter().any(|snap| snap.canonical_path == "/root/peer_2" && snap.resumable),
+        snaps
+            .iter()
+            .any(|snap| snap.canonical_path == "/root/peer_2" && snap.resumable),
         "resolver failure affected sibling"
     );
     let mut updated = None;
@@ -1114,7 +1120,10 @@ async fn subagent_prompt_matches_runtime_tools() {
         .expect("child request");
     let child_system = system_text(&child_request);
     let child_tools = serde_json::to_string(&child_request.tools).unwrap();
-    assert!(!child_system.contains("# Multi-Agent Coordination"), "{child_system}");
+    assert!(
+        !child_system.contains("# Multi-Agent Coordination"),
+        "{child_system}"
+    );
     assert!(!child_system.contains("spawn_agent"), "{child_system}");
     assert!(!child_system.contains("spawn_subagent"), "{child_system}");
     for name in super::COORD_TOOLS {
@@ -1152,7 +1161,10 @@ async fn subagent_prompt_matches_runtime_tools() {
             "resumed missing {phrase}: {resumed_system}"
         );
     }
-    assert!(!resumed_system.contains("spawn_subagent"), "{resumed_system}");
+    assert!(
+        !resumed_system.contains("spawn_subagent"),
+        "{resumed_system}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

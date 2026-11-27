@@ -160,7 +160,7 @@ impl SessionTaskCoordinator {
                 && snap
                     .tool_call_id
                     .as_ref()
-                    .map_or(true, |id| call_turns.contains_key(id));
+                    .is_none_or(|id| call_turns.contains_key(id));
             if !origin_active && snap.origin_branch_active {
                 registry.set_origin_branch_active(&snap.id, false);
                 if snap.needs_model_delivery {
@@ -610,8 +610,9 @@ impl SessionTaskCoordinator {
             }
         }
 
-        self.last_committed_prompt_index =
-            chat::rewind::indexed_prompt_indices(surviving_items).last().copied();
+        self.last_committed_prompt_index = chat::rewind::indexed_prompt_indices(surviving_items)
+            .last()
+            .copied();
     }
 }
 
@@ -1075,7 +1076,8 @@ mod tests {
         let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(
             tools::TaskLogConfig::default(),
         ));
-        let mut interrupted = dummy_snapshot("interrupted", TerminationReason::InterruptedOnRestart);
+        let mut interrupted =
+            dummy_snapshot("interrupted", TerminationReason::InterruptedOnRestart);
         interrupted.tool_call_id = Some("bash-interrupted".into());
         let mut compacted = dummy_snapshot("compacted", TerminationReason::Exited(0));
         compacted.tool_call_id = Some("bash-compacted".into());
@@ -1155,7 +1157,10 @@ mod tests {
                 },
             }
         );
-        assert_eq!(c.get_task("noticed").unwrap().delivery, DeliveryState::Pending);
+        assert_eq!(
+            c.get_task("noticed").unwrap().delivery,
+            DeliveryState::Pending
+        );
         assert_eq!(c.pending_count(), 1);
         assert_eq!(registry.undelivered_count(), 1);
 

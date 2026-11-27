@@ -18,6 +18,7 @@ async fn run_tool_calls(
     execute_tool_calls(calls, ctx, cancel, &tools).await
 }
 
+use chat::rewind::CheckpointTaint;
 use protocol::{
     ApiBackend, ConversationItem, InvocationOutcome, InvocationPhase, ProviderScope, ToolCall,
 };
@@ -32,7 +33,6 @@ use tools::{
     PermissionRule, RuleAction, RuleTool, SessionPolicy, Tool, ToolBridge, ToolContext,
     ToolOutputDelta, ToolRunResult,
 };
-use chat::rewind::CheckpointTaint;
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall {
@@ -291,7 +291,7 @@ async fn turn_ctx(
                         .finished_at_ms
                         .unwrap_or(complete.snapshot.started_at_ms)
                         .saturating_sub(complete.snapshot.started_at_ms);
-                    let summary = format!("{}: {:?}", label, termination);
+                    let summary = format!("{label}: {termination:?}");
                     let _ = events_clone.send(SessionEvent::TaskCompleted {
                         session_id: complete
                             .snapshot
@@ -1857,7 +1857,10 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
     // 1. Immediate background via block_until_ms=0
     ctx.rewind.begin_prompt(1);
     assert!(
-        !ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        !ctx.rewind
+            .open_taints()
+            .unwrap_or_default()
+            .contains(&CheckpointTaint::BackgroundTask),
         "fresh rewind point must not have BackgroundTask taint"
     );
     let calls = vec![tool_call(
@@ -1867,7 +1870,10 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
     )];
     let _ = run_tool_calls(calls, &ctx, &cancel).await;
     assert!(
-        ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        ctx.rewind
+            .open_taints()
+            .unwrap_or_default()
+            .contains(&CheckpointTaint::BackgroundTask),
         "explicit background bash must mark CheckpointTaint::BackgroundTask on open rewind point"
     );
 
@@ -1880,7 +1886,10 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
     )];
     let _ = run_tool_calls(calls, &ctx, &cancel).await;
     assert!(
-        ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        ctx.rewind
+            .open_taints()
+            .unwrap_or_default()
+            .contains(&CheckpointTaint::BackgroundTask),
         "block_until_ms expiry handoff to background must mark CheckpointTaint::BackgroundTask"
     );
 }

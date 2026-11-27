@@ -185,6 +185,7 @@ fn scripted_handle_inner(
     (handle, probe)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scripted_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,

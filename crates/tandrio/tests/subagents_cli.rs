@@ -729,7 +729,10 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
     let stdout_str = String::from_utf8(stdout).unwrap();
     let stderr_str = String::from_utf8(stderr).unwrap();
 
-    assert_eq!(code, 1, "unconfirmed grandchild cleanup must exit 1; stderr:\n{stderr_str}");
+    assert_eq!(
+        code, 1,
+        "unconfirmed grandchild cleanup must exit 1; stderr:\n{stderr_str}"
+    );
     assert_eq!(stdout_str, "ROOT_FINAL_TEXT\n");
     assert!(!stdout_str.contains("BUILD_FINAL_TEXT"), "{stdout_str}");
     assert!(!stdout_str.contains("RECOVERY_FINAL_TEXT"), "{stdout_str}");
@@ -810,22 +813,22 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
     assert_eq!(root_corr.parent_session_id, None);
     assert_eq!(root_corr.session_id, root_session_id);
     assert_eq!(root_corr.agent_path, "/root");
-    assert!(root_corr.turn_id.as_deref().is_some_and(|id| !id.is_empty()));
+    assert!(root_corr
+        .turn_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty()));
     assert_eq!(root_corr.tool_call_id.as_deref(), Some("c-root-bash"));
 
     let build_corr = captured_events
         .iter()
         .find_map(|ev| match ev {
             SessionEvent::SubagentTranscript {
-                correlation,
-                event,
-                ..
-            }
-                if correlation.agent_path == "/root/build"
-                    && matches!(
-                        event.as_ref(),
-                        SessionEvent::ToolStarted { call_id, .. } if call_id == "c-spawn-recovery"
-                    ) =>
+                correlation, event, ..
+            } if correlation.agent_path == "/root/build"
+                && matches!(
+                    event.as_ref(),
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == "c-spawn-recovery"
+                ) =>
             {
                 Some(correlation.clone())
             }
@@ -839,22 +842,22 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
     );
     assert!(!build_corr.session_id.is_empty());
     assert_ne!(build_corr.session_id, root_session_id);
-    assert!(build_corr.turn_id.as_deref().is_some_and(|id| !id.is_empty()));
+    assert!(build_corr
+        .turn_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty()));
     assert_eq!(build_corr.tool_call_id.as_deref(), Some("c-spawn-recovery"));
 
     let recovery_corr = captured_events
         .iter()
         .find_map(|ev| match ev {
             SessionEvent::SubagentTranscript {
-                correlation,
-                event,
-                ..
-            }
-                if correlation.agent_path == "/root/build/recovery"
-                    && matches!(
-                        event.as_ref(),
-                        SessionEvent::ToolStarted { call_id, .. } if call_id == "c-recovery-list"
-                    ) =>
+                correlation, event, ..
+            } if correlation.agent_path == "/root/build/recovery"
+                && matches!(
+                    event.as_ref(),
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == "c-recovery-list"
+                ) =>
             {
                 Some(correlation.clone())
             }

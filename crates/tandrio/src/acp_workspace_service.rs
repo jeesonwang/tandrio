@@ -1186,22 +1186,19 @@ impl RequestOwners {
     }
     fn writer_dropped(&self) {
         use std::sync::atomic::Ordering;
+        let mut entries = self.entries.lock().expect("request owners");
         self.writer_closed.store(true, Ordering::Release);
-        self.entries
-            .lock()
-            .expect("request owners")
-            .retain(|_, owner| {
-                if owner.completion.load(Ordering::Acquire)
-                    == SendDisposition::AwaitingWriterDrop as u8
-                {
-                    owner
-                        .completion
-                        .store(SendDisposition::Discarded as u8, Ordering::Release);
-                    false
-                } else {
-                    true
-                }
-            });
+        entries.retain(|_, owner| {
+            if owner.completion.load(Ordering::Acquire) == SendDisposition::AwaitingWriterDrop as u8
+            {
+                owner
+                    .completion
+                    .store(SendDisposition::Discarded as u8, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 struct Retirement {
@@ -1212,15 +1209,17 @@ struct Retirement {
 impl Retirement {
     fn await_writer_drop(self) {
         self.pool.close();
+        let entries = self.pool.entries.lock().expect("request owners");
         self.owner.completion.store(
             SendDisposition::AwaitingWriterDrop as u8,
             std::sync::atomic::Ordering::Release,
         );
-        if self
+        let closed = self
             .pool
             .writer_closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+            .load(std::sync::atomic::Ordering::Acquire);
+        drop(entries);
+        if closed {
             self.finish(SendDisposition::Discarded);
         }
         // Otherwise the closed connection/writer retains the map reservation.

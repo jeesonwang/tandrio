@@ -171,7 +171,9 @@ impl AgentControl for AgentControlSlot {
         owner_session_id: Option<&str>,
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError> {
-        self.bound()?.kill_tree_task(owner_session_id, task_id).await
+        self.bound()?
+            .kill_tree_task(owner_session_id, task_id)
+            .await
     }
 
     async fn association(

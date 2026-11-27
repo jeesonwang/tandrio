@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::ThinkingLevel;
 use serde::{Deserialize, Serialize};
-use tools::{ToolScope, WaitBounds};
 #[cfg(test)]
 use tools::AGENT_COORDINATION_TOOLS;
+use tools::{ToolScope, WaitBounds};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRole {
@@ -38,7 +38,9 @@ impl AgentRole {
         } else if self.allowed_tools.is_none() {
             base.without_coordination()
         } else {
-            base.intersect(&ToolScope::Exclude(BTreeSet::from(["spawn_agent".to_string()])))
+            base.intersect(&ToolScope::Exclude(BTreeSet::from([
+                "spawn_agent".to_string()
+            ])))
         };
         if self.can_background_bash {
             scoped

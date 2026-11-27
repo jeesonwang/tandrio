@@ -102,7 +102,9 @@ impl PermissionHandle for ChildPermissionHandle {
         let preview = self.attributed_preview(preview);
         let decision = {
             let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
-            self.inner.request_preview(name, &preview, grant.clone()).await
+            self.inner
+                .request_preview(name, &preview, grant.clone())
+                .await
         };
         match decision {
             PermissionDecision::AllowSession => {
@@ -319,10 +321,7 @@ mod tests {
         assert!(!parent.is_granted(&grant));
         assert!(!child_b.is_granted(&grant));
         assert_eq!(parent.last_preview_path().as_deref(), Some("/root/build"));
-        assert_eq!(
-            parent.last_preview_session_id().as_deref(),
-            Some("sess-a")
-        );
+        assert_eq!(parent.last_preview_session_id().as_deref(), Some("sess-a"));
         parent.set_bypass(true);
         assert!(child_a.bypass());
         parent.set_bypass(false); // Live tightening takes effect immediately.

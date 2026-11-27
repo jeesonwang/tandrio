@@ -10,9 +10,7 @@ use crate::session::{
     ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent, SessionEventSender,
     SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
-use agent::{
-    Agent, AgentBuilder, AgentCapabilities, AgentDefinition, PermissionMode, RoleCatalog,
-};
+use agent::{Agent, AgentBuilder, AgentCapabilities, AgentDefinition, PermissionMode, RoleCatalog};
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
@@ -29,8 +27,8 @@ use tools::{
 use crate::subagents::{
     fork as subagent_fork, AgentControlSlot, AgentInboxDrainerSlot, AgentTreeManager,
     AgentTreeManagerConfig, CallerTaintSession, ChildConfigResolver, ChildSamplerFactory,
-    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot,
-    SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot, SubagentOrigins,
+    DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -679,13 +677,19 @@ fn finish_session(
         ops
     };
     let log_config = tools::TaskLogConfig {
-        task_limit_bytes: wiring.task_log_limit_bytes.unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
-        session_limit_bytes: wiring.session_log_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
+        task_limit_bytes: wiring
+            .task_log_limit_bytes
+            .unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
+        session_limit_bytes: wiring
+            .session_log_limit_bytes
+            .unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
         writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
     };
     let store = open_task_log_store(&chat, log_config, &event_tx);
     built.bridge.tasks.set_log_store(store);
-    built.bridge.bind_owner_session_id(executor_session_id.clone());
+    built
+        .bridge
+        .bind_owner_session_id(executor_session_id.clone());
 
     let live_root_policy = Some(Arc::new(std::sync::RwLock::new(wiring.policy.clone())));
     let caller_taint = Some(Arc::new(CallerTaintSession::new_root(
@@ -777,9 +781,10 @@ pub(crate) async fn prepare_child_discovery(
             HostError::Resume("remote discovery requires an authorized workspace".into())
         })?;
         if !config.cwd.is_absolute()
-            || !workspace.roots().iter().any(|root| {
-                protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
-            })
+            || !workspace
+                .roots()
+                .iter()
+                .any(|root| protocol::workspace::normalize_lexically(&config.cwd).starts_with(root))
         {
             return Err(HostError::Resume(
                 "child cwd is outside authorized workspace".into(),
@@ -812,9 +817,10 @@ pub(crate) async fn build_child_bridge_overrides(
             HostError::Resume("remote discovery requires an authorized workspace".into())
         })?;
         if !config.cwd.is_absolute()
-            || !workspace.roots().iter().any(|root| {
-                protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
-            })
+            || !workspace
+                .roots()
+                .iter()
+                .any(|root| protocol::workspace::normalize_lexically(&config.cwd).starts_with(root))
         {
             return Err(HostError::Resume(
                 "child cwd is outside authorized workspace".into(),
@@ -841,6 +847,7 @@ pub(crate) async fn build_child_bridge_overrides(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_child_chat(
     config: &mut ChildSessionConfig,
     session_path: PathBuf,
@@ -1896,7 +1903,11 @@ mod tests {
             .collect();
         assert_eq!(
             registered,
-            BTreeSet::from(["read_file".to_string(), "grep".to_string(), "bash".to_string()])
+            BTreeSet::from([
+                "read_file".to_string(),
+                "grep".to_string(),
+                "bash".to_string()
+            ])
         );
         assert!(!built.bridge.can_background_bash());
         let sys = &built.agent.system_prompt;
@@ -1944,7 +1955,14 @@ mod tests {
             .into_iter()
             .collect();
         assert!(snap_tools.is_empty());
-        assert!(!handle.snapshot_for_fork().await.unwrap().child_config.can_background_bash);
+        assert!(
+            !handle
+                .snapshot_for_fork()
+                .await
+                .unwrap()
+                .child_config
+                .can_background_bash
+        );
         handle.shutdown().await.unwrap();
     }
 

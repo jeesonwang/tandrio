@@ -147,7 +147,8 @@ fn spawn_child(message: &str) -> ScriptedResponse {
             vec![ToolCall {
                 id: "spawn-1".into(),
                 name: "spawn_agent".into(),
-                arguments: serde_json::json!({ "task_name": "worker", "message": message }).to_string(),
+                arguments: serde_json::json!({ "task_name": "worker", "message": message })
+                    .to_string(),
             }],
         ),
     }])

@@ -18,13 +18,11 @@ use shell::session::ShutdownTestHold;
 use shell::{
     AgentEventCorrelation, AgentHost, AgentRecord, ChildConfigResolver, ChildSessionConfig,
     ConfigRef, ConfigSourceRef, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, RouteSnapshot,
-    SessionEvent, SessionHandle, TurnOutcome, AGENT_RECORD_VERSION,
+    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, RouteSnapshot, SessionEvent,
+    SessionHandle, TurnOutcome, AGENT_RECORD_VERSION,
 };
 use tokio::sync::{oneshot, Notify};
-use tools::{
-    AgentSnapshot, AgentStatus, ForkTurns, PermissionDecision, PermissionPreview,
-};
+use tools::{AgentSnapshot, AgentStatus, ForkTurns, PermissionDecision, PermissionPreview};
 
 fn canonical_agent_path(id: &str) -> String {
     if id.starts_with('/') {
@@ -47,11 +45,7 @@ fn deterministic_uuid(key: &str) -> String {
 
 fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
     let canonical_path = canonical_agent_path(id);
-    let task_name = canonical_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(id)
-        .to_string();
+    let task_name = canonical_path.rsplit('/').next().unwrap_or(id).to_string();
     AgentSnapshot {
         root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         session_id: deterministic_uuid(&canonical_path),
@@ -91,10 +85,7 @@ fn agent_message(id: &str, status: AgentTurnStatus, message: &str) -> Conversati
     })
 }
 
-fn child_ask(
-    name: &str,
-    agent_id: &str,
-) -> (PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<PermissionDecision>) {
     let path = canonical_agent_path(agent_id);
     let (reply, rx) = oneshot::channel();
     let ask = PermissionAsk {
@@ -294,7 +285,10 @@ fn subagent_view_replace_items_paints_notice_card() {
 #[test]
 fn subagent_view_session_switch_clears_list() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_subagents(&[snapshot("/root/cached-not-from-manager", AgentStatus::Running)]);
+    v.set_subagents(&[snapshot(
+        "/root/cached-not-from-manager",
+        AgentStatus::Running,
+    )]);
     apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
     assert!(
         v.subagent_rows().is_empty(),
@@ -438,7 +432,10 @@ fn stale_cancelled_row_does_not_drop_a_live_permission() {
         &[stale.clone()],
         "/root/aa11"
     ));
-    assert!(!current_agent_should_drop_permissions(&[live], "/root/aa11"));
+    assert!(!current_agent_should_drop_permissions(
+        &[live],
+        "/root/aa11"
+    ));
     assert!(!current_agent_should_drop_permissions(&[], "/root/aa11"));
 }
 
@@ -1364,7 +1361,8 @@ fn subagent_row_activity_summary_uses_the_first_line() {
     assert_eq!(
         blank,
         vec![
-            "/root/aa11  [default]  running  “Inspect auth middleware”  · Run  resident".to_string()
+            "/root/aa11  [default]  running  “Inspect auth middleware”  · Run  resident"
+                .to_string()
         ],
         "{blank:?}"
     );
@@ -2220,7 +2218,10 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     let mut pending_rewind = None;
     let mut after_cancel = crate::session_ui::AfterCancel::None;
     let mut view = TuiView::headless_for_test(80, 24);
-    view.set_subagents(&[snapshot("/root/cached-not-from-manager", AgentStatus::Running)]);
+    view.set_subagents(&[snapshot(
+        "/root/cached-not-from-manager",
+        AgentStatus::Running,
+    )]);
     install_prepared_session(
         &mut handle,
         &mut events,
@@ -2326,7 +2327,10 @@ async fn subagent_view_delete_keeps_artifacts_when_shutdown_fails() {
         .await
         .expect("delete reply")
         .expect_err("delete must fail when child shutdown fails");
-    assert!(!err.actor_exited, "root actor must remain alive on descendant failure");
+    assert!(
+        !err.actor_exited,
+        "root actor must remain alive on descendant failure"
+    );
     assert!(path.exists(), "parent artifact deleted");
     assert!(meta.exists(), "child record deleted");
     assert!(err.message.contains(&spawned.task_name), "{}", err.message);
@@ -2652,7 +2656,10 @@ fn tui_note_message_does_not_mark_idle_agent_running() {
         preview_truncated: false,
         display: None,
     });
-    assert_eq!(v.subagent_row_status_label("/root/build"), Some("completed"));
+    assert_eq!(
+        v.subagent_row_status_label("/root/build"),
+        Some("completed")
+    );
 
     // Also verify when a SubagentRow already exists in transcript and note is sent live and on restore.
     let mut row_view = TuiView::headless_for_test(100, 24);
@@ -3091,7 +3098,9 @@ fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates
         .transcript
         .entries()
         .iter()
-        .filter(|e| matches!(e, TranscriptEntry::System { text, .. } if text.contains("NOTE-TO-ROOT")))
+        .filter(
+            |e| matches!(e, TranscriptEntry::System { text, .. } if text.contains("NOTE-TO-ROOT")),
+        )
         .count();
     assert_eq!(note_count, 1);
 
@@ -3201,7 +3210,10 @@ fn tui_leaf_subagent_tab_selects_activity_group_toggles_and_renders_child_hints(
         crossterm::event::KeyModifiers::NONE
     )));
     assert_eq!(v.focus, Focus::Scrollback);
-    assert!(v.dirty, "Tab into leaf child scrollback must mark view dirty");
+    assert!(
+        v.dirty,
+        "Tab into leaf child scrollback must mark view dirty"
+    );
     assert!(
         matches!(
             v.active_subagent_selection(),
@@ -3277,7 +3289,10 @@ fn subagent_view_page_up_down_with_input_focus_scrolls_child_not_parent() {
         "PageUp with Focus::Input must scroll open subagent view off bottom:\n{}",
         buffer_text(&v)
     );
-    assert!(v.follow, "PageUp in open subagent view must not scroll parent");
+    assert!(
+        v.follow,
+        "PageUp in open subagent view must not scroll parent"
+    );
     assert_eq!(v.scroll, parent_scroll_before);
 
     assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
@@ -3336,8 +3351,10 @@ fn subagent_view_shift_page_up_down_scrolls_child_not_parent() {
     v.draw().expect("draw child");
     assert!(buffer_has(&v, "SCROLL-TAIL"));
 
-    let shift_pgup = crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
-    let shift_pgdn = crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+    let shift_pgup =
+        crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+    let shift_pgdn =
+        crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
     assert!(v.handle_crossterm(shift_pgup).is_none());
     v.draw().expect("draw child after Shift+PageUp");
     assert!(
@@ -3395,7 +3412,10 @@ impl tools::AgentControl for MockReloadTranscriptReader {
     ) -> Result<tools::AgentInterruptResult, tools::SubagentError> {
         Err(tools::SubagentError::Runtime("unused".into()))
     }
-    async fn list_agents(&self, _: Option<&str>) -> Result<tools::AgentListResult, tools::SubagentError> {
+    async fn list_agents(
+        &self,
+        _: Option<&str>,
+    ) -> Result<tools::AgentListResult, tools::SubagentError> {
         Ok(tools::AgentListResult { agents: Vec::new() })
     }
     async fn wait_agent(
@@ -3405,7 +3425,10 @@ impl tools::AgentControl for MockReloadTranscriptReader {
     ) -> Result<tools::AgentWaitResult, tools::SubagentError> {
         Err(tools::SubagentError::Runtime("unused".into()))
     }
-    async fn terminate_agent(&self, _: &str) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+    async fn terminate_agent(
+        &self,
+        _: &str,
+    ) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
         Ok(tools::TreeCleanupReport::default())
     }
     async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
@@ -3424,7 +3447,9 @@ impl tools::AgentControl for MockReloadTranscriptReader {
             Err(tools::SubagentError::NotFound)
         }
     }
-    async fn list_tree_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
+    async fn list_tree_tasks(
+        &self,
+    ) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
         Ok(Vec::new())
     }
     async fn read_tree_task_log_page(
@@ -3592,8 +3617,17 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
     });
 
     // Real AgentWake turns emit NO PromptStarted events.
-    v.apply_event(&child_stream_event(prepared("c-wake-1", "read_file", "read_a")));
-    v.apply_event(&child_stream_event(finished("c-wake-1", "read_file", true, "wake1-tool-res")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-wake-1",
+        "read_file",
+        "read_a",
+    )));
+    v.apply_event(&child_stream_event(finished(
+        "c-wake-1",
+        "read_file",
+        true,
+        "wake1-tool-res",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "WAKE-DONE-REPLY".into(),
     }));
@@ -3604,9 +3638,22 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
         },
     }));
     // Active in-progress wake-2 has step-1 tool c-live-1 already persisted + step-2 tool c-live-2 live.
-    v.apply_event(&child_stream_event(prepared("c-live-1", "bash", "step1-cmd")));
-    v.apply_event(&child_stream_event(finished("c-live-1", "bash", true, "step1-out")));
-    v.apply_event(&child_stream_event(prepared("c-live-2", "read_file", "step2-cmd")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-live-1",
+        "bash",
+        "step1-cmd",
+    )));
+    v.apply_event(&child_stream_event(finished(
+        "c-live-1",
+        "bash",
+        true,
+        "step1-out",
+    )));
+    v.apply_event(&child_stream_event(prepared(
+        "c-live-2",
+        "read_file",
+        "step2-cmd",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "LIVE-STEP-2".into(),
     }));
@@ -3618,7 +3665,9 @@ fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
         .entries()
         .iter()
         .filter_map(|e| match e {
-            TranscriptEntry::Tool { call_id: Some(id), .. } => Some(id.as_str()),
+            TranscriptEntry::Tool {
+                call_id: Some(id), ..
+            } => Some(id.as_str()),
             _ => None,
         })
         .collect();
@@ -3733,7 +3782,8 @@ fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or
 }
 
 #[test]
-fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_skips_output_delta() {
+fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_skips_output_delta()
+{
     let reader = Arc::new(MockReloadTranscriptReader {
         items: std::sync::Mutex::new(vec![
             ConversationItem::user("DONE-PROMPT"),
@@ -3783,7 +3833,12 @@ fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_s
         name: "bash".into(),
         text: "DUP-DONE-DELTA\n".into(),
     }));
-    v.apply_event(&child_stream_event(finished("c-done", "bash", true, "DONE-OUTPUT")));
+    v.apply_event(&child_stream_event(finished(
+        "c-done",
+        "bash",
+        true,
+        "DONE-OUTPUT",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
         prompt_id: "p1".into(),
         outcome: TurnOutcome::Completed {
@@ -4004,10 +4059,9 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
         Arc::new(tools::AtomicPermission::deny_by_default()),
     );
     let snap_dir = tempfile::tempdir().expect("snap dir");
-    let snap_chat =
-        chat::ChatStateHandle::spawn(snap_dir.path().join("snap.jsonl"), "sys".into())
-            .await
-            .expect("spawn chat");
+    let snap_chat = chat::ChatStateHandle::spawn(snap_dir.path().join("snap.jsonl"), "sys".into())
+        .await
+        .expect("spawn chat");
     snap_chat
         .replace_items(vec![ConversationItem::user("NEW-SESSION-PROMPT")])
         .await
@@ -4139,7 +4193,11 @@ fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_
         skill_name: None,
     }));
     // Early-dispatched c-early started BEFORE later calls were prepared.
-    v.apply_event(&child_stream_event(prepared("c-early", "bash", "echo early")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-early",
+        "bash",
+        "echo early",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
         call_id: "c-early".into(),
         name: "bash".into(),
@@ -4147,8 +4205,16 @@ fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_
         display: None,
     }));
     v.apply_event(&child_stream_event(prepared("c-perm", "bash", "echo perm")));
-    v.apply_event(&child_stream_event(prepared("c-fast-finish", "bash", "echo fast")));
-    v.apply_event(&child_stream_event(prepared("c-nested-sub", "spawn_agent", "spawn_agent")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-fast-finish",
+        "bash",
+        "echo fast",
+    )));
+    v.apply_event(&child_stream_event(prepared(
+        "c-nested-sub",
+        "spawn_agent",
+        "spawn_agent",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
         call_id: "c-nested-sub".into(),
         name: "spawn_agent".into(),
@@ -4156,9 +4222,23 @@ fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_
         display: None,
     }));
     // Out-of-order finish: c-fast-finish finished BEFORE c-slot1-done, though disk only wrote c-slot1-done first.
-    v.apply_event(&child_stream_event(finished("c-fast-finish", "bash", true, "FAST-OK-OUT")));
-    v.apply_event(&child_stream_event(prepared("c-slot1-done", "bash", "echo slot1")));
-    v.apply_event(&child_stream_event(finished("c-slot1-done", "bash", true, "SLOT1-DISK-OUT")));
+    v.apply_event(&child_stream_event(finished(
+        "c-fast-finish",
+        "bash",
+        true,
+        "FAST-OK-OUT",
+    )));
+    v.apply_event(&child_stream_event(prepared(
+        "c-slot1-done",
+        "bash",
+        "echo slot1",
+    )));
+    v.apply_event(&child_stream_event(finished(
+        "c-slot1-done",
+        "bash",
+        true,
+        "SLOT1-DISK-OUT",
+    )));
 
     v.draw().expect("draw");
     open_selected_row(&mut v, OPEN_AGENT);
@@ -4191,8 +4271,14 @@ fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_
         .iter()
         .filter(|e| matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == "c-nested-sub"))
         .count();
-    assert_eq!(nested_slot_count, 1, "inflight nested subagent tool must replay to SubagentSlot");
-    assert_eq!(nested_failed_count, 0, "placeholder Failed entry for inflight subagent tool must be removed");
+    assert_eq!(
+        nested_slot_count, 1,
+        "inflight nested subagent tool must replay to SubagentSlot"
+    );
+    assert_eq!(
+        nested_failed_count, 0,
+        "placeholder Failed entry for inflight subagent tool must be removed"
+    );
 }
 
 #[test]
@@ -4275,8 +4361,17 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
         text: "CANCEL-TURN".into(),
         skill_name: None,
     }));
-    v.apply_event(&child_stream_event(prepared("c-step1", "bash", "echo step1")));
-    v.apply_event(&child_stream_event(finished("c-step1", "bash", true, "STEP1-DONE")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-step1",
+        "bash",
+        "echo step1",
+    )));
+    v.apply_event(&child_stream_event(finished(
+        "c-step1",
+        "bash",
+        true,
+        "STEP1-DONE",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "STEP2-UNPERSISTED-TEXT".into(),
     }));
@@ -4437,10 +4532,14 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "continue".into(),
         skill_name: None,
     }));
-    v.apply_event(&child_stream_event(SessionEvent::TextDelta { text: "Done.".into() }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "Done.".into(),
+    }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
         prompt_id: "p1".into(),
-        outcome: TurnOutcome::Completed { final_text: "Done.".into() },
+        outcome: TurnOutcome::Completed {
+            final_text: "Done.".into(),
+        },
     }));
     // Turn 2: cancelled before Turn 3 started
     v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
@@ -4448,8 +4547,14 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "cancelled-old".into(),
         skill_name: None,
     }));
-    v.apply_event(&child_stream_event(prepared("c-canc-1", "bash", "echo canc")));
-    v.apply_event(&child_stream_event(finished("c-canc-1", "bash", true, "CANC-OUT")));
+    v.apply_event(&child_stream_event(prepared(
+        "c-canc-1",
+        "bash",
+        "echo canc",
+    )));
+    v.apply_event(&child_stream_event(finished(
+        "c-canc-1", "bash", true, "CANC-OUT",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
         prompt_id: "p2".into(),
         outcome: TurnOutcome::Cancelled,
@@ -4461,7 +4566,9 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         skill_name: None,
     }));
     v.apply_event(&child_stream_event(prepared("c-ms-1", "bash", "echo ms")));
-    v.apply_event(&child_stream_event(finished("c-ms-1", "bash", true, "MS-OUT")));
+    v.apply_event(&child_stream_event(finished(
+        "c-ms-1", "bash", true, "MS-OUT",
+    )));
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "FINAL-MULTISTEP-ONCE".into(),
     }));
@@ -4477,10 +4584,14 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         text: "continue".into(),
         skill_name: None,
     }));
-    v.apply_event(&child_stream_event(SessionEvent::TextDelta { text: "Done.".into() }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "Done.".into(),
+    }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
         prompt_id: "p4-dup".into(),
-        outcome: TurnOutcome::Completed { final_text: "Done.".into() },
+        outcome: TurnOutcome::Completed {
+            final_text: "Done.".into(),
+        },
     }));
     v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
         prompt_id: "p5-empty-wake".into(),
@@ -4534,7 +4645,9 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
     });
     let mut unloaded2 = running_snapshot(AgentStatus::Completed);
     unloaded2.resident = false;
-    v2.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded2 });
+    v2.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: unloaded2,
+    });
     v2.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: running_snapshot(AgentStatus::Running),
     });
@@ -4561,6 +4674,12 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         .iter()
         .filter(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text == "PERSISTED-BEFORE-END"))
         .count();
-    assert_eq!(win_user_count, 1, "prompt already on disk before TurnEnded must not duplicate");
-    assert_eq!(win_asst_count, 1, "reply already on disk before TurnEnded must not duplicate");
+    assert_eq!(
+        win_user_count, 1,
+        "prompt already on disk before TurnEnded must not duplicate"
+    );
+    assert_eq!(
+        win_asst_count, 1,
+        "reply already on disk before TurnEnded must not duplicate"
+    );
 }

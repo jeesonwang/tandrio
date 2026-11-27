@@ -307,7 +307,11 @@ impl CallerTaintSession {
         self.bind_dispatch_origin(turn_id, call_id, fallback_is_user)
     }
 
-    pub fn take_call_origin(&self, turn_id: Option<&str>, call_id: &str) -> Option<CallerTurnOrigin> {
+    pub fn take_call_origin(
+        &self,
+        turn_id: Option<&str>,
+        call_id: &str,
+    ) -> Option<CallerTurnOrigin> {
         let tid = turn_id.unwrap_or_default().to_string();
         self.call_origins
             .lock()
@@ -642,10 +646,8 @@ impl CallerTaintCoordinator {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .begin_unassigned();
-                let pre_guard = UnassignedPreGuard::new(
-                    Arc::clone(&self.user_ledger),
-                    Arc::clone(&checkpoint),
-                );
+                let pre_guard =
+                    UnassignedPreGuard::new(Arc::clone(&self.user_ledger), Arc::clone(&checkpoint));
                 match checkpoint.mark_provisional(SUBAGENT_TAINT_REASON).await {
                     Ok((checkpoint_id, epoch)) => {
                         let (guard, rollback) =
@@ -704,7 +706,10 @@ impl InMemoryTurnEffectRecorder {
     }
 
     pub fn inject_record_failure(&self, message: impl Into<String>) {
-        *self.fail_next_record.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.into());
+        *self
+            .fail_next_record
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(message.into());
     }
 
     pub fn inject_finalize_failure(&self, message: impl Into<String>) {
@@ -715,7 +720,10 @@ impl InMemoryTurnEffectRecorder {
     }
 
     pub fn inject_remove_failure(&self, message: impl Into<String>) {
-        *self.fail_next_remove.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.into());
+        *self
+            .fail_next_remove
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(message.into());
     }
 
     pub fn get(&self, key: &TurnEffectKey) -> Option<TurnEffectRecord> {
@@ -933,8 +941,7 @@ mod tests {
         *user_cp.open_id.lock().unwrap() = Some(2);
         root_session.note_turn_finished("user-prompt-1");
         root_session.note_turn_started("user-prompt-2", true);
-        let u2_origin =
-            root_session.bind_dispatch_origin(Some("user-prompt-2"), "c-root-2", false);
+        let u2_origin = root_session.bind_dispatch_origin(Some("user-prompt-2"), "c-root-2", false);
         let u2_guard = coord
             .begin_effect(&u2_origin, TurnEffectKind::SendAgentMessage)
             .await
@@ -1106,8 +1113,14 @@ mod tests {
         // and both are pending: rolling back c1 must NOT clear c2's taint.
         let o1 = session.bind_dispatch_origin(Some("u-10"), "c1", false);
         let o2 = session.bind_dispatch_origin(Some("u-10"), "c2", false);
-        let g1 = coord.begin_effect(&o1, TurnEffectKind::SpawnAgent).await.unwrap();
-        let g2 = coord.begin_effect(&o2, TurnEffectKind::SendAgentMessage).await.unwrap();
+        let g1 = coord
+            .begin_effect(&o1, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        let g2 = coord
+            .begin_effect(&o2, TurnEffectKind::SendAgentMessage)
+            .await
+            .unwrap();
         assert!(user_cp.is_tainted(10));
 
         g1.rollback_pre_accept().await.unwrap();
@@ -1123,8 +1136,14 @@ mod tests {
         session.note_turn_started("u-11", true);
         let o3 = session.bind_dispatch_origin(Some("u-11"), "c3", false);
         let o4 = session.bind_dispatch_origin(Some("u-11"), "c4", false);
-        let g3 = coord.begin_effect(&o3, TurnEffectKind::SpawnAgent).await.unwrap();
-        let g4 = coord.begin_effect(&o4, TurnEffectKind::InterruptAgent).await.unwrap();
+        let g3 = coord
+            .begin_effect(&o3, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        let g4 = coord
+            .begin_effect(&o4, TurnEffectKind::InterruptAgent)
+            .await
+            .unwrap();
         drop(g4); // conservative Drop moves pending -> kept
         g3.rollback_pre_accept().await.unwrap();
         assert!(
@@ -1138,7 +1157,10 @@ mod tests {
         session.note_turn_started("u-12", true);
         let o5 = session.bind_dispatch_origin(Some("u-12"), "c5", false);
         let o6 = session.bind_dispatch_origin(Some("u-12"), "c6", false);
-        let g5 = coord.begin_effect(&o5, TurnEffectKind::SpawnAgent).await.unwrap();
+        let g5 = coord
+            .begin_effect(&o5, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
 
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -1203,7 +1225,10 @@ mod tests {
                 if target.is_some_and(|t| t != self.open_id) || preserve == Some(self.open_id) {
                     return Ok(());
                 }
-                self.tainted_points.lock().unwrap().retain(|&p| p != self.open_id);
+                self.tainted_points
+                    .lock()
+                    .unwrap()
+                    .retain(|&p| p != self.open_id);
                 Ok(())
             }
         }
@@ -1214,10 +1239,7 @@ mod tests {
             tainted_points: Mutex::new(Vec::new()),
             block_next: Mutex::new(None),
         });
-        let coord = Arc::new(CallerTaintCoordinator::new(
-            Some(user_cp.clone()),
-            recorder,
-        ));
+        let coord = Arc::new(CallerTaintCoordinator::new(Some(user_cp.clone()), recorder));
         let session = CallerTaintSession::new("sess-root".into());
         session.note_turn_started("u-42", true);
 
@@ -1289,10 +1311,7 @@ mod tests {
     async fn stale_epoch_clear_cannot_erase_newer_concurrent_mark_or_finalize() {
         let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
         let user_cp = Arc::new(MockUserCheckpoint::new(Some(99)));
-        let coord = Arc::new(CallerTaintCoordinator::new(
-            Some(user_cp.clone()),
-            recorder,
-        ));
+        let coord = Arc::new(CallerTaintCoordinator::new(Some(user_cp.clone()), recorder));
         let session = CallerTaintSession::new("sess-root".into());
         session.note_turn_started("u-99", true);
 
@@ -1326,10 +1345,7 @@ mod tests {
     async fn out_of_order_sibling_discard_pending_clears_max_epoch_without_leak() {
         let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
         let user_cp = Arc::new(MockUserCheckpoint::new(Some(55)));
-        let coord = Arc::new(CallerTaintCoordinator::new(
-            Some(user_cp.clone()),
-            recorder,
-        ));
+        let coord = Arc::new(CallerTaintCoordinator::new(Some(user_cp.clone()), recorder));
         let session = CallerTaintSession::new("sess-root".into());
         session.note_turn_started("u-55", true);
 
@@ -1347,7 +1363,12 @@ mod tests {
         // Newer sibling B (epoch=2) rolls back before older sibling A (epoch=1).
         g_b.rollback_pre_accept().await.unwrap();
         assert!(user_cp.is_tainted(55));
-        assert!(coord.user_ledger.lock().unwrap().checkpoints.contains_key(&55));
+        assert!(coord
+            .user_ledger
+            .lock()
+            .unwrap()
+            .checkpoints
+            .contains_key(&55));
 
         // Older sibling A now rolls back: max_epoch (2) must be used and checkpoint removed.
         g_a.rollback_pre_accept().await.unwrap();
@@ -1356,7 +1377,12 @@ mod tests {
             "taint must clear with max_epoch=2 when sibling B rolled back before A"
         );
         assert!(
-            !coord.user_ledger.lock().unwrap().checkpoints.contains_key(&55),
+            !coord
+                .user_ledger
+                .lock()
+                .unwrap()
+                .checkpoints
+                .contains_key(&55),
             "checkpoint entry must not leak after last pre-accept sibling rolls back"
         );
     }
@@ -1422,7 +1448,10 @@ mod tests {
         ledger.begin_unassigned();
         ledger.begin_unassigned();
         ledger.bind_pending(10, 2);
-        assert!(matches!(ledger.discard_pending(10, 2), CheckpointRollback::No));
+        assert!(matches!(
+            ledger.discard_pending(10, 2),
+            CheckpointRollback::No
+        ));
 
         ledger.bind_pending(10, 1);
         match ledger.discard_pending(10, 1) {
@@ -1442,7 +1471,10 @@ mod tests {
         ledger.begin_unassigned();
         // Prompt 11 binds first and rolls back while prompt 10's unassigned call is still in-flight.
         assert!(matches!(ledger.bind_pending(11, 2), CheckpointRollback::No));
-        assert!(matches!(ledger.discard_pending(11, 2), CheckpointRollback::No));
+        assert!(matches!(
+            ledger.discard_pending(11, 2),
+            CheckpointRollback::No
+        ));
 
         // When prompt 10 finally binds, inflight_unassigned reaches 0 and must flush checkpoint 11 clear.
         match ledger.bind_pending(10, 1) {
@@ -1451,7 +1483,9 @@ mod tests {
                 preserve: Some(10),
                 max_epoch: Some(2),
             } => {}
-            _ => panic!("expected Clear for deferred checkpoint 11 when inflight_unassigned hits 0"),
+            _ => {
+                panic!("expected Clear for deferred checkpoint 11 when inflight_unassigned hits 0")
+            }
         }
     }
 

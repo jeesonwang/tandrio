@@ -897,7 +897,10 @@ async fn save_model_effort(
     }
     let default_level = memory.default_thinking_level();
     memory.set_routes(routes.clone(), default_level);
-    handle.replace_routes(routes, default_level).await.map_err(crate::config::ConfigWriteError::Session)?;
+    handle
+        .replace_routes(routes, default_level)
+        .await
+        .map_err(crate::config::ConfigWriteError::Session)?;
     Ok(())
 }
 

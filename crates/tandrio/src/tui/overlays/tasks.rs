@@ -208,9 +208,7 @@ pub(crate) fn move_selection(state: &mut TasksState, delta: i32, ctx: OverlayCtx
                 })
                 .unwrap_or(0)
                 .saturating_sub(1);
-            *scroll = scroll
-                .saturating_add_signed(delta as isize)
-                .min(max_scroll);
+            *scroll = scroll.saturating_add_signed(delta as isize).min(max_scroll);
         }
     }
 }

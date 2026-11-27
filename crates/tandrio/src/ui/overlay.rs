@@ -98,11 +98,21 @@ pub enum OverlayOpen {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayRefresh {
-    Mcps { servers: Vec<McpsServerSnapshot> },
-    Skills { items: Vec<SkillsOverlayItem> },
-    Resume { entries: Vec<SessionPickerEntry> },
-    Settings { snapshot: SettingsSnapshot },
-    Tasks { tasks: Vec<tools::TaskRecordSnapshot> },
+    Mcps {
+        servers: Vec<McpsServerSnapshot>,
+    },
+    Skills {
+        items: Vec<SkillsOverlayItem>,
+    },
+    Resume {
+        entries: Vec<SessionPickerEntry>,
+    },
+    Settings {
+        snapshot: SettingsSnapshot,
+    },
+    Tasks {
+        tasks: Vec<tools::TaskRecordSnapshot>,
+    },
     TaskLogPage {
         owner_session_id: Option<String>,
         page: tools::TaskLogPage,

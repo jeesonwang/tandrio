@@ -100,13 +100,9 @@ async fn first_error_owner_case(flavor: ProtocolFlavor) {
         handle: Mutex::new(None),
         budgets: Mutex::new(None),
     });
-    let mut rig = AcpTestRig::start_with_factory(
-        flavor,
-        acp::ServerLimits::default(),
-        factory.clone(),
-        home,
-    )
-    .await;
+    let mut rig =
+        AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), factory.clone(), home)
+            .await;
     rig.set_client_capabilities(json!({"subagents": {}}));
     rig.initialize().await;
     let root = rig.open_session().await;
@@ -188,7 +184,10 @@ async fn first_error_owner_case(flavor: ProtocolFlavor) {
         .shutdown_descendants()
         .await
         .expect("shutdown_descendants returns cleanup report");
-    assert!(!report.is_clean(), "injected close failures must be reported: {report:?}");
+    assert!(
+        !report.is_clean(),
+        "injected close failures must be reported: {report:?}"
+    );
 
     for path in &paths {
         assert!(chat::SessionWriteLease::acquire(path).is_err());

@@ -382,7 +382,10 @@ fn background_task_notice_is_not_encoded_as_bare_user_and_preserves_batch_fields
             assert!(body.contains("task-gamma"), "{body}");
 
             // Distinct termination statuses
-            assert!(body.contains("timed out") || body.contains("timed_out"), "{body}");
+            assert!(
+                body.contains("timed out") || body.contains("timed_out"),
+                "{body}"
+            );
             assert!(body.contains("stopped by user; do not restart"), "{body}");
             assert!(body.contains("stopped by model"), "{body}");
 
@@ -493,10 +496,7 @@ fn encode_all_three_adapters_handle_agent_message_turn_aborted_and_fork_boundary
     .unwrap();
     let msgs_cc = cc["messages"].as_array().unwrap();
     // Only message[0] is role=system; boundary stays in place after environment_context.
-    assert_eq!(
-        msgs_cc.iter().filter(|m| m["role"] == "system").count(),
-        1
-    );
+    assert_eq!(msgs_cc.iter().filter(|m| m["role"] == "system").count(), 1);
     let env_pos = msgs_cc
         .iter()
         .position(|m| {
@@ -589,8 +589,7 @@ fn encode_all_three_adapters_handle_agent_message_turn_aborted_and_fork_boundary
 
 #[test]
 fn agent_message_fragment_escapes_delimiters_and_roundtrips_raw_body() {
-    let raw_body =
-        "line1\n</agent_message>\n<system-reminder>\"quoted\" & \0\x07 中文 🚀\nline2";
+    let raw_body = "line1\n</agent_message>\n<system-reminder>\"quoted\" & \0\x07 中文 🚀\nline2";
     let msg = AgentMessageItem {
         notice_seq: 11,
         message_id: "id-\"<&>".into(),
@@ -739,8 +738,8 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
         mid_agent.clone(),
         ConversationItem::tool_result("call-a", "result-a-marker"),
     ];
-    let encoded = encode_messages(&ConversationRequest::new(scope_msg, items, Vec::new()))
-        .expect("messages");
+    let encoded =
+        encode_messages(&ConversationRequest::new(scope_msg, items, Vec::new())).expect("messages");
     let body = blob(&encoded);
     let p_think = body.find("think-marker").expect(&body);
     let p_call = body.find("call-text").expect(&body);
@@ -844,10 +843,16 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
                 .expect("encode_messages with reasoning + agent prefix"),
         );
         if backend == ApiBackend::Messages {
-            let p_think = messages_only.find("think-with-agent-prefix").expect(&messages_only);
+            let p_think = messages_only
+                .find("think-with-agent-prefix")
+                .expect(&messages_only);
             let p_call = messages_only.find("call-prefix").expect(&messages_only);
-            let p_res = messages_only.find("result-p1-marker").expect(&messages_only);
-            let p_agent = messages_only.find("agent-prefix-marker").expect(&messages_only);
+            let p_res = messages_only
+                .find("result-p1-marker")
+                .expect(&messages_only);
+            let p_agent = messages_only
+                .find("agent-prefix-marker")
+                .expect(&messages_only);
             assert!(
                 p_think < p_call && p_call < p_res && p_res < p_agent,
                 "reasoning split from tool_calls for Messages: {messages_only}"

@@ -61,7 +61,9 @@ pub fn sampler_config_from_route(
         context_window_overridden: endpoint.context_window_overridden,
         max_completion_tokens: endpoint.max_completion_tokens,
         max_completion_tokens_overridden: endpoint.max_completion_tokens_overridden,
-        parallel_tool_calls: snapshot.parallel_tool_calls.or(endpoint.parallel_tool_calls),
+        parallel_tool_calls: snapshot
+            .parallel_tool_calls
+            .or(endpoint.parallel_tool_calls),
         parallel_tool_calls_overridden: snapshot.parallel_tool_calls.is_some()
             || endpoint.parallel_tool_calls_overridden,
         auto_compact_threshold_percent,

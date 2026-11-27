@@ -378,6 +378,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("settings", "Show the committed configuration", None),
     ("agents", "Show live and retained subagents", None),
+    ("tasks", "Show background tasks", None),
 ];
 
 #[cfg(test)]

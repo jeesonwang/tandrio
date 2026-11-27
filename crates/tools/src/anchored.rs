@@ -230,7 +230,10 @@ pub fn read_regular_bounded_nofollow(
                 let os_rel = canon_root.strip_prefix("/private").ok()?;
                 let os_alias = Path::new("/").join(os_rel);
                 if std::fs::canonicalize(&os_alias).ok().as_ref() == Some(&canon_root) {
-                    path_norm.strip_prefix(&os_alias).ok().map(Path::to_path_buf)
+                    path_norm
+                        .strip_prefix(&os_alias)
+                        .ok()
+                        .map(Path::to_path_buf)
                 } else {
                     None
                 }

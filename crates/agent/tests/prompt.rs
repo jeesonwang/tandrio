@@ -375,7 +375,10 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
         available_roles: vec![explorer.clone()],
         available_models: vec![agent::ModelOptionInfo {
             token: "fast-model".to_string(),
-            reasoning_efforts: vec![protocol::ThinkingLevel::Low, protocol::ThinkingLevel::Medium],
+            reasoning_efforts: vec![
+                protocol::ThinkingLevel::Low,
+                protocol::ThinkingLevel::Medium,
+            ],
         }],
     };
 
@@ -612,7 +615,9 @@ fn fork_boundary_message_contains_required_spec_copy() {
         agent::render_fork_boundary_message("/root/build", "sess-123", "worker", "run tests");
     assert!(boundary.starts_with("<fork_context"));
     assert!(boundary.ends_with("</fork_context>"));
-    assert!(boundary.contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"));
+    assert!(
+        boundary.contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容")
+    );
     assert!(boundary.contains("/root/build"));
     assert!(boundary.contains("sess-123"));
     assert!(boundary.contains("worker"));
@@ -759,10 +764,11 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         available_roles: Vec::new(),
         available_models: Vec::new(),
     };
-    let edit_no_read_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(edit_no_read_bridge)
-        .with_capabilities(edit_no_read_caps)
-        .build();
+    let edit_no_read_agent =
+        AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(edit_no_read_bridge)
+            .with_capabilities(edit_no_read_caps)
+            .build();
     assert!(edit_no_read_agent.system_prompt.contains("write_file"));
     assert!(edit_no_read_agent.system_prompt.contains("search_replace"));
     assert!(!edit_no_read_agent.system_prompt.contains("read_file"));

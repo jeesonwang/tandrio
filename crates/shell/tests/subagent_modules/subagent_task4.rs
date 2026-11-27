@@ -119,11 +119,7 @@ async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshot
         .unwrap_or_else(|| panic!("missing {path}"))
 }
 
-async fn wait_status(
-    manager: &AgentTreeManager,
-    path: &str,
-    status: AgentStatus,
-) -> AgentSnapshot {
+async fn wait_status(manager: &AgentTreeManager, path: &str, status: AgentStatus) -> AgentSnapshot {
     let manager = manager.clone();
     let watched = path.to_string();
     timeout(Duration::from_secs(5), async move {
@@ -343,7 +339,9 @@ async fn subagent_followup_and_wait() {
     .await
     .expect("after steer TurnResult arrived");
     assert!(
-        after_steer.iter().any(|m| m.body == "after-steer-answer" || m.body == "running-visible"),
+        after_steer
+            .iter()
+            .any(|m| m.body == "after-steer-answer" || m.body == "running-visible"),
         "{after_steer:?}"
     );
     let _ = child_text(&fixture);
@@ -769,9 +767,9 @@ async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
     let msgs = timeout(Duration::from_secs(3), async {
         loop {
             let m = parent_messages(&fixture.handle.items().await.unwrap());
-            if m.iter()
-                .any(|msg| msg.status == Some(AgentTurnStatus::Interrupted) && msg.body == CANCELLED_BODY)
-            {
+            if m.iter().any(|msg| {
+                msg.status == Some(AgentTurnStatus::Interrupted) && msg.body == CANCELLED_BODY
+            }) {
                 return m;
             }
             tokio::task::yield_now().await;
@@ -930,7 +928,10 @@ async fn subagent_wait_reports_summary_without_bodies() {
         .wait_agent(&root_id, Some(1), &CancellationToken::new())
         .await
         .expect("post-drain wait");
-    assert!(drained.timed_out, "high backlog must be consumed: {drained:?}");
+    assert!(
+        drained.timed_out,
+        "high backlog must be consumed: {drained:?}"
+    );
 
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
@@ -1263,8 +1264,16 @@ async fn subagent_wait_concurrent_consumption() {
     let r_left = root_id.clone();
     let r_right = root_id.clone();
     let (left, right) = tokio::join!(
-        async move { left_m.wait_agent(&r_left, Some(1), &CancellationToken::new()).await },
-        async move { right_m.wait_agent(&r_right, Some(1), &CancellationToken::new()).await },
+        async move {
+            left_m
+                .wait_agent(&r_left, Some(1), &CancellationToken::new())
+                .await
+        },
+        async move {
+            right_m
+                .wait_agent(&r_right, Some(1), &CancellationToken::new())
+                .await
+        },
     );
     let left = left.unwrap();
     let right = right.unwrap();
@@ -2160,7 +2169,10 @@ async fn subagent_aborted_reload_shuts_the_child_down() {
     manager.set_test_gate(None);
     wait_until(|| probe.exited()).await;
     let snap = lookup_by_path(&manager, "/root/initial").await;
-    assert!(!snap.resident, "aborted uncommitted reload must not stay resident: {snap:?}");
+    assert!(
+        !snap.resident,
+        "aborted uncommitted reload must not stay resident: {snap:?}"
+    );
     fixture.release_turn.notify_waiters();
 }
 
@@ -2474,10 +2486,7 @@ async fn subagent_delayed_notice_keeps_the_newer_segment_running() {
     assert_eq!(snap.task_line.as_deref(), Some("c"));
     assert_ne!(snap.message.as_deref(), Some("seg-a"));
     assert_ne!(snap.message.as_deref(), Some("seg-b"));
-    let listed = manager
-        .list_agents(&root_id, None)
-        .await
-        .expect("list");
+    let listed = manager.list_agents(&root_id, None).await.expect("list");
     let row = listed
         .agents
         .iter()
@@ -2606,7 +2615,10 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
     let transcript = std::fs::read_to_string(&worker_path).expect("transcript");
     assert_eq!(transcript.matches("accepted-reload").count(), 1);
     assert!(lookup_by_path(&manager, "/root/worker").await.resident);
-    manager.shutdown_descendants().await.expect("settle accepted reload");
+    manager
+        .shutdown_descendants()
+        .await
+        .expect("settle accepted reload");
 
     // Part 2: when a reload fails config resolution, V2 persists a non-resumable tombstone
     // (`reload_failure`), survives subsequent shutdown sweeps, and rejects further wakes.
@@ -2640,9 +2652,14 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
         after_shutdown.reload_failure.as_deref(),
         Some("config_changed")
     );
-    let persisted = store.read_record(&tomb.session_id).expect("persisted record");
+    let persisted = store
+        .read_record(&tomb.session_id)
+        .expect("persisted record");
     assert!(!persisted.resumable);
-    assert_eq!(persisted.reload_failure, Some(ReloadConfigError::ConfigChanged));
+    assert_eq!(
+        persisted.reload_failure,
+        Some(ReloadConfigError::ConfigChanged)
+    );
 
     let retry = manager
         .send_agent_message(
@@ -2655,7 +2672,10 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
             &CancellationToken::new(),
         )
         .await;
-    assert_eq!(retry, Err(SubagentError::NotResumable("config_changed".into())));
+    assert_eq!(
+        retry,
+        Err(SubagentError::NotResumable("config_changed".into()))
+    );
     fixture.release_turn.notify_waiters();
 }
 
@@ -2807,7 +2827,10 @@ async fn subagent_case_alias_cannot_create_a_second_actor() {
     let actors = fixture.factory.create_count();
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
-    assert!(matches!(result, Err(SubagentError::InvalidArguments(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(SubagentError::InvalidArguments(_))),
+        "{result:?}"
+    );
     assert_eq!(actors, 1, "case-changed path created a second actor");
 }
 

@@ -91,8 +91,12 @@ pub(crate) fn session_wiring_with_policy(
     let (startup, routes) = route_snapshots(cfg);
     let live = Arc::new(Mutex::new(startup.clone()));
     let auto_wake = cfg.background_task_auto_wake.unwrap_or(true);
-    let task_limit_bytes = cfg.task_log_limit_mib.map(|mib| mib.saturating_mul(1024 * 1024));
-    let session_limit_bytes = cfg.task_log_session_limit_mib.map(|mib| mib.saturating_mul(1024 * 1024));
+    let task_limit_bytes = cfg
+        .task_log_limit_mib
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+    let session_limit_bytes = cfg
+        .task_log_session_limit_mib
+        .map(|mib| mib.saturating_mul(1024 * 1024));
     SessionWiring::new(provider_scope)
         .with_policy(policy)
         .with_mcp_servers(cfg.mcp_servers.clone())

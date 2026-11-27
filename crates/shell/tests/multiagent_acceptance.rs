@@ -52,8 +52,7 @@ use tools::{
     AtomicPermission, BashEnforcement, ErasedTool, FileOpLock, ForkTurns, ListAgentsTool,
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy, PermissionPreview,
     PermissionRule, RuleAction, RuleTool, SessionPolicy, SubagentError, TaskRegistry, TaskStatus,
-    ToolAdapter, ToolContext, ToolRunResult, WaitAgentTool, WaitBounds,
-    AGENT_COORDINATION_TOOLS,
+    ToolAdapter, ToolContext, ToolRunResult, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 
 const NOTICE_CAP: usize = 8 * 1024;
@@ -138,7 +137,12 @@ fn plain_route(name: &str, model: &str, context_window: u64, reasoning: bool) ->
     RouteSnapshot {
         route_name: name.to_string(),
         model_id: model.to_string(),
-        endpoint: endpoint(model, &format!("https://{name}.example.invalid/v1"), context_window, 512),
+        endpoint: endpoint(
+            model,
+            &format!("https://{name}.example.invalid/v1"),
+            context_window,
+            512,
+        ),
         parallel_tool_calls: Some(true),
         reasoning,
         startup_thinking: reasoning.then_some(ThinkingLevel::Medium),
@@ -148,9 +152,8 @@ fn plain_route(name: &str, model: &str, context_window: u64, reasoning: bool) ->
 
 fn secret_route(name: &str, model: &str) -> RouteSnapshot {
     let mut r = plain_route(name, model, 64_000, true);
-    r.endpoint.base_url = format!(
-        "https://user:{SECRET_URL_CRED}@{name}.example.invalid/v1?api_key={SECRET_QUERY}"
-    );
+    r.endpoint.base_url =
+        format!("https://user:{SECRET_URL_CRED}@{name}.example.invalid/v1?api_key={SECRET_QUERY}");
     r
 }
 
@@ -242,7 +245,11 @@ fn calls_response(calls: Vec<ToolCall>) -> ScriptedResponse {
     }])
 }
 
-fn gated_calls(started: Arc<Notify>, release: Arc<Notify>, calls: Vec<ToolCall>) -> ScriptedResponse {
+fn gated_calls(
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    calls: Vec<ToolCall>,
+) -> ScriptedResponse {
     ScriptedResponse::Gated {
         started,
         release,
@@ -284,7 +291,11 @@ async fn prompt_outcome(handle: &SessionHandle, prompt_id: &str, text: &str) -> 
         .expect("prompt channel closed")
 }
 
-fn begin_prompt(handle: &SessionHandle, prompt_id: &str, text: &str) -> oneshot::Receiver<TurnOutcome> {
+fn begin_prompt(
+    handle: &SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         prompt_id: prompt_id.into(),
@@ -609,6 +620,8 @@ impl ChildConfigResolver for ConfigurableResolver {
     }
 }
 
+type ScriptedDecisionQueue = VecDeque<(PermissionDecision, Option<(Arc<Notify>, Arc<Notify>)>)>;
+
 /// Interactive permission mock supporting queued/gated per-ask responses (`AllowSession`, `Allow`, `Deny`, `Cancelled`).
 struct QueuedAskPermission {
     bypass: AtomicBool,
@@ -618,7 +631,7 @@ struct QueuedAskPermission {
     /// When false, auto-allows unmatched asks; when true, denies unmatched asks.
     default_deny: bool,
     /// Per `source_agent_path` queued (decision, optional gate `(entered, release)`).
-    scripted: Mutex<HashMap<String, VecDeque<(PermissionDecision, Option<(Arc<Notify>, Arc<Notify>)>)>>>,
+    scripted: Mutex<HashMap<String, ScriptedDecisionQueue>>,
     /// Also records `(source_agent_path, tool_name)` in arrival order.
     asked: Mutex<Vec<(Option<String>, String)>>,
 }
@@ -751,7 +764,10 @@ fn fork_tag(fork_turns: ForkTurns) -> &'static str {
     }
 }
 
-fn replace_dynamic_task_id_in_events(events: Vec<SamplingEvent>, task_id: &str) -> Vec<SamplingEvent> {
+fn replace_dynamic_task_id_in_events(
+    events: Vec<SamplingEvent>,
+    task_id: &str,
+) -> Vec<SamplingEvent> {
     events
         .into_iter()
         .map(|ev| match ev {
@@ -846,14 +862,13 @@ impl HostFixture {
             .unwrap();
         let (root_sampler, root_probe) = scripted_handle(root_scripts);
 
-        let queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> = Arc::new(
-            Mutex::new(
+        let queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+            Arc::new(Mutex::new(
                 child_batches
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
                     .collect(),
-            ),
-        );
+            ));
         let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let child_configs: Arc<Mutex<Vec<ChildSessionConfig>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1156,7 +1171,13 @@ impl GatedTreeFixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
     let mut catalog = RoleCatalog::builtin();
-    for role_name in ["r_build", "r_review", "r_builder", "r_build_rec", "r_review_rec"] {
+    for role_name in [
+        "r_build",
+        "r_review",
+        "r_builder",
+        "r_build_rec",
+        "r_review_rec",
+    ] {
         catalog
             .register(AgentRole {
                 name: role_name.into(),
@@ -1282,7 +1303,8 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
 
     // Verify /root/review/recovery actually saw cross-branch message from /root/build/recovery!
     let rev_rec_snap = snap_by_path(ctrl.as_ref(), "/root/review/recovery").await;
-    let rev_rec_items = read_jsonl_items(&PathBuf::from(rev_rec_snap.session_path.clone().unwrap()));
+    let rev_rec_items =
+        read_jsonl_items(&PathBuf::from(rev_rec_snap.session_path.clone().unwrap()));
     assert!(rev_rec_items.iter().any(|item| matches!(
         item,
         ConversationItem::AgentMessage(m)
@@ -1298,14 +1320,17 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
         item,
         ConversationItem::ToolResult(r) if r.tool_call_id == "br-steer-root" && r.ok == Some(false) && r.content.contains("invalid_arguments")
     )));
-    assert!(br_items.iter().any(|item| matches!(
-        item,
-        ConversationItem::AgentMessage(m)
-            if m.sender_path == "/root/build"
-                && m.recipient_path == "/root/build/recovery"
-                && m.kind == AgentMessageKind::Message
-                && m.body == "note from direct parent"
-    )), "expected note from direct parent /root/build in /root/build/recovery items");
+    assert!(
+        br_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/build"
+                    && m.recipient_path == "/root/build/recovery"
+                    && m.kind == AgentMessageKind::Message
+                    && m.body == "note from direct parent"
+        )),
+        "expected note from direct parent /root/build in /root/build/recovery items"
+    );
     assert!(f
         .read_agent_messages_on_root()
         .await
@@ -1317,10 +1342,14 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
     let out2 = prompt_outcome(&f.root_handle, "p2", "send relative 2-hop ping").await;
     assert!(matches!(out2, TurnOutcome::Completed { .. }), "{out2:?}");
     let root_reqs = f.root_probe.captured_requests();
-    assert!(root_reqs.last().unwrap().items.iter().any(|item| matches!(
-        item,
-        ConversationItem::ToolResult(r) if r.tool_call_id == "r-send-2hop" && r.ok == Some(true)
-    )), "root relative 2-hop send_agent_message must succeed: {:?}", root_reqs.last().unwrap().items);
+    assert!(
+        root_reqs.last().unwrap().items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "r-send-2hop" && r.ok == Some(true)
+        )),
+        "root relative 2-hop send_agent_message must succeed: {:?}",
+        root_reqs.last().unwrap().items
+    );
     wait_for_settled_message(
         ctrl.as_ref(),
         "/root/build/recovery",
@@ -1328,15 +1357,19 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
         "build-recovery-after-2hop",
     )
     .await;
-    let br_items_after_2hop = read_jsonl_items(&PathBuf::from(br_snap.session_path.clone().unwrap()));
-    assert!(br_items_after_2hop.iter().any(|item| matches!(
-        item,
-        ConversationItem::AgentMessage(m)
-            if m.sender_path == "/root"
-                && m.recipient_path == "/root/build/recovery"
-                && m.kind == AgentMessageKind::Followup
-                && m.body == "relative two-hop ping from root"
-    )), "relative two-hop target build/recovery must deliver from /root");
+    let br_items_after_2hop =
+        read_jsonl_items(&PathBuf::from(br_snap.session_path.clone().unwrap()));
+    assert!(
+        br_items_after_2hop.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root"
+                    && m.recipient_path == "/root/build/recovery"
+                    && m.kind == AgentMessageKind::Followup
+                    && m.body == "relative two-hop ping from root"
+        )),
+        "relative two-hop target build/recovery must deliver from /root"
+    );
 
     let list_res = call_coord_tool(
         ListAgentsTool::new(Arc::clone(&ctrl)),
@@ -1397,7 +1430,11 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
             )
             .await
             .unwrap_err();
-        assert_eq!(send_err, SubagentError::NotFound, "raw UUID {raw_uuid} must be NotFound");
+        assert_eq!(
+            send_err,
+            SubagentError::NotFound,
+            "raw UUID {raw_uuid} must be NotFound"
+        );
     }
     for bad_path in ["", "/root/", ".", "..", "root", "BadUpper", "bad-dash"] {
         let res = ctrl
@@ -1545,7 +1582,10 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
             &cancel,
         )
         .await;
-    assert!(matches!(distinct_conflict, Err(SubagentError::NameConflict(_))));
+    assert!(matches!(
+        distinct_conflict,
+        Err(SubagentError::NameConflict(_))
+    ));
     drop(r1_rx);
     gf.manager.set_test_gate(None);
     gate_spawn.release.notify_waiters();
@@ -1613,7 +1653,12 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
             )
             .await
             .unwrap();
-        wait_for_status(g_ctrl.as_ref(), &format!("/root/{name}"), AgentStatus::Completed).await;
+        wait_for_status(
+            g_ctrl.as_ref(),
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
     }
     let beta_evicted = wait_for_resident(g_ctrl.as_ref(), "/root/beta", false).await;
     assert!(!beta_evicted.resident);
@@ -1652,7 +1697,10 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
         .iter()
         .filter(|i| matches!(i, ConversationItem::AgentMessage(m) if m.message_id == send_receipt.message_id))
         .count();
-    assert_eq!(note_count, 1, "idempotent retry must produce exactly 1 note");
+    assert_eq!(
+        note_count, 1,
+        "idempotent retry must produce exactly 1 note"
+    );
 
     gf.root_handle.shutdown().await.unwrap();
     f2.root_handle.shutdown().await.unwrap();
@@ -1844,7 +1892,12 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     assert!(cmp_report);
 
     // Seed a large turn on parent so later compact_fit child triggers async first-turn auto-compaction.
-    let o2 = prompt_outcome(&f.root_handle, "p2", &format!("LARGE_USER_{}", "U".repeat(12_000))).await;
+    let o2 = prompt_outcome(
+        &f.root_handle,
+        "p2",
+        &format!("LARGE_USER_{}", "U".repeat(12_000)),
+    )
+    .await;
     assert!(matches!(o2, TurnOutcome::Completed { .. }), "{o2:?}");
 
     // Mid-turn parallel batch spawning child_all and child_none while p-parallel-write is unclosed!
@@ -1854,22 +1907,39 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
 
     let ctrl = f.control();
     let all_snap = wait_for_status(ctrl.as_ref(), "/root/child_all", AgentStatus::Completed).await;
-    let none_snap = wait_for_status(ctrl.as_ref(), "/root/child_none", AgentStatus::Completed).await;
+    let none_snap =
+        wait_for_status(ctrl.as_ref(), "/root/child_none", AgentStatus::Completed).await;
 
     // Verify neither child inherited parent's single-op Allow grant -> permission asked for /root/child_all and /root/child_none!
     let asked = perm.asked();
     assert!(
-        asked.iter().any(|(p, t)| p.as_deref() == Some("/root/child_all") && t == "write_file"),
+        asked
+            .iter()
+            .any(|(p, t)| p.as_deref() == Some("/root/child_all") && t == "write_file"),
         "child_all must ask permission independently: {asked:?}"
     );
     assert!(
-        asked.iter().any(|(p, t)| p.as_deref() == Some("/root/child_none") && t == "write_file"),
+        asked
+            .iter()
+            .any(|(p, t)| p.as_deref() == Some("/root/child_none") && t == "write_file"),
         "child_none must ask permission independently: {asked:?}"
     );
 
     // Verify neither child inherited parent's live Bash task handle.
-    assert!(f.observed(&all_snap.session_id).tasks.as_ref().unwrap().snapshots().is_empty());
-    assert!(f.observed(&none_snap.session_id).tasks.as_ref().unwrap().snapshots().is_empty());
+    assert!(f
+        .observed(&all_snap.session_id)
+        .tasks
+        .as_ref()
+        .unwrap()
+        .snapshots()
+        .is_empty());
+    assert!(f
+        .observed(&none_snap.session_id)
+        .tasks
+        .as_ref()
+        .unwrap()
+        .snapshots()
+        .is_empty());
 
     // Inspect child_all raw JSONL and first sampling request:
     // - SystemReminder(<fork_context...>) after <environment_context>
@@ -1877,9 +1947,15 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     // - Unclosed parallel tool calls [p-parallel-write, p-spawn-all, p-spawn-none] + TurnAborted("fork_boundary")
     // - First sampling request fills missing "interrupted" ToolResults BEFORE TurnAborted, with zero orphans!
     let all_raw = read_jsonl_items(&PathBuf::from(all_snap.session_path.clone().unwrap()));
-    let env_idx = all_raw.iter().position(|i| i.is_environment_context()).unwrap();
+    let env_idx = all_raw
+        .iter()
+        .position(|i| i.is_environment_context())
+        .unwrap();
     let fork_idx = all_raw.iter().position(is_fork_boundary_reminder).unwrap();
-    assert!(env_idx < fork_idx, "fork boundary must follow environment_context");
+    assert!(
+        env_idx < fork_idx,
+        "fork boundary must follow environment_context"
+    );
     assert!(all_raw.iter().any(|i| matches!(
         i,
         ConversationItem::SystemReminder(r) if r.content.contains("PARENT_COMPACTED_SUMMARY_MARKER")
@@ -1888,10 +1964,13 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         i,
         ConversationItem::TurnAborted(a) if a.reason == "fork_boundary"
     )));
-    assert!(all_raw.iter().all(|i| !matches!(
-        i,
-        ConversationItem::User(u) if u.prompt_index.is_some()
-    )), "inherited user messages must strip prompt_index");
+    assert!(
+        all_raw.iter().all(|i| !matches!(
+            i,
+            ConversationItem::User(u) if u.prompt_index.is_some()
+        )),
+        "inherited user messages must strip prompt_index"
+    );
     let all_probe = f.child_probes.lock().unwrap()["default:all"][0].clone();
     let all_reqs = all_probe.captured_requests();
     assert_tool_pairing(&all_reqs[0]);
@@ -1909,7 +1988,10 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 && matches!(i, ConversationItem::ToolResult(r) if r.content == "interrupted")
         })
         .count();
-    assert_eq!(interrupted_count, 3, "all 3 unclosed parallel calls must receive interrupted results before TurnAborted");
+    assert_eq!(
+        interrupted_count, 3,
+        "all 3 unclosed parallel calls must receive interrupted results before TurnAborted"
+    );
     // Verify parent's task_id lookup failed in child_all!
     assert!(all_reqs[1].items.iter().any(|i| matches!(
         i,
@@ -1922,10 +2004,22 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     let none_req0 = &none_probe.captured_requests()[0];
     assert_tool_pairing(none_req0);
     assert!(!none_req0.items.iter().any(is_fork_boundary_reminder));
-    assert!(!none_req0.items.iter().any(|i| matches!(i, ConversationItem::TurnAborted(_))));
-    assert!(!none_req0.items.iter().any(|i| format!("{i:?}").contains("PARENT_COMPACTED_SUMMARY_MARKER")));
-    assert!(matches!(none_req0.items.first(), Some(ConversationItem::System(_))));
-    assert!(none_req0.items.get(1).is_some_and(|i| i.is_environment_context()));
+    assert!(!none_req0
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::TurnAborted(_))));
+    assert!(!none_req0
+        .items
+        .iter()
+        .any(|i| format!("{i:?}").contains("PARENT_COMPACTED_SUMMARY_MARKER")));
+    assert!(matches!(
+        none_req0.items.first(),
+        Some(ConversationItem::System(_))
+    ));
+    assert!(none_req0
+        .items
+        .get(1)
+        .is_some_and(|i| i.is_environment_context()));
     assert!(matches!(
         none_req0.items.get(2),
         Some(ConversationItem::AgentMessage(m)) if m.kind == AgentMessageKind::Followup && m.body == "none task"
@@ -1939,7 +2033,12 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     // Lower auto_compact threshold to 45% so `compact_fit` (window=8_000, inherited > 3_600 tokens)
     // passes skeleton check AND triggers async first-turn compaction!
     f.root_handle.set_auto_compact_threshold(45);
-    let o4 = prompt_outcome(&f.root_handle, "p4", "test window preflight & first-turn compact").await;
+    let o4 = prompt_outcome(
+        &f.root_handle,
+        "p4",
+        "test window preflight & first-turn compact",
+    )
+    .await;
     assert!(matches!(o4, TurnOutcome::Completed { .. }), "{o4:?}");
 
     // 1. too_small (window=120 < min_skeleton) was rejected pre-accept without falling back to empty context!
@@ -1968,7 +2067,10 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         "CHILD_COMPACTED_TURN_RESULT",
     )
     .await;
-    assert_eq!(compact_snap.message.as_deref(), Some("CHILD_COMPACTED_TURN_RESULT"));
+    assert_eq!(
+        compact_snap.message.as_deref(),
+        Some("CHILD_COMPACTED_TURN_RESULT")
+    );
     let compact_probe = f.child_probes.lock().unwrap()["tiny_role"][0].clone();
     let compact_reqs = compact_probe.captured_requests();
     assert_eq!(
@@ -1977,7 +2079,10 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         "expected [compaction summary request, post-compact first turn request]"
     );
     let post_compact_req = &compact_reqs[1];
-    assert!(post_compact_req.items.iter().any(|i| i.is_environment_context()));
+    assert!(post_compact_req
+        .items
+        .iter()
+        .any(|i| i.is_environment_context()));
     assert!(post_compact_req.items.iter().any(is_fork_boundary_reminder));
     assert!(post_compact_req.items.iter().any(|i| matches!(
         i,
@@ -2019,7 +2124,11 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             name: "fg_delegator".into(),
             description: "Foreground bash + read_file + delegation only.".into(),
             instructions: "No skills, no background bash.".into(),
-            allowed_tools: Some(vec!["read_file".into(), "bash".into(), "spawn_agent".into()]),
+            allowed_tools: Some(vec![
+                "read_file".into(),
+                "bash".into(),
+                "spawn_agent".into(),
+            ]),
             default_model: None,
             default_reasoning_effort: None,
             can_delegate: true,
@@ -2257,7 +2366,12 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     assert!(matches!(o2, TurnOutcome::Completed { .. }), "{o2:?}");
     wait_for_status(ctrl.as_ref(), "/root/after_switch", AgentStatus::Completed).await;
 
-    let o3 = prompt_outcome(&f.root_handle, "p3", "spawn restricted worker and grandchild").await;
+    let o3 = prompt_outcome(
+        &f.root_handle,
+        "p3",
+        "spawn restricted worker and grandchild",
+    )
+    .await;
     assert!(matches!(o3, TurnOutcome::Completed { .. }), "{o3:?}");
     wait_for_status(ctrl.as_ref(), "/root/fg_worker", AgentStatus::Completed).await;
     wait_for_status(ctrl.as_ref(), "/root/fg_worker/gc", AgentStatus::Completed).await;
@@ -2275,7 +2389,10 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     assert_eq!(role_cfg.thinking_level, Some(ThinkingLevel::Low));
     let exp_cfg = cfg_for("roled_model", "explicit-model").expect("explicit_over");
     assert_eq!(exp_cfg.thinking_level, Some(ThinkingLevel::Medium));
-    assert!(cfg_for("default", "explicit-model").is_some(), "after_switch inherits new parent model");
+    assert!(
+        cfg_for("default", "explicit-model").is_some(),
+        "after_switch inherits new parent model"
+    );
 
     // Verify invalid combos rejected pre-spawn without creating agents.
     let root_req1 = &f.root_probe.captured_requests()[1];
@@ -2294,11 +2411,22 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         let reqs = probe.captured_requests();
         let req0 = &reqs[0];
         let tool_names: Vec<_> = req0.tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(!tool_names.contains(&"load_skill"), "{label} must omit load_skill: {tool_names:?}");
-        assert!(!tool_names.contains(&"get_task_output"), "{label} must omit get_task_output");
-        assert!(!tool_names.contains(&"kill_task"), "{label} must omit kill_task");
+        assert!(
+            !tool_names.contains(&"load_skill"),
+            "{label} must omit load_skill: {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"get_task_output"),
+            "{label} must omit get_task_output"
+        );
+        assert!(
+            !tool_names.contains(&"kill_task"),
+            "{label} must omit kill_task"
+        );
         let bash_spec = req0.tools.iter().find(|t| t.name == "bash").unwrap();
-        assert!(bash_spec.parameters["properties"].get("block_until_ms").is_none());
+        assert!(bash_spec.parameters["properties"]
+            .get("block_until_ms")
+            .is_none());
         let sys = match req0.items.first() {
             Some(ConversationItem::System(s)) => s.content.as_str(),
             _ => panic!("missing system"),
@@ -2306,7 +2434,10 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         assert!(!sys.contains("SECRET_SKILL_PAYLOAD"));
         assert!(!sys.contains("<skill_catalog>"));
         let last_blob = format!("{:?}", reqs.last().unwrap().items);
-        assert!(!last_blob.contains("SECRET_SKILL_PAYLOAD"), "denied load_skill leaked");
+        assert!(
+            !last_blob.contains("SECRET_SKILL_PAYLOAD"),
+            "denied load_skill leaked"
+        );
     }
 
     let fg_req1 = &fg_probe.captured_requests()[1];
@@ -2315,19 +2446,25 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         ConversationItem::ToolResult(r)
             if r.tool_call_id == "fg-skill" && r.ok == Some(false) && !r.content.contains("SECRET_SKILL_PAYLOAD")
     )), "fg_worker load_skill must fail cleanly");
-    assert!(fg_req1.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r) if r.tool_call_id == "fg-bg" && r.ok == Some(false)
-    )), "fg_worker background bash must fail cleanly");
+    assert!(
+        fg_req1.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "fg-bg" && r.ok == Some(false)
+        )),
+        "fg_worker background bash must fail cleanly"
+    );
     assert!(fg_req1.items.iter().any(|i| matches!(
         i,
         ConversationItem::ToolResult(r)
             if r.tool_call_id == "fg-ok" && r.ok == Some(true) && r.content.contains("FG_ALLOWED_OK")
     )), "fg_worker foreground bash must succeed");
-    assert!(fg_req1.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r) if r.tool_call_id == "fg-spawn-gc" && r.ok == Some(true)
-    )), "fg_worker spawn_agent must succeed");
+    assert!(
+        fg_req1.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "fg-spawn-gc" && r.ok == Some(true)
+        )),
+        "fg_worker spawn_agent must succeed"
+    );
 
     let gc_req1 = &gc_probe.captured_requests()[1];
     assert!(gc_req1.items.iter().any(|i| matches!(
@@ -2335,15 +2472,21 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         ConversationItem::ToolResult(r)
             if r.tool_call_id == "gc-skill" && r.ok == Some(false) && !r.content.contains("SECRET_SKILL_PAYLOAD")
     )), "grandchild load_skill must fail cleanly");
-    assert!(gc_req1.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r) if r.tool_call_id == "gc-bg" && r.ok == Some(false)
-    )), "grandchild background bash must fail cleanly");
-    assert!(gc_req1.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r)
-            if r.tool_call_id == "gc-ok" && r.ok == Some(true) && r.content.contains("GC_FG_OK")
-    )), "grandchild foreground bash must succeed");
+    assert!(
+        gc_req1.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "gc-bg" && r.ok == Some(false)
+        )),
+        "grandchild background bash must fail cleanly"
+    );
+    assert!(
+        gc_req1.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r)
+                if r.tool_call_id == "gc-ok" && r.ok == Some(true) && r.content.contains("GC_FG_OK")
+        )),
+        "grandchild foreground bash must succeed"
+    );
 
     // Tighten live policy on /root BEFORE execution of next fg_worker turn and BEFORE reload of fg_worker/gc!
     let mut tightened = f.root_handle.policy().clone();
@@ -2379,12 +2522,18 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     perm.push_for_path(
         "/root/sib_a",
         PermissionDecision::AllowSession,
-        Some((Arc::clone(&sib_a_ask_entered), Arc::clone(&sib_a_ask_release))),
+        Some((
+            Arc::clone(&sib_a_ask_entered),
+            Arc::clone(&sib_a_ask_release),
+        )),
     );
     perm.push_for_path(
         "/root/sib_b",
         PermissionDecision::Deny,
-        Some((Arc::clone(&sib_b_ask_entered), Arc::clone(&sib_b_ask_release))),
+        Some((
+            Arc::clone(&sib_b_ask_entered),
+            Arc::clone(&sib_b_ask_release),
+        )),
     );
     ctrl.spawn_agent(
         "sib_a",
@@ -2426,7 +2575,10 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         .iter()
         .filter(|(p, t)| p.as_deref() == Some("/root/sib_a") && t == "write_file")
         .count();
-    assert_eq!(asked_a, 1, "AllowSession must prevent second ask inside /root/sib_a");
+    assert_eq!(
+        asked_a, 1,
+        "AllowSession must prevent second ask inside /root/sib_a"
+    );
     let sib_b_snap = snap_by_path(ctrl.as_ref(), "/root/sib_b").await;
     let sib_b_items = read_jsonl_items(&PathBuf::from(sib_b_snap.session_path.unwrap()));
     assert!(sib_b_items.iter().any(|i| matches!(
@@ -2450,7 +2602,12 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         )
         .await
         .unwrap();
-        wait_for_status(ctrl.as_ref(), &format!("/root/evict_{idx}"), AgentStatus::Completed).await;
+        wait_for_status(
+            ctrl.as_ref(),
+            &format!("/root/evict_{idx}"),
+            AgentStatus::Completed,
+        )
+        .await;
     }
     wait_for_resident(ctrl.as_ref(), "/root/fg_worker/gc", false).await;
     let probes_before_reload = f.child_probes.lock().unwrap()["default"].len();
@@ -2467,8 +2624,18 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     wait_for_status(ctrl.as_ref(), "/root/fg_worker/gc", AgentStatus::Completed).await;
     let gc_reloaded_probe = f.child_probes.lock().unwrap()["default"][probes_before_reload].clone();
     let gc_reloaded_reqs = gc_reloaded_probe.captured_requests();
-    assert!(!gc_reloaded_reqs[0].tools.iter().any(|t| t.name == "load_skill"));
-    assert!(gc_reloaded_reqs[0].tools.iter().find(|t| t.name == "bash").unwrap().parameters["properties"].get("block_until_ms").is_none());
+    assert!(!gc_reloaded_reqs[0]
+        .tools
+        .iter()
+        .any(|t| t.name == "load_skill"));
+    assert!(gc_reloaded_reqs[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "bash")
+        .unwrap()
+        .parameters["properties"]
+        .get("block_until_ms")
+        .is_none());
     assert!(gc_reloaded_reqs.last().unwrap().items.iter().any(|i| matches!(
         i,
         ConversationItem::ToolResult(r) if r.tool_call_id == "gc-tight-bash" && r.ok == Some(false)
@@ -2490,9 +2657,33 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         PermissionDecision::Allow,
         Some((Arc::clone(&sb_entered), Arc::clone(&sb_release))),
     );
-    ctrl.spawn_agent("cancel_a", "ask".into(), None, ForkTurns::None, None, None, None, "ca", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "cancel_a",
+        "ask".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "ca",
+        &cancel,
+    )
+    .await
+    .unwrap();
     ca_entered.notified().await;
-    ctrl.spawn_agent("stay_b", "ask".into(), None, ForkTurns::None, None, None, None, "sb", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "stay_b",
+        "ask".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sb",
+        &cancel,
+    )
+    .await
+    .unwrap();
     sb_entered.notified().await;
 
     let int_res = ctrl
@@ -2501,7 +2692,10 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         .unwrap();
     assert_eq!(int_res.previous_status, AgentStatus::Running);
     wait_for_status(ctrl.as_ref(), "/root/cancel_a", AgentStatus::Interrupted).await;
-    assert_eq!(snap_by_path(ctrl.as_ref(), "/root/stay_b").await.status, AgentStatus::Running);
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/stay_b").await.status,
+        AgentStatus::Running
+    );
 
     sb_release.notify_waiters();
     wait_for_status(ctrl.as_ref(), "/root/stay_b", AgentStatus::Completed).await;
@@ -2522,20 +2716,29 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     )
     .await
     .unwrap();
-    wait_for_settled_message(ctrl.as_ref(), "/root/leaf_nd", AgentStatus::Completed, "nd-turn1").await;
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/leaf_nd",
+        AgentStatus::Completed,
+        "nd-turn1",
+    )
+    .await;
     let nd_probe0 = f.child_probes.lock().unwrap()["no_delegate"][0].clone();
     let nd_reqs0 = nd_probe0.captured_requests();
     let nd_tool_names0: Vec<_> = nd_reqs0[0].tools.iter().map(|t| t.name.as_str()).collect();
     for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
-            !nd_tool_names0.contains(&coord_tool),
+            !nd_tool_names0.contains(coord_tool),
             "no_delegate must strip coordination tool {coord_tool}: {nd_tool_names0:?}"
         );
     }
-    assert!(nd_reqs0[1].items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r) if r.tool_call_id == "nd-spawn" && r.ok == Some(false)
-    )), "no_delegate spawn_agent invocation must fail");
+    assert!(
+        nd_reqs0[1].items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "nd-spawn" && r.ok == Some(false)
+        )),
+        "no_delegate spawn_agent invocation must fail"
+    );
     let nd_cfg = f
         .child_configs
         .lock()
@@ -2547,7 +2750,9 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     assert!(!nd_cfg.reload_spec.can_delegate);
     let worker_role = RoleCatalog::builtin().get("worker").unwrap().clone();
     assert!(worker_role.can_delegate);
-    let inherited_descendant_scope = nd_cfg.effective_tool_scope.intersect(&worker_role.tool_scope());
+    let inherited_descendant_scope = nd_cfg
+        .effective_tool_scope
+        .intersect(&worker_role.tool_scope());
     for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
             !inherited_descendant_scope.allows(coord_tool),
@@ -2569,7 +2774,12 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         )
         .await
         .unwrap();
-        wait_for_status(ctrl.as_ref(), &format!("/root/nd_fill_{idx}"), AgentStatus::Completed).await;
+        wait_for_status(
+            ctrl.as_ref(),
+            &format!("/root/nd_fill_{idx}"),
+            AgentStatus::Completed,
+        )
+        .await;
     }
     wait_for_resident(ctrl.as_ref(), "/root/leaf_nd", false).await;
     ctrl.send_agent_message(
@@ -2594,7 +2804,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     let nd_tool_names1: Vec<_> = nd_reqs1[0].tools.iter().map(|t| t.name.as_str()).collect();
     for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
-            !nd_tool_names1.contains(&coord_tool),
+            !nd_tool_names1.contains(coord_tool),
             "reloaded no_delegate must still strip coordination tool {coord_tool}: {nd_tool_names1:?}"
         );
     }
@@ -2626,7 +2836,11 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         Arc::clone(&t1_step1_release),
         vec![
             tool_call("w-par-read", "read_file", json!({"path": "missing.txt"})),
-            tool_call("w-par-write", "write_file", json!({"path": "par.txt", "content": "ok"})),
+            tool_call(
+                "w-par-write",
+                "write_file",
+                json!({"path": "par.txt", "content": "ok"}),
+            ),
         ],
     ));
     // Spam 350 TextDelta events on step 2 to stress SessionEvent channel alongside on_turn_finished_and_claim_next!
@@ -2720,14 +2934,41 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     t1_step1_started.notified().await;
 
     // During T1 step 1: send note + queue + steer -> queue stays held for T2, note+steer join T1 AFTER parallel tool group!
-    ctrl.send_agent_message("/root/worker", "N1_MID_TURN".into(), AgentMessageMode::Note, None, "c-n1", &cancel).await.unwrap();
-    ctrl.send_agent_message("/root/worker", "Q1_NEXT_TURN".into(), AgentMessageMode::Queue, None, "c-q1", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "N1_MID_TURN".into(),
+        AgentMessageMode::Note,
+        None,
+        "c-n1",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "Q1_NEXT_TURN".into(),
+        AgentMessageMode::Queue,
+        None,
+        "c-q1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     t1_step1_release.notify_waiters();
 
     // Parallel tool group [read_file, write_file] blocks on write_file's permission!
     t1_parallel_ask_entered.notified().await;
     // Send steer while parallel group is STILL open!
-    ctrl.send_agent_message("/root/worker", "S1_MID_PARALLEL".into(), AgentMessageMode::Steer, None, "c-s1", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "S1_MID_PARALLEL".into(),
+        AgentMessageMode::Steer,
+        None,
+        "c-s1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     t1_parallel_ask_release.notify_waiters();
 
     // Wait for T2 (triggered losslessly by on_turn_finished_and_claim_next even after T1 hits 100-loop budget) to complete!
@@ -2745,65 +2986,210 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     // Verify parallel tool group finished BEFORE S1_MID_PARALLEL / N1_MID_TURN entered!
     let step2_req = &worker_reqs[1];
     assert_tool_pairing(step2_req);
-    let par_read_pos = step2_req.items.iter().position(|i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "w-par-read")).unwrap();
-    let par_write_pos = step2_req.items.iter().position(|i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "w-par-write")).unwrap();
-    let n1_pos = step2_req.items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "N1_MID_TURN")).unwrap();
-    let s1_pos = step2_req.items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "S1_MID_PARALLEL")).unwrap();
+    let par_read_pos = step2_req
+        .items
+        .iter()
+        .position(
+            |i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "w-par-read"),
+        )
+        .unwrap();
+    let par_write_pos = step2_req
+        .items
+        .iter()
+        .position(
+            |i| matches!(i, ConversationItem::ToolResult(r) if r.tool_call_id == "w-par-write"),
+        )
+        .unwrap();
+    let n1_pos = step2_req
+        .items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "N1_MID_TURN"))
+        .unwrap();
+    let s1_pos = step2_req
+        .items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "S1_MID_PARALLEL"))
+        .unwrap();
     assert!(par_read_pos < n1_pos && par_write_pos < n1_pos && n1_pos < s1_pos);
     // Q1_NEXT_TURN was NOT in T1 (steps 0..100); it arrived in T2!
-    assert!(!worker_reqs[99].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q1_NEXT_TURN")));
-    assert!(worker_reqs[100].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q1_NEXT_TURN")));
+    assert!(!worker_reqs[99]
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q1_NEXT_TURN")));
+    assert!(worker_reqs[100]
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q1_NEXT_TURN")));
     // Verify 100-step cap enforced on T1 even with in-turn steer (100 calls -> MaxTurnsReached), and T2 ran 61 calls with fresh budget!
     assert_eq!(worker_reqs.len(), 161);
 
     // Idle note does NOT wake idle worker!
     let submits_before_note = worker_probe.submits.load(Ordering::SeqCst);
-    ctrl.send_agent_message("/root/worker", "N_IDLE_1".into(), AgentMessageMode::Note, None, "c-nidle", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "N_IDLE_1".into(),
+        AgentMessageMode::Note,
+        None,
+        "c-nidle",
+        &cancel,
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(snap_by_path(ctrl.as_ref(), "/root/worker").await.status, AgentStatus::Completed);
-    assert_eq!(worker_probe.submits.load(Ordering::SeqCst), submits_before_note);
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/worker").await.status,
+        AgentStatus::Completed
+    );
+    assert_eq!(
+        worker_probe.submits.load(Ordering::SeqCst),
+        submits_before_note
+    );
 
     // Wake T3 with steer -> receives N_IDLE_1 + T3_WAKE_STEER; send late Note, deferred Queue, and finishing Steer while gated in T3!
     // Earlier notes + finishing steer drain in T3; deferred Q_NEXT waits until T4.
-    ctrl.send_agent_message("/root/worker", "T3_WAKE_STEER".into(), AgentMessageMode::Steer, None, "c-t3", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "T3_WAKE_STEER".into(),
+        AgentMessageMode::Steer,
+        None,
+        "c-t3",
+        &cancel,
+    )
+    .await
+    .unwrap();
     t3_started.notified().await;
 
-    ctrl.send_agent_message("/root/worker", "N3_ALONGSIDE_STEER".into(), AgentMessageMode::Note, None, "c-n3", &cancel).await.unwrap();
-    ctrl.send_agent_message("/root/worker", "Q4_DEFERRED".into(), AgentMessageMode::Queue, None, "c-q4", &cancel).await.unwrap();
-    ctrl.send_agent_message("/root/worker", "S3_KEEP_OPEN".into(), AgentMessageMode::Steer, None, "c-s3", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "N3_ALONGSIDE_STEER".into(),
+        AgentMessageMode::Note,
+        None,
+        "c-n3",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "Q4_DEFERRED".into(),
+        AgentMessageMode::Queue,
+        None,
+        "c-q4",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "S3_KEEP_OPEN".into(),
+        AgentMessageMode::Steer,
+        None,
+        "c-s3",
+        &cancel,
+    )
+    .await
+    .unwrap();
     t3_release.notify_waiters();
 
     wait_until_async("T4_DEFERRED_QUEUE_DONE", || async {
-        snap_by_path(ctrl.as_ref(), "/root/worker").await.message.as_deref() == Some("T4_DEFERRED_QUEUE_DONE")
+        snap_by_path(ctrl.as_ref(), "/root/worker")
+            .await
+            .message
+            .as_deref()
+            == Some("T4_DEFERRED_QUEUE_DONE")
     })
     .await;
     let reqs_after_t4 = worker_probe.captured_requests();
     let t3_cont_req = &reqs_after_t4[162];
     let t4_req = &reqs_after_t4[163];
     // T3 continuation saw N3_ALONGSIDE_STEER + S3_KEEP_OPEN in order, WITHOUT Q4_DEFERRED.
-    let n3_p = t3_cont_req.items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "N3_ALONGSIDE_STEER")).unwrap();
-    let s3_p = t3_cont_req.items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "S3_KEEP_OPEN")).unwrap();
+    let n3_p = t3_cont_req
+        .items
+        .iter()
+        .position(
+            |i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "N3_ALONGSIDE_STEER"),
+        )
+        .unwrap();
+    let s3_p = t3_cont_req
+        .items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "S3_KEEP_OPEN"))
+        .unwrap();
     assert!(n3_p < s3_p);
-    assert!(!t3_cont_req.items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q4_DEFERRED")));
+    assert!(!t3_cont_req
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q4_DEFERRED")));
     // T4 saw Q4_DEFERRED!
-    assert!(t4_req.items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q4_DEFERRED")));
+    assert!(t4_req
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "Q4_DEFERRED")));
 
     // Evict /root/worker after sending pre-eviction note, send post-eviction note while unloaded, then queue ->
     // all messages delivered ONCE in sequence order across eviction!
-    ctrl.send_agent_message("/root/worker", "EV_NOTE_BEFORE".into(), AgentMessageMode::Note, None, "c-ev1", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "EV_NOTE_BEFORE".into(),
+        AgentMessageMode::Note,
+        None,
+        "c-ev1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     for idx in 1..=4 {
-        ctrl.spawn_agent(&format!("filler_{idx}"), "fill".into(), None, ForkTurns::None, None, None, None, &format!("c-fil-{idx}"), &cancel).await.unwrap();
-        wait_for_status(ctrl.as_ref(), &format!("/root/filler_{idx}"), AgentStatus::Completed).await;
+        ctrl.spawn_agent(
+            &format!("filler_{idx}"),
+            "fill".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            &format!("c-fil-{idx}"),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(
+            ctrl.as_ref(),
+            &format!("/root/filler_{idx}"),
+            AgentStatus::Completed,
+        )
+        .await;
     }
     wait_for_resident(ctrl.as_ref(), "/root/worker", false).await;
-    ctrl.send_agent_message("/root/worker", "EV_NOTE_WHILE_UNLOADED".into(), AgentMessageMode::Note, None, "c-ev2", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "EV_NOTE_WHILE_UNLOADED".into(),
+        AgentMessageMode::Note,
+        None,
+        "c-ev2",
+        &cancel,
+    )
+    .await
+    .unwrap();
     // Note while unloaded does NOT reload!
     assert!(!snap_by_path(ctrl.as_ref(), "/root/worker").await.resident);
 
     let probe_count_before = f.child_probes.lock().unwrap()["default"].len();
-    ctrl.send_agent_message("/root/worker", "EV_QUEUE_RELOAD".into(), AgentMessageMode::Queue, None, "c-ev3", &cancel).await.unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "EV_QUEUE_RELOAD".into(),
+        AgentMessageMode::Queue,
+        None,
+        "c-ev3",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_until_async("T5_RELOADED_AFTER_EVICTION", || async {
-        snap_by_path(ctrl.as_ref(), "/root/worker").await.message.as_deref() == Some("T5_RELOADED_AFTER_EVICTION")
+        snap_by_path(ctrl.as_ref(), "/root/worker")
+            .await
+            .message
+            .as_deref()
+            == Some("T5_RELOADED_AFTER_EVICTION")
     })
     .await;
     let reloaded_probe = f.child_probes.lock().unwrap()["default"][probe_count_before].clone();
@@ -2816,13 +3202,43 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
             _ => None,
         })
         .collect();
-    let p_ev1 = seq_bodies.iter().position(|b| *b == "EV_NOTE_BEFORE").unwrap();
-    let p_ev2 = seq_bodies.iter().position(|b| *b == "EV_NOTE_WHILE_UNLOADED").unwrap();
-    let p_ev3 = seq_bodies.iter().position(|b| *b == "EV_QUEUE_RELOAD").unwrap();
-    assert!(p_ev1 < p_ev2 && p_ev2 < p_ev3, "expected ordered delivery once: {seq_bodies:?}");
-    assert_eq!(seq_bodies.iter().filter(|b| **b == "EV_NOTE_BEFORE").count(), 1);
-    assert_eq!(seq_bodies.iter().filter(|b| **b == "EV_NOTE_WHILE_UNLOADED").count(), 1);
-    assert_eq!(seq_bodies.iter().filter(|b| **b == "EV_QUEUE_RELOAD").count(), 1);
+    let p_ev1 = seq_bodies
+        .iter()
+        .position(|b| *b == "EV_NOTE_BEFORE")
+        .unwrap();
+    let p_ev2 = seq_bodies
+        .iter()
+        .position(|b| *b == "EV_NOTE_WHILE_UNLOADED")
+        .unwrap();
+    let p_ev3 = seq_bodies
+        .iter()
+        .position(|b| *b == "EV_QUEUE_RELOAD")
+        .unwrap();
+    assert!(
+        p_ev1 < p_ev2 && p_ev2 < p_ev3,
+        "expected ordered delivery once: {seq_bodies:?}"
+    );
+    assert_eq!(
+        seq_bodies
+            .iter()
+            .filter(|b| **b == "EV_NOTE_BEFORE")
+            .count(),
+        1
+    );
+    assert_eq!(
+        seq_bodies
+            .iter()
+            .filter(|b| **b == "EV_NOTE_WHILE_UNLOADED")
+            .count(),
+        1
+    );
+    assert_eq!(
+        seq_bodies
+            .iter()
+            .filter(|b| **b == "EV_QUEUE_RELOAD")
+            .count(),
+        1
+    );
 
     // Reload failure returns distinguishable `NotResumable(reason)` and updates snapshot!
     // Evict filler_1 (or worker) -> set resolver failure ConfigChanged -> send queue -> Err(NotResumable("config_changed")).
@@ -2840,10 +3256,16 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
         )
         .await
         .unwrap_err();
-    assert_eq!(reload_err, SubagentError::NotResumable("config_changed".into()));
+    assert_eq!(
+        reload_err,
+        SubagentError::NotResumable("config_changed".into())
+    );
     let failed_snap = snap_by_path(ctrl.as_ref(), "/root/filler_1").await;
     assert!(!failed_snap.resumable);
-    assert_eq!(failed_snap.reload_failure.as_deref(), Some("config_changed"));
+    assert_eq!(
+        failed_snap.reload_failure.as_deref(),
+        Some("config_changed")
+    );
 
     // Also verify finishing-turn steer right at InjectTestPause::after_empty_lease keeps the turn open!
     let gf = GatedTreeFixture::new(
@@ -2858,7 +3280,19 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     )
     .await;
     let gc = gf.control();
-    gc.spawn_agent("late", "go".into(), None, ForkTurns::None, None, None, None, "g-sp", &cancel).await.unwrap();
+    gc.spawn_agent(
+        "late",
+        "go".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "g-sp",
+        &cancel,
+    )
+    .await
+    .unwrap();
     t3_started.notified().await;
     let late_sid = snap_by_path(gc.as_ref(), "/root/late").await.session_id;
     let empty_hit = Arc::new(Notify::new());
@@ -2875,7 +3309,16 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     );
     t3_release.notify_waiters();
     empty_hit.notified().await;
-    gc.send_agent_message("/root/late", "finishing-steer".into(), AgentMessageMode::Steer, None, "g-st", &cancel).await.unwrap();
+    gc.send_agent_message(
+        "/root/late",
+        "finishing-steer".into(),
+        AgentMessageMode::Steer,
+        None,
+        "g-st",
+        &cancel,
+    )
+    .await
+    .unwrap();
     gf.manager.set_child_inject_test_pause(&late_sid, None);
     empty_rel.notify_waiters();
     let late_done = wait_for_settled_message(
@@ -2916,7 +3359,11 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         bounds,
         vec![
             completed("root-consumed-turnresult"),
-            gated_text(Arc::new(Notify::new()), Arc::new(Notify::new()), "root-held-for-input"),
+            gated_text(
+                Arc::new(Notify::new()),
+                Arc::new(Notify::new()),
+                "root-held-for-input",
+            ),
         ],
         vec![
             vec![completed(&long_utf8)],
@@ -2934,28 +3381,40 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
 
     // Seed a higher-notice_seq BackgroundTaskNotice in /root's JSONL before /root/a finishes.
     gf.root_handle
-        .push_item(ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
-            notice_seq: 9,
-            delivery_id: "bg-interleaved".into(),
-            entries: vec![BackgroundTaskNoticeEntry {
-                task_id: "t-bg".into(),
-                status: BackgroundTaskNoticeStatus::Completed,
-                exit_code: Some(0),
-                signal: None,
-                duration_ms: Some(5),
-                label: "bg".into(),
-                output_note: None,
-                cleanup_unconfirmed: false,
-            }],
-            remaining_pending: 0,
-            summary: "bg done".into(),
-        }))
+        .push_item(ConversationItem::BackgroundTaskNotice(
+            BackgroundTaskNoticeItem {
+                notice_seq: 9,
+                delivery_id: "bg-interleaved".into(),
+                entries: vec![BackgroundTaskNoticeEntry {
+                    task_id: "t-bg".into(),
+                    status: BackgroundTaskNoticeStatus::Completed,
+                    exit_code: Some(0),
+                    signal: None,
+                    duration_ms: Some(5),
+                    label: "bg".into(),
+                    output_note: None,
+                    cleanup_unconfirmed: false,
+                }],
+                remaining_pending: 0,
+                summary: "bg done".into(),
+            },
+        ))
         .await
         .unwrap();
 
-    ctrl.spawn_agent("a", "produce long utf8".into(), None, ForkTurns::None, None, None, None, "c-a", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "a",
+        "produce long utf8".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "c-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/a", AgentStatus::Completed).await;
 
     // Idle /root persists TurnResult immediately without starting a /root model turn!
@@ -2975,7 +3434,11 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         .to_vec()
         .into_iter()
         .filter_map(|i| match i {
-            ConversationItem::AgentMessage(m) if m.sender_path == "/root/a" && m.kind == AgentMessageKind::TurnResult => Some(m),
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/a" && m.kind == AgentMessageKind::TurnResult =>
+            {
+                Some(m)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -3001,9 +3464,19 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         parked: Some(Arc::clone(&parked)),
         ..Default::default()
     });
-    ctrl.spawn_agent("review", "running".into(), None, ForkTurns::None, None, None, None, "c-rev", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "review",
+        "running".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "c-rev",
+        &cancel,
+    )
+    .await
+    .unwrap();
     review_started.notified().await;
 
     let wait_task = tokio::spawn({
@@ -3012,7 +3485,10 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         async move { ctrl.wait_agent(2_000, &c).await }
     });
     parked.notified().await;
-    assert!(!wait_task.is_finished(), "must not return stale /root/a after on_sampling_submitted");
+    assert!(
+        !wait_task.is_finished(),
+        "must not return stale /root/a after on_sampling_submitted"
+    );
     review_release.notify_waiters();
     let wait_res = wait_task.await.unwrap().unwrap();
     assert!(!wait_res.timed_out);
@@ -3031,8 +3507,16 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         vec![],
         vec![
             vec![
-                gated_text(Arc::clone(&seg_a_start), Arc::clone(&seg_a_rel), "DELAYED_A_BODY"),
-                gated_text(Arc::clone(&seg_b_start), Arc::clone(&seg_b_rel), "RUNNING_B_BODY"),
+                gated_text(
+                    Arc::clone(&seg_a_start),
+                    Arc::clone(&seg_a_rel),
+                    "DELAYED_A_BODY",
+                ),
+                gated_text(
+                    Arc::clone(&seg_b_start),
+                    Arc::clone(&seg_b_rel),
+                    "RUNNING_B_BODY",
+                ),
             ],
             vec![completed("slot-b-filler")],
             vec![completed("slot-c-filler")],
@@ -3041,19 +3525,39 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     )
     .await;
     let c2 = gf2.control();
-    c2.spawn_agent("w", "seg-a".into(), None, ForkTurns::None, None, None, None, "s-w", &cancel)
-        .await
-        .unwrap();
+    c2.spawn_agent(
+        "w",
+        "seg-a".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-w",
+        &cancel,
+    )
+    .await
+    .unwrap();
     seg_a_start.notified().await;
 
     let term_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
     gf2.manager.set_terminal_route_gate(Some(term_gate.clone()));
-    c2.send_agent_message("/root/w", "seg-b".into(), AgentMessageMode::Queue, None, "q-b", &cancel)
-        .await
-        .unwrap();
+    c2.send_agent_message(
+        "/root/w",
+        "seg-b".into(),
+        AgentMessageMode::Queue,
+        None,
+        "q-b",
+        &cancel,
+    )
+    .await
+    .unwrap();
     seg_a_rel.notify_one();
     seg_b_start.notified().await;
-    wait_until("terminal route parked", || term_gate.entered_count.load(Ordering::SeqCst) >= 1).await;
+    wait_until("terminal route parked", || {
+        term_gate.entered_count.load(Ordering::SeqCst) >= 1
+    })
+    .await;
     gf2.manager.set_terminal_route_gate(None);
     term_gate.release.notify_waiters();
 
@@ -3076,12 +3580,42 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     assert_eq!(w_snap.task_line.as_deref(), Some("seg-b"));
     assert_ne!(w_snap.message.as_deref(), Some("DELAYED_A_BODY"));
     // B still owns its slot and is ineligible for eviction under cap=2!
-    c2.spawn_agent("fill1", "f1".into(), None, ForkTurns::None, None, None, None, "f1", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "fill1",
+        "f1".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "f1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/fill1", AgentStatus::Completed).await;
-    c2.spawn_agent("fill2", "f2".into(), None, ForkTurns::None, None, None, None, "f2", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "fill2",
+        "f2".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "f2",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/fill2", AgentStatus::Completed).await;
-    assert!(snap_by_path(c2.as_ref(), "/root/w").await.resident, "running B must not be evicted");
-    assert!(!snap_by_path(c2.as_ref(), "/root/fill1").await.resident, "idle fill1 evicted instead of running B");
+    assert!(
+        snap_by_path(c2.as_ref(), "/root/w").await.resident,
+        "running B must not be evicted"
+    );
+    assert!(
+        !snap_by_path(c2.as_ref(), "/root/fill1").await.resident,
+        "idle fill1 evicted instead of running B"
+    );
 
     seg_b_rel.notify_one();
     wait_for_status(c2.as_ref(), "/root/w", AgentStatus::Completed).await;
@@ -3128,7 +3662,11 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     assert!(clamped.ok);
     let clamped_json: AgentWaitResult = serde_json::from_str(&clamped.prompt_text).unwrap();
     assert!(clamped_json.timed_out);
-    assert!(clamped_json.message.contains("80 ms"), "{}", clamped_json.message);
+    assert!(
+        clamped_json.message.contains("80 ms"),
+        "{}",
+        clamped_json.message
+    );
 
     // Verify WaitBounds::default() exact spec constants (10_000 / 30_000 / 3_600_000).
     assert_eq!(WaitBounds::DEFAULT.min_ms, 10_000);
@@ -3184,7 +3722,10 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     });
     cancel_parked.notified().await;
     cancel_tok.cancel();
-    assert_eq!(cancelled_wait.await.unwrap().unwrap_err(), SubagentError::Cancelled);
+    assert_eq!(
+        cancelled_wait.await.unwrap().unwrap_err(),
+        SubagentError::Cancelled
+    );
     gf2.manager.set_wait_hooks(WaitTestHooks::default());
 
     // 4. ParentInputWatch on /root ONLY: while a real root turn is held on gf, submit a queued real user prompt
@@ -3196,7 +3737,11 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         2,
         bounds,
         vec![
-            gated_text(Arc::clone(&root_hold_started), Arc::clone(&root_hold_release), "held-1"),
+            gated_text(
+                Arc::clone(&root_hold_started),
+                Arc::clone(&root_hold_release),
+                "held-1",
+            ),
             completed("queued-user-interjection"),
         ],
         vec![vec![completed("c-init")]],
@@ -3204,7 +3749,19 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     )
     .await;
     let c3 = gf3.control();
-    c3.spawn_agent("c", "go".into(), None, ForkTurns::None, None, None, None, "s-c", &cancel).await.unwrap();
+    c3.spawn_agent(
+        "c",
+        "go".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-c",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c3.as_ref(), "/root/c", AgentStatus::Completed).await;
     let _ = c3.wait_agent(80, &cancel).await.unwrap();
     let c_sid = snap_by_path(c3.as_ref(), "/root/c").await.session_id;
@@ -3227,7 +3784,14 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     gate_piw.entered.notified().await;
 
     c_ctrl
-        .send_agent_message("/root", "PRESERVED_MAIL".into(), AgentMessageMode::Note, None, "n-piw", &cancel)
+        .send_agent_message(
+            "/root",
+            "PRESERVED_MAIL".into(),
+            AgentMessageMode::Note,
+            None,
+            "n-piw",
+            &cancel,
+        )
         .await
         .unwrap();
     // Real user prompt queued while turn is held -> updates queue & activates ParentInputWatch!
@@ -3249,11 +3813,20 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
 
     let interjected = wait_piw.await.unwrap().unwrap();
     assert!(!interjected.timed_out);
-    assert!(interjected.message.contains("Wait interrupted by new input."), "{}", interjected.message);
+    assert!(
+        interjected
+            .message
+            .contains("Wait interrupted by new input."),
+        "{}",
+        interjected.message
+    );
 
     // While user prompt is STILL queued/unleased on /root, child /root/c calling wait_agent must NOT wake early!
     let child_wait = c_ctrl.wait_agent(80, &cancel).await.unwrap();
-    assert!(child_wait.timed_out, "child must ignore /root ParentInputWatch: {child_wait:?}");
+    assert!(
+        child_wait.timed_out,
+        "child must ignore /root ParentInputWatch: {child_wait:?}"
+    );
 
     // Cancel and drop queued user prompt BEFORE it samples PRESERVED_MAIL, then settle held turn.
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -3265,7 +3838,9 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     root_hold_release.notify_waiters();
     let _ = timeout(Duration::from_secs(5), cancel_rx).await.unwrap();
     let _ = timeout(Duration::from_secs(5), held_rx).await.unwrap();
-    let _ = timeout(Duration::from_secs(5), queued_user_rx).await.unwrap();
+    let _ = timeout(Duration::from_secs(5), queued_user_rx)
+        .await
+        .unwrap();
     // Subsequent wait_agent on /root STILL sees the unconsumed activity from PRESERVED_MAIL!
     let after_piw = c3.wait_agent(200, &cancel).await.unwrap();
     assert!(!after_piw.timed_out);
@@ -3301,10 +3876,26 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
         WaitBounds::default(),
         vec![],
         vec![
-            vec![gated_text(Arc::clone(&a_start), Arc::clone(&a_rel), "a-done")],
-            vec![gated_text(Arc::clone(&b_start), Arc::clone(&b_rel), "b-done")],
-            vec![gated_text(Arc::clone(&c_start), Arc::clone(&c_rel), "c-done")],
-            vec![gated_text(Arc::clone(&d_start), Arc::clone(&d_rel), "d-done")],
+            vec![gated_text(
+                Arc::clone(&a_start),
+                Arc::clone(&a_rel),
+                "a-done",
+            )],
+            vec![gated_text(
+                Arc::clone(&b_start),
+                Arc::clone(&b_rel),
+                "b-done",
+            )],
+            vec![gated_text(
+                Arc::clone(&c_start),
+                Arc::clone(&c_rel),
+                "c-done",
+            )],
+            vec![gated_text(
+                Arc::clone(&d_start),
+                Arc::clone(&d_rel),
+                "d-done",
+            )],
             vec![completed("reused-after-drop")],
             vec![completed("after-factory-fail")],
             vec![completed("burst-1")],
@@ -3320,26 +3911,98 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     let ctrl = gf.control();
 
     // Spawn 4 running agents across 3 levels: /root/a -> /root/a/b -> /root/a/b/c, plus /root/d!
-    ctrl.spawn_agent("a", "a".into(), None, ForkTurns::None, None, None, None, "s-a", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "a",
+        "a".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
     a_start.notified().await;
     let a_sid = snap_by_path(ctrl.as_ref(), "/root/a").await.session_id;
     let a_ctrl = gf.manager.control_for_session(&a_sid).unwrap();
-    a_ctrl.spawn_agent("b", "b".into(), None, ForkTurns::None, None, None, None, "s-b", &cancel).await.unwrap();
+    a_ctrl
+        .spawn_agent(
+            "b",
+            "b".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-b",
+            &cancel,
+        )
+        .await
+        .unwrap();
     b_start.notified().await;
     let b_sid = snap_by_path(ctrl.as_ref(), "/root/a/b").await.session_id;
     let b_ctrl = gf.manager.control_for_session(&b_sid).unwrap();
-    b_ctrl.spawn_agent("c", "c".into(), None, ForkTurns::None, None, None, None, "s-c", &cancel).await.unwrap();
+    b_ctrl
+        .spawn_agent(
+            "c",
+            "c".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-c",
+            &cancel,
+        )
+        .await
+        .unwrap();
     c_start.notified().await;
-    ctrl.spawn_agent("d", "d".into(), None, ForkTurns::None, None, None, None, "s-d", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "d",
+        "d".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-d",
+        &cancel,
+    )
+    .await
+    .unwrap();
     d_start.notified().await;
 
     let snaps_full = ctrl.snapshots().await.unwrap();
-    assert_eq!(snaps_full.iter().filter(|s| s.canonical_path != "/root" && s.resident).count(), 4);
-    assert_eq!(snaps_full.iter().filter(|s| s.canonical_path != "/root" && s.status == AgentStatus::Running).count(), 4);
+    assert_eq!(
+        snaps_full
+            .iter()
+            .filter(|s| s.canonical_path != "/root" && s.resident)
+            .count(),
+        4
+    );
+    assert_eq!(
+        snaps_full
+            .iter()
+            .filter(|s| s.canonical_path != "/root" && s.status == AgentStatus::Running)
+            .count(),
+        4
+    );
 
     // All 4 slots are busy Running -> 5th spawn returns CapacityExceeded immediately!
     let full_err = ctrl
-        .spawn_agent("e", "overflow".into(), None, ForkTurns::None, None, None, None, "s-e", &cancel)
+        .spawn_agent(
+            "e",
+            "overflow".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-e",
+            &cancel,
+        )
         .await
         .unwrap_err();
     assert_eq!(full_err, SubagentError::CapacityExceeded);
@@ -3385,26 +4048,55 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
 
     // Wait for detached PendingSpawnGuard cleanup -> placeholder "drop_me" is reusable & slot freed!
     wait_until("PendingSpawnGuard cleanup finished", || {
-        gf.manager.reserved_slots() == 0
-            && !gf.manager.has_open_agents()
+        gf.manager.reserved_slots() == 0 && !gf.manager.has_open_agents()
     })
     .await;
     // Reuse exact same task_name "drop_me"!
-    ctrl.spawn_agent("drop_me", "reused".into(), None, ForkTurns::None, None, None, None, "s-reuse", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "drop_me",
+        "reused".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-reuse",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/drop_me", AgentStatus::Completed).await;
 
     // (2) Failed init (factory.fail_next_creates(1)) releases slot & placeholder cleanly!
     gf.factory.fail_next_creates(1);
     let init_err = ctrl
-        .spawn_agent("fail_init", "boom".into(), None, ForkTurns::None, None, None, None, "s-fail", &cancel)
+        .spawn_agent(
+            "fail_init",
+            "boom".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-fail",
+            &cancel,
+        )
         .await
         .unwrap_err();
     assert!(matches!(init_err, SubagentError::Runtime(_)));
-    ctrl.spawn_agent("fail_init", "retry after fail".into(), None, ForkTurns::None, None, None, None, "s-fail-ok", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "fail_init",
+        "retry after fail".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-fail-ok",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/fail_init", AgentStatus::Completed).await;
 
     // Concurrent spawn burst under cap=4 never exceeds 4 resident subagents!
@@ -3436,7 +4128,10 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
                 .into_iter()
                 .filter(|s| s.canonical_path != "/root" && s.resident)
                 .count();
-            assert!(resident <= 4, "resident subagents exceeded cap 4: {resident}");
+            assert!(
+                resident <= 4,
+                "resident subagents exceeded cap 4: {resident}"
+            );
             res
         }));
     }
@@ -3449,7 +4144,10 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
             .into_iter()
             .filter(|s| s.canonical_path != "/root" && s.resident)
             .count();
-        assert!(resident <= 4, "resident subagents exceeded cap 4: {resident}");
+        assert!(
+            resident <= 4,
+            "resident subagents exceeded cap 4: {resident}"
+        );
     }
     gf.root_handle.shutdown().await.unwrap();
 
@@ -3468,13 +4166,31 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     for hop in 1..=6 {
         let name = format!("h{hop}");
         let spawned = parent_ctrl
-            .spawn_agent(&name, "hop".into(), None, ForkTurns::None, None, None, None, &format!("deep-{hop}"), &cancel)
+            .spawn_agent(
+                &name,
+                "hop".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                &format!("deep-{hop}"),
+                &cancel,
+            )
             .await
             .unwrap();
         expected_path = format!("{expected_path}/{name}");
         assert_eq!(spawned.task_name, expected_path);
-        let snap = wait_for_status(deep_root_ctrl.as_ref(), &expected_path, AgentStatus::Completed).await;
-        parent_ctrl = gf_deep.manager.control_for_session(&snap.session_id).unwrap();
+        let snap = wait_for_status(
+            deep_root_ctrl.as_ref(),
+            &expected_path,
+            AgentStatus::Completed,
+        )
+        .await;
+        parent_ctrl = gf_deep
+            .manager
+            .control_for_session(&snap.session_id)
+            .unwrap();
     }
     assert_eq!(expected_path, "/root/h1/h2/h3/h4/h5/h6");
     gf_deep.root_handle.shutdown().await.unwrap();
@@ -3488,7 +4204,10 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     perm.push_for_path(
         "/root/perm_wait",
         PermissionDecision::Allow,
-        Some((Arc::clone(&wait_perm_entered), Arc::clone(&wait_perm_release))),
+        Some((
+            Arc::clone(&wait_perm_entered),
+            Arc::clone(&wait_perm_release),
+        )),
     );
 
     let bg_flag = tempfile::tempdir().unwrap();
@@ -3511,7 +4230,11 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
             vec![completed("c-new-done")],
             // 4: /root/d_tier2 (has real background bash!)
             vec![
-                calls_response(vec![tool_call("d-bg", "bash", json!({"command": bg_cmd, "block_until_ms": 0}))]),
+                calls_response(vec![tool_call(
+                    "d-bg",
+                    "bash",
+                    json!({"command": bg_cmd, "block_until_ms": 0}),
+                )]),
                 completed("d-bg-started"),
             ],
             // 5: /root/e_tier1 (idle w/o bash, newer than d_tier2!)
@@ -3523,9 +4246,33 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     )
     .await;
     let c2 = gf2.control();
-    c2.spawn_agent("a_pinned", "a".into(), None, ForkTurns::None, None, None, None, "p-a", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "a_pinned",
+        "a".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/a_pinned", AgentStatus::Completed).await;
-    c2.spawn_agent("b_next", "b".into(), None, ForkTurns::None, None, None, None, "p-b", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "b_next",
+        "b".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-b",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/b_next", AgentStatus::Completed).await;
 
     // Pin /root/a_pinned via residency_gate: park send_agent_message(note) at BeforeInitialSubmit
@@ -3563,29 +4310,89 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     .unwrap();
 
     // Spawning /root/c_new tries oldest LRU /root/a_pinned -> try_write_owned() fails -> skips to /root/b_next!
-    c2.spawn_agent("c_new", "c".into(), None, ForkTurns::None, None, None, None, "p-c", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "c_new",
+        "c".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-c",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/c_new", AgentStatus::Completed).await;
-    assert!(snap_by_path(c2.as_ref(), "/root/a_pinned").await.resident, "pinned /root/a_pinned must be skipped");
-    assert!(!snap_by_path(c2.as_ref(), "/root/b_next").await.resident, "/root/b_next must be evicted instead");
+    assert!(
+        snap_by_path(c2.as_ref(), "/root/a_pinned").await.resident,
+        "pinned /root/a_pinned must be skipped"
+    );
+    assert!(
+        !snap_by_path(c2.as_ref(), "/root/b_next").await.resident,
+        "/root/b_next must be evicted instead"
+    );
 
     pin_gate.release.notify_waiters();
     pin_send.await.unwrap().unwrap();
 
     // 2-tier LRU: /root/d_tier2 (has background bash, older) + /root/e_tier1 (no bash, newer)
     // First spawn d_tier2 (evicts c_new or a_pinned), then e_tier1 (evicts remaining w/o bash -> leaves d_tier2 & e_tier1!).
-    c2.spawn_agent("d_tier2", "d".into(), None, ForkTurns::None, None, None, None, "p-d", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "d_tier2",
+        "d".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-d",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/d_tier2", AgentStatus::Completed).await;
-    c2.spawn_agent("e_tier1", "e".into(), None, ForkTurns::None, None, None, None, "p-e", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "e_tier1",
+        "e".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-e",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/e_tier1", AgentStatus::Completed).await;
     // Now resident set is {d_tier2 (with bash, older), e_tier1 (no bash, newer)}.
     assert!(snap_by_path(c2.as_ref(), "/root/d_tier2").await.resident);
     assert!(snap_by_path(c2.as_ref(), "/root/e_tier1").await.resident);
 
     // Spawn f_evict_tier1 -> Tier 1 MUST evict e_tier1 (no bash) even though d_tier2 is older LRU!
-    c2.spawn_agent("f_evict_tier1", "f".into(), None, ForkTurns::None, None, None, None, "p-f", &cancel).await.unwrap();
+    c2.spawn_agent(
+        "f_evict_tier1",
+        "f".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "p-f",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c2.as_ref(), "/root/f_evict_tier1", AgentStatus::Completed).await;
-    assert!(snap_by_path(c2.as_ref(), "/root/d_tier2").await.resident, "Tier 1 must spare d_tier2 with active bash");
-    assert!(!snap_by_path(c2.as_ref(), "/root/e_tier1").await.resident, "Tier 1 must evict e_tier1 without bash");
+    assert!(
+        snap_by_path(c2.as_ref(), "/root/d_tier2").await.resident,
+        "Tier 1 must spare d_tier2 with active bash"
+    );
+    assert!(
+        !snap_by_path(c2.as_ref(), "/root/e_tier1").await.resident,
+        "Tier 1 must evict e_tier1 without bash"
+    );
 
     std::fs::write(&bg_go, b"go").unwrap();
     gf2.root_handle.shutdown().await.unwrap();
@@ -3599,26 +4406,77 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
         vec![],
         vec![
             vec![completed("p-init"), completed("p-reloaded")], // /root/parent
-            vec![gated_text(Arc::clone(&gc_start), Arc::clone(&gc_rel), "GC_RESULT_TO_EVICTED_PARENT")], // /root/parent/gc
+            vec![gated_text(
+                Arc::clone(&gc_start),
+                Arc::clone(&gc_rel),
+                "GC_RESULT_TO_EVICTED_PARENT",
+            )], // /root/parent/gc
             vec![completed("fill1")],
-            vec![calls_response(vec![tool_call("pw-w", "write_file", json!({"path": "pw.txt", "content": "pw"}))]), completed("pw-done")],
+            vec![
+                calls_response(vec![tool_call(
+                    "pw-w",
+                    "write_file",
+                    json!({"path": "pw.txt", "content": "pw"}),
+                )]),
+                completed("pw-done"),
+            ],
         ],
         Arc::clone(&perm) as Arc<dyn PermissionHandle>,
     )
     .await;
     let c3 = gf3.control();
-    c3.spawn_agent("parent", "p".into(), None, ForkTurns::None, None, None, None, "sp-p", &cancel).await.unwrap();
+    c3.spawn_agent(
+        "parent",
+        "p".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-p",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c3.as_ref(), "/root/parent", AgentStatus::Completed).await;
     let p_sid = snap_by_path(c3.as_ref(), "/root/parent").await.session_id;
     let p_ctrl = gf3.manager.control_for_session(&p_sid).unwrap();
-    p_ctrl.spawn_agent("gc", "gc".into(), None, ForkTurns::None, None, None, None, "sp-gc", &cancel).await.unwrap();
+    p_ctrl
+        .spawn_agent(
+            "gc",
+            "gc".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "sp-gc",
+            &cancel,
+        )
+        .await
+        .unwrap();
     gc_start.notified().await;
 
     // Spawn /root/fill1 -> evicts idle /root/parent while /root/parent/gc stays Running!
-    c3.spawn_agent("fill1", "f".into(), None, ForkTurns::None, None, None, None, "sp-f1", &cancel).await.unwrap();
+    c3.spawn_agent(
+        "fill1",
+        "f".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-f1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c3.as_ref(), "/root/fill1", AgentStatus::Completed).await;
     assert!(!snap_by_path(c3.as_ref(), "/root/parent").await.resident);
-    assert_eq!(snap_by_path(c3.as_ref(), "/root/parent/gc").await.status, AgentStatus::Running);
+    assert_eq!(
+        snap_by_path(c3.as_ref(), "/root/parent/gc").await.status,
+        AgentStatus::Running
+    );
 
     // Release /root/parent/gc -> TurnResult enters evicted /root/parent's inbox atomically before snapshot settles!
     gc_rel.notify_waiters();
@@ -3632,18 +4490,52 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     assert!(!snap_by_path(c3.as_ref(), "/root/parent").await.resident);
 
     // Also test permission_waiting_count: evict fill1 when /root/perm_wait is waiting permission -> cannot evict perm_wait!
-    c3.spawn_agent("perm_wait", "pw".into(), None, ForkTurns::None, None, None, None, "sp-pw", &cancel).await.unwrap();
+    c3.spawn_agent(
+        "perm_wait",
+        "pw".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-pw",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_perm_entered.notified().await;
     // Now slots are {gc (completed, idle), perm_wait (waiting permission)} -> reloading /root/parent evicts gc, NOT perm_wait!
-    c3.send_agent_message("/root/parent", "PARENT_RELOAD_Q".into(), AgentMessageMode::Queue, None, "q-p", &cancel).await.unwrap();
+    c3.send_agent_message(
+        "/root/parent",
+        "PARENT_RELOAD_Q".into(),
+        AgentMessageMode::Queue,
+        None,
+        "q-p",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c3.as_ref(), "/root/parent", AgentStatus::Completed).await;
-    assert!(snap_by_path(c3.as_ref(), "/root/perm_wait").await.resident, "permission_waiting node must never be evicted");
+    assert!(
+        snap_by_path(c3.as_ref(), "/root/perm_wait").await.resident,
+        "permission_waiting node must never be evicted"
+    );
     assert!(!snap_by_path(c3.as_ref(), "/root/parent/gc").await.resident);
 
     // Verify reloaded /root/parent saw GC_RESULT_TO_EVICTED_PARENT before PARENT_RELOAD_Q!
-    let p_reloaded_reqs = gf3.child_probes.lock().unwrap().last().unwrap().captured_requests();
+    let p_reloaded_reqs = gf3
+        .child_probes
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .captured_requests();
     let gc_pos = p_reloaded_reqs[0].items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "GC_RESULT_TO_EVICTED_PARENT")).unwrap();
-    let q_pos = p_reloaded_reqs[0].items.iter().position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "PARENT_RELOAD_Q")).unwrap();
+    let q_pos = p_reloaded_reqs[0]
+        .items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "PARENT_RELOAD_Q"))
+        .unwrap();
     assert!(gc_pos < q_pos);
 
     wait_perm_release.notify_waiters();
@@ -3685,8 +4577,16 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                 // /root/sibling: spawned AFTER worker starts bash -> dynamically gets real task_id!
                 vec![
                     calls_response(vec![
-                        tool_call("sib-get", "get_task_output", json!({"task_id": "__DYNAMIC_TASK_ID__"})),
-                        tool_call("sib-kill", "kill_task", json!({"task_id": "__DYNAMIC_TASK_ID__"})),
+                        tool_call(
+                            "sib-get",
+                            "get_task_output",
+                            json!({"task_id": "__DYNAMIC_TASK_ID__"}),
+                        ),
+                        tool_call(
+                            "sib-kill",
+                            "kill_task",
+                            json!({"task_id": "__DYNAMIC_TASK_ID__"}),
+                        ),
                     ]),
                     completed("sibling-checked-ownership"),
                 ],
@@ -3700,37 +4600,60 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     let ctrl = f.control();
     let cancel = CancellationToken::new();
     f.root_handle.begin_idle_checkpoint_for_test(1);
-    ctrl.spawn_agent("worker", "start bg".into(), None, ForkTurns::None, None, None, None, "s-w", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "worker",
+        "start bg".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-w",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/worker", AgentStatus::Completed).await;
     wait_until("real bash started", || started_flag.exists()).await;
 
     let worker_snap = snap_by_path(ctrl.as_ref(), "/root/worker").await;
     let worker_tasks = f.observed(&worker_snap.session_id).tasks.clone().unwrap();
     let running = worker_tasks.running_snapshots();
-    assert_eq!(running.len(), 1, "real bash task must remain alive after child turn ends");
+    assert_eq!(
+        running.len(),
+        1,
+        "real bash task must remain alive after child turn ends"
+    );
     let task_id = running[0].id.clone();
     assert!(task_id.starts_with("b-"), "{task_id}");
     f.set_dynamic_task_id(task_id.clone());
 
     // Tree task listing attributes the task to `/root/worker`.
     let tree_tasks = f.root_handle.list_tree_tasks().await.unwrap();
-    assert!(tree_tasks.iter().any(|t| t.id == task_id && t.owner_agent_path.as_deref() == Some("/root/worker")));
+    assert!(tree_tasks
+        .iter()
+        .any(|t| t.id == task_id && t.owner_agent_path.as_deref() == Some("/root/worker")));
 
     // Parent and sibling cannot get_task_output or kill_task child's real task_id!
     let root_tasks = f.root_handle.tasks().expect("root TaskRegistry");
     let r_get = call_coord_tool(
-        TaskOutputTool { tasks: Arc::clone(&root_tasks) },
+        TaskOutputTool {
+            tasks: Arc::clone(&root_tasks),
+        },
         &f.cwd,
         None,
         "r-get-child-task",
         json!({"task_id": task_id}),
     )
     .await;
-    assert!(!r_get.ok, "parent must not read child task output: {r_get:?}");
+    assert!(
+        !r_get.ok,
+        "parent must not read child task output: {r_get:?}"
+    );
     let r_kill = call_coord_tool(
-        KillTaskTool { tasks: Arc::clone(&root_tasks) },
+        KillTaskTool {
+            tasks: Arc::clone(&root_tasks),
+        },
         &f.cwd,
         None,
         "r-kill-child-task",
@@ -3740,9 +4663,19 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     assert!(!r_kill.ok, "parent must not kill child task: {r_kill:?}");
 
     f.root_handle.begin_idle_checkpoint_for_test(2);
-    ctrl.spawn_agent("sibling", "try child task".into(), None, ForkTurns::None, None, None, None, "s-sib", &cancel)
-        .await
-        .unwrap();
+    ctrl.spawn_agent(
+        "sibling",
+        "try child task".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-sib",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/sibling", AgentStatus::Completed).await;
     let sib_probe = f.child_probes.lock().unwrap()["default"][1].clone();
     let sib_reqs = sib_probe.captured_requests();
@@ -3753,11 +4686,14 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     assert_eq!(worker_tasks.running_snapshots().len(), 1);
 
     // Let real Bash exit naturally while /root/worker is idle -> stays in child without waking worker or parent!
-    wait_until_async("worker and sibling TurnResults persisted on root", || async {
-        let msgs = f.read_agent_messages_on_root().await;
-        msgs.iter().any(|m| m.body == "worker-bg-launched")
-            && msgs.iter().any(|m| m.body == "sibling-checked-ownership")
-    })
+    wait_until_async(
+        "worker and sibling TurnResults persisted on root",
+        || async {
+            let msgs = f.read_agent_messages_on_root().await;
+            msgs.iter().any(|m| m.body == "worker-bg-launched")
+                && msgs.iter().any(|m| m.body == "sibling-checked-ownership")
+        },
+    )
     .await;
     let root_msgs_before_exit = f.read_agent_messages_on_root().await.len();
     let worker_probe = f.child_probes.lock().unwrap()["default"][0].clone();
@@ -3782,9 +4718,16 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     );
 
     // Parent sends steer follow-up -> child wakes in its original session and receives BOTH Steer + BackgroundTaskNotice!
-    ctrl.send_agent_message("/root/worker", "read task output".into(), AgentMessageMode::Steer, None, "s-read", &cancel)
-        .await
-        .unwrap();
+    ctrl.send_agent_message(
+        "/root/worker",
+        "read task output".into(),
+        AgentMessageMode::Steer,
+        None,
+        "s-read",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let woken_snap = wait_for_settled_message(
         ctrl.as_ref(),
         "/root/worker",
@@ -3796,24 +4739,34 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     assert!(worker_probe.submits.load(Ordering::SeqCst) > worker_submits_before_exit);
     let worker_reqs = worker_probe.captured_requests();
     let turn2_req = worker_reqs.last().expect("worker Turn 2 request");
-    assert!(turn2_req.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::AgentMessage(m)
-            if m.sender_path == "/root"
-                && m.kind == AgentMessageKind::Followup
-                && m.body == "read task output"
-    )), "Turn 2 must deliver parent Steer message: {:?}", turn2_req.items);
-    assert!(turn2_req.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::BackgroundTaskNotice(n)
-            if n.entries.iter().any(|e| {
-                e.task_id == task_id
-                    && e.status == BackgroundTaskNoticeStatus::Completed
-                    && e.exit_code == Some(0)
-            })
-    )), "Turn 2 must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}", turn2_req.items);
+    assert!(
+        turn2_req.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root"
+                    && m.kind == AgentMessageKind::Followup
+                    && m.body == "read task output"
+        )),
+        "Turn 2 must deliver parent Steer message: {:?}",
+        turn2_req.items
+    );
+    assert!(
+        turn2_req.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::BackgroundTaskNotice(n)
+                if n.entries.iter().any(|e| {
+                    e.task_id == task_id
+                        && e.status == BackgroundTaskNoticeStatus::Completed
+                        && e.exit_code == Some(0)
+                })
+        )),
+        "Turn 2 must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}",
+        turn2_req.items
+    );
     let read_res = call_coord_tool(
-        TaskOutputTool { tasks: Arc::clone(&worker_tasks) },
+        TaskOutputTool {
+            tasks: Arc::clone(&worker_tasks),
+        },
         &f.cwd,
         None,
         "w-read-bg",
@@ -3864,14 +4817,26 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
             vec![
                 // /root/int_w: starts bg bash, then starts long foreground bash -> interrupted!
                 vec![
-                    calls_response(vec![tool_call("iw-bg", "bash", json!({"command": bg_keep_cmd, "block_until_ms": 0}))]),
+                    calls_response(vec![tool_call(
+                        "iw-bg",
+                        "bash",
+                        json!({"command": bg_keep_cmd, "block_until_ms": 0}),
+                    )]),
                     calls_response(vec![tool_call("iw-fg", "bash", json!({"command": fg_cmd}))]),
-                    calls_response(vec![tool_call("iw-check", "get_task_output", json!({"task_id": "t-1"}))]),
+                    calls_response(vec![tool_call(
+                        "iw-check",
+                        "get_task_output",
+                        json!({"task_id": "t-1"}),
+                    )]),
                     completed("iw-after-interrupt"),
                 ],
                 // /root/sib_keep: starts bg bash, completes (newer LRU)
                 vec![
-                    calls_response(vec![tool_call("sk-bg", "bash", json!({"command": sib_cmd, "block_until_ms": 0}))]),
+                    calls_response(vec![tool_call(
+                        "sk-bg",
+                        "bash",
+                        json!({"command": sib_cmd, "block_until_ms": 0}),
+                    )]),
                     completed("sib-bg-ready"),
                 ],
                 // /root/newcomer: forces LRU Tier-2 eviction of int_w (or victim)!
@@ -3884,9 +4849,19 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     .await;
     let c1 = f1.control();
     f1.root_handle.begin_idle_checkpoint_for_test(1);
-    c1.spawn_agent("int_w", "start bg and fg".into(), None, ForkTurns::None, None, None, None, "sp-iw", &cancel)
-        .await
-        .unwrap();
+    c1.spawn_agent(
+        "int_w",
+        "start bg and fg".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-iw",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_until("foreground bash started", || fg_started.exists()).await;
 
     let int_snap = c1
@@ -3901,9 +4876,19 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     assert!(iw_tasks.running_snapshots()[0].id.starts_with("b-"));
 
     // Spawn /root/sib_keep (starts real bg bash and finishes -> newer LRU than int_w).
-    c1.spawn_agent("sib_keep", "sib bg".into(), None, ForkTurns::None, None, None, None, "sp-sk", &cancel)
-        .await
-        .unwrap();
+    c1.spawn_agent(
+        "sib_keep",
+        "sib bg".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-sk",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_until("sib bash started", || sib_started.exists()).await;
     wait_for_status(c1.as_ref(), "/root/sib_keep", AgentStatus::Completed).await;
     let sk_sid = snap_by_path(c1.as_ref(), "/root/sib_keep").await.session_id;
@@ -3911,13 +4896,30 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     assert_eq!(sk_tasks.running_snapshots().len(), 1);
 
     // Spawn /root/newcomer -> Tier 2 evicts /root/int_w (oldest LRU), stopping int_w's bg bash while sib_keep's continues!
-    c1.spawn_agent("newcomer", "evict victim".into(), None, ForkTurns::None, None, None, None, "sp-nc", &cancel)
-        .await
-        .unwrap();
+    c1.spawn_agent(
+        "newcomer",
+        "evict victim".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-nc",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(c1.as_ref(), "/root/newcomer", AgentStatus::Completed).await;
     wait_for_resident(c1.as_ref(), "/root/int_w", false).await;
-    wait_until("victim bg bash stopped on eviction", || iw_tasks.running_snapshots().is_empty()).await;
-    assert_eq!(sk_tasks.running_snapshots().len(), 1, "sibling bg bash must continue after victim eviction");
+    wait_until("victim bg bash stopped on eviction", || {
+        iw_tasks.running_snapshots().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sk_tasks.running_snapshots().len(),
+        1,
+        "sibling bg bash must continue after victim eviction"
+    );
     std::fs::write(&sib_go, b"go").unwrap();
     std::fs::write(&bg_keep_go, b"go").unwrap();
     f1.root_handle.shutdown().await.unwrap();
@@ -3936,7 +4938,19 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     )
     .await;
     let ce = gf_ev.control();
-    ce.spawn_agent("pinned", "p".into(), None, ForkTurns::None, None, None, None, "ev-p", &cancel).await.unwrap();
+    ce.spawn_agent(
+        "pinned",
+        "p".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "ev-p",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ce.as_ref(), "/root/pinned", AgentStatus::Completed).await;
 
     let v_hold_started = Arc::new(Notify::new());
@@ -3946,7 +4960,19 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         release: Arc::clone(&v_hold_release),
         fail_with: None,
     });
-    ce.spawn_agent("victim", "v".into(), None, ForkTurns::None, None, None, None, "ev-v", &cancel).await.unwrap();
+    ce.spawn_agent(
+        "victim",
+        "v".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "ev-v",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let v_snap = wait_for_status(ce.as_ref(), "/root/victim", AgentStatus::Completed).await;
     let v_probe = gf_ev.observed(&v_snap.session_id).probe.clone();
 
@@ -3959,29 +4985,67 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         let ce = Arc::clone(&ce);
         let c = cancel.clone();
         async move {
-            ce.send_agent_message("/root/pinned", "pin".into(), AgentMessageMode::Note, Some("t1"), "pin-s", &c).await
+            ce.send_agent_message(
+                "/root/pinned",
+                "pin".into(),
+                AgentMessageMode::Note,
+                Some("t1"),
+                "pin-s",
+                &c,
+            )
+            .await
         }
     });
     pin_gate.entered.notified().await;
     gf_ev.manager.set_test_gate(None);
-    ce.send_agent_message("/root/victim", "bump lru".into(), AgentMessageMode::Note, None, "bump-v-lru", &cancel)
-        .await
-        .unwrap();
+    ce.send_agent_message(
+        "/root/victim",
+        "bump lru".into(),
+        AgentMessageMode::Note,
+        None,
+        "bump-v-lru",
+        &cancel,
+    )
+    .await
+    .unwrap();
 
     let cancel_repl = CancellationToken::new();
     let repl_task = tokio::spawn({
         let ce = Arc::clone(&ce);
         let cr = cancel_repl.clone();
         async move {
-            ce.spawn_agent("repl", "repl".into(), None, ForkTurns::None, None, None, None, "ev-r1", &cr).await
+            ce.spawn_agent(
+                "repl",
+                "repl".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "ev-r1",
+                &cr,
+            )
+            .await
         }
     });
     v_hold_started.notified().await;
     cancel_repl.cancel();
-    assert_eq!(repl_task.await.unwrap().unwrap_err(), SubagentError::Cancelled);
+    assert_eq!(
+        repl_task.await.unwrap().unwrap_err(),
+        SubagentError::Cancelled
+    );
 
     // Late mail to /root/victim while stopping is rejected with ShuttingDown!
-    let late_mail = ce.send_agent_message("/root/victim", "late".into(), AgentMessageMode::Note, None, "late-v", &cancel).await;
+    let late_mail = ce
+        .send_agent_message(
+            "/root/victim",
+            "late".into(),
+            AgentMessageMode::Note,
+            None,
+            "late-v",
+            &cancel,
+        )
+        .await;
     assert_eq!(late_mail, Err(SubagentError::ShuttingDown));
 
     v_hold_release.notify_waiters();
@@ -3990,7 +5054,19 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
 
     pin_gate.release.notify_waiters();
     pin_task.await.unwrap().unwrap();
-    ce.spawn_agent("repl", "repl".into(), None, ForkTurns::None, None, None, None, "ev-r2", &cancel).await.unwrap();
+    ce.spawn_agent(
+        "repl",
+        "repl".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "ev-r2",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ce.as_ref(), "/root/repl", AgentStatus::Completed).await;
     gf_ev.root_handle.shutdown().await.unwrap();
 
@@ -4021,13 +5097,45 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     let ct = gf_tree.control();
 
     // 1. Recursive terminate_agent on /root/branch -> /root/branch/leaf!
-    ct.spawn_agent("branch", "br".into(), None, ForkTurns::None, None, None, None, "t-br", &cancel).await.unwrap();
+    ct.spawn_agent(
+        "branch",
+        "br".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "t-br",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let br_snap = wait_for_status(ct.as_ref(), "/root/branch", AgentStatus::Completed).await;
-    let br_ctrl = gf_tree.manager.control_for_session(&br_snap.session_id).unwrap();
-    br_ctrl.spawn_agent("leaf", "lf".into(), None, ForkTurns::None, None, None, None, "t-lf", &cancel).await.unwrap();
+    let br_ctrl = gf_tree
+        .manager
+        .control_for_session(&br_snap.session_id)
+        .unwrap();
+    br_ctrl
+        .spawn_agent(
+            "leaf",
+            "lf".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "t-lf",
+            &cancel,
+        )
+        .await
+        .unwrap();
     wait_for_status(ct.as_ref(), "/root/branch/leaf", AgentStatus::Completed).await;
 
-    let term_report = gf_tree.root_handle.terminate_agent("/root/branch").await.unwrap();
+    let term_report = gf_tree
+        .root_handle
+        .terminate_agent("/root/branch")
+        .await
+        .unwrap();
     assert!(term_report.is_clean());
     let br_after = snap_by_path(ct.as_ref(), "/root/branch").await;
     let lf_after = snap_by_path(ct.as_ref(), "/root/branch/leaf").await;
@@ -4035,7 +5143,15 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     assert_eq!(lf_after.status, AgentStatus::Shutdown);
     assert!(!br_after.resumable && !lf_after.resumable);
     assert!(matches!(
-        ct.send_agent_message("/root/branch/leaf", "wake".into(), AgentMessageMode::Steer, None, "dead", &cancel).await,
+        ct.send_agent_message(
+            "/root/branch/leaf",
+            "wake".into(),
+            AgentMessageMode::Steer,
+            None,
+            "dead",
+            &cancel
+        )
+        .await,
         Err(SubagentError::NotResumable(_))
     ));
 
@@ -4047,20 +5163,63 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         release: Arc::clone(&a_hold_rel),
         fail_with: None,
     });
-    ct.spawn_agent("a", "a".into(), None, ForkTurns::None, None, None, None, "t-a", &cancel).await.unwrap();
+    ct.spawn_agent(
+        "a",
+        "a".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "t-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let a_snap = wait_for_status(ct.as_ref(), "/root/a", AgentStatus::Completed).await;
 
-    ct.spawn_agent("b", "b".into(), None, ForkTurns::None, None, None, None, "t-b", &cancel).await.unwrap();
+    ct.spawn_agent(
+        "b",
+        "b".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "t-b",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let b_snap = wait_for_status(ct.as_ref(), "/root/b", AgentStatus::Completed).await;
 
-    let a_ctrl = gf_tree.manager.control_for_session(&a_snap.session_id).unwrap();
-    let b_ctrl = gf_tree.manager.control_for_session(&b_snap.session_id).unwrap();
+    let a_ctrl = gf_tree
+        .manager
+        .control_for_session(&a_snap.session_id)
+        .unwrap();
+    let b_ctrl = gf_tree
+        .manager
+        .control_for_session(&b_snap.session_id)
+        .unwrap();
     gf_tree.push_next_shutdown_hold(ShutdownTestHold {
         started: Arc::clone(&leaf1_hold_started),
         release: Arc::clone(&leaf1_hold_rel),
         fail_with: None,
     });
-    a_ctrl.spawn_agent("leaf1", "l1".into(), None, ForkTurns::None, None, None, None, "t-l1", &cancel).await.unwrap();
+    a_ctrl
+        .spawn_agent(
+            "leaf1",
+            "l1".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "t-l1",
+            &cancel,
+        )
+        .await
+        .unwrap();
     let leaf1_snap = wait_for_status(ct.as_ref(), "/root/a/leaf1", AgentStatus::Completed).await;
 
     gf_tree.push_next_shutdown_hold(ShutdownTestHold {
@@ -4068,7 +5227,20 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         release: Arc::clone(&leaf2_hold_rel),
         fail_with: None,
     });
-    b_ctrl.spawn_agent("leaf2", "l2".into(), None, ForkTurns::None, None, None, None, "t-l2", &cancel).await.unwrap();
+    b_ctrl
+        .spawn_agent(
+            "leaf2",
+            "l2".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "t-l2",
+            &cancel,
+        )
+        .await
+        .unwrap();
     wait_for_status(ct.as_ref(), "/root/b/leaf2", AgentStatus::Completed).await;
 
     // Pause an in-flight spawn /root/c in BeforeTaint so delete() must freeze admissions & cancel it.
@@ -4079,7 +5251,18 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         let ct = Arc::clone(&ct);
         let c = cancel.clone();
         async move {
-            ct.spawn_agent("c", "paused".into(), None, ForkTurns::None, None, None, None, "t-c", &c).await
+            ct.spawn_agent(
+                "c",
+                "paused".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "t-c",
+                &c,
+            )
+            .await
         }
     });
     inflight_gate.entered.notified().await;
@@ -4087,11 +5270,13 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
 
     let root_hold_started = Arc::new(Notify::new());
     let root_hold_rel = Arc::new(Notify::new());
-    gf_tree.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-        started: Arc::clone(&root_hold_started),
-        release: Arc::clone(&root_hold_rel),
-        fail_with: Some("root stop failure".into()),
-    }));
+    gf_tree
+        .root_handle
+        .set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: Arc::clone(&root_hold_started),
+            release: Arc::clone(&root_hold_rel),
+            fail_with: Some("root stop failure".into()),
+        }));
 
     let root_submits_before = gf_tree.root_probe.submits.load(Ordering::SeqCst);
     let del_task = tokio::spawn({
@@ -4100,10 +5285,27 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     });
 
     // Both sibling leaves enter shutdown concurrently!
-    timeout(Duration::from_secs(3), leaf1_hold_started.notified()).await.unwrap();
-    timeout(Duration::from_secs(3), leaf2_hold_started.notified()).await.unwrap();
+    timeout(Duration::from_secs(3), leaf1_hold_started.notified())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), leaf2_hold_started.notified())
+        .await
+        .unwrap();
     // Admissions frozen -> late spawn fails & paused in-flight spawn cancels cleanly!
-    assert!(ct.spawn_agent("late", "late".into(), None, ForkTurns::None, None, None, None, "t-late", &cancel).await.is_err());
+    assert!(ct
+        .spawn_agent(
+            "late",
+            "late".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "t-late",
+            &cancel
+        )
+        .await
+        .is_err());
     inflight_gate.release.notify_waiters();
     assert!(inflight_spawn.await.unwrap().is_err());
 
@@ -4115,19 +5317,29 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     }
     leaf2_hold_rel.notify_one();
     leaf1_hold_rel.notify_one();
-    timeout(Duration::from_secs(3), a_hold_started.notified()).await.unwrap();
+    timeout(Duration::from_secs(3), a_hold_started.notified())
+        .await
+        .unwrap();
     tokio::select! {
         _ = root_hold_started.notified() => panic!("/root stopped before /root/a"),
         _ = tokio::time::sleep(Duration::from_millis(30)) => {}
     }
     a_hold_rel.notify_one();
-    timeout(Duration::from_secs(3), root_hold_started.notified()).await.unwrap();
+    timeout(Duration::from_secs(3), root_hold_started.notified())
+        .await
+        .unwrap();
     root_hold_rel.notify_one();
 
     let del_err = del_task.await.unwrap().unwrap_err();
-    assert!(del_err.contains("/root") || del_err.contains("root stop failure"), "{del_err}");
+    assert!(
+        del_err.contains("/root") || del_err.contains("root stop failure"),
+        "{del_err}"
+    );
     assert!(gf_tree.root_path.exists() && gf_tree.manager.store_directory().exists());
-    assert_eq!(gf_tree.root_probe.submits.load(Ordering::SeqCst), root_submits_before);
+    assert_eq!(
+        gf_tree.root_probe.submits.load(Ordering::SeqCst),
+        root_submits_before
+    );
 
     // Clear root hold, inject partial child artifact unlink failure -> fails BEFORE removing root JSONL,
     // then retry delete() -> succeeds and removes children + root last!
@@ -4136,8 +5348,15 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     fail_remove_for(leaf1_jsonl.clone());
     let partial_err = gf_tree.root_handle.delete().await.unwrap_err();
     assert!(!partial_err.is_empty());
-    assert!(leaf1_jsonl.exists() && gf_tree.root_path.exists(), "root must remain until child artifacts unlink");
-    gf_tree.root_handle.delete().await.expect("retry delete must succeed");
+    assert!(
+        leaf1_jsonl.exists() && gf_tree.root_path.exists(),
+        "root must remain until child artifacts unlink"
+    );
+    gf_tree
+        .root_handle
+        .delete()
+        .await
+        .expect("retry delete must succeed");
     assert!(!gf_tree.root_path.exists());
     assert_store_deleted_except_lock_anchors(gf_tree.manager.store_directory());
 
@@ -4146,14 +5365,43 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         4,
         WaitBounds::default(),
         vec![],
-        vec![vec![completed("a")], vec![completed("b")], vec![completed("l1")], vec![completed("l2")]],
+        vec![
+            vec![completed("a")],
+            vec![completed("b")],
+            vec![completed("l1")],
+            vec![completed("l2")],
+        ],
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
     let ca = gf_agg.control();
-    ca.spawn_agent("a", "a".into(), None, ForkTurns::None, None, None, None, "a", &cancel).await.unwrap();
+    ca.spawn_agent(
+        "a",
+        "a".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "a",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let a_s = wait_for_status(ca.as_ref(), "/root/a", AgentStatus::Completed).await;
-    ca.spawn_agent("b", "b".into(), None, ForkTurns::None, None, None, None, "b", &cancel).await.unwrap();
+    ca.spawn_agent(
+        "b",
+        "b".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "b",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let b_s = wait_for_status(ca.as_ref(), "/root/b", AgentStatus::Completed).await;
     let ac = gf_agg.manager.control_for_session(&a_s.session_id).unwrap();
     let bc = gf_agg.manager.control_for_session(&b_s.session_id).unwrap();
@@ -4165,24 +5413,62 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         release: l1_rel,
         fail_with: Some("leaf1 stop error".into()),
     });
-    ac.spawn_agent("leaf1", "l1".into(), None, ForkTurns::None, None, None, None, "l1", &cancel).await.unwrap();
+    ac.spawn_agent(
+        "leaf1",
+        "l1".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "l1",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ca.as_ref(), "/root/a/leaf1", AgentStatus::Completed).await;
-    bc.spawn_agent("leaf2", "l2".into(), None, ForkTurns::None, None, None, None, "l2", &cancel).await.unwrap();
+    bc.spawn_agent(
+        "leaf2",
+        "l2".into(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "l2",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let l2_s = wait_for_status(ca.as_ref(), "/root/b/leaf2", AgentStatus::Completed).await;
     let l2_probe = gf_agg.observed(&l2_s.session_id).probe.clone();
 
     let r_rel = Arc::new(Notify::new());
     r_rel.notify_one();
-    gf_agg.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-        started: Arc::new(Notify::new()),
-        release: r_rel,
-        fail_with: Some("root stop error".into()),
-    }));
-    let agg_report = gf_agg.root_handle.shutdown_tree_with_report().await.unwrap();
-    assert!(agg_report.unconfirmed_agent_paths.contains(&"/root/a/leaf1".to_string()));
-    assert!(agg_report.unconfirmed_agent_paths.contains(&"/root/a".to_string()));
-    assert!(agg_report.unconfirmed_agent_paths.contains(&"/root".to_string()));
-    assert!(!agg_report.unconfirmed_agent_paths.contains(&"/root/b/leaf2".to_string()));
+    gf_agg
+        .root_handle
+        .set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: r_rel,
+            fail_with: Some("root stop error".into()),
+        }));
+    let agg_report = gf_agg
+        .root_handle
+        .shutdown_tree_with_report()
+        .await
+        .unwrap();
+    assert!(agg_report
+        .unconfirmed_agent_paths
+        .contains(&"/root/a/leaf1".to_string()));
+    assert!(agg_report
+        .unconfirmed_agent_paths
+        .contains(&"/root/a".to_string()));
+    assert!(agg_report
+        .unconfirmed_agent_paths
+        .contains(&"/root".to_string()));
+    assert!(!agg_report
+        .unconfirmed_agent_paths
+        .contains(&"/root/b/leaf2".to_string()));
     assert!(l2_probe.exited(), "sibling leaf2 must still stop cleanly");
 }
 
@@ -4209,7 +5495,8 @@ async fn s9_09_persistence_and_lazy_reload() {
     docs.enabled = false;
     docs.args = vec![format!("--token={SECRET_MCP_ARG}")];
     docs.env.insert("API_KEY".into(), SECRET_MCP_ENV.into());
-    docs.headers.insert("Authorization".into(), SECRET_MCP_HDR.into());
+    docs.headers
+        .insert("Authorization".into(), SECRET_MCP_HDR.into());
     mcp_servers.insert("docs".into(), docs);
 
     let mut providers = BTreeMap::new();
@@ -4217,11 +5504,15 @@ async fn s9_09_persistence_and_lazy_reload() {
         "secret_prov".to_string(),
         ProviderOrigin {
             config_ref: ConfigRef {
-                source: ConfigSourceRef::File { path: origin_file.clone() },
+                source: ConfigSourceRef::File {
+                    path: origin_file.clone(),
+                },
                 selector: "provider:secret_prov".into(),
                 revision: rev.clone(),
             },
-            credential_refs: vec![CredentialRef::Env { name: "TEST_SECRET_KEY".into() }],
+            credential_refs: vec![CredentialRef::Env {
+                name: "TEST_SECRET_KEY".into(),
+            }],
         },
     );
     providers.insert(
@@ -4243,7 +5534,9 @@ async fn s9_09_persistence_and_lazy_reload() {
     mcp_origins.insert(
         "docs".to_string(),
         ConfigRef {
-            source: ConfigSourceRef::File { path: origin_file.clone() },
+            source: ConfigSourceRef::File {
+                path: origin_file.clone(),
+            },
             selector: "mcp:docs".into(),
             revision: rev.clone(),
         },
@@ -4254,10 +5547,14 @@ async fn s9_09_persistence_and_lazy_reload() {
     };
 
     let root_path = cwd.join("persist-root.jsonl");
-    let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into()).await.unwrap();
+    let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (root_sampler, _root_probe) = scripted_handle(vec![completed("unused")]);
     let resolver = ConfigurableResolver::ok();
-    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref()).await.unwrap();
+    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
+        .await
+        .unwrap();
     let creates = Arc::new(AtomicUsize::new(0));
     let creates_c = Arc::clone(&creates);
     let plans = Arc::new(Mutex::new(VecDeque::from([
@@ -4267,20 +5564,31 @@ async fn s9_09_persistence_and_lazy_reload() {
     ])));
     let plans_c = Arc::clone(&plans);
 
-    let wiring1 = SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions, "secret_prov", "secret-model"))
-        .with_active_route(secret_r.clone())
-        .with_route_catalog(vec![secret_r.clone(), ephem_r.clone(), cred_gap_r.clone()], ThinkingLevel::Medium)
-        .with_mcp_servers(mcp_servers.clone())
-        .with_subagent_origins(origins.clone())
-        .with_policy(marker_policy(cwd.clone()))
-        .with_file_op_lock(FileOpLock::new())
-        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
-        .with_prepared_subagent_boot(boot)
-        .with_child_sampler_factory(move |_| {
-            creates_c.fetch_add(1, Ordering::SeqCst);
-            let batch = plans_c.lock().unwrap().pop_front().unwrap_or_else(|| vec![completed("unused")]);
-            scripted_handle(batch).0
-        });
+    let wiring1 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "secret_prov",
+        "secret-model",
+    ))
+    .with_active_route(secret_r.clone())
+    .with_route_catalog(
+        vec![secret_r.clone(), ephem_r.clone(), cred_gap_r.clone()],
+        ThinkingLevel::Medium,
+    )
+    .with_mcp_servers(mcp_servers.clone())
+    .with_subagent_origins(origins.clone())
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_prepared_subagent_boot(boot)
+    .with_child_sampler_factory(move |_| {
+        creates_c.fetch_add(1, Ordering::SeqCst);
+        let batch = plans_c
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![completed("unused")]);
+        scripted_handle(batch).0
+    });
     let root1 = Arc::new(AgentHost::new_session_with_handles(
         cwd.clone(),
         agent_def(),
@@ -4293,16 +5601,67 @@ async fn s9_09_persistence_and_lazy_reload() {
     let cancel = CancellationToken::new();
     let ctrl1 = root1.agent_control().unwrap();
     root1.begin_idle_checkpoint_for_test(3);
-    ctrl1.spawn_agent("build", "build task".into(), None, ForkTurns::None, None, None, None, "p-b", &cancel).await.unwrap();
+    ctrl1
+        .spawn_agent(
+            "build",
+            "build task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "p-b",
+            &cancel,
+        )
+        .await
+        .unwrap();
     let build_snap1 = wait_for_status(ctrl1.as_ref(), "/root/build", AgentStatus::Completed).await;
     // Switch active route on root1 before spawning `ephem_node` & `cred_gap_node` so each inherits
     // the corresponding `SubagentOrigins` entry (`Ephemeral` vs `CredentialRef::Unavailable`).
-    root1.set_route("ephem_prov".into(), "ephem-model".into()).await.unwrap();
-    ctrl1.spawn_agent("ephem_node", "ephem task".into(), None, ForkTurns::None, None, None, None, "p-ep", &cancel).await.unwrap();
-    let ephem_snap1 = wait_for_status(ctrl1.as_ref(), "/root/ephem_node", AgentStatus::Completed).await;
-    root1.set_route("cred_gap_prov".into(), "cred-gap-model".into()).await.unwrap();
-    ctrl1.spawn_agent("cred_gap_node", "cred gap task".into(), None, ForkTurns::None, None, None, None, "p-cg", &cancel).await.unwrap();
-    let cred_snap1 = wait_for_status(ctrl1.as_ref(), "/root/cred_gap_node", AgentStatus::Completed).await;
+    root1
+        .set_route("ephem_prov".into(), "ephem-model".into())
+        .await
+        .unwrap();
+    ctrl1
+        .spawn_agent(
+            "ephem_node",
+            "ephem task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "p-ep",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ephem_snap1 =
+        wait_for_status(ctrl1.as_ref(), "/root/ephem_node", AgentStatus::Completed).await;
+    root1
+        .set_route("cred_gap_prov".into(), "cred-gap-model".into())
+        .await
+        .unwrap();
+    ctrl1
+        .spawn_agent(
+            "cred_gap_node",
+            "cred gap task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "p-cg",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let cred_snap1 = wait_for_status(
+        ctrl1.as_ref(),
+        "/root/cred_gap_node",
+        AgentStatus::Completed,
+    )
+    .await;
     assert_eq!(creates.load(Ordering::SeqCst), 3);
     // Wait until all 3 pre-restart TurnResults are persisted on idle root1.
     wait_until_async("pre-restart TurnResults persisted", || async {
@@ -4334,14 +5693,21 @@ async fn s9_09_persistence_and_lazy_reload() {
                 SECRET_MCP_HDR,
                 SECRET_MCP_URL,
             ] {
-                assert!(!content.contains(secret), "secret '{secret}' leaked into {}", path.display());
+                assert!(
+                    !content.contains(secret),
+                    "secret '{secret}' leaked into {}",
+                    path.display()
+                );
             }
         }
     }
     // Verify <build_sid>.jsonl.meta.json usage sidecar exists on disk (and SubagentBoot skips it!).
     let build_jsonl = PathBuf::from(build_snap1.session_path.clone().unwrap());
     let build_usage_sidecar = meta_path_for(&build_jsonl);
-    assert!(build_usage_sidecar.exists(), "chat usage sidecar must exist for skip test");
+    assert!(
+        build_usage_sidecar.exists(),
+        "chat usage sidecar must exist for skip test"
+    );
 
     root1.shutdown().await.unwrap();
     root1.shutdown_history().await.unwrap();
@@ -4350,7 +5716,9 @@ async fn s9_09_persistence_and_lazy_reload() {
     // to also verify `Running -> Interrupted` normalization + no PID re-adoption!
     let gc_sid = uuid::Uuid::now_v7().to_string();
     let gc_jsonl = store.directory().join(format!("{gc_sid}.jsonl"));
-    let gc_chat = ChatStateHandle::spawn(gc_jsonl.clone(), "sys".into()).await.unwrap();
+    let gc_chat = ChatStateHandle::spawn(gc_jsonl.clone(), "sys".into())
+        .await
+        .unwrap();
     gc_chat.shutdown_history().await.unwrap();
     drop(gc_chat);
     let build_rec = store.read_record(&build_snap1.session_id).unwrap();
@@ -4376,20 +5744,28 @@ async fn s9_09_persistence_and_lazy_reload() {
     let reopened_probes = Arc::new(Mutex::new(Vec::new()));
     let rp_c = Arc::clone(&reopened_probes);
     let (root_sampler2, root_probe2) = scripted_handle(vec![completed("post-restart-root")]);
-    let wiring2 = SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions, "secret_prov", "secret-model"))
-        .with_active_route(secret_r.clone())
-        .with_route_catalog(vec![secret_r.clone()], ThinkingLevel::Medium)
-        .with_policy(marker_policy(cwd.clone()))
-        .with_file_op_lock(FileOpLock::new())
-        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
-        .with_sampler_override(root_sampler2)
-        .with_wait_bounds(WaitBounds { min_ms: 50, default_ms: 200, max_ms: 1_000 })
-        .with_child_sampler_factory(move |_| {
-            creates2_c.fetch_add(1, Ordering::SeqCst);
-            let (s, p) = scripted_handle(vec![completed("lazy-reloaded-recovery")]);
-            rp_c.lock().unwrap().push(p);
-            s
-        });
+    let wiring2 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "secret_prov",
+        "secret-model",
+    ))
+    .with_active_route(secret_r.clone())
+    .with_route_catalog(vec![secret_r.clone()], ThinkingLevel::Medium)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_sampler_override(root_sampler2)
+    .with_wait_bounds(WaitBounds {
+        min_ms: 50,
+        default_ms: 200,
+        max_ms: 1_000,
+    })
+    .with_child_sampler_factory(move |_| {
+        creates2_c.fetch_add(1, Ordering::SeqCst);
+        let (s, p) = scripted_handle(vec![completed("lazy-reloaded-recovery")]);
+        rp_c.lock().unwrap().push(p);
+        s
+    });
     let root2 = AgentHost::new_session(
         cwd.clone(),
         agent_def(),
@@ -4401,32 +5777,73 @@ async fn s9_09_persistence_and_lazy_reload() {
     .await
     .expect("reopen V2 tree");
 
-    assert_eq!(creates2.load(Ordering::SeqCst), 0, "reopen must NOT spawn child actors eagerly");
-    assert_eq!(root_probe2.submits.load(Ordering::SeqCst), 0, "reopen must NOT replay root turns");
+    assert_eq!(
+        creates2.load(Ordering::SeqCst),
+        0,
+        "reopen must NOT spawn child actors eagerly"
+    );
+    assert_eq!(
+        root_probe2.submits.load(Ordering::SeqCst),
+        0,
+        "reopen must NOT replay root turns"
+    );
     let ctrl2 = root2.agent_control().unwrap();
     root2.begin_idle_checkpoint_for_test(1);
     let snaps2 = ctrl2.snapshots().await.unwrap();
-    let b2 = snaps2.iter().find(|s| s.canonical_path == "/root/build").unwrap();
-    let g2 = snaps2.iter().find(|s| s.canonical_path == "/root/build/recovery").unwrap();
-    let ep2 = snaps2.iter().find(|s| s.canonical_path == "/root/ephem_node").unwrap();
-    let cg2 = snaps2.iter().find(|s| s.canonical_path == "/root/cred_gap_node").unwrap();
+    let b2 = snaps2
+        .iter()
+        .find(|s| s.canonical_path == "/root/build")
+        .unwrap();
+    let g2 = snaps2
+        .iter()
+        .find(|s| s.canonical_path == "/root/build/recovery")
+        .unwrap();
+    let ep2 = snaps2
+        .iter()
+        .find(|s| s.canonical_path == "/root/ephem_node")
+        .unwrap();
+    let cg2 = snaps2
+        .iter()
+        .find(|s| s.canonical_path == "/root/cred_gap_node")
+        .unwrap();
     assert_eq!(b2.session_id, build_snap1.session_id);
     assert_eq!(g2.session_id, gc_sid);
     assert_eq!(ep2.session_id, ephem_snap1.session_id);
     assert_eq!(cg2.session_id, cred_snap1.session_id);
     assert!(!b2.resident && b2.resumable && b2.status == AgentStatus::Completed);
     assert!(!g2.resident && g2.resumable && g2.status == AgentStatus::Interrupted);
-    assert!(!ep2.resident && !ep2.resumable && ep2.reload_failure.as_deref() == Some("ephemeral_config"));
-    assert!(!cg2.resident && !cg2.resumable && cg2.reload_failure.as_deref() == Some("credential_missing"));
-    assert!(root2.list_tree_tasks().await.unwrap().is_empty(), "no pre-restart PIDs re-adopted");
+    assert!(
+        !ep2.resident
+            && !ep2.resumable
+            && ep2.reload_failure.as_deref() == Some("ephemeral_config")
+    );
+    assert!(
+        !cg2.resident
+            && !cg2.resumable
+            && cg2.reload_failure.as_deref() == Some("credential_missing")
+    );
+    assert!(
+        root2.list_tree_tasks().await.unwrap().is_empty(),
+        "no pre-restart PIDs re-adopted"
+    );
 
     // Old pre-restart TurnResult is NOT broadcast as new wait_agent activity!
     let wait_reopen = ctrl2.wait_agent(50, &cancel).await.unwrap();
-    assert!(wait_reopen.timed_out, "old pre-restart TurnResult must not replay as new wait activity");
+    assert!(
+        wait_reopen.timed_out,
+        "old pre-restart TurnResult must not replay as new wait activity"
+    );
 
     // Explicit `EphemeralConfig` & `CredentialMissing` reload failures reject sends cleanly without spawning actors or waking root!
     let ep_err = ctrl2
-        .send_agent_message("/root/ephem_node", "try ephem".into(), AgentMessageMode::Steer, None, "s-ep-err", &cancel)
+        .send_agent_message(
+            "/root/ephem_node",
+            "try ephem".into(),
+            AgentMessageMode::Steer,
+            None,
+            "s-ep-err",
+            &cancel,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -4434,7 +5851,14 @@ async fn s9_09_persistence_and_lazy_reload() {
         "expected EphemeralConfig NotResumable error: {ep_err:?}"
     );
     let cg_err = ctrl2
-        .send_agent_message("/root/cred_gap_node", "try cred gap".into(), AgentMessageMode::Steer, None, "s-cg-err", &cancel)
+        .send_agent_message(
+            "/root/cred_gap_node",
+            "try cred gap".into(),
+            AgentMessageMode::Steer,
+            None,
+            "s-cg-err",
+            &cancel,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -4445,33 +5869,85 @@ async fn s9_09_persistence_and_lazy_reload() {
 
     // NameConflict still applies to persisted unloaded path `/root/build` (stable identity!).
     assert!(matches!(
-        ctrl2.spawn_agent("build", "dup".into(), None, ForkTurns::None, None, None, None, "dup", &cancel).await,
+        ctrl2
+            .spawn_agent(
+                "build",
+                "dup".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "dup",
+                &cancel
+            )
+            .await,
         Err(SubagentError::NameConflict(_))
     ));
 
     // Lazy note to `/root/build/recovery` does NOT load child OR ancestor `/root/build`!
-    ctrl2.send_agent_message("/root/build/recovery", "NOTE_BEFORE_LAZY_LOAD".into(), AgentMessageMode::Note, None, "n-lazy", &cancel)
+    ctrl2
+        .send_agent_message(
+            "/root/build/recovery",
+            "NOTE_BEFORE_LAZY_LOAD".into(),
+            AgentMessageMode::Note,
+            None,
+            "n-lazy",
+            &cancel,
+        )
         .await
         .unwrap();
     assert_eq!(creates2.load(Ordering::SeqCst), 0);
-    assert!(!snap_by_path(ctrl2.as_ref(), "/root/build/recovery").await.resident);
+    assert!(
+        !snap_by_path(ctrl2.as_ref(), "/root/build/recovery")
+            .await
+            .resident
+    );
     assert!(!snap_by_path(ctrl2.as_ref(), "/root/build").await.resident);
 
     // Lazy steer to `/root/build/recovery` loads ONLY `/root/build/recovery` WITHOUT waking ancestor `/root/build`!
-    ctrl2.send_agent_message("/root/build/recovery", "STEER_LAZY_LOAD".into(), AgentMessageMode::Steer, None, "s-lazy", &cancel)
+    ctrl2
+        .send_agent_message(
+            "/root/build/recovery",
+            "STEER_LAZY_LOAD".into(),
+            AgentMessageMode::Steer,
+            None,
+            "s-lazy",
+            &cancel,
+        )
         .await
         .unwrap();
-    wait_for_status(ctrl2.as_ref(), "/root/build/recovery", AgentStatus::Completed).await;
+    wait_for_status(
+        ctrl2.as_ref(),
+        "/root/build/recovery",
+        AgentStatus::Completed,
+    )
+    .await;
     assert_eq!(creates2.load(Ordering::SeqCst), 1);
-    assert!(!snap_by_path(ctrl2.as_ref(), "/root/build").await.resident, "ancestor must stay unloaded");
+    assert!(
+        !snap_by_path(ctrl2.as_ref(), "/root/build").await.resident,
+        "ancestor must stay unloaded"
+    );
     let rec_reqs = reopened_probes.lock().unwrap()[0].captured_requests();
-    assert!(rec_reqs[0].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "NOTE_BEFORE_LAZY_LOAD")));
-    assert!(rec_reqs[0].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "STEER_LAZY_LOAD")));
+    assert!(rec_reqs[0].items.iter().any(
+        |i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "NOTE_BEFORE_LAZY_LOAD")
+    ));
+    assert!(rec_reqs[0]
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "STEER_LAZY_LOAD")));
 
     // Explicit runtime `SourceMissing` on lazy reload: delete `origin_file` before sending to `/root/build`!
     std::fs::remove_file(&origin_file).unwrap();
     let src_err = ctrl2
-        .send_agent_message("/root/build", "try deleted origin".into(), AgentMessageMode::Steer, None, "s-src-miss", &cancel)
+        .send_agent_message(
+            "/root/build",
+            "try deleted origin".into(),
+            AgentMessageMode::Steer,
+            None,
+            "s-src-miss",
+            &cancel,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -4481,8 +5957,16 @@ async fn s9_09_persistence_and_lazy_reload() {
     let b2_failed = snap_by_path(ctrl2.as_ref(), "/root/build").await;
     assert!(!b2_failed.resident && !b2_failed.resumable);
     assert_eq!(b2_failed.reload_failure.as_deref(), Some("source_missing"));
-    assert_eq!(creates2.load(Ordering::SeqCst), 1, "reload failures must not spawn child actors");
-    assert_eq!(root_probe2.submits.load(Ordering::SeqCst), 0, "reload failures must not wake root");
+    assert_eq!(
+        creates2.load(Ordering::SeqCst),
+        1,
+        "reload failures must not spawn child actors"
+    );
+    assert_eq!(
+        root_probe2.submits.load(Ordering::SeqCst),
+        0,
+        "reload failures must not wake root"
+    );
 
     // Spec §7: Persisted JSONL history of all non-resumable nodes remains readable!
     for (snap_ref, expected_text) in [
@@ -4492,7 +5976,9 @@ async fn s9_09_persistence_and_lazy_reload() {
     ] {
         let hist_items = read_jsonl_items(&PathBuf::from(snap_ref.session_path.clone().unwrap()));
         assert!(
-            hist_items.iter().any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == expected_text)),
+            hist_items
+                .iter()
+                .any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == expected_text)),
             "persisted history for {} must remain readable: {hist_items:?}",
             snap_ref.canonical_path
         );
@@ -4503,8 +5989,11 @@ async fn s9_09_persistence_and_lazy_reload() {
     // Test 2: Unsupported metadata version (`version: 99`) in subagents dir is REJECTED on reopen!
     let unsupported_sid = uuid::Uuid::now_v7().to_string();
     std::fs::write(
-        store.directory().join(format!("{unsupported_sid}.meta.json")),
-        json!({"version": 99, "agent_id": unsupported_sid, "task_name": "unsupported_old"}).to_string(),
+        store
+            .directory()
+            .join(format!("{unsupported_sid}.meta.json")),
+        json!({"version": 99, "agent_id": unsupported_sid, "task_name": "unsupported_old"})
+            .to_string(),
     )
     .unwrap();
     let unsupported_err = SubagentBoot::load(root_path.clone(), resolver.as_ref())
@@ -4639,8 +6128,13 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     // 1. Prompt 1: denied spawn + list + wait -> zero CheckpointTaint::Subagent, root usage == 3_333!
     let o1 = prompt_outcome(&f.root_handle, "p1", "denied & queries").await;
     assert!(matches!(o1, TurnOutcome::Completed { .. }));
-    let pts1 = load_points(&rewind_points_path(&f.root_path)).await.unwrap();
-    assert!(!pts1[0].taints.iter().any(|t| matches!(t, CheckpointTaint::Subagent { .. })));
+    let pts1 = load_points(&rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    assert!(!pts1[0]
+        .taints
+        .iter()
+        .any(|t| matches!(t, CheckpointTaint::Subagent { .. })));
 
     // 2. Prompt 2: spawn running subtree /root/a -> /root/a/leaf; /rewind 2 refuses pre-flight & keeps both Running!
     let o2 = prompt_outcome(&f.root_handle, "p2", "spawn subtree").await;
@@ -4651,8 +6145,14 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     let refused = rewind_outcome(&f.root_handle, Some(2)).await;
     assert!(refused.message.contains("Rewind refused"), "{refused:?}");
     let ctrl = f.control();
-    assert_eq!(snap_by_path(ctrl.as_ref(), "/root/a").await.status, AgentStatus::Running);
-    assert_eq!(snap_by_path(ctrl.as_ref(), "/root/a/leaf").await.status, AgentStatus::Running);
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/a").await.status,
+        AgentStatus::Running
+    );
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/a/leaf").await.status,
+        AgentStatus::Running
+    );
 
     // 3. Release subtree -> idle completed residents permit later unrelated root rewinds (active-only has_open_agents)!
     leaf_release.notify_waiters();
@@ -4662,16 +6162,24 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
 
     // Wait for /root/a TurnResult to persist on /root.
     wait_until_async("a TurnResult persisted on root", || async {
-        f.read_agent_messages_on_root().await.iter().any(|m| m.body == "a-finished-11111")
+        f.read_agent_messages_on_root()
+            .await
+            .iter()
+            .any(|m| m.body == "a-finished-11111")
     })
     .await;
 
     // Prompt 3 edits foo.rs -> zero Subagent taint -> /rewind 3 succeeds while keeping /root/a resident!
     let o3 = prompt_outcome(&f.root_handle, "p3", "unrelated edit").await;
     assert!(matches!(o3, TurnOutcome::Completed { .. }));
-    let pts3 = load_points(&rewind_points_path(&f.root_path)).await.unwrap();
+    let pts3 = load_points(&rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
     let p3_pt = pts3.iter().find(|p| p.prompt_index == 3).unwrap();
-    assert!(!p3_pt.taints.iter().any(|t| matches!(t, CheckpointTaint::Subagent { .. })));
+    assert!(!p3_pt
+        .taints
+        .iter()
+        .any(|t| matches!(t, CheckpointTaint::Subagent { .. })));
     let rew3 = rewind_outcome(&f.root_handle, Some(3)).await;
     assert_eq!(rew3.message, "rewound");
     assert!(snap_by_path(ctrl.as_ref(), "/root/a").await.resident);
@@ -4679,11 +6187,47 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     // 4. Nested operations inside child AgentWake turn recorded in child's AgentRecord.turn_effects
     //    against the child wake turn_id without adding any User.prompt_index on /root!
     f.root_handle.begin_idle_checkpoint_for_test(4);
-    ctrl.spawn_agent("lead", "init lead".into(), Some("worker"), ForkTurns::None, None, None, None, "s-lead", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "lead",
+        "init lead".into(),
+        Some("worker"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-lead",
+        &cancel,
+    )
+    .await
+    .unwrap();
     let lead_snap = wait_for_status(ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
-    ctrl.spawn_agent("peer_idle", "init pi".into(), Some("default"), ForkTurns::None, None, None, None, "s-pi", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "peer_idle",
+        "init pi".into(),
+        Some("default"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-pi",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/peer_idle", AgentStatus::Completed).await;
-    ctrl.spawn_agent("peer_running", "init pr".into(), Some("default"), ForkTurns::None, None, None, None, "s-pr", &cancel).await.unwrap();
+    ctrl.spawn_agent(
+        "peer_running",
+        "init pr".into(),
+        Some("default"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-pr",
+        &cancel,
+    )
+    .await
+    .unwrap();
     peer_running_started.notified().await;
 
     let user_prompts_before = f
@@ -4695,11 +6239,23 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
         .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
         .count();
 
-    ctrl.send_agent_message("/root/lead", "wake and run mixed ops".into(), AgentMessageMode::Queue, None, "wake-lead", &cancel)
-        .await
-        .unwrap();
+    ctrl.send_agent_message(
+        "/root/lead",
+        "wake and run mixed ops".into(),
+        AgentMessageMode::Queue,
+        None,
+        "wake-lead",
+        &cancel,
+    )
+    .await
+    .unwrap();
     wait_for_status(ctrl.as_ref(), "/root/lead/sub", AgentStatus::Completed).await;
-    wait_for_status(ctrl.as_ref(), "/root/peer_running", AgentStatus::Interrupted).await;
+    wait_for_status(
+        ctrl.as_ref(),
+        "/root/peer_running",
+        AgentStatus::Interrupted,
+    )
+    .await;
     wait_for_status(ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
 
     let user_prompts_after = f
@@ -4710,7 +6266,10 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
         .iter()
         .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
         .count();
-    assert_eq!(user_prompts_after, user_prompts_before, "child wake must not allocate root User.prompt_index");
+    assert_eq!(
+        user_prompts_after, user_prompts_before,
+        "child wake must not allocate root User.prompt_index"
+    );
 
     let store = f.store();
     let lead_rec = store.read_record(&lead_snap.session_id).unwrap();
@@ -4719,12 +6278,26 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
         .iter()
         .filter(|e| e.state == TurnEffectState::Accepted)
         .collect();
-    assert_eq!(accepted.len(), 3, "expected 3 accepted wake effects: {accepted:?}");
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SpawnAgent));
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SendAgentMessage));
-    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::InterruptAgent));
+    assert_eq!(
+        accepted.len(),
+        3,
+        "expected 3 accepted wake effects: {accepted:?}"
+    );
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::SpawnAgent));
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::SendAgentMessage));
+    assert!(accepted
+        .iter()
+        .any(|e| e.kind == TurnEffectKind::InterruptAgent));
     let wake_turn_ids: BTreeSet<_> = accepted.iter().map(|e| e.turn_id.as_str()).collect();
-    assert_eq!(wake_turn_ids.len(), 1, "all wake effects must share initiating child wake turn_id");
+    assert_eq!(
+        wake_turn_ids.len(),
+        1,
+        "all wake effects must share initiating child wake turn_id"
+    );
 
     // 5. Usage isolation + zero-duplicate rows/usage across compaction, reconnect & three wire adapters!
     let root_meta = read_meta(&meta_path_for(&f.root_path)).unwrap().unwrap();
@@ -4738,17 +6311,27 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
 
     // Compact root & verify zero duplicate AgentMessage rows + TokenLedger::restore_against_items no double-count
     // + all 3 wire adapters encode multi-party messages cleanly!
-    wait_until_async("all child TurnResults persisted on root before compact", || async {
-        let msgs = f.read_agent_messages_on_root().await;
-        msgs.iter().any(|m| m.body == "lead-init")
-            && msgs.iter().any(|m| m.body == "lead-wake-done")
-            && msgs.iter().any(|m| m.body == "peer-idle-done")
-            && msgs.iter().any(|m| m.sender_path == "/root/peer_running")
-    })
+    wait_until_async(
+        "all child TurnResults persisted on root before compact",
+        || async {
+            let msgs = f.read_agent_messages_on_root().await;
+            msgs.iter().any(|m| m.body == "lead-init")
+                && msgs.iter().any(|m| m.body == "lead-wake-done")
+                && msgs.iter().any(|m| m.body == "peer-idle-done")
+                && msgs.iter().any(|m| m.sender_path == "/root/peer_running")
+        },
+    )
     .await;
     let (cmp_tx, cmp_rx) = oneshot::channel();
-    f.root_handle.send(SessionCommand::Compact { focus: None, respond_to: cmp_tx });
-    let _ = timeout(Duration::from_secs(5), cmp_rx).await.unwrap().unwrap().unwrap();
+    f.root_handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: cmp_tx,
+    });
+    let _ = timeout(Duration::from_secs(5), cmp_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // Check three wire adapters on /root's items + verify JSONL schema v4 & zero duplicate message_ids on reopen!
     let root_items_after_compact = f.root_handle.items().await.unwrap();
@@ -4759,10 +6342,17 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
             _ => None,
         })
         .collect();
-    assert!(!agent_msgs.is_empty(), "post-compact transcript must retain AgentMessage items");
+    assert!(
+        !agent_msgs.is_empty(),
+        "post-compact transcript must retain AgentMessage items"
+    );
     let msg_ids: Vec<_> = agent_msgs.iter().map(|m| m.message_id.as_str()).collect();
     let unique_ids: BTreeSet<_> = msg_ids.iter().copied().collect();
-    assert_eq!(msg_ids.len(), unique_ids.len(), "no duplicate AgentMessage rows: {msg_ids:?}");
+    assert_eq!(
+        msg_ids.len(),
+        unique_ids.len(),
+        "no duplicate AgentMessage rows: {msg_ids:?}"
+    );
 
     let req = ConversationRequest::new(
         ProviderScope::new(ApiBackend::ChatCompletions, "p", "m"),
@@ -4799,10 +6389,17 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
             _ => {}
         }
     }
-    fn assert_wire_encodes_agent_msgs(backend: &str, container: &Value, msgs: &[&AgentMessageItem]) {
+    fn assert_wire_encodes_agent_msgs(
+        backend: &str,
+        container: &Value,
+        msgs: &[&AgentMessageItem],
+    ) {
         let mut texts = Vec::new();
         collect_json_strings(container, &mut texts);
-        assert!(!texts.is_empty(), "{backend} encoded payload must not be empty");
+        assert!(
+            !texts.is_empty(),
+            "{backend} encoded payload must not be empty"
+        );
         for msg in msgs {
             let needle = format!("message_id=\"{}\"", msg.message_id);
             let container_text = texts
@@ -4822,15 +6419,31 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
                 AgentMessageKind::Followup => "followup",
                 AgentMessageKind::TurnResult => "turn_result",
             };
-            assert!(frag.contains(&format!("from=\"{}\"", msg.sender_path)), "{backend}: {frag}");
-            assert!(frag.contains(&format!("to=\"{}\"", msg.recipient_path)), "{backend}: {frag}");
-            assert!(frag.contains(&format!("kind=\"{kind_str}\"")), "{backend}: {frag}");
+            assert!(
+                frag.contains(&format!("from=\"{}\"", msg.sender_path)),
+                "{backend}: {frag}"
+            );
+            assert!(
+                frag.contains(&format!("to=\"{}\"", msg.recipient_path)),
+                "{backend}: {frag}"
+            );
+            assert!(
+                frag.contains(&format!("kind=\"{kind_str}\"")),
+                "{backend}: {frag}"
+            );
             if let Some(tid) = &msg.turn_id {
-                assert!(frag.contains(&format!("turn_id=\"{tid}\"")), "{backend}: {frag}");
+                assert!(
+                    frag.contains(&format!("turn_id=\"{tid}\"")),
+                    "{backend}: {frag}"
+                );
             }
             let (_, payload) = frag.split_once(">\n").unwrap();
             let encoded_body = payload.strip_suffix("\n</agent_message>").unwrap();
-            assert_eq!(serde_json::from_str::<String>(encoded_body).unwrap(), msg.body, "{backend}");
+            assert_eq!(
+                serde_json::from_str::<String>(encoded_body).unwrap(),
+                msg.body,
+                "{backend}"
+            );
         }
     }
 
@@ -4848,7 +6461,9 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     f.root_handle.shutdown_history().await.unwrap();
 
     // Reconnect/reload root JSONL via ChatStateHandle::load and verify identical message_ids + TokenLedger restore!
-    let reconnected = ChatStateHandle::load(f.root_path.clone(), "sys".into()).await.unwrap();
+    let reconnected = ChatStateHandle::load(f.root_path.clone(), "sys".into())
+        .await
+        .unwrap();
     let reconnected_items = reconnected.items().await.unwrap();
     let reconnected_ids: Vec<_> = reconnected_items
         .iter()
@@ -4861,7 +6476,10 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     let restored_meta = read_meta(&meta_path_for(&f.root_path)).unwrap().unwrap();
     let mut restored_ledger = restored_meta.usage.clone();
     restored_ledger.restore_against_items(&reconnected_items);
-    assert_eq!(restored_ledger.authoritative_total, restored_meta.usage.authoritative_total);
+    assert_eq!(
+        restored_ledger.authoritative_total,
+        restored_meta.usage.authoritative_total
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4926,7 +6544,9 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
         refused.message.contains("Rewind refused"),
         "anchored checkpoint 1 must refuse rewind after BackgroundWake spawn_agent: {refused:?}"
     );
-    let points = load_points(&rewind_points_path(&f.root_path)).await.unwrap();
+    let points = load_points(&rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
     assert!(
         points
             .iter()
@@ -4973,7 +6593,9 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
     .await
     .expect("timed out waiting for clean BackgroundWake");
 
-    let clean_points = load_points(&rewind_points_path(&f_clean.root_path)).await.unwrap();
+    let clean_points = load_points(&rewind_points_path(&f_clean.root_path))
+        .await
+        .unwrap();
     assert_eq!(
         clean_points.len(),
         1,

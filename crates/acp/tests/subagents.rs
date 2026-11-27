@@ -47,7 +47,9 @@ async fn spawn_v2(
     let snap = snaps
         .into_iter()
         .find(|s| s.canonical_path == spawned.task_name)
-        .ok_or_else(|| tools::SubagentError::Runtime(format!("missing snapshot for {}", spawned.task_name)))?;
+        .ok_or_else(|| {
+            tools::SubagentError::Runtime(format!("missing snapshot for {}", spawned.task_name))
+        })?;
     Ok(SpawnedRef {
         agent_id: snap.session_id,
         canonical_path: spawned.task_name,
@@ -185,12 +187,13 @@ async fn subagent_announcement_and_idle_transcript_routing() {
         f.started.notified().await;
         let h = f.handles.lock().unwrap()[0].clone();
         let control = h.subagent_control().unwrap();
-        let spawned = spawn_v2(&control, 
-                "child task".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let spawned = spawn_v2(
+            &control,
+            "child task".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let rows = control.snapshots().await.unwrap();
@@ -262,23 +265,25 @@ async fn resident_limit_includes_roots_and_child_actors() {
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    let result = spawn_v2(&c, 
-            "exceeds actual residency".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
+    let result = spawn_v2(
+        &c,
+        "exceeds actual residency".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
     assert!(
         result.is_err(),
         "root plus root already exhaust resident budget; got {result:?}"
     );
     let close = r.call("session/close", json!({"sessionId":second})).await;
     assert!(close.get("result").is_some(), "{close}");
-    let child = spawn_v2(&c, 
-            "released slot".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &c,
+        "released slot".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert!(child.resident);
     f.release.notify_one();
     r.wait_id(&prompt).await;
@@ -298,7 +303,8 @@ async fn fork_load_preserves_child_identity_and_never_reexecutes() {
         f.started.notified().await;
         let h = f.handles.lock().unwrap()[0].clone();
         let c = h.subagent_control().unwrap();
-        spawn_v2(&c, 
+        spawn_v2(
+            &c,
             "historical child".into(),
             &tokio_util::sync::CancellationToken::new(),
         )
@@ -635,9 +641,13 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                 .expect("root start");
             let handle = factory.handles.lock().unwrap()[0].clone();
             let control = handle.subagent_control().unwrap();
-            let child = spawn_v2(&control, "child file operation".into(), &CancellationToken::new())
-                .await
-                .unwrap();
+            let child = spawn_v2(
+                &control,
+                "child file operation".into(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
             timeout(Duration::from_secs(10), started.notified())
                 .await
                 .expect("child start");
@@ -815,15 +825,20 @@ async fn parent_idle_child_permission_has_same_display_id_and_cancel_is_targeted
         f.started.notified().await;
         let h = f.handles.lock().unwrap()[0].clone();
         let c = h.subagent_control().unwrap();
-        let target = spawn_v2(&c, "target".into(), &tokio_util::sync::CancellationToken::new())
-            .await
-            .unwrap();
-        let sibling = spawn_v2(&c, 
-                "sibling".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let target = spawn_v2(
+            &c,
+            "target".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let sibling = spawn_v2(
+            &c,
+            "sibling".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         child_start.notified().await;
         f.release.notify_one();
         r.wait_id(&prompt).await;
@@ -980,13 +995,19 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    let child = spawn_v2(&c, "first".into(), &tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &c,
+        "first".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     start.notified().await;
     let catalog = f.catalogs.lock().unwrap()[0].clone();
     catalog.set_provider_disabled("local", true);
-    send_v2(&c, &child.canonical_path,
+    send_v2(
+        &c,
+        &child.canonical_path,
         "queued after disable".into(),
         tools::AgentMessageMode::Queue,
         &tokio_util::sync::CancellationToken::new(),
@@ -1036,7 +1057,9 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
     let mut enabled = catalog.snapshot();
     enabled.disabled.clear();
     catalog.replace(enabled);
-    send_v2(&c, &child.canonical_path,
+    send_v2(
+        &c,
+        &child.canonical_path,
         "reuse same actor".into(),
         tools::AgentMessageMode::Queue,
         &tokio_util::sync::CancellationToken::new(),
@@ -1089,7 +1112,10 @@ async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_ch
         }])
     };
     let root_script = Mutex::new(Some(vec![
-        tool("spawn_agent", json!({"task_name":"worker","message":"background"})),
+        tool(
+            "spawn_agent",
+            json!({"task_name":"worker","message":"background"}),
+        ),
         tool("wait_agent", json!({"timeout_ms":30000})),
         sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(),
@@ -1209,9 +1235,13 @@ async fn completed_child_keeps_resident_slot_until_actor_and_writer_stop() {
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    spawn_v2(&c, "child".into(), &tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap();
+    spawn_v2(
+        &c,
+        "child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if c.snapshots()
@@ -1301,12 +1331,13 @@ async fn load_large_legacy_tree_declares_direct_parents_without_resident_childre
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    let child = spawn_v2(&c, 
-            "seed child".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &c,
+        "seed child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if c.snapshots()
@@ -1508,17 +1539,20 @@ async fn child_reuse_waits_for_real_outer_writer_receipt() {
         f.started.notified().await;
         let h = f.handles.lock().unwrap()[0].clone();
         let c = h.subagent_control().unwrap();
-        let child = spawn_v2(&c, 
-                "first turn".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &c,
+            "first turn".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         first.notified().await;
         let _ = r.collect().await;
         let gate = r.gate();
         gate.pause();
-        send_v2(&c, &child.canonical_path,
+        send_v2(
+            &c,
+            &child.canonical_path,
             "second turn".into(),
             tools::AgentMessageMode::Queue,
             &tokio_util::sync::CancellationToken::new(),
@@ -1587,12 +1621,13 @@ async fn generic_client_child_permission_uses_known_root_and_child_tool_display_
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    let child = spawn_v2(&c, 
-            "generic child".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &c,
+        "generic child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     start.notified().await;
     f.release.notify_one();
     r.wait_id(&prompt).await;
@@ -1690,11 +1725,17 @@ async fn child_writer_failure_retains_credit_and_close_retry_retires_owner() {
         f.started.notified().await;
         let h = f.handles.lock().unwrap()[0].clone();
         let c = h.subagent_control().unwrap();
-        let child = spawn_v2(&c, "first".into(), &tokio_util::sync::CancellationToken::new())
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &c,
+            "first".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         first.notified().await;
-        send_v2(&c, &child.canonical_path,
+        send_v2(
+            &c,
+            &child.canonical_path,
             "must never run".into(),
             tools::AgentMessageMode::Queue,
             &tokio_util::sync::CancellationToken::new(),
@@ -1791,7 +1832,8 @@ async fn identical_provider_call_ids_are_scoped_to_root_and_each_child() {
         let h = f.handles.lock().unwrap()[0].clone();
         let c = h.subagent_control().unwrap();
         for n in 0..2 {
-            spawn_v2(&c, 
+            spawn_v2(
+                &c,
                 format!("child {n}"),
                 &tokio_util::sync::CancellationToken::new(),
             )
@@ -1905,11 +1947,12 @@ async fn disabled_new_child_is_rejected_before_sampler_construction() {
     let c = h.subagent_control().unwrap();
     let catalog = f.catalogs.lock().unwrap()[0].clone();
     catalog.set_provider_disabled("local", true);
-    let result = spawn_v2(&c, 
-            "disabled child".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
+    let result = spawn_v2(
+        &c,
+        "disabled child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(
         made.load(std::sync::atomic::Ordering::SeqCst),
@@ -1917,7 +1960,8 @@ async fn disabled_new_child_is_rejected_before_sampler_construction() {
         "disabled directory must prevent discovery/sampler construction"
     );
     catalog.set_provider_disabled("local", false);
-    spawn_v2(&c, 
+    spawn_v2(
+        &c,
         "enabled child".into(),
         &tokio_util::sync::CancellationToken::new(),
     )
@@ -1945,7 +1989,8 @@ async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child()
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    spawn_v2(&c, 
+    spawn_v2(
+        &c,
         "sixteenth resident".into(),
         &tokio_util::sync::CancellationToken::new(),
     )
@@ -1967,12 +2012,13 @@ async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child()
     })
     .await
     .unwrap();
-    assert!(spawn_v2(&c, 
-            "seventeenth child".into(),
-            &tokio_util::sync::CancellationToken::new()
-        )
-        .await
-        .is_err());
+    assert!(spawn_v2(
+        &c,
+        "seventeenth child".into(),
+        &tokio_util::sync::CancellationToken::new()
+    )
+    .await
+    .is_err());
     assert!(r
         .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
         .await
@@ -2024,7 +2070,8 @@ async fn completed_child_history(
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    spawn_v2(&c, 
+    spawn_v2(
+        &c,
         "historical child".into(),
         &tokio_util::sync::CancellationToken::new(),
     )
@@ -2571,7 +2618,8 @@ async fn fix1_generic_history(
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let c = h.subagent_control().unwrap();
-    spawn_v2(&c, 
+    spawn_v2(
+        &c,
         "many small child chunks".into(),
         &tokio_util::sync::CancellationToken::new(),
     )
@@ -2880,19 +2928,21 @@ async fn fix1_restore_slot_stolen_by_real_child_preserves_registry_and_admission
         .await
         .expect("old actor and writer stopped before resource cleanup gate");
     let control = other.subagent_control().unwrap();
-    spawn_v2(&control, 
-            "steal released resident slot".into(),
-            &tokio_util::sync::CancellationToken::new(),
+    spawn_v2(
+        &control,
+        "steal released resident slot".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        spawn_v2(
+            &control,
+            "over limit".into(),
+            &tokio_util::sync::CancellationToken::new()
         )
         .await
-        .unwrap();
-    assert!(
-        spawn_v2(&control, 
-                "over limit".into(),
-                &tokio_util::sync::CancellationToken::new()
-            )
-            .await
-            .is_err(),
+        .is_err(),
         "actual root plus child exhaust the two real slots"
     );
     release.notify_one();
@@ -3014,12 +3064,13 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let control = h.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "child held".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "child held".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let sender = h.frozen_event_sender_for_test().unwrap();
     // The child supervisor processes PromptStarted before forwarding this text.
     // Its root declaration is now in the prefix covered by the pump checkpoint.
@@ -3102,7 +3153,7 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
                     source: Some(source),
                     generation,
                     agent_id: child.agent_id.clone(),
-            correlation: test_correlation(&child.agent_id),
+                    correlation: test_correlation(&child.agent_id),
                     event: Box::new(shell::SessionEvent::HistoryPosition {
                         before_assistant_ordinal: 0,
                     }),
@@ -3196,12 +3247,13 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
     f.started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
     let control = h.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "child held".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "child held".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     child_started.notified().await;
     let sender = h.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
@@ -3441,14 +3493,13 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
         .await;
     root_started.notified().await;
     let h = f.handles.lock().unwrap()[0].clone();
-    let child = spawn_v2(&h
-        .subagent_control()
-        .unwrap(), 
-            "child held".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &h.subagent_control().unwrap(),
+        "child held".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     child_started.notified().await;
     let sender = h.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
@@ -3713,14 +3764,13 @@ async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
         .await;
     root_started.notified().await;
     let handle = f.handles.lock().unwrap()[0].clone();
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "child held".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "child held".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     child_started.notified().await;
     let sender = handle.frozen_event_sender_for_test().unwrap();
     let (_, _, wire_id) = child_turn_source(&handle, &child.agent_id).await;
@@ -3885,14 +3935,13 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
         .await;
     root_started.notified().await;
     let handle = f.handles.lock().unwrap()[0].clone();
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "child held".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "child held".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     child_started.notified().await;
     let sender = handle.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
@@ -4809,12 +4858,13 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
     };
     let (mut rig, handle, root) = native_v1_holding_root(limits).await;
     let control = handle.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "child announced".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "child announced".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let sender = handle.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
     sender
@@ -5019,12 +5069,13 @@ async fn fix1_v2_live_child_body_survives_partial_notify() {
     };
     let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V2, limits).await;
     let control = handle.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "child announced".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "child announced".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let sender = handle.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
     sender
@@ -5177,12 +5228,13 @@ async fn fix1_v2_live_child_body_survives_partial_notify() {
 async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
     let (mut rig, handle, root) = native_v1_holding_root(acp::ServerLimits::default()).await;
     let control = handle.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "child journal".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "child journal".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let sender = handle.frozen_event_sender_for_test().unwrap();
     let (done, ack) = tokio::sync::oneshot::channel();
     sender
@@ -5452,14 +5504,13 @@ async fn task3b_start_association_and_body_retry_exact_envelope() {
                 }
                 let (mut rig, handle, root) =
                     holding_root(flavor, native, acp::ServerLimits::default()).await;
-                let child = spawn_v2(&handle
-                    .subagent_control()
-                    .unwrap(), 
-                        "txn child".into(),
-                        &tokio_util::sync::CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap();
+                let child = spawn_v2(
+                    &handle.subagent_control().unwrap(),
+                    "txn child".into(),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
                 let (mut source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
                 pump_checkpoint(&handle).await;
                 source.owner.turn_id = Some("task3b-next".into());
@@ -5474,7 +5525,7 @@ async fn task3b_start_association_and_body_retry_exact_envelope() {
                     source: Some(source.clone()),
                     generation: generation + 1,
                     agent_id: child.agent_id.clone(),
-            correlation: test_correlation(&child.agent_id),
+                    correlation: test_correlation(&child.agent_id),
                     event: Box::new(shell::SessionEvent::PromptStarted {
                         prompt_id: "task3b-next".into(),
                         text: "TASK3B_INPUT".into(),
@@ -5543,14 +5594,13 @@ async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_re
     for flavor in [ProtocolFlavor::V1] {
         let (mut rig, handle, root) =
             holding_root(flavor, false, acp::ServerLimits::default()).await;
-        let child = spawn_v2(&handle
-            .subagent_control()
-            .unwrap(), 
-                "completion".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &handle.subagent_control().unwrap(),
+            "completion".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
         pump_checkpoint(&handle).await;
         acp::script_child_notify_faults(&handle.session_path(), vec![true]);
@@ -5604,14 +5654,13 @@ async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_re
 async fn task3b_stateful_multi_update_keeps_terminal_snapshot_suffix_and_receipt() {
     let (mut rig, handle, root) =
         native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "terminal".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "terminal".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
     pump_checkpoint(&handle).await;
     acp::script_child_notify_faults(&handle.session_path(), vec![false, true]);
@@ -5681,14 +5730,13 @@ async fn task3b_child_terminal_old_snapshot_survives_partial_send_retry() {
     use base64::Engine;
     let (mut rig, handle, root) =
         native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "terminal old snapshot".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "terminal old snapshot".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
     pump_checkpoint(&handle).await;
     let (first_receipt, first_rx) = shell::SubagentWriteReceipt::channel();
@@ -5792,14 +5840,13 @@ async fn task3b_child_terminal_old_snapshot_survives_partial_send_retry() {
 async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
     let (mut rig, handle, root) =
         native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "terminal budget".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "terminal budget".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, wire_id) = child_turn_source(&handle, &child.agent_id).await;
     settle_live_native_child(
         &mut rig,
@@ -5821,7 +5868,7 @@ async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
                 source: Some(source.clone()),
                 generation,
                 agent_id: child.agent_id.clone(),
-            correlation: test_correlation(&child.agent_id),
+                correlation: test_correlation(&child.agent_id),
                 event: Box::new(shell::SessionEvent::ToolOutputBytes {
                     call_id: "budget-terminal".into(),
                     name: "bash".into(),
@@ -5870,14 +5917,13 @@ async fn task3b_actual_writer_failure_settles_child_even_when_journal_close_fail
         Some(writer.clone()),
     )
     .await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "writer failure".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "writer failure".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     pump_checkpoint(&handle).await;
     acp::fail_next_journal_appends(&handle.session_path(), 100);
@@ -5926,14 +5972,13 @@ async fn task3b_actual_writer_failure_settles_child_even_when_journal_close_fail
 async fn task3b_retains_large_committed_source_metadata_until_child_retirement() {
     let (mut rig, handle, root) =
         native_holding_root(ProtocolFlavor::V1, acp::ServerLimits::default()).await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "metadata".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "metadata".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (mut source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
     pump_checkpoint(&handle).await;
@@ -5990,14 +6035,13 @@ async fn task3b_first_announcement_rejection_recovers_same_envelope() {
         let (mut rig, handle, root) =
             holding_root(flavor, native, acp::ServerLimits::default()).await;
         let rejected = acp::script_child_notify_faults(&handle.session_path(), vec![true]);
-        let _child = spawn_v2(&handle
-            .subagent_control()
-            .unwrap(), 
-                "FIRST_ANNOUNCEMENT".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let _child = spawn_v2(
+            &handle.subagent_control().unwrap(),
+            "FIRST_ANNOUNCEMENT".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let cell = rig.gateway().lifecycle().session(&root).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while cell.consumer_failure().is_none() {
@@ -6092,12 +6136,13 @@ async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
         )
         .await;
         let control = handle.subagent_control().unwrap();
-        let parent = spawn_v2(&control, 
-                "nested parent".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let parent = spawn_v2(
+            &control,
+            "nested parent".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let (parent_source, parent_generation, parent_wire) =
             child_turn_source(&handle, &parent.agent_id).await;
         let tree = control.associations(None).await.unwrap();
@@ -6348,7 +6393,8 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
     .expect("small-budget root startup must make progress");
     let child = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        spawn_v2(&handle.subagent_control().unwrap(), 
+        spawn_v2(
+            &handle.subagent_control().unwrap(),
             "config allocation".into(),
             &tokio_util::sync::CancellationToken::new(),
         ),
@@ -6443,14 +6489,13 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
         ..Default::default()
     };
     let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V1, limits).await;
-    let child = spawn_v2(&handle
-        .subagent_control()
-        .unwrap(), 
-            "bounded append".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &handle.subagent_control().unwrap(),
+        "bounded append".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
     let marker = format!("BOUNDED_APPEND:{}", "x".repeat(8192));
@@ -6581,14 +6626,13 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             Some(writer.clone()),
         )
         .await;
-        let child = spawn_v2(&handle
-            .subagent_control()
-            .unwrap(), 
-                "close-drop".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &handle.subagent_control().unwrap(),
+            "close-drop".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
         child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
         acp::script_child_notify_faults(&handle.session_path(), vec![true; 1000]);
@@ -6599,7 +6643,7 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
                 source: Some(source.clone()),
                 generation,
                 agent_id: child.agent_id.clone(),
-            correlation: test_correlation(&child.agent_id),
+                correlation: test_correlation(&child.agent_id),
                 event: Box::new(shell::SessionEvent::TextDelta {
                     text: "PREPARE_CLOSE".into(),
                 }),
@@ -6628,7 +6672,7 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
                 source: Some(source.clone()),
                 generation: generation + 1,
                 agent_id: child.agent_id.clone(),
-            correlation: test_correlation(&child.agent_id),
+                correlation: test_correlation(&child.agent_id),
                 event: Box::new(shell::SessionEvent::PromptStarted {
                     prompt_id: "close-drop-after-stop".into(),
                     text: "projection receipt fixture".into(),
@@ -6642,7 +6686,7 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
                 written: Some(receipt),
                 source: Some(source),
                 generation: generation + 1,
-            correlation: test_correlation(&child.agent_id),
+                correlation: test_correlation(&child.agent_id),
 
                 agent_id: child.agent_id.clone(),
                 event: Box::new(shell::SessionEvent::TextDelta {
@@ -6731,12 +6775,13 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
         let (mut rig, handle, root) =
             holding_root(flavor, native, acp::ServerLimits::default()).await;
         let control = handle.subagent_control().unwrap();
-        let child = spawn_v2(&control, 
-                "PRESERVED_CHILD_TITLE".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &control,
+            "PRESERVED_CHILD_TITLE".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let (_, _, wire) = child_turn_source(&handle, &child.agent_id).await;
         pump_checkpoint(&handle).await;
         rig.collect().await;
@@ -6899,12 +6944,13 @@ async fn child_next_sample_waits_for_actual_outer_bash_output() {
             .expect("root sample starts");
         let handle = factory.handles.lock().unwrap()[0].clone();
         let children = handle.subagent_control().unwrap();
-        let child = spawn_v2(&children, 
-                "child barrier".into(),
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let child = spawn_v2(
+            &children,
+            "child barrier".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         timeout(Duration::from_secs(10), first.notified())
             .await
             .expect("child sample starts");
@@ -7074,9 +7120,13 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
                 .expect("root sample starts");
             let handle = factory.handles.lock().unwrap()[0].clone();
             let children = handle.subagent_control().unwrap();
-            let child = spawn_v2(&children, "child background".into(), &CancellationToken::new())
-                .await
-                .unwrap();
+            let child = spawn_v2(
+                &children,
+                "child background".into(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
             timeout(Duration::from_secs(10), first.notified())
                 .await
                 .expect("child sample starts");
@@ -7119,13 +7169,15 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
                 .expect("background Bash call is visible")
                 .to_owned();
             if after_next_turn {
-                send_v2(&children, &child.canonical_path,
-                        "next child turn".into(),
-                        tools::AgentMessageMode::Queue,
-                        &CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap();
+                send_v2(
+                    &children,
+                    &child.canonical_path,
+                    "next child turn".into(),
+                    tools::AgentMessageMode::Queue,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
                 timeout(Duration::from_secs(10), next.notified())
                     .await
                     .expect("next child turn starts");
@@ -7334,13 +7386,15 @@ async fn child_background_output_survives_compaction_in_its_turn() {
             .unwrap();
         for index in 0..5 {
             if index > 0 {
-                send_v2(&children, &child.canonical_path,
-                        format!("seed {index}"),
-                        tools::AgentMessageMode::Queue,
-                        &CancellationToken::new(),
-                    )
-                    .await
-                    .unwrap();
+                send_v2(
+                    &children,
+                    &child.canonical_path,
+                    format!("seed {index}"),
+                    tools::AgentMessageMode::Queue,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
             }
             timeout(Duration::from_secs(10), seed_started.notified())
                 .await
@@ -7360,13 +7414,15 @@ async fn child_background_output_survives_compaction_in_its_turn() {
             .await
             .expect("seed child turn completes");
         }
-        send_v2(&children, &child.canonical_path,
-                "launch background and compact".into(),
-                tools::AgentMessageMode::Queue,
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        send_v2(
+            &children,
+            &child.canonical_path,
+            "launch background and compact".into(),
+            tools::AgentMessageMode::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         timeout(Duration::from_secs(10), bash_started.notified())
             .await
             .expect("background child turn starts");
@@ -7500,12 +7556,13 @@ async fn v2_child_write_timeout_retains_later_accepted_events_for_close_retry() 
     )
     .await;
     let control = handle.subagent_control().unwrap();
-    let child = spawn_v2(&control, 
-            "timeout child".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &control,
+        "timeout child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     pump_checkpoint(&handle).await;
     let sender = handle.frozen_event_sender_for_test().unwrap();
@@ -7798,12 +7855,13 @@ async fn v1_written_root_barrier_progresses_while_later_child_write_is_blocked()
         .expect("root sample starts");
     let handle = factory.handles.lock().unwrap()[0].clone();
     let children = handle.subagent_control().unwrap();
-    let child = spawn_v2(&children, 
-            "later child".into(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let child = spawn_v2(
+        &children,
+        "later child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     timeout(Duration::from_secs(10), child_started.notified())
         .await
         .expect("child sample starts");

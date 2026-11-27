@@ -502,6 +502,7 @@ impl PermissionPolicy {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_path_layer(
         rules: &[CompiledRule],
         offset: usize,
@@ -682,11 +683,13 @@ impl PermissionPolicy {
             Some(segments) if segments.is_empty() => {
                 Self::evaluate_bash_segment_layer(rules, offset, "")
             }
-            Some(segments) => combine_evaluations(segments.into_iter().map(|segment| PolicyEvaluation {
-                verdict: Self::evaluate_bash_segment_layer(rules, offset, &segment),
-                ask_matches: Vec::new(),
-            }))
-            .verdict,
+            Some(segments) => {
+                combine_evaluations(segments.into_iter().map(|segment| PolicyEvaluation {
+                    verdict: Self::evaluate_bash_segment_layer(rules, offset, &segment),
+                    ask_matches: Vec::new(),
+                }))
+                .verdict
+            }
         }
     }
 
@@ -1626,8 +1629,7 @@ mod tests {
         assert!(matches!(ev.verdict, Some(PolicyVerdict::Ask(_))));
         assert_eq!(ev.ask_matches.len(), 2);
         assert_ne!(
-            ev.ask_matches[0].rule_index,
-            ev.ask_matches[1].rule_index,
+            ev.ask_matches[0].rule_index, ev.ask_matches[1].rule_index,
             "layered ask_matches must preserve disjoint global rule indices"
         );
     }
@@ -1648,7 +1650,10 @@ mod tests {
             Some(PolicyVerdict::Allow)
         );
         assert_eq!(
-            bash_echo_only.evaluate(&ToolAccess::Bash("echo ok && rm -rf /tmp/target".into()), cwd),
+            bash_echo_only.evaluate(
+                &ToolAccess::Bash("echo ok && rm -rf /tmp/target".into()),
+                cwd
+            ),
             None,
             "compound bash command with uncovered segment must not be auto-allowed"
         );
@@ -1662,7 +1667,10 @@ mod tests {
         let path = cwd.join("src/lib.rs");
         assert_eq!(
             read_all_only
-                .evaluate_all(&[ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)], cwd)
+                .evaluate_all(
+                    &[ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)],
+                    cwd
+                )
                 .verdict,
             None,
             "Allow(Read) must not auto-allow multi-access tool containing Edit"
@@ -1696,7 +1704,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             allow_edit
-                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .evaluate_all(
+                    &[
+                        ToolAccess::Read(Some(target.clone())),
+                        ToolAccess::Edit(target.clone())
+                    ],
+                    cwd
+                )
                 .verdict,
             Some(PolicyVerdict::Allow),
             "Allow(Edit) must auto-allow search_replace when Read has no explicit rule"
@@ -1722,7 +1736,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             deny_read_allow_edit
-                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .evaluate_all(
+                    &[
+                        ToolAccess::Read(Some(target.clone())),
+                        ToolAccess::Edit(target.clone())
+                    ],
+                    cwd
+                )
                 .verdict,
             Some(PolicyVerdict::Deny(_))
         ));
@@ -1742,7 +1762,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             ask_read_allow_edit
-                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target)], cwd)
+                .evaluate_all(
+                    &[
+                        ToolAccess::Read(Some(target.clone())),
+                        ToolAccess::Edit(target)
+                    ],
+                    cwd
+                )
                 .verdict,
             Some(PolicyVerdict::Ask(_))
         ));

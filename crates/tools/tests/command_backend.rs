@@ -1987,3 +1987,129 @@ async fn kill_all_signals_term_ignoring_commands_together() {
         .expect("kill_all did not finish")
         .expect("kill task");
 }
+
+#[tokio::test]
+async fn external_background_bash_writes_task_log_store_for_paginated_output() {
+    struct MockExternalHandle {
+        done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandHandle for MockExternalHandle {
+        async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+            self.done.notified().await;
+            Ok(tools::CommandExit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                shell: None,
+            })
+        }
+
+        async fn output(&self, _tail: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+            let mut out = CommandOutput::empty(OutputView::Snapshot);
+            let data = b"external-line-1\nexternal-line-2\n".to_vec();
+            out.stdout_total = data.len();
+            out.stdout = data;
+            Ok(out)
+        }
+
+        async fn kill(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+
+        fn request_kill(&self) {}
+
+        async fn release(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+    }
+
+    struct MockExternalBackend {
+        done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandBackend for MockExternalBackend {
+        fn accepts_shell_wrapper(&self) -> bool {
+            false
+        }
+
+        async fn spawn(
+            &self,
+            _spec: CommandSpec,
+            _cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+            Ok(Arc::new(MockExternalHandle {
+                done: Arc::clone(&self.done),
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("session.jsonl"),
+            tools::TaskLogConfig {
+                task_limit_bytes: 1024,
+                session_limit_bytes: 4096,
+                writer_queue_capacity: 16,
+            },
+        )
+        .unwrap(),
+    );
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(Arc::clone(&store)));
+    let done = Arc::new(Notify::new());
+    let state = Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf())));
+    let tool = bash_tool(
+        state,
+        Arc::clone(&tasks),
+        Arc::new(MockExternalBackend {
+            done: Arc::clone(&done),
+        }),
+    );
+    let run = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "echo external".into(),
+                description: None,
+                timeout: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(run.ok, "{}", run.prompt_text);
+    let task_id = run
+        .prompt_text
+        .lines()
+        .find_map(|line| line.strip_prefix("task_id: "))
+        .expect("task_id line")
+        .to_string();
+    done.notify_one();
+    let _ = tasks.wait_all(std::slice::from_ref(&task_id), 5_000).await;
+
+    let output_tool = TaskOutputTool {
+        tasks: Arc::clone(&tasks),
+    };
+    let page_res = output_tool
+        .run(
+            &ctx(dir.path()),
+            TaskOutputArgs {
+                task_ids: vec![task_id.clone()],
+                timeout: None,
+                offset: Some(0),
+                length: Some(64),
+            },
+        )
+        .await;
+    assert!(
+        page_res.ok && page_res.prompt_text.contains("external-line-1"),
+        "{}",
+        page_res.prompt_text
+    );
+    let snap = store.record_snapshot(&task_id).expect("log store snapshot");
+    assert!(snap.output_bytes > 0);
+    store.quiesce_for_delete().await;
+}

@@ -1184,5 +1184,3 @@ fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_rep
         "show_rewind_report must emit background task taint advisory, got: {entries:?}"
     );
 }
-
-

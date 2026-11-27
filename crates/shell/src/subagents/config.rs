@@ -151,11 +151,7 @@ impl PersistedSessionPolicy {
             bash_enforcement: bash_enforcement_name(policy.bash_enforcement).to_string(),
             sandbox_available: policy.sandbox_available,
             rules: policy.policy.source_rules(),
-            rule_layers: if layers.len() > 1 {
-                layers
-            } else {
-                Vec::new()
-            },
+            rule_layers: if layers.len() > 1 { layers } else { Vec::new() },
         }
     }
 

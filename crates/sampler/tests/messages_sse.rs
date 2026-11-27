@@ -882,9 +882,11 @@ fn redacted_thinking_item_limit_is_enforced() {
 
 #[test]
 fn emits_tool_done_on_content_block_stop_before_message_stop() {
-    let mut acc = sampler::MessagesAccumulator::new(
-        ProviderScope::new(ApiBackend::Messages, "anthropic", "claude"),
-    );
+    let mut acc = sampler::MessagesAccumulator::new(ProviderScope::new(
+        ApiBackend::Messages,
+        "anthropic",
+        "claude",
+    ));
     acc.apply(
         "content_block_start",
         &serde_json::json!({"index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "list_dir"}}),
@@ -893,10 +895,9 @@ fn emits_tool_done_on_content_block_stop_before_message_stop() {
         "content_block_delta",
         &serde_json::json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"target_directory\":\".\"}"}}),
     ).unwrap();
-    let deltas = acc.apply(
-        "content_block_stop",
-        &serde_json::json!({"index": 0}),
-    ).unwrap();
+    let deltas = acc
+        .apply("content_block_stop", &serde_json::json!({"index": 0}))
+        .unwrap();
     assert_eq!(deltas.len(), 1);
     match &deltas[0] {
         sampler::Delta::ToolDone { index, call } => {
@@ -905,8 +906,7 @@ fn emits_tool_done_on_content_block_stop_before_message_stop() {
             assert_eq!(call.name, "list_dir");
             assert_eq!(call.arguments, r#"{"target_directory":"."}"#);
         }
-        other => panic!("expected ToolDone, got {:?}", other),
+        other => panic!("expected ToolDone, got {other:?}"),
     }
     assert!(!acc.stopped);
 }
-

@@ -3725,11 +3725,10 @@ task_log_session_limit_mib = 100
             protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
         )
         .expect("session_wiring");
-        assert_eq!(wiring.background_task_auto_wake, false);
+        assert!(!wiring.background_task_auto_wake);
         assert_eq!(wiring.task_log_limit_bytes, Some(10 * 1024 * 1024));
         assert_eq!(wiring.session_log_limit_bytes, Some(100 * 1024 * 1024));
     }
-
 
     #[test]
     fn follow_up_behavior_defaults_to_queue() {

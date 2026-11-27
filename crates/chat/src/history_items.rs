@@ -1051,49 +1051,66 @@ fn missing_tool_repairs(
         }
         if let Some(batch) = owners[index].tool_batch.as_ref() {
             let mut occupied = std::collections::HashSet::new();
-            let mut end = index + 1;
-            while items.get(end).is_some_and(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Reasoning(_)
+            let mut scan = index + 1;
+            let mut last_result_end = index + 1;
+            let mut saw_following_content = false;
+            loop {
+                match items.get(scan) {
+                    Some(
+                        ConversationItem::Reasoning(_)
                         | ConversationItem::BackendToolCall(_)
                         | ConversationItem::SessionMeta(_)
-                        | ConversationItem::Route(_)
-                        | ConversationItem::BackgroundTaskNotice(_)
-                        | ConversationItem::AgentMessage(_)
-                        | ConversationItem::ToolResult(_)
-                )
-            }) {
-                if matches!(items[end], ConversationItem::ToolResult(_)) {
-                    if let Some(binding) = owners[end].tool_result_binding.as_ref() {
-                        if binding.batch_id == batch.batch_id {
-                            occupied.insert((binding.assistant_offset, binding.raw_index));
+                        | ConversationItem::Route(_),
+                    ) => {
+                        scan += 1;
+                    }
+                    Some(
+                        ConversationItem::BackgroundTaskNotice(_)
+                        | ConversationItem::AgentMessage(_),
+                    ) => {
+                        saw_following_content = true;
+                        scan += 1;
+                    }
+                    Some(ConversationItem::ToolResult(_)) => {
+                        if let Some(binding) = owners[scan].tool_result_binding.as_ref() {
+                            if binding.batch_id == batch.batch_id {
+                                occupied.insert((binding.assistant_offset, binding.raw_index));
+                            }
+                        }
+                        last_result_end = scan + 1;
+                        scan += 1;
+                    }
+                    Some(_) => {
+                        saw_following_content = true;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if include_trailing || saw_following_content {
+                for entry in &batch.entries {
+                    if entry.selected
+                        && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
+                    {
+                        if let Some(display_id) = &entry.display_id {
+                            repairs.push((
+                                last_result_end,
+                                entry.provider_call_id.clone(),
+                                Some(crate::ToolResultBinding {
+                                    version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
+                                    batch_id: batch.batch_id.clone(),
+                                    assistant_offset: entry.assistant_offset,
+                                    raw_index: entry.raw_index,
+                                    display_id: display_id.clone(),
+                                    provider_call_id: entry.provider_call_id.clone(),
+                                    source: crate::ToolResultSource::Synthetic,
+                                }),
+                            ));
                         }
                     }
                 }
-                end += 1;
             }
-            for entry in &batch.entries {
-                if entry.selected && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
-                {
-                    if let Some(display_id) = &entry.display_id {
-                        repairs.push((
-                            end,
-                            entry.provider_call_id.clone(),
-                            Some(crate::ToolResultBinding {
-                                version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
-                                batch_id: batch.batch_id.clone(),
-                                assistant_offset: entry.assistant_offset,
-                                raw_index: entry.raw_index,
-                                display_id: display_id.clone(),
-                                provider_call_id: entry.provider_call_id.clone(),
-                                source: crate::ToolResultSource::Synthetic,
-                            }),
-                        ));
-                    }
-                }
-            }
-            index = end;
+            index = scan;
             continue;
         }
         if assistant.tool_calls.is_empty() {
@@ -1114,8 +1131,7 @@ fn missing_tool_repairs(
                     scan += 1;
                 }
                 Some(
-                    ConversationItem::BackgroundTaskNotice(_)
-                    | ConversationItem::AgentMessage(_),
+                    ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_),
                 ) => {
                     saw_following_content = true;
                     scan += 1;
@@ -1405,5 +1421,94 @@ mod tests {
         );
         drop(snapshot);
         assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    }
+
+    #[test]
+    fn v4_tool_batch_repairs_respect_include_trailing_and_insert_before_agent_message() {
+        let asst = ConversationItem::assistant(
+            "calling",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let batch = crate::ToolBatchRecord {
+            version: crate::TOOL_BATCH_IDENTITY_VERSION,
+            batch_id: "b:ns:1".into(),
+            turn_id: "t1".into(),
+            executor_id: "e1".into(),
+            history_epoch: 0,
+            mode: crate::ToolBatchMode::Normal,
+            assistant_count: 1,
+            entries: vec![crate::ToolBatchCallEntry {
+                assistant_offset: 0,
+                raw_index: 0,
+                provider_call_id: "c1".into(),
+                selected: true,
+                display_id: Some("tool:v4:ns:1:e1:0:1".into()),
+                sequence: Some(1),
+            }],
+        };
+        let trailing_only = vec![ConversationItem::system("sys"), asst.clone()];
+        let owners_trailing = vec![
+            SlotOwner {
+                _content: None,
+                proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
+            },
+            SlotOwner {
+                _content: None,
+                proof: None,
+                tool_batch: Some(batch.clone()),
+                tool_result_binding: None,
+            },
+        ];
+        assert!(missing_tool_repairs(&trailing_only, &owners_trailing, false).is_empty());
+
+        let with_agent_msg = vec![
+            ConversationItem::system("sys"),
+            asst,
+            ConversationItem::AgentMessage(protocol::AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m1".into(),
+                sender_session_id: "s-parent".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "s-child".into(),
+                recipient_path: "/root/worker".into(),
+                kind: protocol::AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "wake".into(),
+                truncated: false,
+            }),
+        ];
+        let owners_with_msg = vec![
+            SlotOwner {
+                _content: None,
+                proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
+            },
+            SlotOwner {
+                _content: None,
+                proof: None,
+                tool_batch: Some(batch),
+                tool_result_binding: None,
+            },
+            SlotOwner {
+                _content: None,
+                proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
+            },
+        ];
+        let repairs = missing_tool_repairs(&with_agent_msg, &owners_with_msg, false);
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(
+            repairs[0].0, 2,
+            "must insert synthetic result before AgentMessage"
+        );
     }
 }

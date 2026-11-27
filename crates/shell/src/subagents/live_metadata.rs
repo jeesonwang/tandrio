@@ -153,7 +153,10 @@ fn selected_bound(
                         current.value_selected = if current.root {
                             matches!(
                                 name.as_str(),
-                                "version" | "root_session_id" | "parent_session_id" | "history_only"
+                                "version"
+                                    | "root_session_id"
+                                    | "parent_session_id"
+                                    | "history_only"
                             )
                         } else {
                             matches!(

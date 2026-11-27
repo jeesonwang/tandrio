@@ -665,6 +665,7 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+#[allow(dead_code)]
 pub(crate) type ExecEnv = TurnExecution;
 
 pub(crate) struct TurnStart {
@@ -770,10 +771,8 @@ pub(crate) async fn process_conversation_turn(
                 .set_last_committed_prompt_index(Some(index));
             ctx.rewind.ensure_prompt_open(index);
         }
-    } else {
-        if let Ok(mut turn) = ctx.change_turn.lock() {
-            *turn = String::new();
-        }
+    } else if let Ok(mut turn) = ctx.change_turn.lock() {
+        *turn = String::new();
     }
     let turn_owner_index = prompt_index.unwrap_or(0);
     let turn_owner = protocol::ExecutionOwner {
@@ -785,7 +784,8 @@ pub(crate) async fn process_conversation_turn(
                 .unwrap_or_else(|| target.prompt_id.clone()),
         ),
     };
-    ctx.permission.bind_turn(&turn_owner, turn_owner_index, &cancel);
+    ctx.permission
+        .bind_turn(&turn_owner, turn_owner_index, &cancel);
     let interaction = ctx.bridge.interaction();
     if let Some(interaction) = &interaction {
         interaction.bind_turn(&turn_owner, turn_owner_index, &cancel);
@@ -801,11 +801,7 @@ pub(crate) async fn process_conversation_turn(
     };
     ctx.events.set_turn(&target.prompt_id);
     if let Some(index) = prompt_index {
-        if let Err(error) = ctx
-            .chat
-            .associate_prompt_id(&target.prompt_id, index)
-            .await
-        {
+        if let Err(error) = ctx.chat.associate_prompt_id(&target.prompt_id, index).await {
             return persistence_outcome(&ctx.events, error);
         }
         if !input.is_background_wake {
@@ -1041,11 +1037,8 @@ pub(crate) async fn process_conversation_turn(
             drainer.on_sampling_submitted(&agent_message_ids);
         }
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch = (!ctx.events.is_reliable()).then_some((
-            &ctx,
-            &exec,
-            &mut stream_dispatcher,
-        ));
+        let stream_dispatch =
+            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &mut stream_dispatcher));
         let mut response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -3224,8 +3217,7 @@ mod tests {
                         let mut drained = Vec::new();
                         let mut kept = Vec::new();
                         for env in inbox.drain(..) {
-                            if env.timing == MockTiming::Queue
-                                || (one_only && !drained.is_empty())
+                            if env.timing == MockTiming::Queue || (one_only && !drained.is_empty())
                             {
                                 kept.push(env);
                             } else {
@@ -3287,12 +3279,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agent_wake_drains_inbox_with_delivery_timing_user_priority_idle_guard_and_budget() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex;
+        use crate::session::NextAgentTurn;
         use mock_inbox::{MockDrainer, MockTiming};
         use protocol::ToolCall;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
         use tokio::sync::Notify;
-        use crate::session::NextAgentTurn;
 
         // 1. Test direct spawn_turn_supervisor for AgentWake: empty drain, error drain, normal wake + compaction retry + on_sampling_submitted
         let dir = tempfile::tempdir().unwrap();
@@ -3318,8 +3310,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd
-                {
+                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
                     let _ = respond_to.send(None);
                 }
             }
@@ -3503,7 +3494,11 @@ mod tests {
             "AgentWake must never insert synthetic User"
         );
         let submitted = drainer.submitted_message_ids.lock().unwrap().clone();
-        assert_eq!(submitted.len(), 1, "must not call on_sampling_submitted before compaction retry: {submitted:?}");
+        assert_eq!(
+            submitted.len(),
+            1,
+            "must not call on_sampling_submitted before compaction retry: {submitted:?}"
+        );
         assert_eq!(submitted[0], vec!["msg-wake-1".to_string()]);
 
         // 2. Test SessionActor integration:
@@ -3577,9 +3572,10 @@ mod tests {
             event_correlation: None,
             workspace: None,
         };
-        let agent2 = agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx2.bridge.clone())
-            .build();
+        let agent2 =
+            agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
+                .tools(ctx2.bridge.clone())
+                .build();
         let handle2 = crate::session::spawn(
             agent2,
             ctx2,
@@ -3726,9 +3722,10 @@ mod tests {
             event_correlation: None,
             workspace: None,
         };
-        let agent3 = agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx3.bridge.clone())
-            .build();
+        let agent3 =
+            agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
+                .tools(ctx3.bridge.clone())
+                .build();
         let handle3 = crate::session::spawn(
             agent3,
             ctx3,
@@ -3743,7 +3740,12 @@ mod tests {
         budget_drainer.push(MockTiming::Steer, "m-b2", "extra-steer");
         let p3 = budget_drainer.mint_permit();
         handle3
-            .drain_agent_inbox(true, Some("turn-budget".into()), Some("m-b1".into()), Some(p3))
+            .drain_agent_inbox(
+                true,
+                Some("turn-budget".into()),
+                Some("m-b1".into()),
+                Some(p3),
+            )
             .await
             .unwrap();
         let budget_end = timeout(Duration::from_secs(10), async {
@@ -3765,9 +3767,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_drain_inbox_nested_guards_user_steer_priority_fork_snapshot_and_bash_policy() {
+        use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Mutex, RwLock};
-        use mock_inbox::{MockDrainer, MockTiming};
         use tokio::sync::Notify;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3798,7 +3800,7 @@ mod tests {
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
                     response: ConversationResponse::assistant(
-                        &compacted_summary("manual-compact"),
+                        compacted_summary("manual-compact"),
                         vec![],
                     ),
                 }],
@@ -3863,7 +3865,10 @@ mod tests {
         // 1. SnapshotForFork while idle
         let idle_snap = handle.snapshot_for_fork().await.unwrap();
         assert!(!idle_snap.is_mid_turn);
-        assert_eq!(idle_snap.child_config.reload_spec.version, crate::AGENT_RECORD_VERSION);
+        assert_eq!(
+            idle_snap.child_config.reload_spec.version,
+            crate::AGENT_RECORD_VERSION
+        );
         assert!(idle_snap.child_config.initial_items.is_none());
 
         // Track empty_lease pauses to ensure no double pause when closing safe point
@@ -3929,7 +3934,10 @@ mod tests {
         drainer.push(MockTiming::Queue, "m-queue-stay", "stay queued");
 
         t1_release.notify_one();
-        let outcome = timeout(Duration::from_secs(3), p1_rx).await.unwrap().unwrap();
+        let outcome = timeout(Duration::from_secs(3), p1_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             outcome,
             TurnOutcome::Completed {
@@ -3957,13 +3965,18 @@ mod tests {
         let items = chat.items().await.unwrap();
         let steer_pos = items
             .iter()
-            .position(|it| matches!(it, ConversationItem::User(u) if u.content == "user steer first"))
+            .position(
+                |it| matches!(it, ConversationItem::User(u) if u.content == "user steer first"),
+            )
             .expect("user steer persisted");
         let note_pos = items
             .iter()
             .position(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-note-after-user"))
             .expect("agent note persisted");
-        assert!(steer_pos < note_pos, "user steer must persist before agent Note");
+        assert!(
+            steer_pos < note_pos,
+            "user steer must persist before agent Note"
+        );
 
         handle.set_inject_test_pause(None);
 
@@ -3983,13 +3996,21 @@ mod tests {
             .unwrap();
         assert_eq!(cmp_noop, "");
         assert!(
-            drainer.remaining_ids().contains(&"m-nested-hold".to_string()),
+            drainer
+                .remaining_ids()
+                .contains(&"m-nested-hold".to_string()),
             "DrainAgentInbox(wake_if_idle=false) during compact must not drain inbox"
         );
         compact_release.notify_one();
-        assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+        assert!(timeout(Duration::from_secs(2), cmp_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
         assert!(
-            !drainer.remaining_ids().contains(&"m-nested-hold".to_string()),
+            !drainer
+                .remaining_ids()
+                .contains(&"m-nested-hold".to_string()),
             "idle inbox must flush upon returning to idle after compact"
         );
 
@@ -4014,11 +4035,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rw_noop, "");
-        assert!(drainer.remaining_ids().contains(&"m-rewind-hold".to_string()));
+        assert!(drainer
+            .remaining_ids()
+            .contains(&"m-rewind-hold".to_string()));
         rw_release.notify_one();
-        let _ = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        let _ = timeout(Duration::from_secs(2), rw_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            !drainer.remaining_ids().contains(&"m-rewind-hold".to_string()),
+            !drainer
+                .remaining_ids()
+                .contains(&"m-rewind-hold".to_string()),
             "idle inbox must flush upon returning to idle after rewind"
         );
         handle.set_rewind_test_hold(None);
@@ -4065,22 +4093,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_noop, "");
-        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
+        assert!(drainer
+            .remaining_ids()
+            .contains(&"m-delete-hold".to_string()));
         del_release.notify_one();
         timeout(Duration::from_secs(2), del_rx)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
+        assert!(drainer
+            .remaining_ids()
+            .contains(&"m-delete-hold".to_string()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn text_and_empty_responses_with_continuous_steers_cannot_exceed_max_turns() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex;
         use mock_inbox::{MockDrainer, MockTiming};
         use protocol::ToolCall;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
         async fn run_budgeted_wake(
             max_turns: u32,
@@ -4251,9 +4283,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_agent_wake_isolates_parent_input_and_settles_on_compact_cancel_and_shutdown() {
+        use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
-        use mock_inbox::{MockDrainer, MockTiming};
         use tokio::sync::Notify;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4276,7 +4308,7 @@ mod tests {
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
                     response: ConversationResponse::assistant(
-                        &compacted_summary("compact-i1"),
+                        compacted_summary("compact-i1"),
                         vec![],
                     ),
                 }],
@@ -4358,7 +4390,10 @@ mod tests {
             client_submission: None,
         });
         assert!(matches!(
-            timeout(Duration::from_secs(2), seed_rx).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(2), seed_rx)
+                .await
+                .unwrap()
+                .unwrap(),
             TurnOutcome::Completed { .. }
         ));
         while ev.try_recv().is_ok() {}
@@ -4397,7 +4432,10 @@ mod tests {
         let mut saw_synthetic_in_queue_view = false;
         while let Ok(event) = ev.try_recv() {
             if let SessionEvent::PromptQueueState { queued, .. } = event {
-                if queued.iter().any(|row| row.prompt_id == "t-queued" || row.text.is_empty()) {
+                if queued
+                    .iter()
+                    .any(|row| row.prompt_id == "t-queued" || row.text.is_empty())
+                {
                     saw_synthetic_in_queue_view = true;
                 }
             }
@@ -4413,7 +4451,13 @@ mod tests {
             prompt_id: "t-queued".into(),
             respond_to: take_tx,
         });
-        assert_eq!(timeout(Duration::from_secs(1), take_rx).await.unwrap().unwrap(), None);
+        assert_eq!(
+            timeout(Duration::from_secs(1), take_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
         assert_eq!(permits.load(Ordering::SeqCst), 1);
 
         // Also queue a real user prompt alongside AgentWake, then quiet-drop cancel during Compact.
@@ -4436,7 +4480,10 @@ mod tests {
             quiet_drop: true,
             respond_to: cancel_tx,
         });
-        let cmp_res = timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap();
+        let cmp_res = timeout(Duration::from_secs(2), cmp_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(cmp_res.is_err(), "cancelled compact must return Err");
         let restored = timeout(Duration::from_secs(2), cancel_rx)
             .await
@@ -4450,9 +4497,9 @@ mod tests {
         assert_eq!(permits.load(Ordering::SeqCst), 0);
         let finished = drainer.finished_calls.lock().unwrap().clone();
         assert!(
-            finished
-                .iter()
-                .any(|(tid, out, chain)| tid == "t-queued" && *out == TurnOutcome::Cancelled && !*chain),
+            finished.iter().any(|(tid, out, chain)| tid == "t-queued"
+                && *out == TurnOutcome::Cancelled
+                && !*chain),
             "expected on_turn_finished_and_claim_next for t-queued, got {finished:?}"
         );
         let mut saw_turn_ended = false;
@@ -4467,7 +4514,10 @@ mod tests {
                 saw_turn_ended = true;
             }
         }
-        assert!(saw_turn_ended, "TurnEnded must be emitted for dropped AgentWake");
+        assert!(
+            saw_turn_ended,
+            "TurnEnded must be emitted for dropped AgentWake"
+        );
 
         // Also verify Shutdown while AgentWake("t-shutdown") is queued behind an active turn settles it cleanly.
         let (run_tx, _run_rx) = oneshot::channel();
@@ -4485,12 +4535,7 @@ mod tests {
             .unwrap();
         let permit2 = drainer.mint_permit();
         let ack2 = handle
-            .drain_agent_inbox(
-                true,
-                Some("t-shutdown".into()),
-                None,
-                Some(permit2),
-            )
+            .drain_agent_inbox(true, Some("t-shutdown".into()), None, Some(permit2))
             .await
             .unwrap();
         assert_eq!(ack2, "t-shutdown");
@@ -4508,9 +4553,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_agent_inbox_flushes_after_compact_and_before_new_user_checkpoint_for_rewind() {
+        use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::AtomicUsize;
         use std::sync::Mutex;
-        use mock_inbox::{MockDrainer, MockTiming};
         use tokio::sync::Notify;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4531,7 +4576,7 @@ mod tests {
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
                     response: ConversationResponse::assistant(
-                        &compacted_summary("compact-i5"),
+                        compacted_summary("compact-i5"),
                         vec![],
                     ),
                 }],
@@ -4606,7 +4651,10 @@ mod tests {
             client_submission: None,
         });
         assert!(matches!(
-            timeout(Duration::from_secs(2), p1_rx).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(2), p1_rx)
+                .await
+                .unwrap()
+                .unwrap(),
             TurnOutcome::Completed { .. }
         ));
 
@@ -4620,7 +4668,11 @@ mod tests {
         timeout(Duration::from_secs(2), compact_started.notified())
             .await
             .unwrap();
-        drainer.push(MockTiming::Note, "m-during-compact", "child note during compact");
+        drainer.push(
+            MockTiming::Note,
+            "m-during-compact",
+            "child note during compact",
+        );
         let noop = handle
             .drain_agent_inbox(false, None, None, None)
             .await
@@ -4629,7 +4681,11 @@ mod tests {
         assert_eq!(drainer.remaining_ids(), vec!["m-during-compact"]);
 
         compact_release.notify_one();
-        assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+        assert!(timeout(Duration::from_secs(2), cmp_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
 
         assert!(
             drainer.remaining_ids().is_empty(),
@@ -4648,10 +4704,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_agent_inbox_flushes_before_new_user_checkpoint_preserving_note_across_rewind() {
+    async fn pending_agent_inbox_flushes_before_new_user_checkpoint_preserving_note_across_rewind()
+    {
+        use mock_inbox::{MockDrainer, MockTiming};
         use std::sync::atomic::AtomicUsize;
         use std::sync::Mutex;
-        use mock_inbox::{MockDrainer, MockTiming};
 
         let dir = tempfile::tempdir().unwrap();
         let jsonl = dir.path().join("i5_pre_checkpoint.jsonl");
@@ -4661,10 +4718,8 @@ mod tests {
         let permits = Arc::new(AtomicUsize::new(0));
         let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
 
-        let (sampler, _probe) = scripted_handle(vec![
-            completed_text("reply-A"),
-            completed_text("reply-B"),
-        ]);
+        let (sampler, _probe) =
+            scripted_handle(vec![completed_text("reply-A"), completed_text("reply-B")]);
         let (ev_tx, ev_rx) = crate::session::session_event_channel();
         let ctx = crate::session::TurnCtx {
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
@@ -4731,11 +4786,18 @@ mod tests {
             client_submission: None,
         });
         assert!(matches!(
-            timeout(Duration::from_secs(2), pa_rx).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(2), pa_rx)
+                .await
+                .unwrap()
+                .unwrap(),
             TurnOutcome::Completed { .. }
         ));
 
-        drainer.push(MockTiming::Note, "m-before-pB", "child result before prompt B");
+        drainer.push(
+            MockTiming::Note,
+            "m-before-pB",
+            "child result before prompt B",
+        );
         let (pb_tx, pb_rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
             prompt_id: "pB".into(),
@@ -4747,7 +4809,10 @@ mod tests {
             client_submission: None,
         });
         assert!(matches!(
-            timeout(Duration::from_secs(2), pb_rx).await.unwrap().unwrap(),
+            timeout(Duration::from_secs(2), pb_rx)
+                .await
+                .unwrap()
+                .unwrap(),
             TurnOutcome::Completed { .. }
         ));
 
@@ -4770,7 +4835,10 @@ mod tests {
             target: None,
             respond_to: rw_tx,
         });
-        let rw_report = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        let rw_report = timeout(Duration::from_secs(2), rw_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(rw_report.message, "rewound");
 
         let items_after_rewind = chat.items().await.unwrap();

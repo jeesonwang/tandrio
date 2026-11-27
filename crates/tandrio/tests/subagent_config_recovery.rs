@@ -12,9 +12,9 @@ use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::session::SubagentTaintTestHold;
 use shell::{
-    AgentHost, AgentRecord, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SessionCommand,
-    SessionHandle, SessionWiring, SubagentStore, AGENT_RECORD_VERSION,
+    AgentHost, AgentRecord, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
+    PersistedSessionPolicy, ReloadConfigError, SessionCommand, SessionHandle, SessionWiring,
+    SubagentStore, AGENT_RECORD_VERSION,
 };
 use tandrio::{
     load_config, load_config_from_path, resolve_child_config_with_live_policy,
@@ -750,10 +750,7 @@ async fn reload_fails_explicitly_on_missing_credential_or_changed_source_without
 {
     let tmp = tempfile::tempdir().unwrap();
     let config_path = tmp.path().join("config.toml");
-    let env_key = format!(
-        "TANDRIO_V2_RELOAD_SECRET_{}",
-        uuid::Uuid::now_v7().simple()
-    );
+    let env_key = format!("TANDRIO_V2_RELOAD_SECRET_{}", uuid::Uuid::now_v7().simple());
     let secret = "sk-v2-recovery-plaintext-must-not-persist";
     std::env::set_var(&env_key, secret);
 
@@ -777,8 +774,7 @@ providers = [
     );
 
     let (parent_path, meta_path, agent_path) = seed_completed_record(tmp.path(), saved.clone());
-    let meta: AgentRecord =
-        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    let meta: AgentRecord = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
     let child_jsonl = PathBuf::from(meta.snapshot.session_path.as_ref().unwrap());
     let child_transcript =
         "{\"schema_version\":2}\n{\"type\":\"system\",\"content\":\"sys\"}\n{\"type\":\"assistant\",\"content\":\"v2 child transcript\"}\n";
@@ -789,7 +785,10 @@ providers = [
         .resolve(&saved)
         .await
         .expect("v2 resolver must succeed while env credential and source match");
-    assert_eq!(initial_resolved.route.endpoint.api_key.as_deref(), Some(secret));
+    assert_eq!(
+        initial_resolved.route.endpoint.api_key.as_deref(),
+        Some(secret)
+    );
     assert_eq!(initial_resolved.reload_spec.version, AGENT_RECORD_VERSION);
 
     // 1. Remove env credential -> explicit ReloadConfigError::CredentialMissing and child .jsonl stays readable.
@@ -847,7 +846,8 @@ providers = [
     );
 
     // 3. Mutate TOML source -> explicit ReloadConfigError::ConfigChanged.
-    let mutated_toml = initial_toml.replace("https://inference.example/v1", "https://mutated.example/v1");
+    let mutated_toml =
+        initial_toml.replace("https://inference.example/v1", "https://mutated.example/v1");
     std::fs::write(&config_path, mutated_toml).unwrap();
     assert_eq!(
         resolver.resolve(&saved).await.map(|_| ()),
@@ -999,48 +999,69 @@ can_background_bash = false
     // 1: /root/worker_a/grand (grandchild: turn 1 grant `echo ok`; turn 2 re-run `echo ok`)
     // 2: /root/evictor (evictor child: completes immediately to evict /root/worker_a)
     // 3: /root/worker_a (reloaded child: runs `echo ok` after eviction/reload)
-    let scripts: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>> = Arc::new(Mutex::new(VecDeque::from([
-        Vec::from([
-            // /root/worker_a turn 1: bash `echo ok` -> spawn `grand` -> done
-            completed_tool_response("c_a1", "bash", serde_json::json!({ "command": "echo ok" })),
-            completed_tool_response(
-                "c_a2",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "grand",
-                    "agent_type": "scoped",
-                    "fork_turns": "none",
-                    "message": "run grand"
-                }),
-            ),
-            completed_text_response("worker_a turn 1 done"),
-            // /root/worker_a turn 2: paused at approval
-            completed_tool_response(
-                "c_a3",
-                "bash",
-                serde_json::json!({ "command": "echo paused-approval" }),
-            ),
-            completed_text_response("worker_a turn 2 done"),
-            // /root/worker_a turn 3: previously granted `echo ok` after tightening
-            completed_tool_response("c_a4", "bash", serde_json::json!({ "command": "echo ok" })),
-            completed_text_response("worker_a turn 3 done"),
-        ]),
-        Vec::from([
-            // /root/worker_a/grand turn 1: bash `echo ok`
-            completed_tool_response("c_g1", "bash", serde_json::json!({ "command": "echo ok" })),
-            completed_text_response("grand turn 1 done"),
-            // /root/worker_a/grand turn 2: previously granted `echo ok` after tightening
-            completed_tool_response("c_g2", "bash", serde_json::json!({ "command": "echo ok" })),
-            completed_text_response("grand turn 2 done"),
-        ]),
-        Vec::from([completed_text_response("evictor 1 done")]),
-        Vec::from([completed_text_response("evictor 2 done")]),
-        Vec::from([
-            // /root/worker_a reloaded turn: previously granted `echo ok` after eviction + reload
-            completed_tool_response("c_r1", "bash", serde_json::json!({ "command": "echo ok" })),
-            completed_text_response("worker_a reloaded done"),
-        ]),
-    ])));
+    let scripts: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>> =
+        Arc::new(Mutex::new(VecDeque::from([
+            Vec::from([
+                // /root/worker_a turn 1: bash `echo ok` -> spawn `grand` -> done
+                completed_tool_response(
+                    "c_a1",
+                    "bash",
+                    serde_json::json!({ "command": "echo ok" }),
+                ),
+                completed_tool_response(
+                    "c_a2",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "grand",
+                        "agent_type": "scoped",
+                        "fork_turns": "none",
+                        "message": "run grand"
+                    }),
+                ),
+                completed_text_response("worker_a turn 1 done"),
+                // /root/worker_a turn 2: paused at approval
+                completed_tool_response(
+                    "c_a3",
+                    "bash",
+                    serde_json::json!({ "command": "echo paused-approval" }),
+                ),
+                completed_text_response("worker_a turn 2 done"),
+                // /root/worker_a turn 3: previously granted `echo ok` after tightening
+                completed_tool_response(
+                    "c_a4",
+                    "bash",
+                    serde_json::json!({ "command": "echo ok" }),
+                ),
+                completed_text_response("worker_a turn 3 done"),
+            ]),
+            Vec::from([
+                // /root/worker_a/grand turn 1: bash `echo ok`
+                completed_tool_response(
+                    "c_g1",
+                    "bash",
+                    serde_json::json!({ "command": "echo ok" }),
+                ),
+                completed_text_response("grand turn 1 done"),
+                // /root/worker_a/grand turn 2: previously granted `echo ok` after tightening
+                completed_tool_response(
+                    "c_g2",
+                    "bash",
+                    serde_json::json!({ "command": "echo ok" }),
+                ),
+                completed_text_response("grand turn 2 done"),
+            ]),
+            Vec::from([completed_text_response("evictor 1 done")]),
+            Vec::from([completed_text_response("evictor 2 done")]),
+            Vec::from([
+                // /root/worker_a reloaded turn: previously granted `echo ok` after eviction + reload
+                completed_tool_response(
+                    "c_r1",
+                    "bash",
+                    serde_json::json!({ "command": "echo ok" }),
+                ),
+                completed_text_response("worker_a reloaded done"),
+            ]),
+        ])));
 
     let sampler_config =
         shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
@@ -1153,9 +1174,12 @@ rules = [
 ]
 "#
     );
-    let tightened_cfg =
-        load_config(&Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(), &EnvSnapshot::default(), Some(&tightened_toml))
-            .unwrap();
+    let tightened_cfg = load_config(
+        &Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(),
+        &EnvSnapshot::default(),
+        Some(&tightened_toml),
+    )
+    .unwrap();
     let tightened_policy = session_policy_from_app_config(&tightened_cfg, tmp.path()).unwrap();
     assert_eq!(
         tightened_policy.bash_enforcement,
@@ -1168,9 +1192,10 @@ rules = [
     timeout(Duration::from_secs(5), async {
         loop {
             let snaps = handle.agent_snapshots().await.unwrap();
-            if snaps.iter().any(|s| {
-                s.canonical_path == "/root/worker_a" && s.status == AgentStatus::Completed
-            }) {
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/worker_a" && s.status == AgentStatus::Completed)
+            {
                 let store = SubagentStore::open(&parent_path).unwrap();
                 let rec = read_child_record_by_id(&store, &worker_sid);
                 let child_path = PathBuf::from(rec.snapshot.session_path.unwrap());
@@ -1236,8 +1261,7 @@ rules = [
             let results = read_tool_results(&grand_path);
             if results.len() >= 2
                 && handle.agent_snapshots().await.unwrap().iter().any(|s| {
-                    s.canonical_path == "/root/worker_a/grand"
-                        && s.status == AgentStatus::Completed
+                    s.canonical_path == "/root/worker_a/grand" && s.status == AgentStatus::Completed
                 })
             {
                 break;
@@ -1269,9 +1293,10 @@ rules = [
         timeout(Duration::from_secs(5), async {
             loop {
                 let snaps = handle.agent_snapshots().await.unwrap();
-                if snaps.iter().any(|s| {
-                    s.canonical_path == target_path && s.status == AgentStatus::Completed
-                }) {
+                if snaps
+                    .iter()
+                    .any(|s| s.canonical_path == target_path && s.status == AgentStatus::Completed)
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1331,8 +1356,9 @@ rules = [
     // Verify tool results across resident child, paused approval, grandchild, and reloaded child.
     let store = SubagentStore::open(&parent_path).unwrap();
     let worker_rec = read_child_record_by_id(&store, &worker_sid);
-    let worker_results =
-        read_tool_results(Path::new(worker_rec.snapshot.session_path.as_ref().unwrap()));
+    let worker_results = read_tool_results(Path::new(
+        worker_rec.snapshot.session_path.as_ref().unwrap(),
+    ));
     assert_eq!(worker_results.len(), 5, "worker_results={worker_results:?}");
     assert!(!worker_results[0].1, "initial granted bash must succeed");
     assert!(!worker_results[1].1, "spawn_agent grandchild must succeed");
@@ -1457,10 +1483,10 @@ can_background_bash = true
     );
     assert!(
         matches!(
-            cold_preserved
-                .policy
-                .policy
-                .evaluate(&ToolAccess::Read(Some(tmp.path().join("secret.txt"))), tmp.path()),
+            cold_preserved.policy.policy.evaluate(
+                &ToolAccess::Read(Some(tmp.path().join("secret.txt"))),
+                tmp.path()
+            ),
             Some(PolicyVerdict::Deny(_))
         ),
         "permissive live Allow rule must not weaken creation-time Deny ceiling"
@@ -1470,7 +1496,9 @@ can_background_bash = true
         "editing [subagents.roles.<name>] in TOML must not widen saved effective_tool_scope"
     );
     assert!(!cold_preserved.effective_tool_scope.allows("write_file"));
-    assert!(!cold_preserved.effective_tool_scope.allows("get_task_output"));
+    assert!(!cold_preserved
+        .effective_tool_scope
+        .allows("get_task_output"));
     assert!(!cold_preserved.effective_tool_scope.allows("kill_task"));
     assert!(
         !cold_preserved.can_background_bash,
@@ -1512,9 +1540,18 @@ async fn resolver_preserves_full_catalog_routes_across_child_reload() {
         3,
         "expected all 3 catalog routes without duplicates, got: {keys:?}"
     );
-    assert!(keys.contains(&("a", "a-model")), "missing primary route: {keys:?}");
-    assert!(keys.contains(&("a", "a-fast")), "missing sibling model on same provider: {keys:?}");
-    assert!(keys.contains(&("b", "b-model")), "missing secondary provider route: {keys:?}");
+    assert!(
+        keys.contains(&("a", "a-model")),
+        "missing primary route: {keys:?}"
+    );
+    assert!(
+        keys.contains(&("a", "a-fast")),
+        "missing sibling model on same provider: {keys:?}"
+    );
+    assert!(
+        keys.contains(&("b", "b-model")),
+        "missing secondary provider route: {keys:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

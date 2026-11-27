@@ -61,16 +61,13 @@ pub use events::{
     RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation,
     SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
 };
+pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
     SubmittedSkill, TreeCleanupCoordinator,
 };
-pub use handle::DeleteError;
 pub use rewind_state::RewindState;
-pub use tasks::{
-    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
-};
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
     thinking_for_snapshot, RouteMemoryState,
@@ -78,12 +75,15 @@ pub(crate) use route_bind::{
 pub use route_bind::{
     clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
 };
-pub(crate) use spawn::{prepare_session, start_prepared, PreparedSession};
 #[cfg(test)]
 pub(crate) use spawn::spawn;
+pub(crate) use spawn::{prepare_session, start_prepared, PreparedSession};
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     UNFINISHED_TASKS_REMINDER,
+};
+pub use tasks::{
+    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -256,6 +256,7 @@ impl AdmissionMirror {
             .clone()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inspect_running_prompt_id<T>(
         &self,
         inspect: impl FnOnce(Option<&str>) -> T,
@@ -267,6 +268,7 @@ impl AdmissionMirror {
         inspect(prompt.as_deref())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn running_prompt_id(&self) -> Option<String> {
         self.running_prompt_id
             .lock()
@@ -274,10 +276,12 @@ impl AdmissionMirror {
             .clone()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn queued_pending(&self) -> bool {
         self.queued_pending.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn any_queued(&self) -> bool {
         self.any_queued.load(Ordering::SeqCst)
     }

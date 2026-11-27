@@ -134,7 +134,22 @@ pub async fn kill_task(
         return Err(Error::method_not_found());
     }
     let cell = session(inner, &request.session_id)?;
-    let outcome = cell.handle().kill_task(&request.task_id).await;
+    let owner_session_id = match cell.handle().list_tree_tasks().await {
+        Ok(tasks) => tasks
+            .into_iter()
+            .find(|task| task.id == request.task_id)
+            .and_then(|task| task.owner_session_id),
+        Err(err) => return Err(Error::internal_error().data(err.to_string())),
+    };
+    let outcome = match cell
+        .handle()
+        .kill_tree_task(owner_session_id.as_deref(), &request.task_id)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(tools::SubagentError::NotFound) => tools::KillOutcome::NotFound,
+        Err(err) => return Err(Error::internal_error().data(err.to_string())),
+    };
     let outcome = match outcome {
         tools::KillOutcome::Killed => "killed",
         tools::KillOutcome::AlreadyExited => "alreadyExited",

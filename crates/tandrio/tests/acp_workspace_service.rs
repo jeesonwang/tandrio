@@ -224,14 +224,11 @@ async fn authority_is_trusted_roots_and_namespace_not_session_label() {
     )
     .await
     .is_err());
-    assert!(rpc(
-        &client,
-        "tandrio_workspace/not-real",
-        &readonly,
-        json!({})
-    )
-    .await
-    .is_err());
+    assert!(
+        rpc(&client, "tandrio_workspace/not-real", &readonly, json!({}))
+            .await
+            .is_err()
+    );
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&readonly, writable.join("readonly-link")).unwrap();

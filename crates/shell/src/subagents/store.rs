@@ -10,7 +10,9 @@ use tools::{
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
-use super::taint::{TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState};
+use super::taint::{
+    TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState,
+};
 
 pub const AGENT_RECORD_VERSION: u32 = 1;
 
@@ -224,7 +226,10 @@ impl SubagentStore {
         }
     }
 
-    pub fn checked_transcript_path(&self, path: impl AsRef<Path>) -> Result<PathBuf, SubagentError> {
+    pub fn checked_transcript_path(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<PathBuf, SubagentError> {
         checked_transcript_path_in_store(&self.directory, path.as_ref())
     }
 
@@ -443,10 +448,8 @@ pub(crate) fn checked_transcript_path_in_store(
     if subagents.as_os_str().is_empty() {
         return Err(transcript_unavailable());
     }
-    reject_symlink_dir(subagents, "subagents directory")
-        .map_err(|_| transcript_unavailable())?;
-    reject_symlink_dir(store, "subagents root directory")
-        .map_err(|_| transcript_unavailable())?;
+    reject_symlink_dir(subagents, "subagents directory").map_err(|_| transcript_unavailable())?;
+    reject_symlink_dir(store, "subagents root directory").map_err(|_| transcript_unavailable())?;
     let below = components_inside_store(store, path)?;
     let mut acc = store.to_path_buf();
     for (index, part) in below.iter().enumerate() {
@@ -764,7 +767,9 @@ mod tests {
             Err(SubagentError::Persistence(_))
         ));
         assert!(matches!(
-            store.checked_transcript_path(store.directory().join("nested").join("..").join("x.jsonl")),
+            store.checked_transcript_path(
+                store.directory().join("nested").join("..").join("x.jsonl")
+            ),
             Err(SubagentError::Persistence(_))
         ));
 
@@ -794,7 +799,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn store_turn_effect_recorder_serializes_concurrent_writes_and_preserves_accepted_marks() {
+    async fn store_turn_effect_recorder_serializes_concurrent_writes_and_preserves_accepted_marks()
+    {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("root-1.jsonl");
         let store = SubagentStore::open(&root_path).unwrap();
@@ -880,7 +886,10 @@ mod tests {
         let after_snap = store.read_record(sid).unwrap();
         assert_eq!(after_snap.turn_effects.len(), 1);
         assert_eq!(after_snap.turn_effects[0].tool_call_id, "call-prov");
-        assert_eq!(after_snap.turn_effects[0].state, TurnEffectState::Provisional);
+        assert_eq!(
+            after_snap.turn_effects[0].state,
+            TurnEffectState::Provisional
+        );
 
         // Once Shutdown is persisted, a stale non-Shutdown write must be ignored!
         let mut shutdown_rec = after_snap.clone();

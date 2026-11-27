@@ -258,12 +258,11 @@ impl TuiView {
             }
         }
         // If an ancestor on the stack vanished (e.g. session replacement), pop it and descendants.
-        if let Some(bad_idx) = self.subagent_view_stack.iter().position(|view| {
-            !self
-                .subagents
-                .iter()
-                .any(|row| view.matches_snapshot(row))
-        }) {
+        if let Some(bad_idx) = self
+            .subagent_view_stack
+            .iter()
+            .position(|view| !self.subagents.iter().any(|row| view.matches_snapshot(row)))
+        {
             let removed = self.subagent_view_stack.split_off(bad_idx);
             for view in removed {
                 self.subagent_mirrors.remove(view.mirror_key());
@@ -600,11 +599,7 @@ impl TuiView {
                 self.close_subagent_view();
                 true
             }
-            KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::Tab
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::Tab
                 if parent_nav =>
             {
                 if key.code == KeyCode::Tab
@@ -856,8 +851,7 @@ impl TuiView {
         // resume buffering live mirror events for when a user reopens it while keeping
         // the existing `!view.live` view untouched.
         if self.subagents.iter().any(|row| {
-            row.resident
-                && (snapshot_mirror_key(row) == key || row.canonical_path == agent_path)
+            row.resident && (snapshot_mirror_key(row) == key || row.canonical_path == agent_path)
         }) {
             return true;
         }
@@ -1025,11 +1019,12 @@ impl TuiView {
         if !self.subagent_view_stack.is_empty() {
             let width = self.transcript_column_width();
             self.sync_child_scrollback(width);
-            let target = self
-                .subagent_view_stack
-                .last()
-                .and_then(|parent| {
-                    parent.transcript.entries().iter().find_map(|entry| match entry {
+            let target = self.subagent_view_stack.last().and_then(|parent| {
+                parent
+                    .transcript
+                    .entries()
+                    .iter()
+                    .find_map(|entry| match entry {
                         TranscriptEntry::SubagentRow {
                             id,
                             agent_id: row_id,
@@ -1037,7 +1032,7 @@ impl TuiView {
                         } if row_id == &agent_path => Some(InteractionTarget::Member(*id)),
                         _ => None,
                     })
-                });
+            });
             if let Some(target) = target {
                 self.focus = Focus::Scrollback;
                 self.select_child_target(target);
@@ -1182,10 +1177,7 @@ impl TuiView {
         let Some(view) = self.subagent_view_stack.last() else {
             return Line::default();
         };
-        let snap = self
-            .subagents
-            .iter()
-            .find(|row| view.matches_snapshot(row));
+        let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
         let task = snap.and_then(|row| row.task_line.as_deref()).unwrap_or("");
         let status = snap
             .map(|row| row.status)
@@ -1242,10 +1234,13 @@ fn replay_post_persisted_mirror_events(
     let turn_prompts: Vec<Option<&str>> = turn_ranges
         .iter()
         .map(|&(start, end_idx)| {
-            events[start..=end_idx].iter().rev().find_map(|ev| match ev {
-                SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
+            events[start..=end_idx]
+                .iter()
+                .rev()
+                .find_map(|ev| match ev {
+                    SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
         })
         .collect();
     let mut upper_item_bound = items.len();
@@ -1336,9 +1331,7 @@ fn replay_post_persisted_mirror_events(
         _ => false,
     });
     let last_persisted_done_idx = replay_slice.iter().rposition(|ev| match ev {
-        SessionEvent::ToolFinished { call_id, .. } => {
-            completed_call_ids.contains(call_id.as_str())
-        }
+        SessionEvent::ToolFinished { call_id, .. } => completed_call_ids.contains(call_id.as_str()),
         _ => false,
     });
     let persisted_step_cutoff = last_persisted_prepared_idx.max(last_persisted_done_idx);
@@ -1378,13 +1371,14 @@ fn replay_post_persisted_mirror_events(
         .map_or(0, |p| p + 1);
     let tail_after_results = &tail_items[after_tool_result..];
     let skipped_same_prompt_count = match replay_slice.first() {
-        Some(SessionEvent::PromptStarted { text, .. }) => skipped_turn_end_idx
-            .map_or(0, |end_r_idx| {
+        Some(SessionEvent::PromptStarted { text, .. }) => {
+            skipped_turn_end_idx.map_or(0, |end_r_idx| {
                 turn_prompts[..=end_r_idx]
                     .iter()
                     .filter(|p| **p == Some(text.as_str()))
                     .count()
-            }),
+            })
+        }
         _ => 0,
     };
     let starter_count_on_disk = match replay_slice.first() {
@@ -1404,9 +1398,9 @@ fn replay_post_persisted_mirror_events(
         _ => false,
     };
     let response_text_persisted = !step_live_text.is_empty()
-        && tail_after_results.iter().any(|item| {
-            matches!(item, ConversationItem::Assistant(a) if a.content == step_live_text)
-        });
+        && tail_after_results.iter().any(
+            |item| matches!(item, ConversationItem::Assistant(a) if a.content == step_live_text),
+        );
     let reasoning_persisted = !step_live_reasoning.is_empty()
         && tail_after_results.iter().any(|item| {
             matches!(
@@ -1581,8 +1575,7 @@ fn window_matches_turn(
                 || window.iter().any(|item| {
                     matches!(
                         item,
-                        ConversationItem::Assistant(_)
-                            | ConversationItem::TurnAborted(_)
+                        ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
                     )
                 })
         }

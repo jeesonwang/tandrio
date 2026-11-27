@@ -150,10 +150,7 @@ impl TreeCleanupCoordinator {
         Duration::from_nanos(self.cleanup_timeout_nanos.load(Ordering::Acquire))
     }
 
-    fn start_or_join_inflight(
-        self: &Arc<Self>,
-        mode: CleanupMode,
-    ) -> InflightCleanup {
+    fn start_or_join_inflight(self: &Arc<Self>, mode: CleanupMode) -> InflightCleanup {
         let mut guard = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(active) = guard.as_ref() {
             // Serialize concurrent cleanup calls through single-flight; narrower
@@ -286,14 +283,17 @@ impl TreeCleanupCoordinator {
                             progress.root_confirmed = true;
                             self.root_confirmed.store(true, Ordering::Release);
                         } else {
-                            let err =
-                                "session actor closed before cleanup could be confirmed".to_string();
+                            let err = "session actor closed before cleanup could be confirmed"
+                                .to_string();
                             return (Err(err.clone()), Err(err));
                         }
                     }
                     Ok(Err(msg)) => {
                         if manager.is_some() {
-                            push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
+                            push_unique_str(
+                                &mut report.unconfirmed_agent_paths,
+                                "/root".to_string(),
+                            );
                             report.errors.push(("/root".to_string(), msg));
                         } else {
                             report.errors.push(("session".to_string(), msg));
@@ -456,14 +456,10 @@ impl TreeCleanupCoordinator {
         let timeout = self.cleanup_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         let inflight = self.start_or_join_inflight(CleanupMode::DescendantsOnly);
-        let report = Self::await_tree_watch_until(
-            inflight.tree_rx,
-            deadline,
-            timeout,
-            "shutdown_subagents",
-        )
-        .await
-        .map_err(SubagentError::Runtime)?;
+        let report =
+            Self::await_tree_watch_until(inflight.tree_rx, deadline, timeout, "shutdown_subagents")
+                .await
+                .map_err(SubagentError::Runtime)?;
         if report.is_clean() {
             Ok(())
         } else {
@@ -474,9 +470,7 @@ impl TreeCleanupCoordinator {
         }
     }
 
-    pub async fn shutdown_tree_with_report(
-        self: &Arc<Self>,
-    ) -> Result<TreeCleanupReport, String> {
+    pub async fn shutdown_tree_with_report(self: &Arc<Self>) -> Result<TreeCleanupReport, String> {
         let timeout = self.cleanup_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -546,7 +540,10 @@ impl TreeCleanupCoordinator {
                     message: "session actor closed".to_string(),
                     actor_exited: true,
                 })?;
-            return match await_receipt(rx, timeout, "delete").await.and_then(|res| res) {
+            return match await_receipt(rx, timeout, "delete")
+                .await
+                .and_then(|res| res)
+            {
                 Ok(()) => {
                     self.root_confirmed.store(true, Ordering::Release);
                     self.delete_completed.store(true, Ordering::Release);
@@ -562,18 +559,14 @@ impl TreeCleanupCoordinator {
         loop {
             let inflight = self.start_or_join_inflight(CleanupMode::Delete);
             if inflight.mode != CleanupMode::Delete {
-                let report = Self::await_tree_watch_until(
-                    inflight.tree_rx,
-                    deadline,
-                    timeout,
-                    "delete",
-                )
-                .await
-                .map_err(|message| DeleteError {
-                    message,
-                    actor_exited: self.root_confirmed.load(Ordering::Acquire)
-                        || self.cmd_tx.is_closed(),
-                })?;
+                let report =
+                    Self::await_tree_watch_until(inflight.tree_rx, deadline, timeout, "delete")
+                        .await
+                        .map_err(|message| DeleteError {
+                            message,
+                            actor_exited: self.root_confirmed.load(Ordering::Acquire)
+                                || self.cmd_tx.is_closed(),
+                        })?;
                 if !report.is_clean() {
                     return Err(DeleteError {
                         message: format_tree_cleanup_error("session delete failed", &report),
@@ -1304,7 +1297,10 @@ impl SessionHandle {
         }
     }
 
-    pub async fn terminate_agent(&self, target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+    pub async fn terminate_agent(
+        &self,
+        target_path: &str,
+    ) -> Result<TreeCleanupReport, SubagentError> {
         if let Some(manager) = self.cleanup_coordinator.manager() {
             return manager.terminate_agent(target_path).await;
         }
@@ -1322,10 +1318,7 @@ impl SessionHandle {
         }
         match self.agent_control() {
             Some(control) => control.list_tree_tasks().await,
-            None => self
-                .list_tasks()
-                .await
-                .map_err(SubagentError::Runtime),
+            None => self.list_tasks().await.map_err(SubagentError::Runtime),
         }
     }
 
@@ -1758,7 +1751,9 @@ impl SessionHandle {
 
     pub fn update_live_policy(&self, policy: SessionPolicy) {
         if let Some(live) = &self.live_root_policy {
-            *live.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+            *live
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
         }
     }
 

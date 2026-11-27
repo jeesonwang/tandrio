@@ -1350,7 +1350,8 @@ async fn set_model_clears_compact_sticky() {
             vec![route_snapshot("grok-3", 3000, 8)],
             ThinkingLevel::Medium,
         )
-        .await.expect("replace routes");
+        .await
+        .expect("replace routes");
     handle
         .set_route("switched".into(), "grok-3".into())
         .await
@@ -4814,7 +4815,8 @@ async fn set_model_updates_next_prompt_model_id() {
         )],
         ThinkingLevel::Medium,
     )
-    .await.expect("replace routes");
+    .await
+    .expect("replace routes");
     h.set_route("switched".into(), "grok-3".into())
         .await
         .expect("idle set_route");
@@ -8380,7 +8382,10 @@ async fn stream_time_read_only_tool_runs_before_response_completed() {
             }
         }
     }
-    assert!(tool_started, "ToolStarted for c1 should arrive before stream Completed");
+    assert!(
+        tool_started,
+        "ToolStarted for c1 should arrive before stream Completed"
+    );
 
     release.notify_one();
     let outcome = prompt_rx.await.unwrap();
@@ -8434,17 +8439,17 @@ async fn stream_time_mutating_tool_is_held_until_stream_completes() {
         },
         completed_text("done"),
     ]);
-    let (h, _probe, _chat, cwd) = spawn_session_with_sampler_perm(
-        sampler,
-        probe,
-        Arc::new(AtomicPermission::allow_all()),
-    )
-    .await;
+    let (h, _probe, _chat, cwd) =
+        spawn_session_with_sampler_perm(sampler, probe, Arc::new(AtomicPermission::allow_all()))
+            .await;
     let prompt_rx = send_prompt(&h, "p1", "write early", FollowUpRoute::Queue);
 
     started.notified().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!cwd.join("early.txt").exists(), "mutating tool must be held while stream is open");
+    assert!(
+        !cwd.join("early.txt").exists(),
+        "mutating tool must be held while stream is open"
+    );
 
     release.notify_one();
     let outcome = prompt_rx.await.unwrap();
@@ -8454,7 +8459,10 @@ async fn stream_time_mutating_tool_is_held_until_stream_completes() {
             final_text: "done".into(),
         }
     );
-    assert!(cwd.join("early.txt").exists(), "mutating tool must run after stream completes");
+    assert!(
+        cwd.join("early.txt").exists(),
+        "mutating tool must run after stream completes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8511,26 +8519,24 @@ async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
-    let (h, _probe, chat) = spawn_session_with_chat(vec![
-        ScriptedResponse::PrefixGated {
-            prefix: vec![
-                SamplingEvent::StreamStarted {
-                    request_id: String::new(),
-                },
-                SamplingEvent::ToolCallReady {
-                    request_id: String::new(),
-                    tool_index: 0,
-                    call: c1.clone(),
-                },
-            ],
-            started: started.clone(),
-            release: release.clone(),
-            suffix: vec![SamplingEvent::Completed {
+    let (h, _probe, chat) = spawn_session_with_chat(vec![ScriptedResponse::PrefixGated {
+        prefix: vec![
+            SamplingEvent::StreamStarted {
                 request_id: String::new(),
-                response: ConversationResponse::assistant("", vec![c1.clone()]),
-            }],
-        },
-    ])
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+        ],
+        started: started.clone(),
+        release: release.clone(),
+        suffix: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![c1.clone()]),
+        }],
+    }])
     .await;
     let prompt_rx = send_prompt(&h, "p1", "read", FollowUpRoute::Queue);
     started.notified().await;
@@ -8554,7 +8560,10 @@ async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
             _ => None,
         })
         .collect();
-    assert!(results.is_empty(), "cancelled stream must not persist orphan ToolResults");
+    assert!(
+        results.is_empty(),
+        "cancelled stream must not persist orphan ToolResults"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8596,7 +8605,9 @@ async fn stream_time_reconcile_by_id_does_not_double_execute() {
     let events = recv_until_ended(&mut ev).await;
     let c1_starts = events
         .iter()
-        .filter(|event| matches!(event, SessionEvent::ToolStarted { call_id, .. } if call_id == "c1"))
+        .filter(
+            |event| matches!(event, SessionEvent::ToolStarted { call_id, .. } if call_id == "c1"),
+        )
         .count();
     assert_eq!(c1_starts, 1, "c1 must be started exactly once");
 
@@ -8629,11 +8640,17 @@ impl PermissionHandle for DelayedPermission {
         PermissionDecision::Allow
     }
     fn set_bypass(&self, _on: bool) {}
-    fn bypass(&self) -> bool { false }
+    fn bypass(&self) -> bool {
+        false
+    }
     fn set_accept_edits(&self, _on: bool) {}
-    fn accept_edits(&self) -> bool { false }
+    fn accept_edits(&self) -> bool {
+        false
+    }
     fn grant(&self, _grant: PermissionGrant) {}
-    fn is_granted(&self, _grant: &PermissionGrant) -> bool { false }
+    fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+        false
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8706,12 +8723,8 @@ async fn stream_time_permission_prompt_does_not_stall_draining() {
 #[tokio::test]
 async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_prompt_index() {
     let (h, _probe, _cwd) = spawn_session(vec![
-        ScriptedResponse::Events(vec![
-            completed_event("Turn 1"),
-        ]),
-        ScriptedResponse::Events(vec![
-            completed_event("Wake response"),
-        ]),
+        ScriptedResponse::Events(vec![completed_event("Turn 1")]),
+        ScriptedResponse::Events(vec![completed_event("Wake response")]),
     ])
     .await;
 
@@ -8732,13 +8745,7 @@ async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_promp
         Arc::new(Mutex::new("out 1".to_string())),
         tools::TaskStatus::Running,
     );
-    tasks.commit_terminal(
-        &id,
-        tools::TerminationReason::Exited(0),
-        false,
-        false,
-        None,
-    );
+    tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
 
     let wake_started = timeout(Duration::from_secs(5), async {
         loop {
@@ -8793,7 +8800,11 @@ async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_promp
         .iter()
         .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
         .collect();
-    assert_eq!(notice_items.len(), 1, "One background task notice should exist");
+    assert_eq!(
+        notice_items.len(),
+        1,
+        "One background task notice should exist"
+    );
 }
 
 #[tokio::test]
@@ -8964,7 +8975,8 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // First synthetic wake should fire with 16 tasks
     let wake_1 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
+            {
                 break (turn_id, task_ids);
             }
         }
@@ -8975,7 +8987,7 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     assert_eq!(wake_1.1.len(), 16);
 
     // Wait for wake 1 to end
-    let _ = timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(5), async {
         loop {
             if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
                 if prompt_id == wake_1.0 {
@@ -8990,7 +9002,8 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // Second synthetic wake should fire with remaining 2 tasks
     let wake_2 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
+            {
                 break (turn_id, task_ids);
             }
         }
@@ -9001,7 +9014,7 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     assert_eq!(wake_2.1.len(), 2);
 
     // Wait for wake 2 to end
-    let _ = timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(5), async {
         loop {
             if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
                 if prompt_id == wake_2.0 {
@@ -9029,7 +9042,8 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
 }
 
 #[tokio::test]
-async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_persists_and_cancel_suppresses_auto_wake() {
+async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_persists_and_cancel_suppresses_auto_wake(
+) {
     let gate = Arc::new(tokio::sync::Notify::new());
     let release_gate = Arc::new(tokio::sync::Notify::new());
 
@@ -9104,12 +9118,23 @@ async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_pe
         }
     })
     .await;
-    assert!(timeout_wake.is_err(), "Should time out without starting wake");
-    assert!(saw_task_completed, "TaskCompleted event should still be emitted to UI");
+    assert!(
+        timeout_wake.is_err(),
+        "Should time out without starting wake"
+    );
+    assert!(
+        saw_task_completed,
+        "TaskCompleted event should still be emitted to UI"
+    );
 
     // Real user prompt now clears suppression and receives the pending task notice
     let outcome2 = prompt_and_wait(&h, "p2", "resuming after cancel").await;
-    assert_eq!(outcome2, TurnOutcome::Completed { final_text: "Second turn".into() });
+    assert_eq!(
+        outcome2,
+        TurnOutcome::Completed {
+            final_text: "Second turn".into()
+        }
+    );
 
     let items = h.items().await.unwrap();
     let notice = items

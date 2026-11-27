@@ -105,7 +105,8 @@ impl ChatCompletionsAccumulator {
                             if let Some(tool) = self.tools.get(prev_idx) {
                                 if !tool.id.is_empty()
                                     && !tool.name.is_empty()
-                                    && serde_json::from_str::<serde_json::Value>(&tool.arguments).is_ok()
+                                    && serde_json::from_str::<serde_json::Value>(&tool.arguments)
+                                        .is_ok()
                                 {
                                     out.push(Delta::ToolDone {
                                         index: prev_idx as u32,

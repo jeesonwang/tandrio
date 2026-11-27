@@ -53,10 +53,6 @@ pub use anchored::{
     read_regular_bounded_nofollow, relative_to_root, rename_nofollow, unlink_nofollow,
     write_nofollow, write_nofollow_with_mode, BoundedRegularRead, SnapshotOpen,
 };
-pub use bridge::{
-    ActiveBashCallState, BashRegistry, ForegroundBashGuard, ToolBridge, TransferError,
-    TransferRequest,
-};
 pub use backends::{
     command_model_text, ensure_command_sandbox, job_token, BackendAuthorityId, BackendError,
     BackendErrorKind, BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend,
@@ -70,6 +66,10 @@ pub use backends::{
     HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
     JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
     TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
+};
+pub use bridge::{
+    ActiveBashCallState, BashRegistry, ForegroundBashGuard, ToolBridge, TransferError,
+    TransferRequest,
 };
 pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
@@ -106,6 +106,10 @@ pub use preview::{
     history_summary, permission_preview, permission_preview_for, plain_text_preview,
     preview_summary, tool_argument_summary,
 };
+pub use process_group::{
+    pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
+    wait_leader_unreaped, ChildOwnershipGuard, LeaderExit, PgidCleanupOutcome,
+};
 pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
     PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
@@ -117,10 +121,6 @@ pub use rules::{
     BashEnforcement, PermissionPolicy, PermissionRule, PolicyCompileError, PolicyEvaluation,
     PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
     WritePathGuard,
-};
-pub use process_group::{
-    pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
-    wait_leader_unreaped, ChildOwnershipGuard, LeaderExit, PgidCleanupOutcome,
 };
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
@@ -140,10 +140,10 @@ pub use task_logs::{
 pub use tasks::{
     BackgroundTask, CapacityError, KillOutcome, LogAvailability, OutputDrainState,
     RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink,
-    TaskLifecycleEvent, TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation,
-    TaskSnapshot, TaskStartEvent, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
-    MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS, REAP_TIMEOUT,
-    SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
+    TaskLifecycleEvent, TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation, TaskSnapshot,
+    TaskStartEvent, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS,
+    MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS, REAP_TIMEOUT, SHUTDOWN_BUDGET, SIGTERM_GRACE,
+    STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
