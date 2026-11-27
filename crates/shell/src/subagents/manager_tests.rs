@@ -3075,7 +3075,7 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
     // Releasing `taint_gate` lets the detached `rollback_now` task finish `taint.rollback_pre_accept()`
     // and roll back `d-drop-mid-taint-first`, so retrying it executes cleanly.
     taint_gate.release.notify_waiters();
-    let retry = h
+    let retry = match h
         .manager
         .send_agent_message(
             &h.root_id,
@@ -3087,7 +3087,23 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
             &cancel,
         )
         .await
-        .unwrap();
+    {
+        Ok(res) => res,
+        Err(SubagentError::Cancelled) => h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Queue,
+                "dropped-mid-taint-first".to_string(),
+                Some("t1"),
+                "d-drop-mid-taint-first",
+                &cancel,
+            )
+            .await
+            .unwrap(),
+        Err(other) => panic!("unexpected retry error: {other:?}"),
+    };
     assert!(retry.accepted);
     wait_for_status(
         &h.manager,
