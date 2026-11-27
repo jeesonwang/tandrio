@@ -5135,6 +5135,8 @@ mod tests {
                 !results[1].contains("OLD"),
                 "read_file must not observe OLD on iteration {i}"
             );
+            drop(ctx);
+            chat.shutdown_history().await.unwrap();
         }
     }
 
