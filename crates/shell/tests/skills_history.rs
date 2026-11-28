@@ -289,6 +289,7 @@ async fn resume_keeps_saved_load_skill_body_after_disk_change() {
     assert!(saved[0].3.contains("OLD_BODY keep me"));
     assert!(saved[0].4.is_some());
     drop(ctx);
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     fs::write(
@@ -633,6 +634,7 @@ async fn user_slash_keeps_full_content_and_uses_saved_snapshot() {
     }))
     .await
     .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     fs::write(

@@ -915,6 +915,7 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
         let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
     }
     let mut meta = chat::usage::SessionMeta::new(1, 1, chat::usage::TokenLedger::default());

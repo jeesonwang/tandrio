@@ -186,6 +186,7 @@ async fn accepted_only_after_durable_user() {
         accepted.message_id,
         user_message_id(&reloaded.items().await.unwrap()).unwrap()
     );
+    reloaded.shutdown_history().await.unwrap();
     drop(reloaded);
 
     let (sampler, probe_again) = scripted_handle(vec![completed("again")]);
