@@ -399,6 +399,7 @@ pub struct ResponsesAccumulator {
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
     end_turn: Option<bool>,
+    refused: bool,
     streamed_items: BTreeMap<u64, StreamedItem>,
     current_message: Option<u64>,
     output_items: Option<Vec<(u64, CapturedOutputItem)>>,
@@ -426,6 +427,7 @@ impl ResponsesAccumulator {
             fault: None,
             scope,
             end_turn: None,
+            refused: false,
             streamed_items: BTreeMap::new(),
             current_message: None,
             output_items: None,
@@ -514,7 +516,10 @@ impl ResponsesAccumulator {
             event
         };
         match event_type {
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if event_type == "response.refusal.delta" {
+                    self.refused = true;
+                }
                 let text = data.get("delta").and_then(|d| d.as_str()).unwrap_or("");
                 if text.is_empty() {
                     return Ok(vec![]);
@@ -531,6 +536,10 @@ impl ResponsesAccumulator {
                 item.record_text(start..self.content.len());
                 self.reasoning_timings.clock.observe_text(now);
                 Ok(vec![Delta::Text(text.to_string())])
+            }
+            "response.refusal.done" => {
+                self.refused = true;
+                Ok(vec![])
             }
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 let text = data.get("delta").and_then(|d| d.as_str()).unwrap_or("");
@@ -718,7 +727,7 @@ impl ResponsesAccumulator {
         let status = response["status"].as_str();
         self.usage = parse_usage(response);
         if matches!(event, "error" | "response.failed")
-            || matches!(status, Some("failed" | "error"))
+            || matches!(status, Some("failed" | "error" | "cancelled"))
             || !response["error"].is_null()
             || !data["error"].is_null()
         {
@@ -830,7 +839,7 @@ impl ResponsesAccumulator {
             stop_reason: self.stop_reason,
         };
         if response.stop_reason == Some(StopReason::Stop) {
-            if output.refused {
+            if output.refused || self.refused {
                 response.stop_reason = Some(StopReason::ProviderRefusal);
             } else if response.tool_calls().is_empty()
                 && (self.end_turn == Some(false)

@@ -9285,6 +9285,74 @@ async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages
     assert_eq!(v2_agent_messages(&resumed), live);
 }
 
+#[tokio::test]
+async fn pause_turn_with_mid_turn_interjection_replays_post_steer_assistant_once() {
+    let mut paused = protocol::ConversationResponse::assistant("Scanning...", vec![]);
+    paused.stop_reason = Some(protocol::StopReason::PauseTurn);
+    let (sampler, _) = sampler::scripted_handle(vec![
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Scanning...".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: paused,
+            },
+        ]),
+        phased_sample("Checking.", "Ready.", "Ready.", protocol::StopReason::Stop),
+    ]);
+    let (live, resumed) = run_v2_sample_and_resume(sampler, |path| {
+        let interjection = serde_json::to_string(&protocol::ConversationItem::interjection_user(
+            "focus on lib.rs",
+        ))
+        .unwrap();
+        let mut lines: Vec<String> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let insert_at = lines
+            .iter()
+            .position(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .is_some_and(|v| v["type"] == "assistant" && v["content"] == "Scanning...")
+            })
+            .expect("Scanning... assistant row must exist")
+            + 1;
+        lines.insert(insert_at, interjection);
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    })
+    .await;
+
+    let live_messages = v2_agent_messages(&live);
+    assert_eq!(live_messages.len(), 2);
+    let replay_messages = v2_agent_messages(&resumed);
+    assert_eq!(replay_messages.len(), 2, "{replay_messages:?}");
+    assert_eq!(replay_messages, live_messages);
+
+    let timeline: Vec<(&str, &str)> = resumed
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            let kind = update["sessionUpdate"].as_str()?;
+            let text = update["content"][0]["text"].as_str()?;
+            Some((kind, text))
+        })
+        .collect();
+    assert!(
+        timeline.windows(4).any(|w| w
+            == [
+                ("user_message", "scan and finish"),
+                ("agent_message", "Scanning..."),
+                ("user_message", "focus on lib.rs"),
+                ("agent_message", "Checking.Ready."),
+            ]),
+        "interjection and post-steer assistant must replay once in order: {timeline:?}"
+    );
+}
+
 fn v2_agent_messages(frames: &[Value]) -> Vec<&Value> {
     frames
         .iter()

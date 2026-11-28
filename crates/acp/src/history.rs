@@ -63,6 +63,10 @@ fn matches_unpublished_phases(
     false
 }
 
+fn starts_client_turn(user: &protocol::UserItem) -> bool {
+    !user.interjection || user.client_message.is_some()
+}
+
 fn discard_conflicting_phase_text(
     following: &[ConversationItem],
     public_text: &mut std::collections::HashMap<String, String>,
@@ -71,7 +75,9 @@ fn discard_conflicting_phase_text(
     let mut conflicts = std::collections::HashSet::new();
     for (index, item) in following
         .iter()
-        .take_while(|item| !matches!(item, ConversationItem::User(_)))
+        .take_while(
+            |item| !matches!(item, ConversationItem::User(user) if starts_client_turn(user)),
+        )
         .enumerate()
     {
         let ConversationItem::Assistant(assistant) = item else {
@@ -590,13 +596,14 @@ impl HistoryProjector {
         let mut bound_tool = 0u64;
         for (index, item) in items.iter().enumerate() {
             match item {
-                ConversationItem::User(user) => {
+                ConversationItem::User(user) if starts_client_turn(user) => {
                     bound_turn = user_turn(user, &native_turns)
                         .unwrap_or_default()
                         .to_string();
                     bound_assistant = 0;
                     bound_tool = 0;
                 }
+                ConversationItem::User(_) => {}
                 ConversationItem::Assistant(assistant) => {
                     if let Some(display) = &assistant.display {
                         native_positions.insert(display.id.clone(), index);
@@ -677,95 +684,101 @@ impl HistoryProjector {
                 continue;
             }
             if let ConversationItem::User(user) = item {
-                flush_public(&mut pending_public, &mut updates, None, true);
-                assistant_ordinal = 0;
-                tool_ordinal = 0;
-                current_turn = user_turn(user, &native_turns)
-                    .unwrap_or_default()
-                    .to_string();
-                covered_tools.clear();
-                finished_tools.clear();
-                public_text.clear();
-                if let Some(turn) = user_turn(user, &native_turns) {
-                    if let Some(records) = turns.remove(turn) {
-                        let mut emitted_user = false;
-                        for (mut update, display) in records {
-                            if matches!(
-                                update["sessionUpdate"].as_str(),
-                                Some("user_message" | "user_message_chunk")
-                            ) {
-                                if let Some(meta) = &user.client_message {
-                                    if !emitted_user {
-                                        let (blocks, guards) = store
-                                            .load_budgeted(&meta.content_ref, budget)
-                                            .await
-                                            .map_err(content_error)?;
-                                        reservations.extend(guards);
-                                        updates.extend(crate::projection::message(
-                                            flavor,
-                                            "user",
-                                            &meta.message_id,
-                                            blocks,
-                                        ));
-                                        emitted_user = true;
-                                    }
-                                }
-                            } else {
-                                // Only text actually attached to this native/client
-                                // turn can suppress the matching native body.
+                if starts_client_turn(user) {
+                    flush_public(&mut pending_public, &mut updates, None, true);
+                    assistant_ordinal = 0;
+                    tool_ordinal = 0;
+                    current_turn = user_turn(user, &native_turns)
+                        .unwrap_or_default()
+                        .to_string();
+                    covered_tools.clear();
+                    finished_tools.clear();
+                    public_text.clear();
+                    if let Some(turn) = user_turn(user, &native_turns) {
+                        if let Some(records) = turns.remove(turn) {
+                            let mut emitted_user = false;
+                            for (mut update, display) in records {
                                 if matches!(
                                     update["sessionUpdate"].as_str(),
-                                    Some("agent_message" | "agent_message_chunk")
+                                    Some("user_message" | "user_message_chunk")
                                 ) {
-                                    if let Some(id) = display.as_ref() {
-                                        let legacy_body = native_positions.get(id).and_then(
-                                            |&index| match &items[index] {
-                                                ConversationItem::Assistant(a)
-                                                    if a.phase.is_some()
-                                                        && !a.content.is_empty()
-                                                        && a.display.as_ref().is_some_and(
-                                                            |d| d.stream.is_none() && d.id == *id,
-                                                        ) =>
-                                                {
-                                                    Some(a.content.as_str())
-                                                }
-                                                _ => None,
-                                            },
-                                        );
-                                        if !record_public_text(
-                                            &mut update,
-                                            public_text.entry(id.clone()).or_default(),
-                                            legacy_body,
-                                        ) {
-                                            continue;
+                                    if let Some(meta) = &user.client_message {
+                                        if !emitted_user {
+                                            let (blocks, guards) = store
+                                                .load_budgeted(&meta.content_ref, budget)
+                                                .await
+                                                .map_err(content_error)?;
+                                            reservations.extend(guards);
+                                            updates.extend(crate::projection::message(
+                                                flavor,
+                                                "user",
+                                                &meta.message_id,
+                                                blocks,
+                                            ));
+                                            emitted_user = true;
                                         }
                                     }
-                                }
-                                if let Some(id) = update["toolCallId"].as_str() {
-                                    if update.get("name").is_some()
-                                        && !covered_tools
-                                            .iter()
-                                            .any(|item| item["toolCallId"] == id)
-                                    {
-                                        covered_tools.push(update.clone());
-                                    }
+                                } else {
+                                    // Only text actually attached to this native/client
+                                    // turn can suppress the matching native body.
                                     if matches!(
-                                        update["status"].as_str(),
-                                        Some("completed" | "failed")
+                                        update["sessionUpdate"].as_str(),
+                                        Some("agent_message" | "agent_message_chunk")
                                     ) {
-                                        finished_tools.insert(id.to_string());
+                                        if let Some(id) = display.as_ref() {
+                                            let legacy_body =
+                                                native_positions.get(id).and_then(|&index| {
+                                                    match &items[index] {
+                                                        ConversationItem::Assistant(a)
+                                                            if a.phase.is_some()
+                                                                && !a.content.is_empty()
+                                                                && a.display
+                                                                    .as_ref()
+                                                                    .is_some_and(|d| {
+                                                                        d.stream.is_none()
+                                                                            && d.id == *id
+                                                                    }) =>
+                                                        {
+                                                            Some(a.content.as_str())
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                });
+                                            if !record_public_text(
+                                                &mut update,
+                                                public_text.entry(id.clone()).or_default(),
+                                                legacy_body,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
                                     }
+                                    if let Some(id) = update["toolCallId"].as_str() {
+                                        if update.get("name").is_some()
+                                            && !covered_tools
+                                                .iter()
+                                                .any(|item| item["toolCallId"] == id)
+                                        {
+                                            covered_tools.push(update.clone());
+                                        }
+                                        if matches!(
+                                            update["status"].as_str(),
+                                            Some("completed" | "failed")
+                                        ) {
+                                            finished_tools.insert(id.to_string());
+                                        }
+                                    }
+                                    pending_public.push_back((update, display));
                                 }
-                                pending_public.push_back((update, display));
                             }
-                        }
-                        discard_conflicting_phase_text(
-                            &items[index + 1..],
-                            &mut public_text,
-                            &mut pending_public,
-                        );
-                        if emitted_user {
-                            continue;
+                            discard_conflicting_phase_text(
+                                &items[index + 1..],
+                                &mut public_text,
+                                &mut pending_public,
+                            );
+                            if emitted_user {
+                                continue;
+                            }
                         }
                     }
                 }

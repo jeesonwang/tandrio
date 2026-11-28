@@ -1513,51 +1513,113 @@ fn match_persisted_sample_steps<'a>(
             break;
         };
         cursor += offset;
-        let reasoning = match &items[cursor] {
-            ConversationItem::Reasoning(r) => Some(r),
-            _ => None,
-        };
-        let persisted_reasoning = reasoning
-            .and_then(|r| r.text.as_deref())
-            .filter(|text| !text.is_empty());
-        let has_live_reasoning = !step.live_reasoning.is_empty();
-        if has_live_reasoning && persisted_reasoning.is_some_and(|text| text != step.live_reasoning)
-        {
-            break;
-        }
-        let reasoning_matches = has_live_reasoning && persisted_reasoning.is_some();
-        if reasoning_matches {
-            matched.reasoning_end = step.end;
-        }
-        let assistant_start = cursor + usize::from(reasoning.is_some());
-        if step.live_text.is_empty() {
-            if !reasoning_matches {
+        // Skip silent opaque-reasoning pauses (e.g. encrypted Reasoning + web_search_call
+        // before a visible Reasoning step) that emitted zero transcript deltas.
+        while let Some(ConversationItem::Reasoning(r)) = items.get(cursor) {
+            if r.text.as_deref().is_some_and(|t| !t.is_empty()) {
                 break;
             }
-            cursor = assistant_start;
-            continue;
+            let next_output = items[cursor + 1..].iter().position(|item| {
+                !matches!(
+                    item,
+                    ConversationItem::BackendToolCall(_)
+                        | ConversationItem::SessionMeta(_)
+                        | ConversationItem::Route(_)
+                )
+            });
+            let Some(rel) = next_output else {
+                break;
+            };
+            let next_idx = cursor + 1 + rel;
+            if matches!(items[next_idx], ConversationItem::Reasoning(_)) {
+                cursor = next_idx;
+            } else {
+                break;
+            }
         }
-        let Some(count) =
-            match_toolless_assistant_prefix(&items[assistant_start..], &step.live_text)
-        else {
+
+        let mut rem_reasoning = step.live_reasoning.as_str();
+        let mut rem_text = step.live_text.as_str();
+        let mut matched_any_reasoning_text = false;
+        let mut first_opaque_reasoning: Option<usize> = None;
+        let mut first_assistant: Option<usize> = None;
+        let mut step_matched_end: Option<(usize, bool)> = None;
+
+        for (idx, item) in items.iter().enumerate().skip(cursor) {
+            match item {
+                ConversationItem::BackendToolCall(_) => continue,
+                ConversationItem::Reasoning(r) => {
+                    if let Some(text) = r.text.as_deref().filter(|t| !t.is_empty()) {
+                        if !step.live_reasoning.is_empty() {
+                            let Some(rest) = rem_reasoning.strip_prefix(text) else {
+                                break;
+                            };
+                            rem_reasoning = rest;
+                            matched_any_reasoning_text = true;
+                        }
+                    } else {
+                        first_opaque_reasoning.get_or_insert(idx);
+                    }
+                }
+                ConversationItem::Assistant(a) if a.tool_calls.is_empty() => {
+                    if step.live_text.is_empty() {
+                        break;
+                    }
+                    first_assistant.get_or_insert(idx);
+                    let Some(rest) = rem_text.strip_prefix(&a.content) else {
+                        break;
+                    };
+                    rem_text = rest;
+                }
+                _ => break,
+            }
+
+            if rem_reasoning.is_empty() && rem_text.is_empty() {
+                step_matched_end = Some((idx + 1, false));
+                break;
+            }
+            if !step.live_reasoning.is_empty()
+                && !step.live_text.is_empty()
+                && rem_text.is_empty()
+                && !matched_any_reasoning_text
+                && first_assistant.is_some()
+            {
+                step_matched_end = Some((idx + 1, true));
+                break;
+            }
+        }
+
+        if let Some((end_pos, mirrored)) = step_matched_end {
+            if mirrored {
+                if let Some(anchor) = first_opaque_reasoning.or(first_assistant) {
+                    matched
+                        .mirrored_reasoning
+                        .insert(anchor, &step.live_reasoning);
+                }
+            }
+            matched.reasoning_end = step.end;
+            matched.text_end = step.end;
+            cursor = end_pos;
+        } else {
+            if !step.live_reasoning.is_empty()
+                && matched_any_reasoning_text
+                && rem_reasoning.is_empty()
+            {
+                matched.reasoning_end = step.end;
+            }
             break;
-        };
-        if has_live_reasoning && !reasoning_matches {
-            matched
-                .mirrored_reasoning
-                .insert(cursor, &step.live_reasoning);
         }
-        matched.reasoning_end = step.end;
-        matched.text_end = step.end;
-        cursor = assistant_start + count;
     }
     matched
 }
 
 fn match_toolless_assistant_prefix(items: &[ConversationItem], mut text: &str) -> Option<usize> {
     for (idx, item) in items.iter().enumerate() {
-        // Hosted tools are persisted between response items without a transcript delta.
-        if matches!(item, ConversationItem::BackendToolCall(_)) {
+        // Hosted tools and reasoning items can sit between phase-split assistant rows.
+        if matches!(
+            item,
+            ConversationItem::BackendToolCall(_) | ConversationItem::Reasoning(_)
+        ) {
             continue;
         }
         let ConversationItem::Assistant(assistant) = item else {
@@ -2144,5 +2206,106 @@ mod tests {
             TranscriptEntry::User { .. }, TranscriptEntry::Thought { text: Some(reason), .. },
             TranscriptEntry::Assistant { text: answer, live: false, .. },
         ] if reason == "thinking" && answer == "answer"));
+    }
+
+    #[test]
+    fn replay_skips_silent_opaque_reasoning_and_web_search_pause_before_visible_sample() {
+        let scope = ProviderScope::new(ApiBackend::Responses, "test", "test-model");
+        let items = [
+            ConversationItem::user("go"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope.clone(),
+                text: None,
+                encrypted: Some("enc".into()),
+                id: Some("rs_1".into()),
+                raw: None,
+                duration_ms: None,
+            }),
+            ConversationItem::BackendToolCall(protocol::BackendToolCallItem {
+                scope,
+                id: "ws_1".into(),
+                name: "web_search_call".into(),
+                raw: protocol::ProviderRawItem::new(
+                    r#"{"type":"web_search_call","id":"ws_1","status":"completed"}"#.into(),
+                )
+                .unwrap(),
+                summary: None,
+            }),
+            reasoning_item("plan"),
+            ConversationItem::assistant("Done.", vec![]),
+        ];
+        let events = [
+            SessionEvent::PromptStarted {
+                prompt_id: "p1".into(),
+                text: "go".into(),
+                skill_name: None,
+            },
+            SessionEvent::StreamStarted,
+            SessionEvent::StreamStarted,
+            SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            SessionEvent::TextDelta {
+                text: "Done.".into(),
+            },
+        ];
+        let mut transcript = TranscriptModel::default();
+        replay_post_persisted_mirror_events(&mut transcript, &items, &events, &[]);
+
+        let thoughts: Vec<Option<&str>> = transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Thought { text, .. } => Some(text.as_deref()),
+                _ => None,
+            })
+            .collect();
+        let assistants: Vec<&str> = transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thoughts, vec![None, Some("plan")]);
+        assert_eq!(assistants, vec!["Done."]);
+    }
+
+    #[test]
+    fn replay_and_window_match_multi_reasoning_single_sample() {
+        let items = [
+            ConversationItem::user("go"),
+            reasoning_item("t1"),
+            ConversationItem::assistant("A", vec![]),
+            reasoning_item("t2"),
+            ConversationItem::assistant("B", vec![]),
+        ];
+        assert!(window_contains_toolless_assistant_text(&items[1..], "AB"));
+
+        let events = [
+            SessionEvent::PromptStarted {
+                prompt_id: "p1".into(),
+                text: "go".into(),
+                skill_name: None,
+            },
+            SessionEvent::StreamStarted,
+            SessionEvent::ReasoningDelta { text: "t1".into() },
+            SessionEvent::TextDelta { text: "A".into() },
+            SessionEvent::ReasoningDelta { text: "t2".into() },
+            SessionEvent::TextDelta { text: "B".into() },
+        ];
+        let mut transcript = TranscriptModel::default();
+        replay_post_persisted_mirror_events(&mut transcript, &items, &events, &[]);
+
+        let assistants: Vec<&str> = transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec!["A", "B"]);
     }
 }

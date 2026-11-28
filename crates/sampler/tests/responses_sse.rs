@@ -1539,3 +1539,49 @@ fn compact_output_keeps_each_unindexed_function_call() {
         .collect();
     assert_eq!(arguments, [("a", r#"{"file":1}"#), ("b", "{}")]);
 }
+
+#[test]
+fn response_done_cancelled_status_reports_stream_fault() {
+    for (event, data) in [
+        (
+            "response.done",
+            r#"{"type":"response.done","response":{"status":"cancelled","end_turn":false}}"#,
+        ),
+        (
+            "response.completed",
+            r#"{"type":"response.completed","response":{"status":"cancelled"}}"#,
+        ),
+    ] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        apply_responses(&mut acc, event, data);
+        assert!(acc.completed);
+        assert!(acc.stop_reason.is_none());
+        let fault = acc.fault.expect("cancelled status must emit stream fault");
+        assert!(!fault.fatal);
+    }
+}
+
+#[test]
+fn delta_only_refusal_stream_preserves_text_and_provider_refusal() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    for (event, data) in [
+        (
+            "response.output_item.added",
+            r#"{"output_index":0,"item":{"type":"message","id":"msg_refusal"}}"#,
+        ),
+        (
+            "response.refusal.delta",
+            r#"{"output_index":0,"item_id":"msg_refusal","delta":"Cannot comply."}"#,
+        ),
+        ("response.refusal.done", r#"{"output_index":0}"#),
+        (
+            "response.completed",
+            r#"{"response":{"status":"completed","end_turn":false}}"#,
+        ),
+    ] {
+        apply_responses(&mut acc, event, data);
+    }
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.stop_reason, Some(StopReason::ProviderRefusal));
+    assert_eq!(response.text(), "Cannot comply.");
+}
