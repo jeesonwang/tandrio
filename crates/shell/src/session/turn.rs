@@ -757,6 +757,10 @@ pub(crate) async fn process_conversation_turn(
     target: TurnKey,
     sampling: Option<SamplingPermit>,
 ) -> TurnOutcome {
+    if let Err(outcome) = super::file_read_history::ensure_file_reads_restored(&ctx, &cancel).await
+    {
+        return outcome;
+    }
     if !input.is_background_wake {
         if let Some(drainer) = ctx.inbox_drainer.as_ref() {
             if let Err(message) = drainer.drain_ready(false, false, "").await {

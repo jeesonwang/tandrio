@@ -1169,6 +1169,22 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Current working history and its same-view exclusion boundary. Archive rows
+    /// belong to the rewind UI and are never part of this bundle.
+    pub async fn working_replay_bundle(
+        &self,
+        visible_only: bool,
+    ) -> ChatResult<(crate::ReplayHistoryBundle, std::collections::BTreeSet<u64>)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::WorkingReplayBundle {
+                visible_only,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn replay_history_bundle(&self) -> ChatResult<crate::ReplayHistoryBundle> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx

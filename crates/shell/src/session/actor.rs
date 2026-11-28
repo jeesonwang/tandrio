@@ -3994,8 +3994,16 @@ impl SessionActor {
                 return;
             }
         };
-        match self.turn_ctx.chat.items().await {
-            Ok(items) => {
+        // A result and its committed baseline publish under the same lock.
+        let _publication = self.turn_ctx.bridge.file_read_initialization().lock().await;
+        match self.turn_ctx.chat.working_replay_bundle(false).await {
+            Ok((bundle, excluded)) => {
+                let items = bundle.items.to_vec();
+                let file_reads = super::file_read_history::ForkReadHistory::new(
+                    &self.turn_ctx,
+                    bundle,
+                    excluded,
+                );
                 let mut providers = self.catalog_provider_origins.clone();
                 if let Some(active) = self.origins.providers.get(&self.turn_ctx.route_name) {
                     providers
@@ -4007,7 +4015,8 @@ impl SessionActor {
                     mcp: self.origins.mcp.clone(),
                 };
                 let _ = respond_to.send(Ok(ForkSnapshot {
-                    items: items.to_vec(),
+                    items,
+                    file_reads,
                     is_mid_turn,
                     session_path,
                     child_config,
@@ -6209,6 +6218,7 @@ impl SessionActor {
         let mut delete_reply = None;
         let mut pending_efforts = Vec::new();
 
+        let mut fork_snapshots = Vec::new();
         let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
@@ -6253,7 +6263,13 @@ impl SessionActor {
                         self.answer_snapshot(respond_to);
                     }
                     Some(SessionCommand::SnapshotForFork { respond_to }) => {
-                        self.answer_fork_snapshot(respond_to).await;
+                        // The rewrite future is polled by this actor. Never wait on
+                        // a publication guard owned by that suspended future.
+                        if self.turn_ctx.bridge.file_read_initialization().try_lock().is_err() {
+                            fork_snapshots.push(respond_to);
+                        } else {
+                            self.answer_fork_snapshot(respond_to).await;
+                        }
                     }
                     Some(SessionCommand::DrainAgentInbox {
                         wake_if_idle,
@@ -6543,6 +6559,9 @@ impl SessionActor {
                 },
             }
         };
+        for respond_to in fork_snapshots {
+            self.answer_fork_snapshot(respond_to).await;
+        }
         if !shutting_down {
             if let Some(bind) = bind {
                 self.apply_route_bind(bind, origin);
@@ -6611,6 +6630,7 @@ impl SessionActor {
         let mut mailbox_closed = false;
         let mut delete_reply = None;
 
+        let mut fork_snapshots = Vec::new();
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
@@ -6659,7 +6679,13 @@ impl SessionActor {
                         self.answer_snapshot(respond_to);
                     }
                     Some(SessionCommand::SnapshotForFork { respond_to }) => {
-                        self.answer_fork_snapshot(respond_to).await;
+                        // The rewrite future is polled by this actor. Never wait on
+                        // a publication guard owned by that suspended future.
+                        if self.turn_ctx.bridge.file_read_initialization().try_lock().is_err() {
+                            fork_snapshots.push(respond_to);
+                        } else {
+                            self.answer_fork_snapshot(respond_to).await;
+                        }
                     }
                     Some(SessionCommand::DrainAgentInbox {
                         wake_if_idle,
@@ -6952,6 +6978,9 @@ impl SessionActor {
             }
         };
 
+        for respond_to in fork_snapshots {
+            self.answer_fork_snapshot(respond_to).await;
+        }
         match &result {
             Ok(CompactOutcome::Compacted { request_tokens, .. }) => {
                 self.turn_ctx.compact.clear_sticky();

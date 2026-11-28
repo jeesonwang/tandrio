@@ -1,0 +1,426 @@
+use super::*;
+use chat::{
+    ToolBatchCallEntry, ToolBatchMode, ToolBatchRecord, ToolResultBinding, ToolResultSource,
+};
+use protocol::{ConversationItem, ToolCall};
+
+#[tokio::test]
+async fn replay_uses_observed_batch_binding_for_reused_call_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = chat::ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let mut batches = Vec::new();
+    let mut bindings = Vec::new();
+    for (idx, source) in [
+        Some(ToolResultSource::Observed),
+        Some(ToolResultSource::Synthetic),
+        None,
+        Some(ToolResultSource::Observed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 1 + idx * 2;
+        let id = idx.to_string();
+        let call = ToolCall {
+            id: "reuse".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        chat.push_item(ConversationItem::assistant("", vec![call]))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::tool_result("reuse", "ok"))
+            .await
+            .unwrap();
+        batches.push((
+            start,
+            ToolBatchRecord {
+                version: 1,
+                batch_id: id.clone(),
+                turn_id: id.clone(),
+                executor_id: "root".into(),
+                history_epoch: 0,
+                mode: ToolBatchMode::Normal,
+                assistant_count: 1,
+                entries: vec![ToolBatchCallEntry {
+                    assistant_offset: 0,
+                    raw_index: 0,
+                    provider_call_id: "reuse".into(),
+                    selected: true,
+                    display_id: Some(id.clone()),
+                    sequence: Some(idx as u64 + 1),
+                }],
+            },
+        ));
+        if let Some(source) = source {
+            bindings.push((
+                start + 1,
+                ToolResultBinding {
+                    version: 1,
+                    batch_id: id.clone(),
+                    assistant_offset: 0,
+                    raw_index: 0,
+                    display_id: if idx == 3 { "wrong".into() } else { id },
+                    provider_call_id: "reuse".into(),
+                    source,
+                },
+            ));
+        }
+    }
+    let bundle = ReplayHistoryBundle {
+        items: chat.items().await.unwrap(),
+        is_v4: true,
+        tool_batches: batches,
+        tool_result_bindings: bindings,
+    };
+    assert_eq!(observed_calls(&bundle), vec![(1, 0, 2)]);
+}
+
+fn scope() -> ReplayScope<'static> {
+    ReplayScope {
+        cwd: Path::new("/workspace"),
+        workspace: None,
+        path_mode: FileReadPathMode::Logical,
+    }
+}
+fn result(
+    content: &str,
+    display: Option<ToolDisplayData>,
+    proof: Option<&FileReadEvidence>,
+) -> ToolResultItem {
+    let mut display = display.map(|d| serde_json::to_value(d).unwrap());
+    if let Some(proof) = proof {
+        let d = display.get_or_insert_with(|| serde_json::json!({"type":"edit"}));
+        d["file_read_evidence"] = serde_json::to_value(proof).unwrap();
+        d["file_read_evidence"]["version"] = 1.into();
+    }
+    ToolResultItem {
+        tool_call_id: "c".into(),
+        content: content.into(),
+        images: vec![],
+        ok: Some(true),
+        display,
+        outcome: None,
+        control: None,
+    }
+}
+fn call(name: &str, args: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: "c".into(),
+        name: name.into(),
+        arguments: args.to_string(),
+    }
+}
+fn read(
+    raw: &str,
+    start: usize,
+    total: usize,
+    content: &str,
+    proof: Option<&FileReadEvidence>,
+) -> ToolResultItem {
+    result(
+        content,
+        Some(ToolDisplayData::Read(tools::ReadDisplay {
+            path: "f".into(),
+            start_line: start,
+            total_lines: total,
+            content: raw.into(),
+            truncated: false,
+        })),
+        proof,
+    )
+}
+fn read_args(start: usize, limit: usize) -> ToolCall {
+    call(
+        "read_file",
+        serde_json::json!({"target_file":"f","offset":start,"limit":limit}),
+    )
+}
+
+#[test]
+fn compact_ignores_full_write_and_ranges_from_old_versions() {
+    let scope = scope();
+    let key = scope.key("f");
+    let mut lanes = std::array::from_fn(|_| ReplayLane {
+        needs_bodies: true,
+        ..Default::default()
+    });
+    let mode = FileReadReplayMode::Compact;
+    let write = call(
+        "write_file",
+        serde_json::json!({"path":"f","content":"a\nb"}),
+    );
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &write,
+        &result("wrote", None, None),
+    );
+    let interval = |digest, line| FileReadEvidence::Read {
+        key: key.clone(),
+        digest,
+        total_lines: 2,
+        covered_range: Some(line..=line),
+        truncated_for_context: false,
+    };
+    let v1 = file_read_digest("a\nb");
+    let v2 = file_read_digest("x\ny");
+    let apply = |lanes: &mut [ReplayLane; 2], digest, n, raw: &str| {
+        let proof = interval(digest, n);
+        apply_call(
+            lanes,
+            &scope,
+            mode,
+            &read_args(n, 1),
+            &read(raw, n, 2, &format!("{n}|{raw}"), Some(&proof)),
+        );
+    };
+    apply(&mut lanes, v1, 2, "b");
+    apply(&mut lanes, v2, 1, "x");
+    assert_eq!(lanes[0].state.get(&key).unwrap().covered_lines, vec![1..=1]);
+    apply(&mut lanes, v2, 2, "y");
+    assert!(lanes[0].state.get(&key).unwrap().full_read);
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &call(
+            "write_file",
+            serde_json::json!({"path":"f","content":"x\ny"}),
+        ),
+        &result("wrote", None, None),
+    );
+    let orphan = FileReadEvidence::Replace {
+        key: key.clone(),
+        before_digest: v1,
+        after_digest: file_read_digest("z\ny"),
+        total_lines: 2,
+        retain_partial_ranges: false,
+    };
+    let edit = call(
+        "search_replace",
+        serde_json::json!({"file_path":"f","old_string":"x","new_string":"z"}),
+    );
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &edit,
+        &result("updated", None, Some(&orphan)),
+    );
+    let orphaned = lanes[0].state.get(&key).unwrap();
+    assert!(!orphaned.full_read && orphaned.covered_lines.is_empty());
+    let mut fork = Default::default();
+    apply_call(
+        &mut fork,
+        &scope,
+        FileReadReplayMode::Fork,
+        &edit,
+        &result("updated", None, Some(&orphan)),
+    );
+    assert!(fork[0].state.get(&key).is_none());
+    let renumber = FileReadEvidence::Replace {
+        key: key.clone(),
+        before_digest: v2,
+        after_digest: file_read_digest("x\nnew\ny"),
+        total_lines: 3,
+        retain_partial_ranges: false,
+    };
+    apply(&mut lanes, v2, 1, "x");
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &call(
+            "search_replace",
+            serde_json::json!({"file_path":"f","old_string":"x","new_string":"x\nnew"}),
+        ),
+        &result("updated", None, Some(&renumber)),
+    );
+    assert!(lanes[0].state.get(&key).unwrap().covered_lines.is_empty());
+}
+
+#[test]
+fn replay_ignores_search_replace_path_alias() {
+    let scope = scope();
+    let mode = FileReadReplayMode::Cold;
+    let mut lanes = std::array::from_fn(|_| ReplayLane {
+        needs_bodies: true,
+        ..Default::default()
+    });
+    let key = scope.key("f");
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &read_args(1, 1),
+        &read("old", 1, 1, "1|old", None),
+    );
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &call(
+            "search_replace",
+            serde_json::json!({"path":"f","old_string":"old","new_string":"oops"}),
+        ),
+        &result("ok", None, None),
+    );
+    for (lane, text) in lanes.iter().zip(["old", "old\n"]) {
+        assert_eq!(lane.state.get(&key).unwrap().digest, file_read_digest(text));
+    }
+    apply_call(
+        &mut lanes,
+        &scope,
+        mode,
+        &call(
+            "search_replace",
+            serde_json::json!({"file_path":"f","old_string":"old","new_string":"new"}),
+        ),
+        &result("ok", None, None),
+    );
+    for (lane, text) in lanes.iter().zip(["new", "new\n"]) {
+        assert_eq!(lane.state.get(&key).unwrap().digest, file_read_digest(text));
+    }
+}
+
+#[test]
+fn legacy_read_requires_exact_text_and_line_numbers() {
+    let scope = scope();
+    let key = scope.key("f");
+    let mut truncated = read("value", 1, 1, "1|value", None);
+    truncated.display.as_mut().unwrap()["data"]["truncated"] = true.into();
+    for (args, output) in [
+        (read_args(1, 0), read("", 0, 1, "", None)),
+        (read_args(9, 5), read("", 0, 1, "", None)),
+        (
+            read_args(1, 5),
+            read("image/png 1x1", 0, 0, "image/png 1x1", None),
+        ),
+        (read_args(1, 5), read("value", 1, 1, "2|value", None)),
+        (read_args(1, 5), read("value", 1, 1, "1|other", None)),
+        (read_args(1, 5), truncated),
+    ] {
+        let mut lanes = Default::default();
+        apply_call(&mut lanes, &scope, FileReadReplayMode::Cold, &args, &output);
+        assert!(lanes[0].state.get(&key).is_none());
+    }
+    let mut lanes = Default::default();
+    apply_call(
+        &mut lanes,
+        &scope,
+        FileReadReplayMode::Cold,
+        &read_args(1, 5),
+        &read("", 0, 0, "", None),
+    );
+    assert!(lanes[0].state.get(&key).unwrap().full_read);
+}
+
+#[tokio::test]
+async fn alternative_terminal_newline_candidates_share_one_eviction_limit() {
+    let mut rows = vec![ConversationItem::system("sys")];
+    for i in 0..tools::MAX_FILE_READS {
+        rows.push(ConversationItem::assistant(
+            "",
+            vec![call(
+                "write_file",
+                serde_json::json!({"path":format!("f{i}"),"content":"full"}),
+            )],
+        ));
+        rows.push(ConversationItem::ToolResult(result("ok", None, None)));
+    }
+    // The historical blank line has only a newline-terminated interpretation.
+    rows.push(ConversationItem::assistant("", vec![read_args(1, 1)]));
+    rows.push(ConversationItem::ToolResult(read("", 1, 1, "1|", None)));
+    let dir = tempfile::tempdir().unwrap();
+    let chat = chat::ChatStateHandle::spawn_forked(dir.path().join("limit.jsonl"), rows)
+        .await
+        .unwrap();
+    let (bundle, _) = chat.working_replay_bundle(true).await.unwrap();
+    let candidates = replay_file_reads(
+        &bundle,
+        &scope(),
+        FileReadReplayMode::Cold,
+        &vec![true; bundle.items.len()],
+    );
+    let keys: HashSet<_> = candidates.0.iter().flat_map(|lane| lane.keys()).collect();
+    assert_eq!(keys.len(), tools::MAX_FILE_READS);
+    assert!(!keys.contains(&scope().key("f0")));
+    assert!(keys.contains(&scope().key("f")));
+}
+
+#[tokio::test]
+async fn compaction_drops_evicted_proof_even_when_rewind_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+        dir.path().into(),
+        std::sync::Arc::new(tools::AtomicPermission::allow_all()),
+        tools::SessionPolicy::default(),
+    )
+    .await;
+    for (index, name) in ["evicted", "retained"].into_iter().enumerate() {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        let key = tools::track_key(dir.path(), None, FileReadPathMode::Native, Path::new(name));
+        ctx.bridge.file_reads().apply(&FileReadEvidence::Write {
+            key,
+            digest: file_read_digest(name),
+            total_lines: 1,
+        });
+        chat.push_indexed_user_message(format!("update {name}"), index as u64 + 1)
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![call(
+                "write_file",
+                serde_json::json!({"path":name,"content":name}),
+            )],
+        ))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::ToolResult(result("wrote", None, None)))
+            .await
+            .unwrap();
+    }
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    chat.capture_rewind_history(&snapshot.items).await.unwrap();
+    let mut tail = vec![snapshot.items[0].clone()];
+    tail.extend_from_slice(&snapshot.items[4..]);
+    let committed = chat
+        .commit_compact(
+            snapshot,
+            tail,
+            chat::CompactCommitBudget {
+                context_window: 10000,
+                estimate: std::sync::Arc::new(|_| 1),
+            },
+        )
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut init = ctx.bridge.file_read_initialization().lock().await;
+    compact_file_reads(&ctx, &committed, &mut init, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(ctx.bridge.file_reads().snapshot().len(), 1);
+    assert!(ctx
+        .bridge
+        .file_reads()
+        .snapshot()
+        .keys()
+        .all(|key| key.path().ends_with("retained")));
+    *init = FileReadInitialization::Pending;
+    drop(init);
+    assert!(chat.replay_history_bundle().await.unwrap().items.len() > committed.items.len());
+    ensure_file_reads_restored(&ctx, &cancel).await.unwrap();
+    assert_eq!(ctx.bridge.file_reads().snapshot().len(), 1);
+    assert!(ctx
+        .bridge
+        .file_reads()
+        .snapshot()
+        .keys()
+        .all(|key| key.path().ends_with("retained")));
+}

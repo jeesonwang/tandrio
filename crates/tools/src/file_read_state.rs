@@ -14,7 +14,7 @@ use crate::{
     WorkspaceIdentity,
 };
 
-const MAX_FILE_READS: usize = 4096;
+pub const MAX_FILE_READS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FileReadPathMode {

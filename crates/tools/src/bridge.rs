@@ -431,6 +431,14 @@ impl BashRegistry {
     }
 }
 
+/// Whether the committed session evidence can seed another tool batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileReadInitialization {
+    Ready,
+    Pending,
+    UnconfirmedRewind,
+}
+
 pub struct ToolBridge {
     registry: RwLock<ToolSnapshot>,
     pub bash: Arc<BashRegistry>,
@@ -440,6 +448,7 @@ pub struct ToolBridge {
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
     file_reads: FileReadState,
+    file_read_initialization: tokio::sync::Mutex<FileReadInitialization>,
     files: Option<Arc<dyn FileBackend>>,
     commands: Arc<dyn CommandBackend>,
     interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
@@ -458,6 +467,7 @@ impl ToolBridge {
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
             file_reads: FileReadState::default(),
+            file_read_initialization: tokio::sync::Mutex::new(FileReadInitialization::Ready),
             files: None,
             commands: Arc::new(NativeCommandBackend::new()),
             interaction: Arc::new(Mutex::new(None)),
@@ -472,6 +482,11 @@ impl ToolBridge {
 
     pub fn interaction(&self) -> Option<Arc<dyn InteractionHandle>> {
         self.interaction.lock().expect("interaction").clone()
+    }
+
+    /// Serializes installation of a complete history reconstruction.
+    pub fn file_read_initialization(&self) -> &tokio::sync::Mutex<FileReadInitialization> {
+        &self.file_read_initialization
     }
 
     pub fn file_reads(&self) -> &FileReadState {

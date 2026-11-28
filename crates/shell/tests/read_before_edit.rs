@@ -125,3 +125,233 @@ async fn file_mentions_only_authorize_requests_that_include_the_attachment() {
     assert!(!results[0].content.contains("file_read_evidence"));
     assert_eq!(results[2].ok, Some(false));
 }
+
+fn scripted_session(
+    cwd: &std::path::Path,
+    chat: ChatStateHandle,
+    scripts: Vec<ScriptedResponse>,
+) -> SessionHandle {
+    scripted_session_mode(cwd, chat, scripts, false)
+}
+
+fn scripted_session_mode(
+    cwd: &std::path::Path,
+    chat: ChatStateHandle,
+    scripts: Vec<ScriptedResponse>,
+    persisted: bool,
+) -> SessionHandle {
+    let mut wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "model",
+    ));
+    if persisted {
+        wiring = wiring.with_delivery_policy(shell::EventDeliveryPolicy::Reliable(
+            protocol::ContentBudget::new(2048, 64 * 1024 * 1024),
+        ));
+    }
+    AgentHost::new_session_with_handles_and_max_turns(
+        cwd.into(),
+        AgentDefinition::builtin(),
+        scripted_handle(scripts).0,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        wiring,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn cold_resume_first_batch_keeps_early_read() {
+    for persisted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.jsonl");
+        let read = |id, name| call(id, "read_file", serde_json::json!({"target_file":name}));
+        let write = |id, path| {
+            call(
+                id,
+                "write_file",
+                serde_json::json!({"path":path,"content":"updated"}),
+            )
+        };
+        for name in ["unchanged", "changed", "early", "mentioned"] {
+            std::fs::write(dir.path().join(name), "before\n").unwrap();
+        }
+        let chat = ChatStateHandle::spawn(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        let first = scripted_session_mode(
+            dir.path(),
+            chat.clone(),
+            vec![
+                response(vec![read("r1", "unchanged"), read("r2", "changed")]),
+                response(vec![]),
+            ],
+            persisted,
+        );
+        prompt(&first, "before", "read files").await;
+        chat.shutdown_history().await.unwrap();
+        drop(first);
+        std::fs::write(dir.path().join("changed"), "AFTER!\n").unwrap();
+        let chat = ChatStateHandle::load(session, "sys".into()).await.unwrap();
+        let resumed = scripted_session_mode(
+            dir.path(),
+            chat.clone(),
+            vec![
+                response(vec![
+                    read("early", "early"),
+                    write("write-early", "early"),
+                    write("write-old", "unchanged"),
+                    write("write-stale", "changed"),
+                    write("write-mention", "mentioned"),
+                ]),
+                response(vec![]),
+            ],
+            persisted,
+        );
+        prompt(&resumed, "after", "edit files including @mentioned").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("unchanged")).unwrap(),
+            "updated",
+            "restore unchanged complete read"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("changed")).unwrap(),
+            "AFTER!\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("early")).unwrap(),
+            "updated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mentioned")).unwrap(),
+            "updated"
+        );
+        let bundle = chat.working_replay_bundle(true).await.unwrap().0;
+        assert_eq!(bundle.is_v4, persisted);
+    }
+}
+
+#[tokio::test]
+async fn rewind_rebuilds_only_committed_surviving_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["past", "future"] {
+        std::fs::write(dir.path().join(name), "original").unwrap();
+    }
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let read = |name| {
+        response(vec![call(
+            name,
+            "read_file",
+            serde_json::json!({"target_file":name}),
+        )])
+    };
+    let write = |name| {
+        call(
+            name,
+            "write_file",
+            serde_json::json!({"path":name,"content":"updated"}),
+        )
+    };
+    let handle = scripted_session(
+        dir.path(),
+        chat,
+        vec![
+            read("past"),
+            response(vec![]),
+            read("future"),
+            response(vec![]),
+            response(vec![write("past"), write("future")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&handle, "first", "first").await;
+    prompt(&handle, "second", "second").await;
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: Some(2),
+        respond_to: tx,
+    });
+    assert_eq!(rx.await.unwrap().message, "rewound");
+    prompt(&handle, "third", "third").await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("past")).unwrap(),
+        "updated"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("future")).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn resume_does_not_promote_default_page_after_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("paged");
+    let page = "x\n".repeat(1000);
+    std::fs::write(&file, format!("{page}last\n")).unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("original.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let first = scripted_session(
+        dir.path(),
+        chat.clone(),
+        vec![
+            response(vec![call(
+                "read",
+                "read_file",
+                serde_json::json!({"target_file":"paged"}),
+            )]),
+            response(vec![]),
+        ],
+    );
+    prompt(&first, "read", "read default page").await;
+    let original = chat.items().await.unwrap();
+    std::fs::write(&file, &page).unwrap();
+    for legacy in [false, true] {
+        let mut items = original.to_vec();
+        let result = items
+            .iter_mut()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result.content.lines().count(), 1000);
+        assert_eq!(
+            result.display.as_ref().unwrap()["data"]["total_lines"],
+            1001
+        );
+        if legacy {
+            assert!(result
+                .display
+                .as_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("file_read_evidence")
+                .is_some());
+        }
+        let chat =
+            ChatStateHandle::spawn_forked(dir.path().join(format!("paged-{legacy}.jsonl")), items)
+                .await
+                .unwrap();
+        let resumed = scripted_session(
+            dir.path(),
+            chat.clone(),
+            vec![
+                response(vec![call(
+                    "write",
+                    "write_file",
+                    serde_json::json!({"path":"paged","content":"wrong"}),
+                )]),
+                response(vec![]),
+            ],
+        );
+        prompt(&resumed, "after", "overwrite").await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), page);
+        assert!(chat.items().await.unwrap().iter().any(|item|matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id=="write" && r.content.contains("before editing"))));
+    }
+}

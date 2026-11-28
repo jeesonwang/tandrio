@@ -763,7 +763,7 @@ fn finish_session(
 pub(crate) struct LoadedChildChat {
     agent: Agent,
     chat: ChatStateHandle,
-    bridge: Arc<ToolBridge>,
+    pub(crate) bridge: Arc<ToolBridge>,
 }
 
 pub(crate) async fn prepare_child_discovery(
@@ -871,6 +871,12 @@ pub(crate) async fn load_child_chat(
         child_control_slot,
         overrides,
     );
+    if reload {
+        *bridge
+            .file_read_initialization()
+            .try_lock()
+            .expect("unpublished bridge") = tools::FileReadInitialization::Pending;
+    }
     let initial_items = config.initial_items.take();
     let chat = if reload {
         ChatStateHandle::load_with_environment_budget(
@@ -1367,6 +1373,13 @@ impl AgentHost {
         } else {
             ChangesLedger::open_new(parent_id, cwd.clone(), session_path).await
         });
+        if resuming {
+            *built
+                .bridge
+                .file_read_initialization()
+                .try_lock()
+                .expect("unpublished bridge") = tools::FileReadInitialization::Pending;
+        }
         let mut prepared = finish_session(
             cwd,
             built,
@@ -1535,6 +1548,11 @@ impl AgentHost {
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
         let changes = Some(open_changes_blocking(false, &cwd, &session_path));
+        *built
+            .bridge
+            .file_read_initialization()
+            .try_lock()
+            .expect("unpublished bridge") = tools::FileReadInitialization::Pending;
         let mut prepared = finish_session(
             cwd,
             built,

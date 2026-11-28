@@ -153,6 +153,12 @@ pub(crate) enum ChatCommand {
     RewindHistory {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
     },
+    WorkingReplayBundle {
+        visible_only: bool,
+        reply: oneshot::Sender<
+            ChatResult<(crate::ReplayHistoryBundle, std::collections::BTreeSet<u64>)>,
+        >,
+    },
     ReplayHistoryBundle {
         reply: oneshot::Sender<ChatResult<crate::ReplayHistoryBundle>>,
     },

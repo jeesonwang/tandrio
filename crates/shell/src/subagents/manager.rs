@@ -3136,6 +3136,7 @@ impl AgentTreeManager {
                 req,
                 Arc::clone(&child_handle_slot),
                 Some(Arc::clone(&staged_slot)),
+                Some(fork_snap.file_reads),
             ) => res,
         };
         let spawned = match created {

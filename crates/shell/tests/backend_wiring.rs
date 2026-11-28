@@ -3300,3 +3300,98 @@ async fn remote_file_operations_do_not_use_host_paths() {
         handle.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn cancelled_read_history_restore_is_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let files = MemFile::new("editor").insert(cwd.join("history.txt"), "complete");
+    let session = cwd.join("session.jsonl");
+    let chat = chat::ChatStateHandle::spawn(session.clone(), "sys".into())
+        .await
+        .unwrap();
+    let write = |id: &str, text: &str| protocol::ToolCall {
+        id: id.into(),
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path":"history.txt","content":text}).to_string(),
+    };
+    chat.push_item(protocol::ConversationItem::assistant(
+        "",
+        vec![write("historic", "complete")],
+    ))
+    .await
+    .unwrap();
+    let mut result =
+        protocol::ConversationItem::tool_result("historic", "wrote 1 lines to history.txt");
+    if let protocol::ConversationItem::ToolResult(r) = &mut result {
+        r.ok = Some(true);
+    }
+    chat.push_item(result).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = chat::ChatStateHandle::load(session, "sys".into())
+        .await
+        .unwrap();
+    let script = |calls| {
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("", calls),
+        }])
+    };
+    let (sampler, probe) =
+        sampler::scripted_handle(vec![script(vec![write("retry", "after")]), script(vec![])]);
+    let ws = WorkspaceIdentity::new("editor".into(), cwd.clone(), vec![]).unwrap();
+    let handle = AgentHost::new_session_with_handles_and_max_turns(
+        cwd,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(
+            ws,
+            ToolBackends {
+                files: files.clone(),
+                discovery_files: MemFile::new("discovery"),
+                commands: Arc::new(NativeCommandBackend::new()),
+            },
+        ),
+        None,
+    );
+    let bridge = handle.tool_bridge().unwrap();
+    let gate = files.hold_reads();
+    let first = handle.submit_prompt("update".into()).unwrap();
+    wait_flag(|| files.read_attempts.load(Ordering::SeqCst) > 0).await;
+    assert!(probe.captured_requests().is_empty());
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    assert!(matches!(
+        first.completion.await.unwrap(),
+        shell::TurnOutcome::Cancelled
+    ));
+    rx.await.unwrap();
+    assert_eq!(
+        *bridge.file_read_initialization().lock().await,
+        tools::FileReadInitialization::Pending
+    );
+    assert!(bridge.file_reads().snapshot().is_empty());
+    *files.hold.lock().unwrap() = None;
+    gate.notify_waiters();
+    let retry = handle.submit_prompt("retry update".into()).unwrap();
+    assert!(matches!(
+        retry.completion.await.unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        files
+            .text(&dir.path().canonicalize().unwrap().join("history.txt"))
+            .as_deref(),
+        Some("after")
+    );
+    assert_eq!(
+        *bridge.file_read_initialization().lock().await,
+        tools::FileReadInitialization::Ready
+    );
+}

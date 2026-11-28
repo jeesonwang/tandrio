@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy, SubagentError};
 
 use super::fork::{
-    build_child_config_for_spawn_with_source, build_child_initial_items,
+    build_child_config_for_spawn_with_source, build_child_initial_items_with_rows,
     copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
     preview_child_agent_surface_with, resolve_child_route_and_effort_with_source, resolve_role,
     tighten_session_policy, ChildBridgeOverrides, PreflightBudgetReport,
@@ -424,7 +424,9 @@ impl ChildSessionFactory {
         req: SpawnRequest,
     ) -> Result<(SessionHandle, SpawnedChild), SubagentError> {
         let slot = Arc::new(Mutex::new(None));
-        let spawned = self.create_tracked(req, Arc::clone(&slot), None).await?;
+        let spawned = self
+            .create_tracked(req, Arc::clone(&slot), None, None)
+            .await?;
         let handle = slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -443,6 +445,7 @@ impl ChildSessionFactory {
         req: SpawnRequest,
         slot: Arc<Mutex<Option<SessionHandle>>>,
         staged_slot: Option<Arc<Mutex<Option<StagedChildArtifacts>>>>,
+        parent_reads: Option<crate::session::file_read_history::ForkReadHistory>,
     ) -> Result<SpawnedChild, SubagentError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
@@ -513,7 +516,7 @@ impl ChildSessionFactory {
             req.child_control_slot.clone(),
             overrides.clone(),
         );
-        let mut initial_items = build_child_initial_items(
+        let (mut initial_items, copied_rows) = build_child_initial_items_with_rows(
             child_system_prompt,
             child_env_context,
             &req.agent_path,
@@ -524,6 +527,9 @@ impl ChildSessionFactory {
             &req.parent_items,
             req.parent_is_mid_turn,
         )?;
+        let inherited_reads = parent_reads
+            .map(|reads| reads.inherited(&copied_rows, &initial_items, req.parent_is_mid_turn))
+            .unwrap_or_default();
         if items_have_path_images(&initial_items) {
             let parent_session_path = req.parent_session_path.clone();
             let child_images_dir_for_copy = child_images_dir.clone();
@@ -591,6 +597,7 @@ impl ChildSessionFactory {
                 req.waiting_counter,
                 req.child_control_slot,
                 Some(overrides),
+                inherited_reads,
             )
             .await
             .map_err(|err| match err {
@@ -658,6 +665,7 @@ impl ChildSessionFactory {
             req.waiting_counter,
             req.child_control_slot,
             None,
+            Default::default(),
         )
         .await
         .map_err(|err| match err {
@@ -720,6 +728,7 @@ impl ChildSessionFactory {
         waiting_counter: Option<Arc<AtomicUsize>>,
         child_control_slot: Option<Arc<dyn AgentControl>>,
         precomputed_overrides: Option<Option<ChildBridgeOverrides>>,
+        inherited_reads: tools::FileReadSnapshot,
     ) -> Result<SessionHandle, HostError> {
         let remote = self.inherited.as_ref().is_some_and(|inherited| {
             !matches!(inherited.workspace.namespace(), "native" | "local")
@@ -846,6 +855,7 @@ impl ChildSessionFactory {
         )
         .await?;
 
+        loaded.bridge.file_reads().replace(inherited_reads);
         let sampler = self.spawn_child_sampler(config)?;
         let handle = finish_child_session(
             config.clone(),
@@ -1479,6 +1489,7 @@ mod tests {
                 },
                 Arc::clone(&handle_slot),
                 Some(Arc::clone(&staged_slot)),
+                None,
             )
             .await
             .unwrap_err();
@@ -1523,6 +1534,7 @@ mod tests {
             },
             Arc::clone(&handle_slot2),
             Some(Arc::clone(&staged_slot2)),
+            None,
         );
         let mut boxed = Box::pin(fut);
         tokio::select! {
@@ -1871,5 +1883,218 @@ mod tests {
             .expect("real workspace image under cwd must copy cleanly");
         assert!(spawned.artifacts.images_dir.join("diagram.png").is_file());
         handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_all_excludes_request_only_file_mentions_and_uncommitted_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        for name in ["read", "mentioned", "edited", "open", "speculative"] {
+            std::fs::write(cwd.join(name), "before").unwrap();
+        }
+        let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        let read =
+            |id: &str, path: &str| call(id, "read_file", serde_json::json!({"target_file":path}));
+        let write = |id: &str, path: &str| {
+            call(
+                id,
+                "write_file",
+                serde_json::json!({"path":path,"content":"child"}),
+            )
+        };
+        let replace = |id: &str, path: &str, old: &str, new: &str| {
+            call(
+                id,
+                "search_replace",
+                serde_json::json!({"file_path":path,"old_string":old,"new_string":new}),
+            )
+        };
+        let completed = |calls| SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("ok", calls),
+        };
+        let next = |calls| ScriptedResponse::Events(vec![completed(calls)]);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![
+            next(vec![
+                read("read", "read"),
+                read("open", "open"),
+                replace("parent", "edited", "before", "parent"),
+            ]),
+            next(vec![]),
+            ScriptedResponse::PrefixGated {
+                prefix: vec![SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: read("spec", "speculative"),
+                }],
+                started: started.clone(),
+                release: release.clone(),
+                suffix: vec![completed(vec![])],
+            },
+        ]);
+        let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let parent = crate::AgentHost::new_session_with_handles(
+            cwd.clone(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "gpt-5",
+            ))
+            .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(
+                protocol::ContentBudget::new(2048, 64 * 1024 * 1024),
+            )),
+        );
+        let first = parent
+            .submit_prompt("inspect @mentioned and edit @edited".into())
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), first.completion)
+                .await
+                .expect("first.completion timed out")
+                .unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("edited")).unwrap(),
+            "parent"
+        );
+        parent.send(crate::SessionCommand::ReleaseTurn {
+            prompt_id: first.prompt_id,
+        });
+        let pending = parent.submit_prompt("continue".into()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(6), started.notified())
+            .await
+            .expect("started.notified() timed out");
+        // Staged consecutive assistant rows, with an unresolved edit in the
+        // earlier row and no committed result for the speculative stream read.
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![write("open-edit", "open")],
+        ))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![read("other-row", "speculative")],
+        ))
+        .await
+        .unwrap();
+        for fork_turns in [ForkTurns::None, ForkTurns::All] {
+            let snap = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                parent.snapshot_for_fork(),
+            )
+            .await
+            .expect("parent.snapshot_for_fork() timed out")
+            .unwrap();
+            assert!(snap.is_mid_turn);
+            assert!(chat.working_replay_bundle(false).await.unwrap().0.is_v4);
+            let (sampler, _) = scripted_handle(vec![
+                next(vec![
+                    write("confirmed", "read"),
+                    write("mention", "mentioned"),
+                    replace("attachment-edit", "edited", "parent", "wrong"),
+                    write("open-edit", "open"),
+                    write("speculative", "speculative"),
+                ]),
+                next(vec![]),
+            ]);
+            let sampler = Arc::new(Mutex::new(Some(sampler)));
+            let factory = ChildSessionFactory::new(
+                Arc::new(tools::AtomicPermission::allow_all()),
+                cwd.join("children"),
+            )
+            .with_sampler_factory(move |_| sampler.lock().unwrap().take().unwrap());
+            let slot = Arc::new(Mutex::new(None));
+            factory
+                .create_tracked(
+                    SpawnRequest {
+                        parent_config: parent_config(&cwd, test_route("gpt-5", 128_000)),
+                        parent_origins: snap.origins,
+                        parent_items: snap.items,
+                        parent_is_mid_turn: snap.is_mid_turn,
+                        parent_session_path: snap.session_path,
+                        parent_session_id: "parent".into(),
+                        parent_path: "/root".into(),
+                        root_session_id: "parent".into(),
+                        agent_path: "/root/child".into(),
+                        initial_task: "update".into(),
+                        agent_type: None,
+                        fork_turns,
+                        model: None,
+                        reasoning_effort: None,
+                        role_catalog: RoleCatalog::builtin(),
+                        default_thinking_level: ThinkingLevel::Medium,
+                        live_root_policy: None,
+                        caller_taint: None,
+                        inbox_drainer: None,
+                        waiting_counter: None,
+                        child_control_slot: None,
+                    },
+                    slot.clone(),
+                    None,
+                    Some(snap.file_reads),
+                )
+                .await
+                .unwrap();
+            let child = slot.lock().unwrap().take().unwrap();
+            let bridge = child.tool_bridge().unwrap();
+            assert_eq!(
+                *bridge.file_read_initialization().lock().await,
+                tools::FileReadInitialization::Ready
+            );
+            let child_turn = child.submit_prompt("try editing".into()).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(6), child_turn.completion)
+                    .await
+                    .expect("child_turn.completion timed out")
+                    .unwrap(),
+                TurnOutcome::Completed { .. }
+            ));
+            for (path, expected) in [
+                (
+                    "read",
+                    if fork_turns == ForkTurns::All {
+                        "child"
+                    } else {
+                        "before"
+                    },
+                ),
+                ("open", "before"),
+                ("speculative", "before"),
+                ("mentioned", "before"),
+                ("edited", "parent"),
+            ] {
+                assert_eq!(
+                    std::fs::read_to_string(cwd.join(path)).unwrap(),
+                    expected,
+                    "{fork_turns:?} {path}"
+                );
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(6), child.shutdown())
+                .await
+                .expect("child.shutdown() timed out")
+                .unwrap();
+        }
+        release.notify_one();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), pending.completion)
+            .await
+            .expect("pending.completion timed out");
+        tokio::time::timeout(std::time::Duration::from_secs(6), parent.shutdown())
+            .await
+            .expect("parent.shutdown() timed out")
+            .unwrap();
     }
 }

@@ -933,7 +933,10 @@ async fn compact_full_replace(
             )
         }),
     };
+    let mut reads_ready = ctx.bridge.file_read_initialization().lock().await;
     let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
+    super::file_read_history::compact_file_reads(ctx, &committed, &mut reads_ready, cancel).await?;
+    drop(reads_ready);
     ctx.events.set_history_epoch(committed.epoch);
     let retained_summary = committed.retained_summary;
     let committed = committed.items;

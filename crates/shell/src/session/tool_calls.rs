@@ -1318,6 +1318,9 @@ pub async fn execute_tool_calls_with_batch(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
+    if let Err(outcome) = super::file_read_history::ensure_file_reads_restored(ctx, cancel).await {
+        return ToolBatch::Stop(outcome);
+    }
     execute_batch_with_reads(calls, batch, ctx, cancel, tools, committed_reads(ctx)).await
 }
 
@@ -2584,6 +2587,7 @@ async fn persist_slots(
             }),
             _ => None,
         });
+        let publication = ctx.bridge.file_read_initialization().lock().await;
         if let Err(error) = push_tool_result(
             ctx,
             &slot.id,
@@ -2624,6 +2628,7 @@ async fn persist_slots(
                 committed.apply(proof);
             }
         }
+        drop(publication);
         let terminal_ids = terminal_task_ids_from_slot(slot);
         if !terminal_ids.is_empty() {
             let prompt_index = ctx
@@ -2952,7 +2957,7 @@ fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn completed_future_keeps_paid_slot_until_box_is_dropped() {
         use std::sync::atomic::Ordering;
@@ -4427,7 +4432,7 @@ mod tests {
         (ctx, chat, rx)
     }
 
-    async fn turn_ctx(
+    pub(in crate::session) async fn turn_ctx(
         cwd: PathBuf,
         permission: Arc<dyn PermissionHandle>,
         policy: SessionPolicy,

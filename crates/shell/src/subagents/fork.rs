@@ -559,6 +559,7 @@ pub(crate) fn preview_child_agent_surface(
     preview_child_agent_surface_with(config, agent_path, role_catalog, child_control_slot, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_child_initial_items(
     child_system_prompt: String,
@@ -571,20 +572,47 @@ pub fn build_child_initial_items(
     parent_items: &[ConversationItem],
     parent_is_mid_turn: bool,
 ) -> Result<Vec<ConversationItem>, SubagentError> {
+    build_child_initial_items_with_rows(
+        child_system_prompt,
+        child_env_context,
+        agent_path,
+        child_session_id,
+        role_name,
+        initial_task,
+        fork_turns,
+        parent_items,
+        parent_is_mid_turn,
+    )
+    .map(|(items, _)| items)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_child_initial_items_with_rows(
+    child_system_prompt: String,
+    child_env_context: String,
+    agent_path: &str,
+    child_session_id: &str,
+    role_name: &str,
+    initial_task: &str,
+    fork_turns: ForkTurns,
+    parent_items: &[ConversationItem],
+    parent_is_mid_turn: bool,
+) -> Result<(Vec<ConversationItem>, Vec<(usize, usize)>), SubagentError> {
     let mut items = vec![
         ConversationItem::system(child_system_prompt),
         ConversationItem::user(child_env_context),
     ];
 
+    let mut copied = Vec::new();
     if fork_turns == ForkTurns::None {
-        return Ok(items);
+        return Ok((items, copied));
     }
 
     let boundary =
         agent::render_fork_boundary_message(agent_path, child_session_id, role_name, initial_task);
     items.push(ConversationItem::system_reminder(boundary));
 
-    for item in parent_items {
+    for (parent_row, item) in parent_items.iter().enumerate() {
         match item {
             ConversationItem::System(_)
             | ConversationItem::SessionMeta(_)
@@ -597,6 +625,7 @@ pub fn build_child_initial_items(
             }
             other => items.push(other.clone()),
         }
+        copied.push((parent_row, items.len() - 1));
     }
 
     if parent_is_mid_turn {
@@ -605,7 +634,7 @@ pub fn build_child_initial_items(
         }));
     }
 
-    Ok(items)
+    Ok((items, copied))
 }
 
 pub fn items_have_path_images(items: &[ConversationItem]) -> bool {

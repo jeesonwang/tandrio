@@ -32,6 +32,29 @@ pub struct SearchReplaceArgs {
     pub replace_all: bool,
 }
 
+impl SearchReplaceArgs {
+    /// Apply the builtin's exact, unique-or-replace-all matching contract.
+    pub fn apply_exact(&self, src: &str) -> Result<String, String> {
+        if self.old_string.is_empty() {
+            return Err(
+                "old_string must not be empty; use write_file to replace the whole file".into(),
+            );
+        }
+        let count = src.matches(&self.old_string).count();
+        if count == 0 {
+            return Err(format!("old_string not found in {}", self.file_path));
+        }
+        if !self.replace_all && count > 1 {
+            return Err(format!("old_string matched {count} times; pass replace_all=true or provide a larger unique string"));
+        }
+        Ok(if self.replace_all {
+            src.replace(&self.old_string, &self.new_string)
+        } else {
+            src.replacen(&self.old_string, &self.new_string, 1)
+        })
+    }
+}
+
 pub struct SearchReplaceTool;
 
 #[async_trait]
@@ -106,28 +129,9 @@ impl Tool for SearchReplaceTool {
             );
         };
 
-        let count = src.matches(&args.old_string).count();
-        if count == 0 {
-            return ToolRunResult::new(
-                false,
-                format!("old_string not found in {}", args.file_path),
-                String::new(),
-            );
-        }
-        if !args.replace_all && count > 1 {
-            return ToolRunResult::new(
-                false,
-                format!(
-                    "old_string matched {count} times; pass replace_all=true or provide a larger unique string"
-                ),
-                String::new(),
-            );
-        }
-
-        let new = if args.replace_all {
-            src.replace(&args.old_string, &args.new_string)
-        } else {
-            src.replacen(&args.old_string, &args.new_string, 1)
+        let new = match args.apply_exact(&src) {
+            Ok(new) => new,
+            Err(message) => return ToolRunResult::new(false, message, String::new()),
         };
 
         let key = ctx.file_read_key(&path);

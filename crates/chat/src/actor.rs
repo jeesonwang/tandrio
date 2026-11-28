@@ -1295,6 +1295,23 @@ pub(crate) async fn run(
                     snapshot(&failed, || ()).and_then(|()| rewind_history.merged_snapshot(&items));
                 let _ = reply.send(result);
             }
+            ChatCommand::WorkingReplayBundle {
+                visible_only,
+                reply,
+            } => {
+                let indexes = boundary.applicable_indexes(&items, history_epoch);
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    let rows = if visible_only {
+                        items
+                            .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
+                            .into_snapshot()?
+                    } else {
+                        items.snapshot()?
+                    };
+                    Ok((rows.replay_bundle(persistence.is_v4())?, indexes))
+                });
+                let _ = reply.send(result);
+            }
             ChatCommand::ReplayHistoryBundle { reply } => {
                 let result = snapshot(&failed, || ()).and_then(|()| {
                     rewind_history.merged_replay_bundle(&items, persistence.is_v4())
@@ -1646,7 +1663,7 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
-                let result = commit_compact(
+                let mut result = commit_compact(
                     &mut persistence,
                     &mut items,
                     &mut ledger,
@@ -1662,8 +1679,10 @@ pub(crate) async fn run(
                     budget,
                 )
                 .await;
-                if result.is_ok() {
+                if let Ok(receipt) = &mut result {
                     store_boundary(&mut boundary, &persistence, &items, history_epoch);
+                    receipt.excluded_prompt_indexes =
+                        boundary.applicable_indexes(&items, history_epoch);
                 }
                 let _ = reply.send(result);
             }
@@ -3774,11 +3793,15 @@ async fn commit_compact(
     // Both possible return allocations and their claims are admitted before
     // the first rewrite. The confirmed branch only moves its prepared result.
     let committed_receipt = CommittedCompaction {
+        is_v4: persistence.is_v4(),
+        excluded_prompt_indexes: Default::default(),
         epoch: next_epoch,
         items: next.snapshot()?,
         retained_summary: retained_compaction_summary(&next),
     };
     let unchanged_receipt = CommittedCompaction {
+        is_v4: persistence.is_v4(),
+        excluded_prompt_indexes: Default::default(),
         epoch: *history_epoch,
         items: items.snapshot()?,
         retained_summary: retained_compaction_summary(items),

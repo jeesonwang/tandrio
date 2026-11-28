@@ -23,13 +23,34 @@ impl Drop for ReopenAdmission {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RewindHistory {
+    Original,
+    Committed,
+    Unconfirmed,
+}
+
 pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindReport {
     let recovered_transaction = match recover_incomplete_rewind(&ctx.chat.path()).await {
         Ok(recovered) => recovered.recovered,
         Err(error) => {
+            *ctx.bridge.file_read_initialization().lock().await =
+                tools::FileReadInitialization::UnconfirmedRewind;
+            ctx.bridge.file_reads().replace(Default::default());
             return RewindReport::error(format!("rewind recovery failed: {error}"));
         }
     };
+    {
+        let mut init = ctx.bridge.file_read_initialization().lock().await;
+        if recovered_transaction || *init == tools::FileReadInitialization::UnconfirmedRewind {
+            ctx.bridge.file_reads().replace(Default::default());
+            *init = tools::FileReadInitialization::UnconfirmedRewind;
+            if let Err(err) = ctx.chat.restore_after_rewind_rollback().await {
+                return RewindReport::error(format!("rewind recovery failed: {err}"));
+            }
+            *init = tools::FileReadInitialization::Pending;
+        }
+    }
     let points = match load_points(&ctx.rewind.points_path()).await {
         Ok(points) => points,
         Err(error) => {
@@ -130,16 +151,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         advisory_taints.push(chat::rewind::CheckpointTaint::BackgroundTask);
     }
 
-    let mut report = commit_rewind(
-        &ctx.chat,
-        txn,
-        chat_guard,
-        ctx.changes.clone(),
-        &ctx.tasks_coordinator,
-        &new_items,
-        &ctx.bridge.tasks,
-    )
-    .await;
+    let mut report = commit_rewind(ctx, txn, chat_guard, &new_items).await;
     report.recovered_transaction |= recovered_transaction;
     if report.message == "rewound" {
         report.prompt_text = Some(prompt_text);
@@ -150,6 +162,41 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
 }
 
 async fn commit_rewind(
+    ctx: &TurnCtx,
+    txn: RewindTransaction,
+    guard: ChatRewindGuard,
+    surviving_items: &[ConversationItem],
+) -> RewindReport {
+    let mut init = ctx.bridge.file_read_initialization().lock().await;
+    let (report, history) = apply_rewind(
+        &ctx.chat,
+        txn,
+        guard,
+        ctx.changes.clone(),
+        &ctx.tasks_coordinator,
+        surviving_items,
+        &ctx.bridge.tasks,
+    )
+    .await;
+    match history {
+        RewindHistory::Original => {}
+        RewindHistory::Unconfirmed => {
+            ctx.bridge.file_reads().replace(Default::default());
+            *init = tools::FileReadInitialization::UnconfirmedRewind;
+        }
+        RewindHistory::Committed => {
+            ctx.bridge.file_reads().replace(Default::default());
+            *init = tools::FileReadInitialization::Pending;
+            if let Ok(restored) = super::file_read_history::rewound_file_reads(ctx).await {
+                ctx.bridge.file_reads().replace(restored);
+                *init = tools::FileReadInitialization::Ready;
+            }
+        }
+    }
+    report
+}
+
+async fn apply_rewind(
     chat: &ChatStateHandle,
     mut txn: RewindTransaction,
     guard: ChatRewindGuard,
@@ -157,12 +204,15 @@ async fn commit_rewind(
     tasks_coordinator: &std::sync::Arc<std::sync::Mutex<super::SessionTaskCoordinator>>,
     surviving_items: &[ConversationItem],
     tasks: &tools::TaskRegistry,
-) -> RewindReport {
+) -> (RewindReport, RewindHistory) {
     let target = txn.journal.target;
     if let Err(error) = txn.set_phase(RewindPhase::Applying).await {
         let _ = guard.abort().await;
         let _ = txn.abort_prepared().await;
-        return RewindReport::error(error.to_string());
+        return (
+            RewindReport::error(error.to_string()),
+            RewindHistory::Original,
+        );
     }
     if let Err(error) = txn.apply_files().await {
         return rollback_report(chat, txn, guard, error).await;
@@ -180,35 +230,41 @@ async fn commit_rewind(
         .on_rewind_committed(target, surviving_items, tasks);
     txn.note_session_artifacts_applied();
     if let Err(error) = txn.finish_committed().await {
-        return RewindReport::error(format!("rewind recovery required: {error}"));
+        return (
+            RewindReport::error(format!("rewind recovery required: {error}")),
+            RewindHistory::Unconfirmed,
+        );
     }
     if let Some(ledger) = changes {
         ledger.apply_rewind(&restores).await;
     }
-    RewindReport {
-        target: Some(target),
-        message: "rewound".into(),
-        restored: restores
-            .iter()
-            .filter_map(|restore| match restore {
-                super::changes::RewindRestore::Confirmed {
-                    path,
-                    bytes: Some(_),
-                } => Some(path.clone()),
-                _ => None,
-            })
-            .collect(),
-        deleted: restores
-            .iter()
-            .filter_map(|restore| match restore {
-                super::changes::RewindRestore::Confirmed { path, bytes: None } => {
-                    Some(path.clone())
-                }
-                _ => None,
-            })
-            .collect(),
-        ..Default::default()
-    }
+    (
+        RewindReport {
+            target: Some(target),
+            message: "rewound".into(),
+            restored: restores
+                .iter()
+                .filter_map(|restore| match restore {
+                    super::changes::RewindRestore::Confirmed {
+                        path,
+                        bytes: Some(_),
+                    } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect(),
+            deleted: restores
+                .iter()
+                .filter_map(|restore| match restore {
+                    super::changes::RewindRestore::Confirmed { path, bytes: None } => {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        RewindHistory::Committed,
+    )
 }
 
 fn rewind_restores(txn: &RewindTransaction) -> Vec<super::changes::RewindRestore> {
@@ -232,7 +288,7 @@ async fn rollback_report(
     mut txn: RewindTransaction,
     guard: ChatRewindGuard,
     error: impl ToString,
-) -> RewindReport {
+) -> (RewindReport, RewindHistory) {
     let error = error.to_string();
     let _ = guard.abort().await;
     finish_live_rollback(chat, &mut txn, error).await
@@ -242,7 +298,7 @@ async fn rollback_live_report(
     chat: &ChatStateHandle,
     mut txn: RewindTransaction,
     error: impl ToString,
-) -> RewindReport {
+) -> (RewindReport, RewindHistory) {
     finish_live_rollback(chat, &mut txn, error.to_string()).await
 }
 
@@ -250,16 +306,114 @@ async fn finish_live_rollback(
     chat: &ChatStateHandle,
     txn: &mut RewindTransaction,
     error: String,
-) -> RewindReport {
+) -> (RewindReport, RewindHistory) {
     match txn.rollback_live().await {
         Ok(()) => match chat.restore_after_rewind_rollback().await {
-            Ok(()) => RewindReport::error(format!("rewind failed and was rolled back: {error}")),
-            Err(restore) => RewindReport::error(format!(
-                "rewind recovery required: commit={error}; restore={restore}"
-            )),
+            Ok(()) => (
+                RewindReport::error(format!("rewind failed and was rolled back: {error}")),
+                RewindHistory::Original,
+            ),
+            Err(restore) => (
+                RewindReport::error(format!(
+                    "rewind recovery required: commit={error}; restore={restore}"
+                )),
+                RewindHistory::Unconfirmed,
+            ),
         },
-        Err(rollback) => RewindReport::error(format!(
-            "rewind recovery required: commit={error}; rollback={rollback}"
-        )),
+        Err(rollback) => (
+            RewindReport::error(format!(
+                "rewind recovery required: commit={error}; rollback={rollback}"
+            )),
+            RewindHistory::Unconfirmed,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::file_read_history::ensure_file_reads_restored;
+    use super::*;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    use tools::{FileReadEvidence, FileReadInitialization, FileReadPathMode};
+
+    #[tokio::test]
+    async fn rollback_preserves_proof_only_after_the_original_history_is_confirmed() {
+        for break_rollback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+                dir.path().into(),
+                Arc::new(tools::AtomicPermission::allow_all()),
+                tools::SessionPolicy::default(),
+            )
+            .await;
+            let key = tools::track_key(
+                dir.path(),
+                None,
+                FileReadPathMode::Native,
+                std::path::Path::new("file"),
+            );
+            ctx.bridge.file_reads().apply(&FileReadEvidence::Write {
+                key: key.clone(),
+                digest: tools::file_read_digest("known"),
+                total_lines: 1,
+            });
+            chat.push_user_message("surviving prompt".into())
+                .await
+                .unwrap();
+            let original = chat.items().await.unwrap();
+            let cut = original[..1].to_vec();
+            std::fs::write(chat::rewind::rewind_points_path(&chat.path()), b"").unwrap();
+            let txn_id = uuid::Uuid::now_v7().to_string();
+            let guard = chat
+                .prepare_rewind(
+                    cut.clone(),
+                    TokenLedger::reseeded_for_items(&cut),
+                    txn_id.clone(),
+                )
+                .await
+                .unwrap();
+            let txn = prepare_rewind_transaction(
+                &chat.path(),
+                dir.path(),
+                txn_id,
+                1,
+                &[],
+                &[],
+                guard.conversation_tmp().into(),
+                guard.meta_tmp().into(),
+                guard.history_tmp().into(),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+            // Force apply_points to fail; removing its staged backup separately
+            // distinguishes a confirmed rollback from an unconfirmed one.
+            std::fs::remove_file(&txn.journal.points_tmp).unwrap();
+            if break_rollback {
+                std::fs::remove_file(txn.journal.points_backup.as_ref().unwrap()).unwrap();
+            }
+            let report = commit_rewind(&ctx, txn, guard, &cut).await;
+            if break_rollback {
+                assert!(report.message.contains("recovery required"), "{report:?}");
+                assert_eq!(
+                    *ctx.bridge.file_read_initialization().lock().await,
+                    FileReadInitialization::UnconfirmedRewind
+                );
+                assert!(ctx.bridge.file_reads().get(&key).is_none());
+                assert!(ensure_file_reads_restored(&ctx, &CancellationToken::new())
+                    .await
+                    .is_err());
+            } else {
+                assert!(report.message.contains("rolled back"), "{report:?}");
+                assert_eq!(chat.items().await.unwrap(), original);
+                assert!(ctx.bridge.file_reads().get(&key).unwrap().full_read);
+                assert_eq!(
+                    *ctx.bridge.file_read_initialization().lock().await,
+                    FileReadInitialization::Ready
+                );
+            }
+        }
     }
 }

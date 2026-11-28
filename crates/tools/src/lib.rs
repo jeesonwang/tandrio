@@ -69,8 +69,8 @@ pub use backends::{
     TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
 };
 pub use bridge::{
-    ActiveBashCallState, BashRegistry, ForegroundBashGuard, ToolBridge, TransferError,
-    TransferRequest,
+    ActiveBashCallState, BashRegistry, FileReadInitialization, ForegroundBashGuard, ToolBridge,
+    TransferError, TransferRequest,
 };
 pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
@@ -84,7 +84,7 @@ pub use file_op_lock::{
 pub use file_read_state::{
     file_read_digest, track_key, validate_edit_precondition, EditGuardError, EditOpKind,
     EditPrecondition, FileReadEntry, FileReadEvidence, FileReadKey, FileReadPathMode,
-    FileReadSnapshot, FileReadState,
+    FileReadSnapshot, FileReadState, MAX_FILE_READS,
 };
 pub use implementations::bash::{truncate_head_tail, BashTool};
 pub use implementations::load_skill::LoadSkillTool;

@@ -18,6 +18,7 @@ pub use processing::{
     ChildCompletionAdmission, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
     EventRetainedOwner, PresentationAssociation, PresentationSource,
 };
+pub(crate) mod file_read_history;
 mod handle;
 mod mentions;
 mod rewind_cmd;

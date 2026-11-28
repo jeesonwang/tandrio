@@ -872,6 +872,13 @@ impl HistoryItems {
         is_v4: bool,
     ) -> ChatResult<crate::ReplayHistoryBundle> {
         let merged = self.merged(live, true)?;
+        merged.into_snapshot()?.replay_bundle(is_v4)
+    }
+    pub(crate) fn replay_bundle_from_snapshot(
+        snapshot: HistorySnapshot,
+        is_v4: bool,
+    ) -> ChatResult<crate::ReplayHistoryBundle> {
+        let merged = &snapshot.0.items;
         let batches_vec = merged.tool_batches_vec();
         let bindings_vec = merged.tool_result_bindings_vec();
         let has_v4 = is_v4 || merged.has_v4_metadata();
@@ -893,7 +900,7 @@ impl HistoryItems {
             .filter_map(|(i, b)| b.map(|b| (i, b)))
             .collect();
         Ok(crate::ReplayHistoryBundle {
-            items: merged.into_snapshot()?,
+            items: snapshot,
             is_v4: has_v4,
             tool_batches,
             tool_result_bindings,
@@ -1272,6 +1279,10 @@ struct SnapshotAllocation {
 #[derive(Clone)]
 pub struct HistorySnapshot(Arc<SnapshotAllocation>);
 impl HistorySnapshot {
+    /// Preserve each owner binding at its index in this immutable snapshot.
+    pub fn replay_bundle(&self, is_v4: bool) -> ChatResult<crate::ReplayHistoryBundle> {
+        HistoryItems::replay_bundle_from_snapshot(self.clone(), is_v4)
+    }
     /// Read-only witness of the source container's two slot-buffer capacities
     /// at this snapshot boundary. This statistic grants no storage credit.
     pub fn origin_capacity(&self) -> (usize, usize) {

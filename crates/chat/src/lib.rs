@@ -119,6 +119,8 @@ pub struct CompactCommitBudget {
 /// that survived the commit, not a scan of user or reminder text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedCompaction {
+    pub is_v4: bool,
+    pub excluded_prompt_indexes: std::collections::BTreeSet<u64>,
     pub epoch: u64,
     pub items: HistorySnapshot,
     pub retained_summary: Option<String>,
