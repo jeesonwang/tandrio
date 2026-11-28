@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use crate::backends::{
 };
 use crate::changes::{FileChangeObserver, FileChangeToken};
 use crate::file_op_lock::{workspace_mutations, FileOpLock};
-use crate::file_read_state::{FileReadPathMode, FileReadState};
+use crate::file_read_state::{track_key, FileReadKey, FileReadPathMode, FileReadState};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -252,6 +252,27 @@ impl ToolContext {
         self
     }
 
+    /// Track only paths that this context can associate with its file I/O.
+    /// The local fallback can interpret `..` after a symlink differently from
+    /// the lexical key, so use a direct path to obtain proof for a tracked edit.
+    pub fn file_read_key(&self, path: &Path) -> Option<FileReadKey> {
+        self.file_reads.as_ref()?;
+        if self.files.is_none()
+            && self
+                .policy_path(path)
+                .components()
+                .any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        Some(track_key(
+            &self.cwd,
+            self.workspace.as_ref(),
+            self.file_read_path_mode,
+            path,
+        ))
+    }
+
     pub fn with_guards(
         mut self,
         read_guard: Option<ReadPathGuard>,
@@ -402,6 +423,9 @@ impl ToolContext {
         if let Some(guard) = &self.write_guard {
             guard.check(path).map_err(BackendError::denied)?;
         }
+        if let Some(files) = &self.files {
+            self.check_remote_workspace_path(path, &files.authority())?;
+        }
         Ok(())
     }
 
@@ -516,7 +540,6 @@ impl ToolContext {
         self.check_write_path(&self.policy_path(path))?;
         let backend = self.file_backend();
         let authority = backend.authority();
-        self.check_remote_workspace_path(path, &authority)?;
         let op = self.backend_operation();
         let identity = select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op))
             .await

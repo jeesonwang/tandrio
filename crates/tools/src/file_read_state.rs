@@ -346,8 +346,8 @@ pub async fn validate_edit_precondition(
     path: &Path,
     op: EditOpKind,
 ) -> Result<EditPrecondition, EditGuardError> {
-    let path = ctx.policy_path(path);
-    ctx.check_write_path(&path)
+    let policy_path = ctx.policy_path(path);
+    ctx.check_write_path(&policy_path)
         .map_err(|error| EditGuardError::Backend(error.into()))?;
     let Some(reads) = &ctx.file_reads else {
         return Ok(EditPrecondition::Untracked);
@@ -362,7 +362,9 @@ pub async fn validate_edit_precondition(
     let access = ctx
         .read_guard
         .as_ref()
-        .map_or(ReadPathAccess::Allowed, |guard| guard.access(&path, phase));
+        .map_or(ReadPathAccess::Allowed, |guard| {
+            guard.access(&policy_path, phase)
+        });
     if access == ReadPathAccess::Denied {
         return match op {
             EditOpKind::WriteFile => Ok(EditPrecondition::ConfidentialWrite),
@@ -370,12 +372,11 @@ pub async fn validate_edit_precondition(
         };
     }
 
-    let key = track_key(
-        &ctx.cwd,
-        ctx.workspace.as_ref(),
-        ctx.file_read_path_mode,
-        &path,
-    );
+    let key = ctx.file_read_key(path).ok_or_else(|| {
+        EditGuardError::Backend(BackendError::denied(
+            "use a path without '..' for a tracked edit with the local file backend",
+        ))
+    })?;
     let baseline = reads.get(&key);
     if access == ReadPathAccess::Unapproved {
         let baseline = baseline.ok_or(EditGuardError::Unread)?;
@@ -389,7 +390,7 @@ pub async fn validate_edit_precondition(
     }
 
     let snapshot = ctx
-        .read_text_snapshot(&path)
+        .read_text_snapshot(path)
         .await
         .map_err(EditGuardError::Backend)?;
     let TextSnapshot::Present { text, revision } = snapshot else {
@@ -594,6 +595,28 @@ mod tests {
             native_key("real/new/file.txt")
         );
         assert_ne!(native_key("real/file.txt"), native_key("real/leaf.txt"));
+
+        let remote_ctx = ToolContext::new(cwd.into(), CancellationToken::new())
+            .with_workspace(workspace.clone())
+            .with_files(Arc::new(backend))
+            .with_file_reads(mode, FileReadState::default());
+        assert_eq!(
+            remote_ctx.file_read_key(Path::new("alias/../real/file.txt")),
+            Some(logical_key("real/file.txt"))
+        );
+
+        let native_ctx = ToolContext::new(cwd.into(), CancellationToken::new())
+            .with_workspace(native_workspace.clone())
+            .with_files(Arc::new(crate::NativeFileBackend::new(
+                native_workspace.clone(),
+                SessionPolicy::default(),
+                crate::FileOpLock::new(),
+            )))
+            .with_file_reads(FileReadPathMode::Native, FileReadState::default());
+        assert_eq!(
+            native_ctx.file_read_key(Path::new("alias/../real/file.txt")),
+            Some(native_key("real/file.txt"))
+        );
     }
 
     const WORKSPACE: &str = "/workspace";
@@ -829,6 +852,117 @@ mod tests {
         assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
         assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
         assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn edit_guard_rejects_paths_outside_remote_workspace_before_lookup() {
+        let backend = Arc::new(CountingBackend::default());
+        let cwd = Path::new(WORKSPACE);
+        let outside = Path::new("/outside/file.txt");
+        let workspace = WorkspaceIdentity::new("fake".into(), cwd.into(), vec![]).unwrap();
+        let reads = FileReadState::default();
+        reads.apply(&FileReadEvidence::Write {
+            key: track_key(cwd, Some(&workspace), FileReadPathMode::Logical, outside),
+            digest: file_read_digest("old\nother\n"),
+            total_lines: 2,
+        });
+        let original = reads.snapshot();
+
+        for enforce_workspace_boundary in [false, true] {
+            for (action, op) in [
+                (RuleAction::Deny, EditOpKind::WriteFile),
+                (RuleAction::Ask, EditOpKind::SearchReplace),
+                (RuleAction::Allow, EditOpKind::WriteFile),
+            ] {
+                let session = SessionPolicy {
+                    policy: PermissionPolicy::compile(&[PermissionRule {
+                        action,
+                        tool: RuleTool::Read,
+                        pattern: None,
+                    }])
+                    .unwrap()
+                    .with_remote_paths(),
+                    writable_roots: vec![PathBuf::from("/outside")],
+                    enforce_workspace_boundary,
+                    ..SessionPolicy::default()
+                };
+                let ctx = context(&session, ReadGuardPhase::Preview, backend.clone(), &reads)
+                    .with_workspace(workspace.clone());
+
+                let result = validate_edit_precondition(&ctx, outside, op).await;
+                assert!(
+                    matches!(&result, Err(EditGuardError::Backend(error))
+                        if error.kind() == crate::BackendErrorKind::Denied),
+                    "{action:?} {op:?} with boundary {enforce_workspace_boundary}: {result:?}"
+                );
+                assert_eq!(reads.snapshot(), original);
+            }
+        }
+
+        assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_guard_refuses_ambiguous_local_fallback_path_with_identical_bytes() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("workspace");
+        let lexical_root = dir.path().join("lexical");
+        let physical_root = dir.path().join("physical");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&lexical_root).unwrap();
+        fs::create_dir_all(physical_root.join("child")).unwrap();
+        symlink(physical_root.join("child"), lexical_root.join("link")).unwrap();
+        let lexical = lexical_root.join("file.txt");
+        let physical = physical_root.join("file.txt");
+        let raw = lexical_root.join("link/../file.txt");
+        let contents = "same contents\n";
+        fs::write(&lexical, contents).unwrap();
+        fs::write(&physical, contents).unwrap();
+        assert_eq!(
+            fs::canonicalize(&raw).unwrap(),
+            fs::canonicalize(&physical).unwrap()
+        );
+        assert_ne!(
+            fs::canonicalize(&raw).unwrap(),
+            fs::canonicalize(&lexical).unwrap()
+        );
+
+        let reads = FileReadState::default();
+        reads.apply(&FileReadEvidence::Read {
+            key: track_key(&cwd, None, FileReadPathMode::Native, &lexical),
+            digest: file_read_digest(contents),
+            total_lines: 1,
+            covered_range: Some(1..=1),
+            truncated_for_context: false,
+        });
+        let policy = SessionPolicy::default();
+        assert!(!policy.enforce_workspace_boundary);
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_guards(None, Some(WritePathGuard::from_policy(&policy, cwd)))
+            .with_file_reads(FileReadPathMode::Native, reads);
+
+        assert!(ctx.file_read_key(&raw).is_none());
+        assert!(ctx.file_read_key(&lexical).is_some());
+        assert!(matches!(
+            ctx.read_text_snapshot(&raw).await.unwrap(),
+            TextSnapshot::Present { text, .. } if text == contents
+        ));
+        assert!(matches!(
+            validate_edit_precondition(&ctx, &lexical, EditOpKind::WriteFile).await,
+            Ok(EditPrecondition::Verified { .. })
+        ));
+        let ambiguous = validate_edit_precondition(&ctx, &raw, EditOpKind::WriteFile).await;
+        assert!(
+            matches!(&ambiguous, Err(EditGuardError::Backend(error))
+                if error.kind() == crate::BackendErrorKind::Denied),
+            "{ambiguous:?}"
+        );
     }
 
     #[tokio::test]
