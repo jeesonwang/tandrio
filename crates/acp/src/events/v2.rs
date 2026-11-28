@@ -706,8 +706,11 @@ impl V2Events {
                 };
                 updates.extend(map_v2(effects.unwrap_or_default()));
             }
-            SessionEvent::StreamStarted
-            | SessionEvent::ToolCallWriting { .. }
+            SessionEvent::StreamStarted => {
+                self.thought = None;
+                self.assistant = None;
+            }
+            SessionEvent::ToolCallWriting { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::PromptSteered { .. }
@@ -1666,5 +1669,35 @@ mod tests {
                 .all(|update| !matches!(update, v2::SessionUpdate::StateUpdate(_))),
             "background output must not leave idle"
         );
+    }
+
+    #[test]
+    fn stream_started_opens_new_message_id_across_toolless_resamples() {
+        let mut translator = V2Events::default();
+        let u1 = translator.translate(&SessionEvent::StreamStarted).unwrap();
+        assert!(u1.is_empty());
+        let u2 = translator
+            .translate(&SessionEvent::TextDelta {
+                text: "Scanning...".into(),
+            })
+            .unwrap();
+        let u3 = translator.translate(&SessionEvent::StreamStarted).unwrap();
+        assert!(u3.is_empty());
+        let u4 = translator
+            .translate(&SessionEvent::TextDelta {
+                text: "All done.".into(),
+            })
+            .unwrap();
+        assert_eq!(u2.len(), 1);
+        assert_eq!(u4.len(), 1);
+        let id1 = match &u2[0] {
+            v2::SessionUpdate::AgentMessage(message) => message.message_id.clone(),
+            other => panic!("expected AgentMessage for first sample, got {other:?}"),
+        };
+        let id2 = match &u4[0] {
+            v2::SessionUpdate::AgentMessage(message) => message.message_id.clone(),
+            other => panic!("expected AgentMessage for second sample, got {other:?}"),
+        };
+        assert_ne!(id1, id2);
     }
 }

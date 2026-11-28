@@ -9172,3 +9172,131 @@ async fn bounded_gateway_bash_announce_release_overtake() {
     );
     assert_eq!(releases, 0, "TASK5_BOUNDED_ANNOUNCE_RELEASE_TARGET_RED");
 }
+
+#[tokio::test]
+async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let mut paused = protocol::ConversationResponse::assistant("Scanning...", vec![]);
+    paused.stop_reason = Some(protocol::StopReason::PauseTurn);
+    let mut completed = protocol::ConversationResponse::assistant("All done.", vec![]);
+    completed.stop_reason = Some(protocol::StopReason::Stop);
+
+    let (sampler, probe) = sampler::scripted_handle(vec![
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Scanning...".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: paused,
+            },
+        ]),
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "All done.".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: completed,
+            },
+        ]),
+    ]);
+    let (home, gateway, cell, driver, mut client) = fixture_for_sampler(2, sampler).await;
+    let session_id = cell.native_id();
+    let prompt = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "pause-turn-prompt",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": "scan and finish"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{prompt}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut frames = Vec::new();
+    let mut prompt_reply = false;
+    let mut idle_stop_reason = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(prompt_reply && idle_stop_reason.is_some()) {
+            let mut line = String::new();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "pause-turn-prompt" {
+                assert!(frame.get("result").is_some(), "{frame}");
+                prompt_reply = true;
+            }
+            if frame["params"]["update"]["sessionUpdate"] == "state_update"
+                && frame["params"]["update"]["state"] == "idle"
+            {
+                idle_stop_reason = frame["params"]["update"]["stopReason"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            frames.push(frame);
+        }
+    })
+    .await
+    .expect("pause_turn continuation turn must reach idle");
+
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(idle_stop_reason.as_deref(), Some("end_turn"));
+
+    let live_messages: Vec<_> = frames
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "agent_message")
+        .collect();
+    assert_eq!(live_messages.len(), 2, "{frames:?}");
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["params"]["update"]["sessionUpdate"] != "agent_message_chunk"),
+        "single-delta pause_turn samples must stay distinct AgentMessage upserts: {frames:?}"
+    );
+    let live_ids: Vec<_> = live_messages
+        .iter()
+        .map(|update| update["messageId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_ne!(live_ids[0], live_ids[1]);
+    assert_eq!(live_messages[0]["content"][0]["text"], "Scanning...");
+    assert_eq!(live_messages[1]["content"][0]["text"], "All done.");
+
+    gateway.lifecycle().close(&session_id).await.unwrap();
+    let resumed = identity_rpc(
+        &mut client,
+        "pause-turn-resume",
+        "session/resume",
+        serde_json::json!({
+            "sessionId": session_id,
+            "cwd": home.path(),
+            "mcpServers": [],
+            "replayFrom": {"type": "start"}
+        }),
+    )
+    .await;
+    let replay_messages: Vec<_> = resumed
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "agent_message")
+        .collect();
+    assert_eq!(replay_messages.len(), 2, "{resumed:?}");
+    let replay_ids: Vec<_> = replay_messages
+        .iter()
+        .map(|update| update["messageId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(replay_ids, live_ids);
+    assert_ne!(replay_ids[0], replay_ids[1]);
+    assert_eq!(replay_messages[0]["content"][0]["text"], "Scanning...");
+    assert_eq!(replay_messages[1]["content"][0]["text"], "All done.");
+
+    gateway.lifecycle().close(&session_id).await.unwrap();
+    driver.abort();
+}

@@ -193,15 +193,23 @@ async fn v2_acceptance_and_upserts() {
                     request_id: String::new(),
                     text: String::new(),
                 },
-                SamplingEvent::StreamStarted {
+                SamplingEvent::ToolCallDelta {
                     request_id: String::new(),
+                    tool_index: 0,
+                    id: None,
+                    name: None,
+                    arguments_delta: None,
                 },
                 SamplingEvent::TextDelta {
                     request_id: String::new(),
                     text: "alpha".into(),
                 },
-                SamplingEvent::StreamStarted {
+                SamplingEvent::ToolCallDelta {
                     request_id: String::new(),
+                    tool_index: 0,
+                    id: None,
+                    name: None,
+                    arguments_delta: None,
                 },
                 SamplingEvent::TextDelta {
                     request_id: String::new(),
