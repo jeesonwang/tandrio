@@ -114,6 +114,12 @@ pub fn native_display_bytes(display: &protocol::NativeAssistantDisplay) -> usize
     display
         .id
         .len()
+        .saturating_add(
+            display
+                .stream
+                .as_ref()
+                .map_or(0, |span| span.message_id.len()),
+        )
         .saturating_add(display.source.owner.session_id.len())
         .saturating_add(
             display

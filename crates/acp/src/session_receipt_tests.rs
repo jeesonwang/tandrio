@@ -9173,37 +9173,12 @@ async fn bounded_gateway_bash_announce_release_overtake() {
     assert_eq!(releases, 0, "TASK5_BOUNDED_ANNOUNCE_RELEASE_TARGET_RED");
 }
 
-#[tokio::test]
-async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages() {
+async fn run_v2_sample_and_resume(
+    sampler: sampler::SamplerHandle,
+    before_resume: impl FnOnce(&std::path::Path),
+) -> (Vec<Value>, Vec<Value>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    let mut paused = protocol::ConversationResponse::assistant("Scanning...", vec![]);
-    paused.stop_reason = Some(protocol::StopReason::PauseTurn);
-    let mut completed = protocol::ConversationResponse::assistant("All done.", vec![]);
-    completed.stop_reason = Some(protocol::StopReason::Stop);
-
-    let (sampler, probe) = sampler::scripted_handle(vec![
-        sampler::ScriptedResponse::Events(vec![
-            sampler::SamplingEvent::TextDelta {
-                request_id: String::new(),
-                text: "Scanning...".into(),
-            },
-            sampler::SamplingEvent::Completed {
-                request_id: String::new(),
-                response: paused,
-            },
-        ]),
-        sampler::ScriptedResponse::Events(vec![
-            sampler::SamplingEvent::TextDelta {
-                request_id: String::new(),
-                text: "All done.".into(),
-            },
-            sampler::SamplingEvent::Completed {
-                request_id: String::new(),
-                response: completed,
-            },
-        ]),
-    ]);
     let (home, gateway, cell, driver, mut client) = fixture_for_sampler(2, sampler).await;
     let session_id = cell.native_id();
     let prompt = serde_json::json!({
@@ -9246,30 +9221,10 @@ async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages
     .await
     .expect("pause_turn continuation turn must reach idle");
 
-    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
     assert_eq!(idle_stop_reason.as_deref(), Some("end_turn"));
 
-    let live_messages: Vec<_> = frames
-        .iter()
-        .map(|frame| &frame["params"]["update"])
-        .filter(|update| update["sessionUpdate"] == "agent_message")
-        .collect();
-    assert_eq!(live_messages.len(), 2, "{frames:?}");
-    assert!(
-        frames
-            .iter()
-            .all(|frame| frame["params"]["update"]["sessionUpdate"] != "agent_message_chunk"),
-        "single-delta pause_turn samples must stay distinct AgentMessage upserts: {frames:?}"
-    );
-    let live_ids: Vec<_> = live_messages
-        .iter()
-        .map(|update| update["messageId"].as_str().unwrap().to_owned())
-        .collect();
-    assert_ne!(live_ids[0], live_ids[1]);
-    assert_eq!(live_messages[0]["content"][0]["text"], "Scanning...");
-    assert_eq!(live_messages[1]["content"][0]["text"], "All done.");
-
     gateway.lifecycle().close(&session_id).await.unwrap();
+    before_resume(&cell.inner.handle.session_path());
     let resumed = identity_rpc(
         &mut client,
         "pause-turn-resume",
@@ -9282,21 +9237,298 @@ async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages
         }),
     )
     .await;
-    let replay_messages: Vec<_> = resumed
-        .iter()
-        .map(|frame| &frame["params"]["update"])
-        .filter(|update| update["sessionUpdate"] == "agent_message")
-        .collect();
-    assert_eq!(replay_messages.len(), 2, "{resumed:?}");
-    let replay_ids: Vec<_> = replay_messages
-        .iter()
-        .map(|update| update["messageId"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(replay_ids, live_ids);
-    assert_ne!(replay_ids[0], replay_ids[1]);
-    assert_eq!(replay_messages[0]["content"][0]["text"], "Scanning...");
-    assert_eq!(replay_messages[1]["content"][0]["text"], "All done.");
-
     gateway.lifecycle().close(&session_id).await.unwrap();
     driver.abort();
+    (frames, resumed)
+}
+
+#[tokio::test]
+async fn pause_turn_continuation_completes_as_end_turn_with_distinct_v2_messages() {
+    let mut paused = protocol::ConversationResponse::assistant("Scanning...", vec![]);
+    paused.stop_reason = Some(protocol::StopReason::PauseTurn);
+    let mut completed = protocol::ConversationResponse::assistant("All done.", vec![]);
+    completed.stop_reason = Some(protocol::StopReason::Stop);
+
+    let (sampler, probe) = sampler::scripted_handle(vec![
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Scanning...".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: paused,
+            },
+        ]),
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "All done.".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: completed,
+            },
+        ]),
+    ]);
+    let (frames, resumed) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+
+    let live = v2_agent_messages(&frames);
+    assert_eq!(live.len(), 2);
+    assert!(live
+        .iter()
+        .all(|row| row["sessionUpdate"] == "agent_message"));
+    assert_ne!(live[0]["messageId"], live[1]["messageId"]);
+    assert_eq!(live[0]["content"][0]["text"], "Scanning...");
+    assert_eq!(live[1]["content"][0]["text"], "All done.");
+    assert_eq!(v2_agent_messages(&resumed), live);
+}
+
+fn v2_agent_messages(frames: &[Value]) -> Vec<&Value> {
+    frames
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            matches!(
+                update["sessionUpdate"].as_str(),
+                Some("agent_message" | "agent_message_chunk")
+            )
+        })
+        .collect()
+}
+
+fn phased_sample(
+    first: &str,
+    second: &str,
+    final_delta: &str,
+    stop_reason: protocol::StopReason,
+) -> sampler::ScriptedResponse {
+    let response = protocol::ConversationResponse {
+        items: vec![
+            protocol::ConversationItem::assistant_with_phase(
+                first,
+                vec![],
+                Some(protocol::AssistantPhase::Commentary),
+            ),
+            protocol::ConversationItem::assistant_with_phase(
+                second,
+                vec![],
+                Some(protocol::AssistantPhase::FinalAnswer),
+            ),
+        ],
+        stop_reason: Some(stop_reason),
+        ..Default::default()
+    };
+    sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: first.into(),
+        },
+        sampler::SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: final_delta.into(),
+        },
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        },
+    ])
+}
+
+#[tokio::test]
+async fn multiphase_sample_replays_each_streamed_byte_once() {
+    let (sampler, _) = sampler::scripted_handle(vec![phased_sample(
+        "Checking.",
+        "Ready.",
+        "Ready.",
+        protocol::StopReason::Stop,
+    )]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    let live = v2_agent_messages(&live);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["content"][0]["text"], "Checking.Ready.");
+    assert_eq!(v2_agent_messages(&replay), live);
+}
+
+#[tokio::test]
+async fn multiphase_sample_repairs_only_its_own_missing_suffix() {
+    let mut next = protocol::ConversationResponse::assistant("就绪。", vec![]);
+    next.stop_reason = Some(protocol::StopReason::Stop);
+    let (sampler, _) = sampler::scripted_handle(vec![
+        phased_sample("检查。", "就绪。", "就", protocol::StopReason::PauseTurn),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: next,
+        }]),
+    ]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    let live = v2_agent_messages(&live);
+    let replay = v2_agent_messages(&replay);
+    assert_eq!(replay.len(), 3, "{replay:?}");
+    assert_eq!(replay[0], live[0]);
+    assert_eq!(replay[0]["content"][0]["text"], "检查。就");
+    assert_eq!(replay[1]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(replay[1]["messageId"], replay[0]["messageId"]);
+    assert_eq!(replay[1]["content"]["text"], "绪。");
+    assert_ne!(replay[2]["messageId"], replay[0]["messageId"]);
+    assert_eq!(replay[2]["content"][0]["text"], "就绪。");
+}
+
+#[tokio::test]
+async fn multiphase_sample_without_stored_spans_preserves_each_native_body() {
+    for missing_first_phase in [false, true] {
+        let mut next = protocol::ConversationResponse::assistant("Ready.", vec![]);
+        next.stop_reason = Some(protocol::StopReason::Stop);
+        let (sampler, _) = sampler::scripted_handle(vec![
+            phased_sample(
+                "Checking.",
+                "Ready.",
+                "Ready.",
+                protocol::StopReason::PauseTurn,
+            ),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: next,
+            }]),
+        ]);
+        let (live, replay) = run_v2_sample_and_resume(sampler, |path| {
+            let mut removed = 0;
+            let mut history = String::new();
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                if missing_first_phase && row["phase"] == "commentary" {
+                    row.as_object_mut().unwrap().remove("phase");
+                }
+                if let Some(display) = row.get_mut("display").and_then(Value::as_object_mut) {
+                    removed += usize::from(display.remove("stream").is_some());
+                }
+                history.push_str(&row.to_string());
+                history.push('\n');
+            }
+            assert_eq!(removed, 2);
+            std::fs::write(path, history).unwrap();
+        })
+        .await;
+        let live = v2_agent_messages(&live);
+        let replay = v2_agent_messages(&replay);
+        let texts: Vec<_> = replay
+            .iter()
+            .map(|update| update["content"][0]["text"].as_str())
+            .collect();
+        assert_eq!(texts, [Some("Checking."), Some("Ready."), Some("Ready.")]);
+        assert_eq!(replay[0]["messageId"], live[0]["messageId"]);
+        assert_ne!(replay[1]["messageId"], replay[2]["messageId"]);
+    }
+}
+
+#[tokio::test]
+async fn multiphase_sample_does_not_claim_an_earlier_uncommitted_stream() {
+    let previous = protocol::ConversationResponse {
+        stop_reason: Some(protocol::StopReason::PauseTurn),
+        ..Default::default()
+    };
+    let mut next = phased_sample("Checking.", "Ready.", "", protocol::StopReason::Stop);
+    let sampler::ScriptedResponse::Events(events) = &mut next else {
+        unreachable!()
+    };
+    events.retain(|event| matches!(event, sampler::SamplingEvent::Completed { .. }));
+    let (sampler, _) = sampler::scripted_handle(vec![
+        sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "Checking.Ready.".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: previous,
+            },
+        ]),
+        next,
+    ]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    let live = v2_agent_messages(&live);
+    let replay = v2_agent_messages(&replay);
+    assert_eq!(replay.len(), 3, "{replay:?}");
+    assert_eq!(replay[0], live[0]);
+    assert_eq!(replay[1]["content"][0]["text"], "Checking.");
+    assert_eq!(replay[2]["content"][0]["text"], "Ready.");
+    assert_ne!(replay[0]["messageId"], replay[1]["messageId"]);
+}
+
+#[tokio::test]
+async fn multiphase_sample_repairs_a_truncated_journal_after_its_public_thought() {
+    let mut sample = phased_sample("Checking.", "Ready.", "Ready.", protocol::StopReason::Stop);
+    let sampler::ScriptedResponse::Events(events) = &mut sample else {
+        unreachable!()
+    };
+    events.insert(
+        1,
+        sampler::SamplingEvent::ReasoningDelta {
+            request_id: String::new(),
+            text: "Progress.".into(),
+        },
+    );
+    let (sampler, _) = sampler::scripted_handle(vec![sample]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |path| {
+        let path = chat::projection_path(path);
+        let mut removed = 0;
+        let kept = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                let update = &row["payload"]["update"];
+                let missing = update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"] == "Ready.";
+                removed += usize::from(missing);
+                !missing
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(removed, 1);
+        std::fs::write(path, kept.join("\n") + "\n").unwrap();
+    })
+    .await;
+    let text_updates = |frames: Vec<Value>| -> Vec<Value> {
+        frames
+            .into_iter()
+            .map(|mut frame| frame["params"]["update"].take())
+            .filter(|update| {
+                matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some(
+                        "agent_message"
+                            | "agent_message_chunk"
+                            | "agent_thought"
+                            | "agent_thought_chunk"
+                    )
+                )
+            })
+            .collect()
+    };
+    let live = text_updates(live);
+    assert_eq!(live.len(), 3);
+    assert_eq!(live[1]["sessionUpdate"], "agent_thought");
+    assert_eq!(text_updates(replay), live);
+}
+
+#[tokio::test]
+async fn multiphase_sample_with_reordered_deltas_replays_the_native_bodies_once() {
+    let mut sample = phased_sample("Checking.", "Ready.", "Ready.", protocol::StopReason::Stop);
+    let sampler::ScriptedResponse::Events(events) = &mut sample else {
+        unreachable!()
+    };
+    events.swap(0, 1);
+    let (sampler, _) = sampler::scripted_handle(vec![sample]);
+    let (live, replay) = run_v2_sample_and_resume(sampler, |_| {}).await;
+    let live = v2_agent_messages(&live);
+    let replay = v2_agent_messages(&replay);
+    assert_eq!(live[0]["content"][0]["text"], "Ready.Checking.");
+    let texts: Vec<_> = replay
+        .iter()
+        .map(|update| update["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(texts, [Some("Checking."), Some("Ready.")]);
+    assert_eq!(replay[0]["messageId"], live[0]["messageId"]);
 }

@@ -929,6 +929,7 @@ async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -1013,6 +1014,7 @@ async fn seed_user_turns_with(chat: &ChatStateHandle, n: usize, assistant_conten
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -2060,6 +2062,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -2106,6 +2109,7 @@ async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -2186,6 +2190,7 @@ async fn compact_skips_verbatim_sample_when_estimate_exceeds_window() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -2234,6 +2239,7 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -2247,6 +2253,7 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -2317,6 +2324,7 @@ async fn compact_response_with_tool_calls_is_not_executed() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -9489,6 +9497,26 @@ async fn pause_turn_preserves_last_paused_text_only_when_terminal_has_no_text() 
             final_text: "Final answer.".into(),
         }
     );
+}
+
+#[tokio::test]
+async fn pause_turn_whitespace_preserves_visible_answer_and_its_formatting() {
+    let answer = "  First answer.\n";
+    for terminal in ["", " \t"] {
+        let (handle, _, _) = spawn_session(vec![
+            paused_text(answer, Some(AssistantPhase::PartialAnswer)),
+            paused_text(" \n", None),
+            completed_with_stop_and_phase(terminal, None, StopReason::Stop),
+        ])
+        .await;
+
+        assert_eq!(
+            prompt_and_wait(&handle, "p-whitespace", "hi").await,
+            TurnOutcome::Completed {
+                final_text: answer.into()
+            }
+        );
+    }
 }
 
 #[tokio::test]

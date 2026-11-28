@@ -768,7 +768,7 @@ async fn compact_full_replace(
                         last_failure_was_overflow = true;
                         break;
                     }
-                    SampleOut::Response(response) => {
+                    SampleOut::Response { response, .. } => {
                         if !response.tool_calls().is_empty() {
                             last_error = Some("compaction failed: empty summary".into());
                             last_failure_was_overflow = false;
@@ -2533,6 +2533,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         });
         let large_tail_b = ConversationItem::Assistant(AssistantItem {
             content: "B".repeat(4_000),
@@ -2540,6 +2541,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         });
         let skeleton = vec![
             ConversationItem::system("child sys"),
@@ -2787,6 +2789,7 @@ mod tests {
                 created_at: None,
                 display: None,
                 phase: None,
+                responses_tool_ids_paired: None,
             })
             .await
             .unwrap();
@@ -2815,6 +2818,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -2891,6 +2895,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3052,6 +3057,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3069,6 +3075,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3165,6 +3172,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3276,6 +3284,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3292,6 +3301,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -3385,6 +3395,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();

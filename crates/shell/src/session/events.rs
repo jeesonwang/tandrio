@@ -2081,6 +2081,7 @@ impl SessionEventSender {
     pub(crate) fn prepare_native_assistants(
         &self,
         items: &mut [protocol::ConversationItem],
+        mut opened_text: bool,
     ) -> Result<Option<protocol::ContentReservation>, String> {
         let policy = self.delivery_policy();
         if matches!(policy, EventDeliveryPolicy::Native) {
@@ -2112,10 +2113,11 @@ impl SessionEventSender {
         // Simultaneous response/next history copies and encoded metadata are
         // funded before claim allocates source/id copies. General history body
         // snapshot funding remains with its separate container ownership slice.
+        let shared_stream = opened_text && count > 1;
         let bytes = count.saturating_mul(
             identity
                 .source_bytes()
-                .saturating_mul(2)
+                .saturating_mul(if shared_stream { 3 } else { 2 })
                 .saturating_add(128)
                 .saturating_mul(20)
                 .saturating_add(4 * std::mem::size_of::<protocol::NativeAssistantDisplay>()),
@@ -2128,9 +2130,24 @@ impl SessionEventSender {
                     .map_err(|_| "content budget exceeded".to_string())
             })
             .transpose()?;
+        let mut first_display = None;
+        let mut byte_offset = 0;
         for item in items {
             if let protocol::ConversationItem::Assistant(a) = item {
-                a.display = Some(identity.claim_native_assistant()?);
+                let mut display =
+                    identity.claim_native_assistant(std::mem::take(&mut opened_text))?;
+                if shared_stream {
+                    // drain_sample opens one public assistant display per sample.
+                    // Native rows keep their own identities and record which part
+                    // of that stream can cover their body during history repair.
+                    let message_id = first_display.get_or_insert_with(|| display.id.clone());
+                    display.stream = Some(protocol::AssistantStreamSpan {
+                        message_id: message_id.clone(),
+                        byte_offset,
+                    });
+                    byte_offset += a.content.len();
+                }
+                a.display = Some(display);
             }
         }
         Ok(hold)

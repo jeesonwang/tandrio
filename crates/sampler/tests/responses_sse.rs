@@ -860,6 +860,58 @@ async fn completed_output_roundtrip_through_sse_keeps_raw_bytes() {
 }
 
 #[test]
+fn paused_opaque_output_cannot_authorize_a_later_samples_function_call_id() {
+    use serde_json::{json, Value};
+
+    let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[]});
+    let search = json!({"type":"web_search_call","id":"ws_1","status":"completed"});
+    let call = json!({"type":"function_call","id":"fc_2","call_id":"c2","name":"read_file","arguments":"{}"});
+    for (first, second, expected_id) in [
+        (
+            vec![reasoning.clone(), search.clone()],
+            vec![call.clone()],
+            None,
+        ),
+        (vec![reasoning.clone()], vec![call.clone()], None),
+        (
+            vec![search.clone()],
+            vec![reasoning.clone(), search.clone(), call.clone()],
+            Some("fc_2"),
+        ),
+    ] {
+        let mut items = vec![ConversationItem::user("go")];
+        for (output, end_turn) in [(first, false), (second, true)] {
+            let mut acc = ResponsesAccumulator::new(responses_scope());
+            let event =
+                json!({"response":{"status":"completed","end_turn":end_turn,"output":output}});
+            apply_responses(&mut acc, "response.completed", &event.to_string());
+            let response = acc.into_response().unwrap();
+            if !end_turn {
+                assert_eq!(response.stop_reason, Some(StopReason::PauseTurn));
+            }
+            items.extend(response.items);
+        }
+        items.push(ConversationItem::tool_result("c2|fc_2", "done"));
+        // Reopening a session must preserve the same replay boundary.
+        let stored = serde_json::to_string(&items).unwrap();
+        let restored = serde_json::from_str(&stored).unwrap();
+        let body = encode_responses(&ConversationRequest::new(
+            responses_scope(),
+            restored,
+            vec![],
+        ))
+        .unwrap();
+        let input = body["input"].as_array().unwrap();
+        let function = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(function["call_id"], "c2");
+        assert_eq!(function.get("id").and_then(Value::as_str), expected_id);
+    }
+}
+
+#[test]
 fn function_call_keeps_an_fc_item_id_with_the_call_id() {
     let mut acc = ResponsesAccumulator::new(responses_scope());
     apply_responses(
@@ -1300,4 +1352,190 @@ fn delta_only_stream_preserves_phase_from_output_item_added_and_pause_turn() {
         [ConversationItem::Assistant(a)]
             if a.content == "Part 1." && a.phase == Some(AssistantPhase::PartialAnswer)
     ));
+}
+
+#[test]
+fn response_done_preserves_provider_failures() {
+    for response in [
+        r#"{"status":"failed","error":{"code":"server_error","message":"prompt is too long"}}"#,
+        r#"{"error":{"code":"server_error","message":"prompt is too long"}}"#,
+    ] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        apply_responses(
+            &mut acc,
+            "message",
+            &format!(r#"{{"type":"response.done","response":{response}}}"#),
+        );
+        assert!(acc.completed);
+        let fault = acc
+            .fault
+            .expect("failed response.done must report a stream error");
+        assert!(!fault.fatal);
+        let error: serde_json::Value = serde_json::from_str(&fault.body).unwrap();
+        assert_eq!(error["code"], "server_error");
+        assert_eq!(error["message"], "prompt is too long");
+    }
+}
+
+#[test]
+fn response_done_preserves_explicit_incomplete_reasons() {
+    for (reason, refusal) in [
+        ("content_filter", true),
+        ("refusal", true),
+        ("overloaded", false),
+    ] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        apply_responses(
+            &mut acc,
+            "response.done",
+            &format!(
+                r#"{{"response":{{"status":"incomplete","end_turn":false,"incomplete_details":{{"reason":"{reason}"}}}}}}"#
+            ),
+        );
+        assert_eq!(
+            acc.stop_reason,
+            refusal.then_some(StopReason::ProviderRefusal)
+        );
+        let fault = acc
+            .fault
+            .expect("incomplete response must report the provider reason");
+        assert!(fault.fatal);
+        assert!(fault.body.contains(reason));
+    }
+}
+
+#[test]
+fn completed_web_search_with_refusal_keeps_the_providers_answer() {
+    for end_turn in [true, false] {
+        let event = serde_json::json!({"response":{
+            "status":"completed", "end_turn":end_turn,
+            "output":[
+                {"type":"web_search_call","id":"ws_1","status":"completed"},
+                {"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot help with that."}]}
+            ]
+        }});
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        apply_responses(&mut acc, "response.completed", &event.to_string());
+        let response = acc.into_response().unwrap();
+        assert_eq!(response.stop_reason, Some(StopReason::ProviderRefusal));
+        assert_eq!(response.text(), "I cannot help with that.");
+    }
+}
+
+#[test]
+fn compact_output_preserves_interleaved_message_phases_and_tool_group() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    for (event, data) in [
+        (
+            "response.output_item.added",
+            r#"{"output_index":0,"item":{"type":"message","id":"msg_0","phase":"commentary"}}"#,
+        ),
+        (
+            "response.output_item.added",
+            r#"{"output_index":1,"item":{"type":"message","id":"msg_1","phase":"future_phase"}}"#,
+        ),
+        (
+            "response.output_text.delta",
+            r#"{"item_id":"msg_1","delta":"Looking."}"#,
+        ),
+        (
+            "response.output_text.delta",
+            r#"{"output_index":0,"delta":"Checking."}"#,
+        ),
+        (
+            "response.output_item.added",
+            r#"{"output_index":2,"item":{"type":"message","id":"msg_2","phase":"final_answer"}}"#,
+        ),
+        ("response.output_text.delta", r#"{"delta":"Ready."}"#),
+        (
+            "response.output_item.added",
+            r#"{"output_index":3,"item":{"type":"function_call","call_id":"c1","name":"read_file"}}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"output_index":3,"delta":"{}"}"#,
+        ),
+        (
+            "response.completed",
+            r#"{"response":{"status":"completed","end_turn":false}}"#,
+        ),
+    ] {
+        apply_responses(&mut acc, event, data);
+    }
+    let response = acc.into_response().unwrap();
+    let assistants: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::Assistant(a) => (a.content.as_str(), a.phase, a.tool_calls.len()),
+            other => panic!("unexpected item {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        assistants,
+        [
+            ("Checking.", Some(AssistantPhase::Commentary), 0),
+            ("Looking.", None, 0),
+            ("Ready.", Some(AssistantPhase::FinalAnswer), 1),
+        ]
+    );
+    assert_eq!(response.tool_calls()[0].arguments, "{}");
+    assert_ne!(response.stop_reason, Some(StopReason::PauseTurn));
+}
+
+#[test]
+fn legacy_text_deltas_without_added_items_keep_arrival_order() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    for data in [
+        r#"{"output_index":3,"delta":"first "}"#,
+        r#"{"output_index":1,"delta":"second"}"#,
+    ] {
+        apply_responses(&mut acc, "response.output_text.delta", data);
+    }
+    apply_responses(&mut acc, "response.completed", r#"{"response":{}}"#);
+    let response = acc.into_response().unwrap();
+    assert!(
+        matches!(&response.items[..], [ConversationItem::Assistant(a)] if a.content == "first second" && a.phase.is_none())
+    );
+}
+
+#[test]
+fn compact_output_keeps_each_unindexed_function_call() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    for (event, data) in [
+        (
+            "response.output_item.added",
+            r#"{"item":{"type":"message","id":"msg","phase":"commentary"}}"#,
+        ),
+        ("response.output_text.delta", r#"{"delta":"Inspecting."}"#),
+        (
+            "response.output_item.added",
+            r#"{"item":{"type":"function_call","call_id":"a","name":"read_file"}}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"delta":"{\"file\":1}"}"#,
+        ),
+        (
+            "response.output_item.added",
+            r#"{"item":{"type":"function_call","call_id":"b","name":"list_dir"}}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"delta":"{}"}"#,
+        ),
+        ("response.done", r#"{"response":{"status":"completed"}}"#),
+    ] {
+        apply_responses(&mut acc, event, data);
+    }
+    let response = acc.into_response().unwrap();
+    assert!(
+        matches!(&response.items[..], [ConversationItem::Assistant(a)] if a.content == "Inspecting." && a.phase == Some(AssistantPhase::Commentary))
+    );
+    let calls = response.tool_calls();
+    let arguments: Vec<_> = calls
+        .iter()
+        .map(|c| (c.id.as_str(), c.arguments.as_str()))
+        .collect();
+    assert_eq!(arguments, [("a", r#"{"file":1}"#), ("b", "{}")]);
 }

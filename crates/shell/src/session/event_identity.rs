@@ -35,7 +35,6 @@ pub struct EventIdentity {
     active_turn: String,
     pub(crate) presentation_source: Option<std::sync::Arc<super::processing::PresentationSource>>,
     native_tools: BTreeMap<(u64, String), u64>,
-    claimed_assistants: std::collections::BTreeSet<String>,
 }
 
 impl EventIdentity {
@@ -54,7 +53,6 @@ impl EventIdentity {
             active_turn: String::new(),
             presentation_source: None,
             native_tools: BTreeMap::new(),
-            claimed_assistants: Default::default(),
         }
     }
 
@@ -353,25 +351,31 @@ impl EventIdentity {
         Ok(display_id)
     }
 
-    pub fn claim_native_assistant(&mut self) -> Result<protocol::NativeAssistantDisplay, String> {
-        let key = (self.active_turn().to_owned(), "assistant".to_string());
-        let seen = self.fresh_counts.get(&key).copied().unwrap_or(0);
-        let latest = if seen > 1 {
-            Some(format!(
-                "assistant:{}:{}:{}:{seen}",
-                self.session_id,
-                self.executor_id,
-                self.active_turn()
-            ))
+    pub fn claim_native_assistant(
+        &mut self,
+        opened_text: bool,
+    ) -> Result<protocol::NativeAssistantDisplay, String> {
+        let id = if opened_text {
+            let key = (self.active_turn().to_owned(), "assistant".to_string());
+            let seen = self.fresh_counts.get(&key).copied().unwrap_or(0);
+            if seen > 1 {
+                format!(
+                    "assistant:{}:{}:{}:{seen}",
+                    self.session_id,
+                    self.executor_id,
+                    self.active_turn()
+                )
+            } else {
+                self.displays
+                    .get(&key)
+                    .cloned()
+                    .ok_or("missing streamed assistant display")?
+            }
         } else {
-            self.displays.get(&key).cloned()
+            self.display_id(DisplayKind::Assistant)?
         };
-        let id = match latest {
-            Some(id) if !self.claimed_assistants.contains(&id) => id,
-            _ => self.display_id(DisplayKind::Assistant)?,
-        };
-        self.claimed_assistants.insert(id.clone());
         Ok(protocol::NativeAssistantDisplay {
+            stream: None,
             id,
             source: self.source(),
         })
@@ -469,11 +473,11 @@ mod native_projection_tests {
         let mut identity = EventIdentity::new("session", "session");
         identity.bind_session(&path, 0);
         identity.set_turn("reused-turn");
-        let first = identity.claim_native_assistant().unwrap();
-        let second = identity.claim_native_assistant().unwrap();
+        let first = identity.claim_native_assistant(false).unwrap();
+        let second = identity.claim_native_assistant(false).unwrap();
         assert_ne!(first.id, second.id);
         identity.set_history_epoch(1);
-        let third = identity.claim_native_assistant().unwrap();
+        let third = identity.claim_native_assistant(false).unwrap();
         assert_ne!(first.id, third.id);
         assert_eq!(third.source.history_epoch, 1);
         let rows = ProjectionJournal::open(&path)

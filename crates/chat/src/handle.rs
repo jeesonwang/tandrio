@@ -2096,6 +2096,7 @@ mod tests {
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();

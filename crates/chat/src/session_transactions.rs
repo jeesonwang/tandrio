@@ -2127,6 +2127,17 @@ fn fork_journal(
                         &display.id,
                         "assistant",
                     );
+                    if let Some(span) = &mut display.stream {
+                        span.message_id = allocate(
+                            plan,
+                            source_path,
+                            &mut map,
+                            &old_source,
+                            ForkIdentityKind::Display,
+                            &span.message_id,
+                            "assistant",
+                        );
+                    }
                     if let Some(turn) = &mut display.source.owner.turn_id {
                         *turn = allocate(
                             plan,

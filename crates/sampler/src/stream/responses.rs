@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::time::Instant;
 
 use protocol::{
@@ -249,20 +250,35 @@ fn parse_assistant_phase(raw: Option<&str>) -> Option<AssistantPhase> {
     }
 }
 
-fn flush_assistant_with_phase(
-    items: &mut Vec<ConversationItem>,
-    text: &mut String,
-    tools: &mut Vec<ToolCall>,
-    phase: &mut Option<AssistantPhase>,
-) {
-    if !text.is_empty() || !tools.is_empty() {
-        items.push(ConversationItem::assistant_with_phase(
-            std::mem::take(text),
-            std::mem::take(tools),
-            phase.take(),
-        ));
-    } else {
-        *phase = None;
+#[derive(Default)]
+struct ResponseOutput {
+    items: Vec<ConversationItem>,
+    text: String,
+    tools: Vec<ToolCall>,
+    phase: Option<AssistantPhase>,
+    completed_web_search: bool,
+    refused: bool,
+}
+
+impl ResponseOutput {
+    fn start_message(&mut self, phase: Option<AssistantPhase>) {
+        if self.tools.is_empty() && !self.text.is_empty() && self.phase != phase {
+            self.flush_assistant();
+        }
+        if self.phase.is_none() || (self.text.is_empty() && self.tools.is_empty()) {
+            self.phase = phase;
+        }
+    }
+
+    fn flush_assistant(&mut self) {
+        let phase = self.phase.take();
+        if !self.text.is_empty() || !self.tools.is_empty() {
+            self.items.push(ConversationItem::assistant_with_phase(
+                std::mem::take(&mut self.text),
+                std::mem::take(&mut self.tools),
+                phase,
+            ));
+        }
     }
 }
 
@@ -270,11 +286,8 @@ fn items_from_output(
     scope: &ProviderScope,
     output: &[(u64, CapturedOutputItem)],
     reasoning_timings: &ReasoningTimings,
-) -> Vec<ConversationItem> {
-    let mut items = Vec::new();
-    let mut text = String::new();
-    let mut tool_calls = Vec::new();
-    let mut pending_phase: Option<AssistantPhase> = None;
+) -> ResponseOutput {
+    let mut result = ResponseOutput::default();
     let only_reasoning_item = output
         .iter()
         .filter(|(_, item)| item.value["type"].as_str() == Some("reasoning"))
@@ -284,12 +297,7 @@ fn items_from_output(
         let item = &captured.value;
         match item["type"].as_str() {
             Some("reasoning") => {
-                flush_assistant_with_phase(
-                    &mut items,
-                    &mut text,
-                    &mut tool_calls,
-                    &mut pending_phase,
-                );
+                result.flush_assistant();
                 let encrypted = item["encrypted_content"].as_str().map(str::to_string);
                 let summary_text = item["summary"]
                     .as_array()
@@ -301,69 +309,82 @@ fn items_from_output(
                             .join("")
                     })
                     .filter(|t| !t.is_empty());
-                items.push(ConversationItem::Reasoning(ReasoningItem {
-                    scope: scope.clone(),
-                    text: summary_text,
-                    encrypted,
-                    id: item["id"].as_str().map(str::to_string),
-                    raw: Some(captured.raw.clone()),
-                    duration_ms: reasoning_timings.duration_ms(
-                        *output_index,
-                        item["id"].as_str(),
-                        only_reasoning_item,
-                    ),
-                }));
+                result
+                    .items
+                    .push(ConversationItem::Reasoning(ReasoningItem {
+                        scope: scope.clone(),
+                        text: summary_text,
+                        encrypted,
+                        id: item["id"].as_str().map(str::to_string),
+                        raw: Some(captured.raw.clone()),
+                        duration_ms: reasoning_timings.duration_ms(
+                            *output_index,
+                            item["id"].as_str(),
+                            only_reasoning_item,
+                        ),
+                    }));
             }
             Some("message") => {
-                let item_phase = parse_assistant_phase(item["phase"].as_str());
-                if tool_calls.is_empty() && !text.is_empty() && pending_phase != item_phase {
-                    flush_assistant_with_phase(
-                        &mut items,
-                        &mut text,
-                        &mut tool_calls,
-                        &mut pending_phase,
-                    );
-                }
-                if pending_phase.is_none() || (text.is_empty() && tool_calls.is_empty()) {
-                    pending_phase = item_phase;
-                }
+                result.start_message(parse_assistant_phase(item["phase"].as_str()));
                 if let Some(parts) = item["content"].as_array() {
                     for part in parts {
-                        if part["type"].as_str() == Some("output_text") {
-                            text.push_str(part["text"].as_str().unwrap_or(""));
-                        }
+                        let text = match part["type"].as_str() {
+                            Some("output_text") => part["text"].as_str(),
+                            Some("refusal") => {
+                                result.refused = true;
+                                part["refusal"].as_str()
+                            }
+                            _ => None,
+                        };
+                        result.text.push_str(text.unwrap_or_default());
                     }
                 }
             }
             Some("function_call") => {
                 let call_id = item["call_id"].as_str().unwrap_or("");
                 let item_id = item["id"].as_str().filter(|id| !id.is_empty());
-                tool_calls.push(ToolCall {
+                result.tools.push(ToolCall {
                     id: pack_responses_tool_id(call_id, item_id),
                     name: item["name"].as_str().unwrap_or("").to_string(),
                     arguments: item["arguments"].as_str().unwrap_or("").to_string(),
                 });
             }
-            Some(_) => {
-                flush_assistant_with_phase(
-                    &mut items,
-                    &mut text,
-                    &mut tool_calls,
-                    &mut pending_phase,
-                );
-                items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
-                    scope: scope.clone(),
-                    id: item["id"].as_str().unwrap_or("").to_string(),
-                    name: item["type"].as_str().unwrap_or("").to_string(),
-                    raw: captured.raw.clone(),
-                    summary: None,
-                }));
+            Some(kind) => {
+                result.flush_assistant();
+                result.completed_web_search |= kind == "web_search_call"
+                    && matches!(item["status"].as_str(), None | Some("completed"));
+                result
+                    .items
+                    .push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                        scope: scope.clone(),
+                        id: item["id"].as_str().unwrap_or("").to_string(),
+                        name: kind.to_string(),
+                        raw: captured.raw.clone(),
+                        summary: None,
+                    }));
             }
             None => {}
         }
     }
-    flush_assistant_with_phase(&mut items, &mut text, &mut tool_calls, &mut pending_phase);
-    items
+    result
+}
+
+#[derive(Default)]
+struct StreamedItem {
+    message_id: Option<String>,
+    phase: Option<AssistantPhase>,
+    // Deltas from different items may interleave in the accumulated text.
+    text_ranges: Vec<Range<usize>>,
+    tool_slots: Vec<usize>,
+}
+
+impl StreamedItem {
+    fn record_text(&mut self, range: Range<usize>) {
+        match self.text_ranges.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => self.text_ranges.push(range),
+        }
+    }
 }
 
 pub struct ResponsesAccumulator {
@@ -378,7 +399,8 @@ pub struct ResponsesAccumulator {
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
     end_turn: Option<bool>,
-    streamed_phase: Option<AssistantPhase>,
+    streamed_items: BTreeMap<u64, StreamedItem>,
+    current_message: Option<u64>,
     output_items: Option<Vec<(u64, CapturedOutputItem)>>,
     done_items: BTreeMap<u32, CapturedOutputItem>,
     provider_state_bytes: usize,
@@ -404,7 +426,8 @@ impl ResponsesAccumulator {
             fault: None,
             scope,
             end_turn: None,
-            streamed_phase: None,
+            streamed_items: BTreeMap::new(),
+            current_message: None,
             output_items: None,
             done_items: BTreeMap::new(),
             provider_state_bytes: 0,
@@ -440,6 +463,35 @@ impl ResponsesAccumulator {
         self.completed = true;
     }
 
+    fn message_index(
+        &self,
+        data: &serde_json::Value,
+        id: Option<&str>,
+        current: Option<u64>,
+    ) -> u64 {
+        if let Some(index) = data["output_index"].as_u64() {
+            return index;
+        }
+        if let Some(id) = id {
+            if let Some((&index, _)) = self
+                .streamed_items
+                .iter()
+                .find(|(_, item)| item.message_id.as_deref() == Some(id))
+            {
+                return index;
+            }
+        } else if let Some(index) = current {
+            return index;
+        }
+        self.next_streamed_index()
+    }
+
+    fn next_streamed_index(&self) -> u64 {
+        self.streamed_items
+            .last_key_value()
+            .map_or(0, |(index, _)| index.saturating_add(1))
+    }
+
     pub fn apply(
         &mut self,
         event: &str,
@@ -468,7 +520,15 @@ impl ResponsesAccumulator {
                     return Ok(vec![]);
                 }
                 self.saw_output = true;
+                let start = self.content.len();
                 self.content.push_str(text);
+                let id = data["item_id"].as_str();
+                let index = self.message_index(data, id, Some(self.current_message.unwrap_or(0)));
+                let item = self.streamed_items.entry(index).or_default();
+                if item.message_id.is_none() {
+                    item.message_id = id.map(str::to_string);
+                }
+                item.record_text(start..self.content.len());
                 self.reasoning_timings.clock.observe_text(now);
                 Ok(vec![Delta::Text(text.to_string())])
             }
@@ -492,18 +552,29 @@ impl ResponsesAccumulator {
                     return Ok(vec![]);
                 }
                 if item["type"].as_str() == Some("message") {
-                    self.streamed_phase = parse_assistant_phase(item["phase"].as_str());
+                    let id = item["id"].as_str();
+                    let index = self.message_index(data, id, None);
+                    let message = self.streamed_items.entry(index).or_default();
+                    message.message_id = id.map(str::to_string);
+                    message.phase = parse_assistant_phase(item["phase"].as_str());
+                    self.current_message = Some(index);
                     return Ok(vec![]);
                 }
                 if item["type"].as_str() != Some("function_call") {
                     return Ok(vec![]);
                 }
-                let output_index = data
-                    .get("output_index")
-                    .and_then(|i| i.as_u64())
-                    .unwrap_or(0) as u32;
+                let wire_index = data["output_index"].as_u64();
+                let output_index = wire_index.unwrap_or(0) as u32;
+                // Unindexed argument deltas target the latest call in slot zero.
+                // Each added call still has its own position in the final output.
+                let ordered_index = wire_index.unwrap_or_else(|| self.next_streamed_index());
                 let slot = self.tools.len();
                 self.index_map.insert(output_index, slot);
+                self.streamed_items
+                    .entry(ordered_index)
+                    .or_default()
+                    .tool_slots
+                    .push(slot);
                 let call_id = item
                     .get("call_id")
                     .and_then(|x| x.as_str())
@@ -625,87 +696,100 @@ impl ResponsesAccumulator {
                 }
                 Ok(tool_done.into_iter().collect())
             }
-            "response.completed" | "response.done" => {
-                self.usage = parse_usage(&data["response"]);
-                self.end_turn = data
-                    .pointer("/response/end_turn")
-                    .and_then(serde_json::Value::as_bool);
-                self.stop_reason = match data
-                    .pointer("/response/status")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    Some("incomplete") => Some(StopReason::MaxTokens),
-                    _ => Some(StopReason::Stop),
-                };
-                self.completed = true;
-                self.ingest_terminal_output(raw_data)?;
-                Ok(vec![])
-            }
-            "response.incomplete" => {
-                self.usage = parse_usage(&data["response"]);
-                let reason = data
-                    .pointer("/response/incomplete_details/reason")
-                    .and_then(|reason| reason.as_str())
-                    .filter(|reason| !reason.is_empty());
-                if reason == Some("max_output_tokens") {
-                    self.stop_reason = Some(StopReason::MaxTokens);
-                    self.completed = true;
-                    self.ingest_terminal_output(raw_data)?;
-                } else if matches!(reason, Some("content_filter" | "refusal")) {
-                    self.stop_reason = Some(StopReason::ProviderRefusal);
-                    let body = match reason {
-                        Some(reason) => format!("Response incomplete: {reason}"),
-                        None => "Response incomplete without a provider reason".to_string(),
-                    };
-                    self.note_fault(body, true);
-                } else {
-                    let body = match reason {
-                        Some(reason) => format!("Response incomplete: {reason}"),
-                        None => "Response incomplete without a provider reason".to_string(),
-                    };
-                    self.note_fault(body, true);
-                }
-                Ok(vec![])
-            }
-            "error" | "response.failed" => {
-                self.note_fault(error_payload_body(data), false);
+            "response.completed"
+            | "response.done"
+            | "response.incomplete"
+            | "error"
+            | "response.failed" => {
+                self.finish(event_type, data, raw_data)?;
                 Ok(vec![])
             }
             _ => Ok(vec![]),
         }
     }
 
+    fn finish(
+        &mut self,
+        event: &str,
+        data: &serde_json::Value,
+        raw_data: &str,
+    ) -> Result<(), ProviderStateError> {
+        let response = &data["response"];
+        let status = response["status"].as_str();
+        self.usage = parse_usage(response);
+        if matches!(event, "error" | "response.failed")
+            || matches!(status, Some("failed" | "error"))
+            || !response["error"].is_null()
+            || !data["error"].is_null()
+        {
+            self.note_fault(error_payload_body(data), false);
+            return Ok(());
+        }
+        self.completed = true;
+        self.end_turn = response["end_turn"].as_bool();
+        if event == "response.incomplete" || status == Some("incomplete") {
+            let reason = response["incomplete_details"]["reason"]
+                .as_str()
+                .filter(|r| !r.is_empty());
+            match reason {
+                Some("max_output_tokens") => self.stop_reason = Some(StopReason::MaxTokens),
+                // Older generic terminal packets report truncation without a reason.
+                None if event != "response.incomplete" => {
+                    self.stop_reason = Some(StopReason::MaxTokens)
+                }
+                reason => {
+                    if matches!(reason, Some("content_filter" | "refusal")) {
+                        self.stop_reason = Some(StopReason::ProviderRefusal);
+                    }
+                    let body = match reason {
+                        Some(reason) => format!("Response incomplete: {reason}"),
+                        None => "Response incomplete without a provider reason".to_string(),
+                    };
+                    self.note_fault(body, true);
+                    return Ok(());
+                }
+            }
+        } else {
+            self.stop_reason = Some(StopReason::Stop);
+        }
+        self.ingest_terminal_output(raw_data)
+    }
+
     pub fn into_response(mut self) -> Result<ConversationResponse, ProviderStateError> {
         self.reasoning_timings.clock.finish(Instant::now());
         let streamed_reasoning = self.reasoning;
-        let has_completed_web_search = self.output_items.as_ref().is_some_and(|output| {
-            output.iter().any(|(_, item)| {
-                item.value["type"].as_str() == Some("web_search_call")
-                    && matches!(
-                        item.value.get("status").and_then(|s| s.as_str()),
-                        None | Some("completed")
-                    )
-            })
-        });
-        let mut items = match self.output_items {
+        let mut output = match self.output_items {
             Some(output) => items_from_output(&self.scope, &output, &self.reasoning_timings),
-            None => {
-                let tools: Vec<ToolCall> = self
+            None if self.current_message.is_none() => ResponseOutput {
+                text: self.content,
+                tools: self
                     .tools
                     .into_iter()
                     .map(AccumTool::into_tool_call)
-                    .collect();
-                if self.content.is_empty() && tools.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![ConversationItem::assistant_with_phase(
-                        self.content,
-                        tools,
-                        self.streamed_phase,
-                    )]
+                    .collect(),
+                ..ResponseOutput::default()
+            },
+            None => {
+                let mut result = ResponseOutput::default();
+                for item in self.streamed_items.into_values() {
+                    if item.message_id.is_some()
+                        || item.phase.is_some()
+                        || !item.text_ranges.is_empty()
+                    {
+                        result.start_message(item.phase);
+                        for range in item.text_ranges {
+                            result.text.push_str(&self.content[range]);
+                        }
+                    }
+                    for slot in item.tool_slots {
+                        result.tools.push(self.tools[slot].to_tool_call());
+                    }
                 }
+                result
             }
         };
+        output.flush_assistant();
+        let mut items = output.items;
         // A terminal reasoning item, including xisoft's completed output, stays
         // the replay source. Deltas fill in a packet that has none.
         if !streamed_reasoning.is_empty() && !items.iter().any(reasoning_item_covers_replay) {
@@ -726,17 +810,34 @@ impl ResponsesAccumulator {
                 items.insert(0, item);
             }
         }
+        // A flat, persisted history cannot distinguish a reasoning-only pause from the
+        // start of the following tool sample. Record the pairing while its scope is known.
+        let mut has_reasoning_id = false;
+        for item in &mut items {
+            match item {
+                ConversationItem::Reasoning(reasoning) => {
+                    has_reasoning_id = reasoning.id.as_deref().is_some_and(|id| !id.is_empty());
+                }
+                ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty() => {
+                    assistant.responses_tool_ids_paired = Some(has_reasoning_id);
+                }
+                _ => {}
+            }
+        }
         let mut response = ConversationResponse {
             items,
             usage: self.usage,
             stop_reason: self.stop_reason,
         };
-        if response.stop_reason == Some(StopReason::Stop)
-            && response.tool_calls().is_empty()
-            && (self.end_turn == Some(false)
-                || (has_completed_web_search && response.text().trim().is_empty()))
-        {
-            response.stop_reason = Some(StopReason::PauseTurn);
+        if response.stop_reason == Some(StopReason::Stop) {
+            if output.refused {
+                response.stop_reason = Some(StopReason::ProviderRefusal);
+            } else if response.tool_calls().is_empty()
+                && (self.end_turn == Some(false)
+                    || (output.completed_web_search && response.text().trim().is_empty()))
+            {
+                response.stop_reason = Some(StopReason::PauseTurn);
+            }
         }
         validate_provider_state_limits(&response.items)?;
         Ok(response)

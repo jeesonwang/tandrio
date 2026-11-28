@@ -1,5 +1,8 @@
 //! ACP agent adapter.
 
+// The SDK handler chain checks Send through the session and MCP runtime types.
+#![recursion_limit = "256"]
+
 mod processing;
 
 mod agent;

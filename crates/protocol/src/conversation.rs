@@ -237,6 +237,15 @@ pub struct UserItem {
 pub struct NativeAssistantDisplay {
     pub id: String,
     pub source: crate::DisplaySource,
+    /// Position of this row's body when one live message spans multiple native rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<AssistantStreamSpan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssistantStreamSpan {
+    pub message_id: String,
+    pub byte_offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +267,10 @@ pub struct AssistantItem {
     pub display: Option<NativeAssistantDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<AssistantPhase>,
+    /// Whether this Responses sample contained an earlier reasoning item with an ID.
+    /// Absent on legacy history and on messages without Responses function calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_tool_ids_paired: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1242,6 +1255,7 @@ impl ConversationItem {
             created_at: None,
             display: None,
             phase,
+            responses_tool_ids_paired: None,
         })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -1468,6 +1482,7 @@ mod tests {
         let mut item = ConversationItem::assistant("public body", vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
             a.display = Some(NativeAssistantDisplay {
+                stream: None,
                 id: "private-native-display-sentinel".into(),
                 source: crate::DisplaySource {
                     owner: crate::ExecutionOwner {
@@ -1542,6 +1557,7 @@ mod tests {
                 created_at: None,
                 display: None,
                 phase: None,
+                responses_tool_ids_paired: None,
             }),
             ConversationItem::ToolResult(ToolResultItem {
                 ok: None,

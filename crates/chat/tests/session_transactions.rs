@@ -801,6 +801,7 @@ async fn fork_copies_full_rewind_archive_and_keeps_native_ordinal_bindings() {
                 created_at: None,
                 display: None,
                 phase: None,
+                responses_tool_ids_paired: None,
             })
             .await
             .unwrap();
@@ -964,6 +965,7 @@ async fn fork_does_not_turn_an_uncommitted_native_binding_into_verified_history(
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();
@@ -1223,6 +1225,7 @@ async fn native_identity_fork_maps_exact_native_occurrences_and_preserves_unknow
     let mut originals = Vec::new();
     for n in 0..2 {
         let display = protocol::NativeAssistantDisplay {
+            stream: None,
             id: format!("native-original-{n}"),
             source: source.clone(),
         };

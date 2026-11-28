@@ -93,7 +93,10 @@ pub(crate) struct TurnFinished {
 }
 
 pub(crate) enum SampleOut {
-    Response(ConversationResponse),
+    Response {
+        response: ConversationResponse,
+        opened_text: bool,
+    },
     Outcome(TurnOutcome),
     Error(SamplingError),
 }
@@ -119,12 +122,13 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
     mut response: ConversationResponse,
+    opened_text: bool,
     batch_mode: chat::ToolBatchMode,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
         .events
-        .prepare_native_assistants(&mut response.items)
+        .prepare_native_assistants(&mut response.items, opened_text)
         .map_err(ChatError::PersistenceFailed)?;
     let batch_request = if response
         .items
@@ -1055,7 +1059,7 @@ pub(crate) async fn process_conversation_turn(
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
         let stream_dispatch =
             (!ctx.events.is_reliable()).then_some((&ctx, &exec, &mut stream_dispatcher));
-        let mut response = match drain_sample(
+        let (mut response, opened_text) = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
@@ -1065,7 +1069,10 @@ pub(crate) async fn process_conversation_turn(
         )
         .await
         {
-            SampleOut::Response(response) => response,
+            SampleOut::Response {
+                response,
+                opened_text,
+            } => (response, opened_text),
             SampleOut::Outcome(outcome) => {
                 if let Some(d) = stream_dispatcher.take() {
                     d.abort_discard().await;
@@ -1235,7 +1242,9 @@ pub(crate) async fn process_conversation_turn(
             chat::ToolBatchMode::Normal
         };
         let committed_batch =
-            match persist_sample_response(&ctx, sample_anchor, response, batch_mode).await {
+            match persist_sample_response(&ctx, sample_anchor, response, opened_text, batch_mode)
+                .await
+            {
                 Ok(batch) => batch,
                 Err(error) => {
                     if let Some(d) = stream_dispatcher.take() {
@@ -1245,29 +1254,26 @@ pub(crate) async fn process_conversation_turn(
                 }
             };
         if tool_calls.is_empty() {
-            let effective_final_text = if !final_text.is_empty() {
-                final_text.clone()
-            } else {
-                last_paused_text.clone().unwrap_or_default()
-            };
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
+            let has_visible_text = !final_text.trim().is_empty();
             if stop_reason == Some(StopReason::PauseTurn)
                 && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS
+                && ctx.max_turns.is_none_or(|limit| loop_turn_count < limit)
             {
-                if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                    return TurnOutcome::Completed {
-                        final_text: effective_final_text,
-                    };
-                }
-                if !final_text.is_empty() {
+                if has_visible_text {
                     last_paused_text = Some(final_text);
                 }
                 paused_turn_continuations += 1;
                 loop_turn_count += 1;
                 continue;
             }
+            let effective_final_text = if has_visible_text {
+                final_text
+            } else {
+                last_paused_text.take().unwrap_or(final_text)
+            };
             if stop_reason != Some(StopReason::PauseTurn) {
                 let chat_request = match ctx
                     .chat
@@ -1642,7 +1648,7 @@ pub(crate) async fn drain_sample(
                         _ => {}
                     }
                     if let Some(out) =
-                        handle_sample_event(event, request_id, events, &sampler, cancel)
+                        handle_sample_event(event, request_id, events, &sampler, cancel, opened_text)
                     {
                         drop(reservation);
                         return out;
@@ -1737,6 +1743,7 @@ fn flush_text(
             ) {
                 return Some(out);
             }
+            *opened_text = true;
         }
         if events.budget_failed() {
             sampler.cancel(request_id);
@@ -1745,7 +1752,6 @@ fn flush_text(
                 message: "content budget exceeded".into(),
             }));
         }
-        *opened_text = true;
     }
     deliver_session(
         events,
@@ -1795,6 +1801,7 @@ fn handle_sample_event(
     events: &SessionEventSender,
     sampler: &SamplerHandle,
     cancel: &CancellationToken,
+    opened_text: bool,
 ) -> Option<SampleOut> {
     if sampling_request_id(&event) != request_id {
         return None;
@@ -1816,7 +1823,10 @@ fn handle_sample_event(
             SessionEvent::ReasoningDelta { text },
             Vec::new(),
         ),
-        SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
+        SamplingEvent::Completed { response, .. } => Some(SampleOut::Response {
+            response,
+            opened_text,
+        }),
         SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
         SamplingEvent::StreamStarted { .. } => deliver_session(
             events,
@@ -1900,7 +1910,7 @@ impl SampleOut {
             Self::Error(error) => TurnOutcome::Error {
                 message: error.to_string(),
             },
-            Self::Response(_) => TurnOutcome::Error {
+            Self::Response { .. } => TurnOutcome::Error {
                 message: "unexpected sample response".to_string(),
             },
         }
@@ -2270,6 +2280,7 @@ mod tests {
                 created_at: None,
                 display: None,
                 phase: None,
+                responses_tool_ids_paired: None,
             })
             .await
             .unwrap();
@@ -2330,6 +2341,7 @@ mod tests {
                 let mut forged = ConversationItem::assistant("arbitrary assistant", vec![]);
                 if let ConversationItem::Assistant(a) = &mut forged {
                     a.display = Some(protocol::NativeAssistantDisplay {
+                        stream: None,
                         id: "forged-display".into(),
                         source: protocol::DisplaySource {
                             owner: protocol::ExecutionOwner {

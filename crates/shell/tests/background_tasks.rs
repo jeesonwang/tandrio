@@ -2127,6 +2127,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
         tool_calls: vec![tool_call(
             "bash-call",
             "bash",

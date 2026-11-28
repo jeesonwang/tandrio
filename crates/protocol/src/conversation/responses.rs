@@ -19,21 +19,21 @@ pub fn encode_responses_with_options(
     let items = normalized.as_ref();
     let mut instructions = String::new();
     let mut input = Vec::new();
-    // Assistant items have no source scope. Reuse fc_ ids only after replaying
-    // original reasoning in this response; client input starts a new response.
-    let mut can_replay_tool_item_ids = false;
+    // A recorded pairing is usable only while the corresponding scoped reasoning
+    // is still in the wire input. Older histories have no sample boundaries.
+    let mut reasoning_index: Option<usize> = None;
 
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         match item {
             ConversationItem::System(s) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 if !instructions.is_empty() {
                     instructions.push_str("\n\n");
                 }
                 instructions.push_str(&s.content);
             }
             ConversationItem::User(u) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "message",
                     "role": "user",
@@ -41,7 +41,7 @@ pub fn encode_responses_with_options(
                 }));
             }
             ConversationItem::SystemReminder(s) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "message",
                     "role": "user",
@@ -60,6 +60,13 @@ pub fn encode_responses_with_options(
                     }
                     input.push(msg);
                 }
+                let can_replay_tool_item_ids = reasoning_index.is_some_and(|reasoning| {
+                    a.responses_tool_ids_paired.unwrap_or_else(|| {
+                        items[reasoning + 1..index]
+                            .iter()
+                            .all(|item| matches!(item, ConversationItem::SessionMeta(_)))
+                    })
+                });
                 for tc in &a.tool_calls {
                     let ids = unpack_responses_tool_id(&tc.id);
                     let mut call = json!({
@@ -74,10 +81,9 @@ pub fn encode_responses_with_options(
                     }
                     input.push(call);
                 }
-                can_replay_tool_item_ids = false;
             }
             ConversationItem::ToolResult(t) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": unpack_responses_tool_id(&t.tool_call_id).call_id,
@@ -85,7 +91,7 @@ pub fn encode_responses_with_options(
                 }));
             }
             ConversationItem::Reasoning(r) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 if r.scope != req.provider_scope
                     || r.scope.backend != ApiBackend::Responses
                     || r.is_empty()
@@ -109,25 +115,26 @@ pub fn encode_responses_with_options(
                     }
                 };
                 strip_responses_output_only_fields(&mut wire);
-                can_replay_tool_item_ids = wire
+                reasoning_index = wire
                     .get("id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| !id.is_empty());
+                    .filter(|id| !id.is_empty())
+                    .map(|_| index);
                 input.push(wire);
             }
             ConversationItem::BackendToolCall(b) => {
                 if b.scope != req.provider_scope || b.scope.backend != ApiBackend::Responses {
-                    can_replay_tool_item_ids = false;
+                    reasoning_index = None;
                     continue;
                 }
                 let mut wire = b.raw.parse_wire_copy()?;
                 strip_responses_output_only_fields(&mut wire);
                 input.push(wire);
             }
-            ConversationItem::Route(_) => can_replay_tool_item_ids = false,
+            ConversationItem::Route(_) => reasoning_index = None,
             ConversationItem::SessionMeta(_) => continue,
             ConversationItem::BackgroundTaskNotice(notice) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "message",
                     "role": "user",
@@ -138,7 +145,7 @@ pub fn encode_responses_with_options(
                 }));
             }
             ConversationItem::AgentMessage(msg) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "message",
                     "role": "user",
@@ -149,7 +156,7 @@ pub fn encode_responses_with_options(
                 }));
             }
             ConversationItem::TurnAborted(aborted) => {
-                can_replay_tool_item_ids = false;
+                reasoning_index = None;
                 input.push(json!({
                     "type": "message",
                     "role": "user",

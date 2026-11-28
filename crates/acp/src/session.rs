@@ -6414,6 +6414,7 @@ fn queue_fallback_bound(
     );
     drop(turn);
     let display = protocol::NativeAssistantDisplay {
+        stream: None,
         id: id.clone(),
         source,
     };

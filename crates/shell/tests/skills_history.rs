@@ -369,6 +369,7 @@ async fn compact_dropping_old_body_can_load_again() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -382,6 +383,7 @@ async fn compact_dropping_old_body_can_load_again() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -394,6 +396,7 @@ async fn compact_dropping_old_body_can_load_again() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -460,6 +463,7 @@ async fn rewind_does_not_load_skill_files() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();
@@ -541,6 +545,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         created_at: None,
         display: None,
         phase: None,
+        responses_tool_ids_paired: None,
     })
     .await
     .unwrap();

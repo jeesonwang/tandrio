@@ -4684,16 +4684,12 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
     );
 }
 
-#[test]
-fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
+fn reloaded_child_at_stream_start(items: Vec<ConversationItem>) -> TuiView {
     let reader = Arc::new(MockReloadTranscriptReader {
-        items: std::sync::Mutex::new(vec![
-            ConversationItem::user("go"),
-            ConversationItem::assistant("still working", vec![]),
-        ]),
+        items: std::sync::Mutex::new(items),
     });
     let mut v = TuiView::headless_for_test(100, 32);
-    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    v.bind_subagent_reader(Some(reader));
     push_parent_row(&mut v);
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: running_snapshot(AgentStatus::Running),
@@ -4711,6 +4707,15 @@ fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
         skill_name: None,
     }));
     v.apply_event(&child_stream_event(SessionEvent::StreamStarted));
+    v
+}
+
+#[test]
+fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
+    let mut v = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("still working", vec![]),
+    ]);
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "still working".into(),
     }));
@@ -4736,6 +4741,73 @@ fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
         vec![("still working", false), ("still working", true)],
         "first persisted stream must be skipped while duplicate live progress stream replays"
     );
+}
+
+#[test]
+fn subagent_replay_restores_encrypted_thought_before_answer_and_keeps_repeated_stream() {
+    for include_hosted_tool in [false, true] {
+        let scope = protocol::ProviderScope::new(protocol::ApiBackend::Responses, "test", "model");
+        let mut items = vec![
+            ConversationItem::user("go"),
+            ConversationItem::Reasoning(protocol::ReasoningItem {
+                scope: scope.clone(),
+                encrypted: Some("opaque".into()),
+                text: None,
+                raw: None,
+                id: None,
+                duration_ms: Some(42),
+            }),
+        ];
+        if include_hosted_tool {
+            items.push(ConversationItem::BackendToolCall(
+                protocol::BackendToolCallItem {
+                    scope,
+                    id: "ws_1".into(),
+                    name: "web_search_call".into(),
+                    raw: protocol::ProviderRawItem::new(
+                        r#"{"type":"web_search_call","id":"ws_1"}"#.into(),
+                    )
+                    .unwrap(),
+                    summary: None,
+                },
+            ));
+        }
+        items.push(ConversationItem::assistant("answer", vec![]));
+        let mut v = reloaded_child_at_stream_start(items);
+        v.apply_event(&child_stream_event(SessionEvent::ReasoningDelta {
+            text: "thinking".into(),
+        }));
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: "answer".into(),
+        }));
+        v.apply_event(&child_stream_event(SessionEvent::StreamStarted));
+
+        v.draw().expect("draw");
+        open_selected_row(&mut v, OPEN_AGENT);
+        let entries = v.active_subagent_view().unwrap().transcript.entries();
+        assert!(
+            matches!(entries, [
+            TranscriptEntry::User { text: prompt, .. },
+            TranscriptEntry::Thought { text: Some(reason), duration: Some(duration), live: false, .. },
+            TranscriptEntry::Assistant { text: answer, live: false, .. },
+        ] if prompt == "go" && reason == "thinking" && duration.as_millis() == 42 && answer == "answer"),
+            "{entries:?}"
+        );
+
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: "answer".into(),
+        }));
+        v.open_live_subagent(OPEN_AGENT.to_string());
+        let entries = v.active_subagent_view().unwrap().transcript.entries();
+        assert!(
+            matches!(entries, [
+            TranscriptEntry::User { .. }, TranscriptEntry::Thought { .. },
+            TranscriptEntry::Assistant { text: first, live: false, .. },
+            TranscriptEntry::Assistant { text: second, live: true, .. },
+        ] if first == "answer" && second == "answer"),
+            "{entries:?}"
+        );
+    }
 }
 
 #[test]

@@ -39,6 +39,12 @@ fn raw(value: &crate::ProviderRawItem, copying: bool) -> usize {
 }
 fn display(value: &crate::NativeAssistantDisplay, copying: bool) -> usize {
     text(&value.id, copying)
+        .saturating_add(
+            value
+                .stream
+                .as_ref()
+                .map_or(0, |span| text(&span.message_id, copying)),
+        )
         .saturating_add(text(&value.source.owner.session_id, copying))
         .saturating_add(optional(&value.source.owner.executor_id, copying))
         .saturating_add(optional(&value.source.owner.turn_id, copying))

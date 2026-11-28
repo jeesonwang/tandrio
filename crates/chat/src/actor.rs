@@ -3967,6 +3967,7 @@ mod idle_native_display_identity_tests {
             let mut item = ConversationItem::assistant("notice", vec![]);
             if let ConversationItem::Assistant(assistant) = &mut item {
                 assistant.display = Some(NativeAssistantDisplay {
+                    stream: None,
                     id: "fallback-id".into(),
                     source: DisplaySource {
                         owner: ExecutionOwner {

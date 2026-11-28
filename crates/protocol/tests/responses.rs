@@ -623,11 +623,7 @@ fn assistant_phase_encodes_on_responses_and_deserializes_legacy_without_phase() 
             vec![],
             Some(AssistantPhase::Commentary),
         ),
-        ConversationItem::assistant_with_phase(
-            "Done.",
-            vec![],
-            Some(AssistantPhase::FinalAnswer),
-        ),
+        ConversationItem::assistant_with_phase("Done.", vec![], Some(AssistantPhase::FinalAnswer)),
     ];
     let body = encode_responses(&ConversationRequest::new(target, items, vec![])).unwrap();
     let assistant_msgs: Vec<_> = body["input"]
@@ -692,4 +688,42 @@ fn function_call_after_paused_toolless_assistant_does_not_borrow_prior_reasoning
         call.get("id").is_none(),
         "must not borrow rs_1 across pause_turn: {call}"
     );
+}
+
+#[test]
+fn legacy_function_call_requires_adjacent_reasoning_for_item_id_replay() {
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    let mut items = reasoning_tool_history(target.clone());
+    items.insert(
+        2,
+        ConversationItem::SessionMeta(SessionMetaItem {
+            title: Some("renamed".into()),
+            manual: true,
+        }),
+    );
+    let encode_call = |items| {
+        let request = ConversationRequest::new(target.clone(), items, vec![]);
+        let body = encode_responses(&request).unwrap();
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["type"] == "function_call")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(encode_call(items.clone())["id"], "fc_abc");
+    items.insert(
+        2,
+        ConversationItem::BackendToolCall(BackendToolCallItem {
+            scope: target.clone(),
+            id: "ws_1".into(),
+            name: "web_search_call".into(),
+            raw: raw(r#"{"type":"web_search_call","id":"ws_1","status":"completed"}"#),
+            summary: None,
+        }),
+    );
+    let call = encode_call(items);
+    assert_eq!(call["call_id"], "c1");
+    assert!(call.get("id").is_none());
 }

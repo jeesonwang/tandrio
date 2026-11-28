@@ -69,6 +69,7 @@ async fn commit(
         unreachable!()
     };
     assistant.display = Some(NativeAssistantDisplay {
+        stream: None,
         id: "actual-sample-display".into(),
         source: DisplaySource {
             owner: ExecutionOwner {

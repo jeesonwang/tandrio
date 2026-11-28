@@ -8563,6 +8563,7 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
             created_at: None,
             display: None,
             phase: None,
+            responses_tool_ids_paired: None,
         })
         .await
         .unwrap();

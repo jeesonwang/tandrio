@@ -24,6 +24,146 @@ fn user_turn<'a>(
         })
 }
 
+fn phase_prefix<'a>(published: &'a str, offset: usize, body: &str) -> Option<&'a str> {
+    let start = offset.min(published.len());
+    let end = start.saturating_add(body.len()).min(published.len());
+    published
+        .get(start..end)
+        .filter(|prefix| body.starts_with(prefix))
+}
+
+fn matches_unpublished_phases(
+    mut tail: &str,
+    following: &[ConversationItem],
+    origin: &protocol::NativeAssistantDisplay,
+    public_text: &std::collections::HashMap<String, String>,
+) -> bool {
+    for item in following {
+        let next = match item {
+            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_) => continue,
+            ConversationItem::Assistant(next) if next.phase.is_some() => next,
+            _ => break,
+        };
+        if !next.display.as_ref().is_some_and(|display| {
+            display.source == origin.source
+                && display.id != origin.id
+                && display.stream.is_none()
+                && !public_text.contains_key(&display.id)
+        }) {
+            break;
+        }
+        if next.content.starts_with(tail) {
+            return true;
+        }
+        let Some(rest) = tail.strip_prefix(&next.content) else {
+            break;
+        };
+        tail = rest;
+    }
+    false
+}
+
+fn discard_conflicting_phase_text(
+    following: &[ConversationItem],
+    public_text: &mut std::collections::HashMap<String, String>,
+    pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
+) {
+    let mut conflicts = std::collections::HashSet::new();
+    for (index, item) in following
+        .iter()
+        .take_while(|item| !matches!(item, ConversationItem::User(_)))
+        .enumerate()
+    {
+        let ConversationItem::Assistant(assistant) = item else {
+            continue;
+        };
+        let Some(display) = &assistant.display else {
+            continue;
+        };
+        if let Some(span) = &display.stream {
+            if public_text.get(&span.message_id).is_some_and(|published| {
+                phase_prefix(published, span.byte_offset, &assistant.content).is_none()
+            }) {
+                conflicts.insert(span.message_id.as_str());
+            }
+        } else if let Some(published) = public_text.get(&display.id) {
+            if assistant.content.is_empty() || published.len() <= assistant.content.len() {
+                continue;
+            }
+            // An older first row may lack a phase. Only rebuild its overlong
+            // public body if the trailing bytes match independently bound,
+            // unpublished phase rows. Every native occurrence still replays.
+            if assistant.phase.is_some()
+                || published
+                    .strip_prefix(&assistant.content)
+                    .is_some_and(|tail| {
+                        matches_unpublished_phases(
+                            tail,
+                            &following[index + 1..],
+                            display,
+                            public_text,
+                        )
+                    })
+            {
+                conflicts.insert(display.id.as_str());
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return;
+    }
+    // Interleaved provider deltas need not follow final output-item order.
+    // Rebuild only those messages from their committed native rows.
+    pending.retain(|(update, id)| {
+        !matches!(
+            update["sessionUpdate"].as_str(),
+            Some("agent_message" | "agent_message_chunk")
+        ) || !id.as_deref().is_some_and(|id| conflicts.contains(id))
+    });
+    for id in conflicts {
+        public_text.remove(id);
+    }
+}
+
+/// Older phase rows only bound the first native row to the public display.
+fn record_public_text(
+    update: &mut Value,
+    published: &mut String,
+    legacy_body: Option<&str>,
+) -> bool {
+    if update["sessionUpdate"] == "agent_message" {
+        published.clear();
+    }
+    let mut append = |block: &mut Value| {
+        let Some(Value::String(chunk)) = block.get_mut("text") else {
+            return true;
+        };
+        // Keep the journal's interleaved thoughts and text chunks, clipping
+        // only bytes beyond the exact body this legacy row can establish.
+        if let Some(suffix) = legacy_body
+            .filter(|native| published.len().saturating_add(chunk.len()) > native.len())
+            .and_then(|native| native.strip_prefix(published.as_str()))
+        {
+            if chunk.starts_with(suffix) {
+                chunk.truncate(suffix.len());
+                if chunk.is_empty() {
+                    return false;
+                }
+            }
+        }
+        published.push_str(chunk);
+        true
+    };
+    match &mut update["content"] {
+        Value::Array(blocks) => {
+            let was_empty = blocks.is_empty();
+            blocks.retain_mut(append);
+            was_empty || !blocks.is_empty()
+        }
+        block => append(block),
+    }
+}
+
 fn flush_public(
     pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
     updates: &mut Vec<Value>,
@@ -545,10 +685,11 @@ impl HistoryProjector {
                     .to_string();
                 covered_tools.clear();
                 finished_tools.clear();
+                public_text.clear();
                 if let Some(turn) = user_turn(user, &native_turns) {
                     if let Some(records) = turns.remove(turn) {
                         let mut emitted_user = false;
-                        for (update, display) in records {
+                        for (mut update, display) in records {
                             if matches!(
                                 update["sessionUpdate"].as_str(),
                                 Some("user_message" | "user_message_chunk")
@@ -577,20 +718,26 @@ impl HistoryProjector {
                                     Some("agent_message" | "agent_message_chunk")
                                 ) {
                                     if let Some(id) = display.as_ref() {
-                                        let text = public_text.entry(id.clone()).or_default();
-                                        if let Some(content) = update["content"].as_array() {
-                                            if update["sessionUpdate"] == "agent_message" {
-                                                text.clear();
-                                            }
-                                            for block in content {
-                                                if let Some(chunk) = block["text"].as_str() {
-                                                    text.push_str(chunk);
+                                        let legacy_body = native_positions.get(id).and_then(
+                                            |&index| match &items[index] {
+                                                ConversationItem::Assistant(a)
+                                                    if a.phase.is_some()
+                                                        && !a.content.is_empty()
+                                                        && a.display.as_ref().is_some_and(
+                                                            |d| d.stream.is_none() && d.id == *id,
+                                                        ) =>
+                                                {
+                                                    Some(a.content.as_str())
                                                 }
-                                            }
-                                        } else if let Some(chunk) =
-                                            update["content"]["text"].as_str()
-                                        {
-                                            text.push_str(chunk);
+                                                _ => None,
+                                            },
+                                        );
+                                        if !record_public_text(
+                                            &mut update,
+                                            public_text.entry(id.clone()).or_default(),
+                                            legacy_body,
+                                        ) {
+                                            continue;
                                         }
                                     }
                                 }
@@ -612,6 +759,11 @@ impl HistoryProjector {
                                 pending_public.push_back((update, display));
                             }
                         }
+                        discard_conflicting_phase_text(
+                            &items[index + 1..],
+                            &mut public_text,
+                            &mut pending_public,
+                        );
                         if emitted_user {
                             continue;
                         }
@@ -660,10 +812,22 @@ impl HistoryProjector {
                         .as_ref()
                         .map(|d| d.id.as_str())
                         .or_else(|| binding.and_then(|binding| binding["displayId"].as_str()));
-                    let prefix = display
+                    // A reliable stream can span several native phase rows. Only
+                    // compare bytes from this row's own sample and byte range.
+                    let stream = assistant
+                        .display
+                        .as_ref()
+                        .and_then(|d| d.stream.as_ref())
+                        .filter(|span| public_text.contains_key(&span.message_id));
+                    let display = stream.map(|span| span.message_id.as_str()).or(display);
+                    let published = display
                         .and_then(|id| public_text.get(id))
-                        .map(String::as_str)
-                        .unwrap_or("");
+                        .map_or("", String::as_str);
+                    let prefix = match stream {
+                        Some(span) => phase_prefix(published, span.byte_offset, &assistant.content)
+                            .unwrap_or_default(),
+                        None => published,
+                    };
                     if !assistant.content.is_empty() {
                         flush_public_native(
                             &mut pending_public,
@@ -684,7 +848,10 @@ impl HistoryProjector {
                         .strip_prefix(prefix)
                         .unwrap_or(&assistant.content);
                     if !missing.is_empty() {
-                        if flavor == ProtocolFlavor::V2 && display.is_some() && !prefix.is_empty() {
+                        if flavor == ProtocolFlavor::V2
+                            && display.is_some()
+                            && (!published.is_empty() || stream.is_some())
+                        {
                             updates.push(json!({"sessionUpdate":"agent_message_chunk","messageId":display,"content":crate::projection::text(missing)}));
                         } else {
                             updates.extend(crate::projection::message(

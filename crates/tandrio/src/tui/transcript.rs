@@ -899,6 +899,15 @@ impl TranscriptModel {
         items: &[ConversationItem],
         rows: &[tools::AgentSnapshot],
     ) {
+        self.replace_items_with_mirrored_reasoning(items, rows, &HashMap::new());
+    }
+
+    pub(super) fn replace_items_with_mirrored_reasoning(
+        &mut self,
+        items: &[ConversationItem],
+        rows: &[tools::AgentSnapshot],
+        mirrored_reasoning: &HashMap<usize, &str>,
+    ) {
         self.pending_permission = None;
         self.turn_started = None;
         self.thought_started = None;
@@ -920,7 +929,7 @@ impl TranscriptModel {
         }
 
         let mut entries = Vec::new();
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             match item {
                 ConversationItem::System(_)
                 | ConversationItem::SystemReminder(_)
@@ -1042,19 +1051,17 @@ impl TranscriptModel {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);
                 }
                 ConversationItem::Reasoning(item) => {
-                    let text = match item.text.as_deref() {
-                        Some(body) if !body.is_empty() => Some(body.to_string()),
-                        _ => None,
-                    };
-                    entries.push(TranscriptEntry::Thought {
-                        id: self.alloc_id(),
-                        text,
-                        duration: item.duration_ms.map(std::time::Duration::from_millis),
-                        live: false,
-                        collapsed: true,
-                    });
+                    let text = item
+                        .text
+                        .as_deref()
+                        .filter(|body| !body.is_empty())
+                        .or_else(|| mirrored_reasoning.get(&index).copied());
+                    entries.push(self.history_thought(text, item.duration_ms));
                 }
                 ConversationItem::Assistant(assistant) => {
+                    if let Some(&text) = mirrored_reasoning.get(&index) {
+                        entries.push(self.history_thought(Some(text), None));
+                    }
                     if !assistant.content.is_empty() {
                         entries.push(TranscriptEntry::Assistant {
                             id: self.alloc_id(),
@@ -1189,6 +1196,16 @@ impl TranscriptModel {
         }
         self.entries = entries;
         self.bump_revision();
+    }
+
+    fn history_thought(&mut self, text: Option<&str>, duration_ms: Option<u64>) -> TranscriptEntry {
+        TranscriptEntry::Thought {
+            id: self.alloc_id(),
+            text: text.map(str::to_owned),
+            duration: duration_ms.map(Duration::from_millis),
+            live: false,
+            collapsed: true,
+        }
     }
 
     fn project_history_call(
@@ -6770,6 +6787,7 @@ mod tests {
                 created_at: Some(raw),
                 display: None,
                 phase: None,
+                responses_tool_ids_paired: None,
             }),
         ]);
         let clock = match &with_clock.entries()[0] {
