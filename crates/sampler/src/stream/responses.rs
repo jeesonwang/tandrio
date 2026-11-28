@@ -2,17 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use protocol::{
-    pack_responses_tool_id, validate_provider_state_limits, ApiBackend, BackendToolCallItem,
-    ConversationItem, ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError,
-    ReasoningItem, StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
+    pack_responses_tool_id, validate_provider_state_limits, ApiBackend, AssistantPhase,
+    BackendToolCallItem, ConversationItem, ConversationResponse, ProviderRawItem, ProviderScope,
+    ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
     MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    error_payload_body, flush_assistant, pointer_u64, remember_fault, token_usage_from_fields,
-    AccumTool, Delta, ReasoningClock, StreamFault,
+    error_payload_body, pointer_u64, remember_fault, token_usage_from_fields, AccumTool, Delta,
+    ReasoningClock, StreamFault,
 };
 
 fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
@@ -240,6 +240,32 @@ fn parse_done_item(raw_data: &str) -> Option<(u32, Box<RawValue>)> {
     Some((mirror.output_index as u32, mirror.item?))
 }
 
+fn parse_assistant_phase(raw: Option<&str>) -> Option<AssistantPhase> {
+    match raw {
+        Some("commentary") => Some(AssistantPhase::Commentary),
+        Some("partial_answer") => Some(AssistantPhase::PartialAnswer),
+        Some("final_answer") => Some(AssistantPhase::FinalAnswer),
+        _ => None,
+    }
+}
+
+fn flush_assistant_with_phase(
+    items: &mut Vec<ConversationItem>,
+    text: &mut String,
+    tools: &mut Vec<ToolCall>,
+    phase: &mut Option<AssistantPhase>,
+) {
+    if !text.is_empty() || !tools.is_empty() {
+        items.push(ConversationItem::assistant_with_phase(
+            std::mem::take(text),
+            std::mem::take(tools),
+            phase.take(),
+        ));
+    } else {
+        *phase = None;
+    }
+}
+
 fn items_from_output(
     scope: &ProviderScope,
     output: &[(u64, CapturedOutputItem)],
@@ -248,6 +274,7 @@ fn items_from_output(
     let mut items = Vec::new();
     let mut text = String::new();
     let mut tool_calls = Vec::new();
+    let mut pending_phase: Option<AssistantPhase> = None;
     let only_reasoning_item = output
         .iter()
         .filter(|(_, item)| item.value["type"].as_str() == Some("reasoning"))
@@ -257,7 +284,12 @@ fn items_from_output(
         let item = &captured.value;
         match item["type"].as_str() {
             Some("reasoning") => {
-                flush_assistant(&mut items, &mut text, &mut tool_calls);
+                flush_assistant_with_phase(
+                    &mut items,
+                    &mut text,
+                    &mut tool_calls,
+                    &mut pending_phase,
+                );
                 let encrypted = item["encrypted_content"].as_str().map(str::to_string);
                 let summary_text = item["summary"]
                     .as_array()
@@ -283,6 +315,18 @@ fn items_from_output(
                 }));
             }
             Some("message") => {
+                let item_phase = parse_assistant_phase(item["phase"].as_str());
+                if tool_calls.is_empty() && !text.is_empty() && pending_phase != item_phase {
+                    flush_assistant_with_phase(
+                        &mut items,
+                        &mut text,
+                        &mut tool_calls,
+                        &mut pending_phase,
+                    );
+                }
+                if pending_phase.is_none() || (text.is_empty() && tool_calls.is_empty()) {
+                    pending_phase = item_phase;
+                }
                 if let Some(parts) = item["content"].as_array() {
                     for part in parts {
                         if part["type"].as_str() == Some("output_text") {
@@ -301,7 +345,12 @@ fn items_from_output(
                 });
             }
             Some(_) => {
-                flush_assistant(&mut items, &mut text, &mut tool_calls);
+                flush_assistant_with_phase(
+                    &mut items,
+                    &mut text,
+                    &mut tool_calls,
+                    &mut pending_phase,
+                );
                 items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
                     scope: scope.clone(),
                     id: item["id"].as_str().unwrap_or("").to_string(),
@@ -313,7 +362,7 @@ fn items_from_output(
             None => {}
         }
     }
-    flush_assistant(&mut items, &mut text, &mut tool_calls);
+    flush_assistant_with_phase(&mut items, &mut text, &mut tool_calls, &mut pending_phase);
     items
 }
 
@@ -328,6 +377,8 @@ pub struct ResponsesAccumulator {
     pub stop_reason: Option<StopReason>,
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
+    end_turn: Option<bool>,
+    streamed_phase: Option<AssistantPhase>,
     output_items: Option<Vec<(u64, CapturedOutputItem)>>,
     done_items: BTreeMap<u32, CapturedOutputItem>,
     provider_state_bytes: usize,
@@ -352,6 +403,8 @@ impl ResponsesAccumulator {
             stop_reason: None,
             fault: None,
             scope,
+            end_turn: None,
+            streamed_phase: None,
             output_items: None,
             done_items: BTreeMap::new(),
             provider_state_bytes: 0,
@@ -403,7 +456,12 @@ impl ResponsesAccumulator {
         raw_data: &str,
         now: Instant,
     ) -> Result<Vec<Delta>, ProviderStateError> {
-        match event {
+        let event_type = if event == "message" {
+            data.get("type").and_then(|v| v.as_str()).unwrap_or(event)
+        } else {
+            event
+        };
+        match event_type {
             "response.output_text.delta" => {
                 let text = data.get("delta").and_then(|d| d.as_str()).unwrap_or("");
                 if text.is_empty() {
@@ -431,6 +489,10 @@ impl ResponsesAccumulator {
                         data["output_index"].as_u64(),
                         item["id"].as_str().filter(|id| !id.is_empty()),
                     );
+                    return Ok(vec![]);
+                }
+                if item["type"].as_str() == Some("message") {
+                    self.streamed_phase = parse_assistant_phase(item["phase"].as_str());
                     return Ok(vec![]);
                 }
                 if item["type"].as_str() != Some("function_call") {
@@ -563,9 +625,18 @@ impl ResponsesAccumulator {
                 }
                 Ok(tool_done.into_iter().collect())
             }
-            "response.completed" => {
+            "response.completed" | "response.done" => {
                 self.usage = parse_usage(&data["response"]);
-                self.stop_reason = Some(StopReason::Stop);
+                self.end_turn = data
+                    .pointer("/response/end_turn")
+                    .and_then(serde_json::Value::as_bool);
+                self.stop_reason = match data
+                    .pointer("/response/status")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("incomplete") => Some(StopReason::MaxTokens),
+                    _ => Some(StopReason::Stop),
+                };
                 self.completed = true;
                 self.ingest_terminal_output(raw_data)?;
                 Ok(vec![])
@@ -607,6 +678,15 @@ impl ResponsesAccumulator {
     pub fn into_response(mut self) -> Result<ConversationResponse, ProviderStateError> {
         self.reasoning_timings.clock.finish(Instant::now());
         let streamed_reasoning = self.reasoning;
+        let has_completed_web_search = self.output_items.as_ref().is_some_and(|output| {
+            output.iter().any(|(_, item)| {
+                item.value["type"].as_str() == Some("web_search_call")
+                    && matches!(
+                        item.value.get("status").and_then(|s| s.as_str()),
+                        None | Some("completed")
+                    )
+            })
+        });
         let mut items = match self.output_items {
             Some(output) => items_from_output(&self.scope, &output, &self.reasoning_timings),
             None => {
@@ -618,7 +698,11 @@ impl ResponsesAccumulator {
                 if self.content.is_empty() && tools.is_empty() {
                     Vec::new()
                 } else {
-                    vec![ConversationItem::assistant(self.content, tools)]
+                    vec![ConversationItem::assistant_with_phase(
+                        self.content,
+                        tools,
+                        self.streamed_phase,
+                    )]
                 }
             }
         };
@@ -642,11 +726,18 @@ impl ResponsesAccumulator {
                 items.insert(0, item);
             }
         }
-        let response = ConversationResponse {
+        let mut response = ConversationResponse {
             items,
             usage: self.usage,
             stop_reason: self.stop_reason,
         };
+        if response.stop_reason == Some(StopReason::Stop)
+            && response.tool_calls().is_empty()
+            && (self.end_turn == Some(false)
+                || (has_completed_web_search && response.text().trim().is_empty()))
+        {
+            response.stop_reason = Some(StopReason::PauseTurn);
+        }
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }

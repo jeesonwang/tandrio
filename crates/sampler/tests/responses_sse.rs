@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use protocol::conversation::responses::encode_responses;
 use protocol::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
-    UsageCompleteness, MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+    normalize_notices, ApiBackend, AssistantPhase, AuthScheme, BackgroundTaskNoticeEntry,
+    BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus, ConversationItem, ConversationRequest,
+    ProviderScope, StopReason, UsageCompleteness, MAX_PROVIDER_ITEM_BYTES,
+    MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use sampler::{
     derive_provider_scope, ResponsesAccumulator, SamplerConfig, SamplerHandle, SamplingError,
@@ -1012,4 +1014,290 @@ fn emits_tool_call_ready_on_output_item_done_before_response_completed() {
         !acc.completed,
         "stream must still be open when ToolDone fires"
     );
+}
+
+#[test]
+fn completed_end_turn_false_maps_to_pause_turn_and_preserves_phase() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.done",
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"Scanning the repo first."}]}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"id":"resp_paused","status":"completed","end_turn":false}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.stop_reason, Some(StopReason::PauseTurn));
+    assert!(matches!(
+        &response.items[..],
+        [ConversationItem::Assistant(a)]
+            if a.content == "Scanning the repo first." && a.phase == Some(AssistantPhase::Commentary)
+    ));
+}
+
+#[tokio::test]
+async fn completed_end_turn_false_with_function_call_prefers_tool_calls() {
+    let message_done = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"Inspecting file."}]}}"#;
+    let call_done = r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"read_file","arguments":"{}"}}"#;
+    let completed = r#"{"type":"response.completed","response":{"id":"resp_tools","status":"completed","end_turn":false}}"#;
+
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(&mut acc, "response.output_item.done", message_done);
+    apply_responses(&mut acc, "response.output_item.done", call_done);
+    apply_responses(&mut acc, "response.completed", completed);
+    let direct = acc.into_response().unwrap();
+    assert_ne!(direct.stop_reason, Some(StopReason::PauseTurn));
+    assert_eq!(direct.tool_calls().len(), 1);
+    assert!(matches!(
+        &direct.items[..],
+        [ConversationItem::Assistant(a)]
+            if a.phase == Some(AssistantPhase::Commentary) && a.content == "Inspecting file." && a.tool_calls.len() == 1
+    ));
+
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        ("response.output_item.done", message_done),
+        ("response.output_item.done", call_done),
+        ("response.completed", completed),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("end-turn-false-with-tool".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            assert_eq!(response.tool_calls().len(), 1);
+            assert!(matches!(
+                &response.items[..],
+                [ConversationItem::Assistant(a)]
+                    if a.phase == Some(AssistantPhase::Commentary) && a.content == "Inspecting file."
+            ));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn completed_web_search_without_visible_output_maps_to_pause_turn() {
+    // 1) web_search_call status="completed" with no message/function_call -> PauseTurn
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed"}]}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::PauseTurn)
+    );
+
+    // 2) web_search_call omitted status with no message/function_call -> PauseTurn
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws_2"}]}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::PauseTurn)
+    );
+
+    // 3) web_search_call status="completed" + whitespace-only message -> PauseTurn
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws_3","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":" \n\t"}]}]}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::PauseTurn)
+    );
+
+    // 4) web_search_call status="completed" + visible message("done") -> Stop
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws_4","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::Stop)
+    );
+
+    // 5) web_search_call status="in_progress" with no message -> Stop
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"ws_5","status":"in_progress"}]}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::Stop)
+    );
+}
+
+#[test]
+fn data_only_sse_and_response_done_dispatch_end_turn_and_status() {
+    // 1) Omitted `event:` line (data-only SSE -> SseParser emits event="message") with response.done + end_turn: false -> PauseTurn
+    let mut parser = sampler::SseParser::default();
+    let raw_sse = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Working\"}\n\n",
+        "data: {\"type\":\"response.done\",\"response\":{\"id\":\"resp_done_pause\",\"status\":\"completed\",\"end_turn\":false}}\n\n",
+    );
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    let mut events = parser.push(raw_sse.as_bytes()).unwrap();
+    if let Some(tail) = parser.finish().unwrap() {
+        events.push(tail);
+    }
+    assert_eq!(events.len(), 2);
+    for ev in &events {
+        assert_eq!(ev.event, "message");
+        let val: serde_json::Value = serde_json::from_str(&ev.raw_data).unwrap();
+        acc.apply(&ev.event, &val, &ev.raw_data).unwrap();
+    }
+    assert!(acc.completed);
+    let resp = acc.into_response().unwrap();
+    assert_eq!(resp.stop_reason, Some(StopReason::PauseTurn));
+    assert_eq!(resp.text(), "Working");
+
+    // 2) response.completed + end_turn: true -> Stop
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"id":"resp_done_true","status":"completed","end_turn":true}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::Stop)
+    );
+
+    // 3) response.done + status: "incomplete" -> MaxTokens (must not promote to PauseTurn even if end_turn=false)
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.done",
+        r#"{"type":"response.done","response":{"id":"resp_incomplete","status":"incomplete","end_turn":false}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::MaxTokens)
+    );
+}
+
+#[test]
+fn multi_phase_toolless_messages_split_while_tool_group_stays_single_assistant() {
+    // 1) Toolless multi-phase messages split into separate AssistantItems.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Ready."}]}]}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.items.len(), 2);
+    assert!(matches!(
+        &response.items[0],
+        ConversationItem::Assistant(a)
+            if a.phase == Some(AssistantPhase::Commentary) && a.content == "Checking." && a.tool_calls.is_empty()
+    ));
+    assert!(matches!(
+        &response.items[1],
+        ConversationItem::Assistant(a)
+            if a.phase == Some(AssistantPhase::FinalAnswer) && a.content == "Ready." && a.tool_calls.is_empty()
+    ));
+
+    // 2) [function_call(c1), message(commentary, "Running.")] stays a single AssistantItem
+    //    and remains valid under normalize_notices with ToolResult(c1) and BackgroundTaskNotice.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"c1","name":"read_file","arguments":"{}"},{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Running."}]}]}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.items.len(), 1);
+    assert!(matches!(
+        &response.items[0],
+        ConversationItem::Assistant(a)
+            if a.phase == Some(AssistantPhase::Commentary)
+                && a.content == "Running."
+                && a.tool_calls.len() == 1
+                && a.tool_calls[0].id == "c1"
+    ));
+
+    let notice = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "deliv-1".into(),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: "task-1".into(),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(10),
+            label: "check".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: "done".into(),
+    });
+    let items = vec![
+        ConversationItem::user("go"),
+        response.items[0].clone(),
+        notice,
+        ConversationItem::tool_result("c1", "ok"),
+    ];
+    let normalized = normalize_notices(&items).expect("tool group must remain valid");
+    assert!(matches!(&normalized[1], ConversationItem::Assistant(_)));
+    assert!(matches!(&normalized[2], ConversationItem::ToolResult(_)));
+    assert!(matches!(
+        &normalized[3],
+        ConversationItem::BackgroundTaskNotice(_)
+    ));
+}
+
+#[test]
+fn delta_only_stream_preserves_phase_from_output_item_added_and_pause_turn() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.added",
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","phase":"partial_answer","content":[]}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Part 1."}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"id":"resp_delta","status":"completed","end_turn":false}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.stop_reason, Some(StopReason::PauseTurn));
+    assert!(matches!(
+        &response.items[..],
+        [ConversationItem::Assistant(a)]
+            if a.content == "Part 1." && a.phase == Some(AssistantPhase::PartialAnswer)
+    ));
 }
