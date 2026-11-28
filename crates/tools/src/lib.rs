@@ -78,8 +78,8 @@ pub use changes::{
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
-    workspace_mutations, FileOpLock, FileOpLockGuard, FileOpLockReleaser, LocalFilePin,
-    PendingFileOpLock, TrackedWorkspaceWrite, WorkspaceMutationCoordinator,
+    file_paths_overlap, workspace_mutations, FileOpLock, FileOpLockGuard, FileOpLockReleaser,
+    LocalFilePin, PendingFileOpLock, TrackedWorkspaceWrite, WorkspaceMutationCoordinator,
 };
 pub use file_read_state::{
     file_read_digest, track_key, validate_edit_precondition, EditGuardError, EditOpKind,

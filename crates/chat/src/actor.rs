@@ -1029,6 +1029,7 @@ pub(crate) async fn run(
             ChatCommand::PushToolResultWithBinding {
                 item,
                 binding,
+                mark_live,
                 reply,
             } => {
                 let _ = reply.send(
@@ -1041,7 +1042,8 @@ pub(crate) async fn run(
                         item,
                         binding,
                     )
-                    .await,
+                    .await
+                    .map(|()| mark_live.then(|| items.mark_last_live_row()).flatten()),
                 );
             }
             ChatCommand::AppendClientUser {
@@ -1133,8 +1135,10 @@ pub(crate) async fn run(
             }
             ChatCommand::PushBatch {
                 items: batch,
+                mark_live,
                 reply,
             } => {
+                let before = items.len();
                 let _ = reply.send(
                     push_batch(
                         &mut persistence,
@@ -1144,7 +1148,12 @@ pub(crate) async fn run(
                         &rewind_pause,
                         batch,
                     )
-                    .await,
+                    .await
+                    .map(|()| {
+                        (mark_live && items.len() > before)
+                            .then(|| items.mark_last_live_row())
+                            .flatten()
+                    }),
                 );
             }
             ChatCommand::BuildRequest {
@@ -2425,9 +2434,22 @@ async fn repair_and_build(
             }
         }
     }
+    let excluded = boundary.applicable_indexes(items, history_epoch);
+    let selected = protocol::RequestBuilder::selected_indices(items, &excluded);
+    let insert = !extension_context.is_empty()
+        && !selected
+            .clone()
+            .next()
+            .is_some_and(|index| matches!(items[index], ConversationItem::System(_)));
+    let live_rows = crate::commands::LiveRequestRows::collect(
+        selected
+            .enumerate()
+            .filter_map(|(row, index)| Some((row + usize::from(insert), items.live_id(index)?))),
+        items.budget(),
+    )?;
     let request = protocol::RequestBuilder::copy_model_context(
         items,
-        &boundary.applicable_indexes(items, history_epoch),
+        &excluded,
         provider_scope,
         tools,
         &extension_context,
@@ -2438,6 +2460,7 @@ async fn repair_and_build(
     .freeze();
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
+        live_rows,
         request,
         ledger: ledger.clone(),
         anchor: RequestAnchor {
@@ -3723,6 +3746,7 @@ async fn commit_compact(
     let mut next = HistoryItems::copy_slice(&merged, items.budget())?;
     let snapshot_history = snapshot_value.items.try_to_mutable()?;
     attach_compact_identities(&snapshot_history.0, &mut next)?;
+    next.restore_compact_live_rows(&snapshot_history.0);
     let next_epoch = history_epoch.saturating_add(1);
     let wm_next = persistence.watermark().cloned().map(|mut wm| {
         wm.history_epoch = next_epoch;

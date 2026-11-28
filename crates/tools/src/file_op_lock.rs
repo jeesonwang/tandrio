@@ -15,10 +15,8 @@ use protocol::ExecutionOwner;
 
 use crate::backends::{BackendAuthorityId, WriteReceipt};
 
-fn paths_overlap(a: &str, b: &str) -> bool {
-    let pa = Path::new(a);
-    let pb = Path::new(b);
-    pa.starts_with(pb) || pb.starts_with(pa)
+pub fn file_paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +33,9 @@ impl WaitKind {
             (WaitKind::SharedPath(_), WaitKind::SharedPath(_)) => false,
             (WaitKind::SharedPath(p1), WaitKind::WritePath(p2))
             | (WaitKind::WritePath(p1), WaitKind::SharedPath(p2))
-            | (WaitKind::WritePath(p1), WaitKind::WritePath(p2)) => paths_overlap(p1, p2),
+            | (WaitKind::WritePath(p1), WaitKind::WritePath(p2)) => {
+                file_paths_overlap(Path::new(p1), Path::new(p2))
+            }
         }
     }
 }
@@ -367,13 +367,18 @@ impl LockInner {
                 !self.active_path_readers.is_empty() || !self.active_writers.is_empty()
             }
             WaitKind::WritePath(p) => {
-                self.active_writers.values().any(|w| paths_overlap(w, p))
+                self.active_writers
+                    .values()
+                    .any(|w| file_paths_overlap(Path::new(w), Path::new(p)))
                     || self
                         .active_path_readers
                         .values()
-                        .any(|r| paths_overlap(r, p))
+                        .any(|r| file_paths_overlap(Path::new(r), Path::new(p)))
             }
-            WaitKind::SharedPath(p) => self.active_writers.values().any(|w| paths_overlap(w, p)),
+            WaitKind::SharedPath(p) => self
+                .active_writers
+                .values()
+                .any(|w| file_paths_overlap(Path::new(w), Path::new(p))),
         }
     }
 

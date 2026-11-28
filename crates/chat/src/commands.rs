@@ -21,6 +21,52 @@ pub struct ChatRequest {
     pub request: RequestPayload,
     pub ledger: TokenLedger,
     pub anchor: RequestAnchor,
+    pub live_rows: LiveRequestRows,
+}
+
+#[derive(Clone, Default)]
+pub struct LiveRequestRows(Option<std::sync::Arc<LiveRequestRowStorage>>);
+
+impl std::fmt::Debug for LiveRequestRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+struct LiveRequestRowStorage {
+    rows: Vec<(usize, crate::LiveRowId)>,
+    _claim: Option<protocol::ContentReservation>,
+}
+
+impl LiveRequestRows {
+    pub(crate) fn collect(
+        rows: impl Iterator<Item = (usize, crate::LiveRowId)> + Clone,
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let n = rows.clone().count();
+        if n == 0 {
+            return Ok(Self::default());
+        }
+        let bytes = n
+            .saturating_mul(std::mem::size_of::<(usize, crate::LiveRowId)>())
+            .saturating_add(
+                std::mem::size_of::<LiveRequestRowStorage>() + 2 * std::mem::size_of::<usize>(),
+            );
+        let claim = budget
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+            .map_err(|_| crate::ChatError::ContentBudgetExceeded)?;
+        let mut selected = Vec::with_capacity(n);
+        selected.extend(rows);
+        Ok(Self(Some(std::sync::Arc::new(LiveRequestRowStorage {
+            rows: selected,
+            _claim: claim,
+        }))))
+    }
+
+    pub fn as_slice(&self) -> &[(usize, crate::LiveRowId)] {
+        self.0.as_ref().map_or(&[], |storage| &storage.rows)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +122,8 @@ pub(crate) enum ChatCommand {
     PushToolResultWithBinding {
         item: protocol::ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
-        reply: oneshot::Sender<ChatResult<()>>,
+        mark_live: bool,
+        reply: oneshot::Sender<ChatResult<Option<crate::LiveRowId>>>,
     },
     AppendRoute {
         item: RouteItem,
@@ -90,7 +137,8 @@ pub(crate) enum ChatCommand {
     },
     PushBatch {
         items: Vec<ConversationItem>,
-        reply: oneshot::Sender<ChatResult<()>>,
+        mark_live: bool,
+        reply: oneshot::Sender<ChatResult<Option<crate::LiveRowId>>>,
     },
     BuildRequest {
         tools: Vec<ToolSpec>,

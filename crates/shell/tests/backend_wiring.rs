@@ -31,6 +31,7 @@ const NATIVE_TEXT: &str = "native-disk";
 
 struct MemFile {
     authority: String,
+    namespace: String,
     files: Mutex<BTreeMap<PathBuf, String>>,
     revisions: Mutex<BTreeMap<PathBuf, u64>>,
     reads: Mutex<Vec<PathBuf>>,
@@ -106,7 +107,12 @@ impl ListGate {
 
 impl MemFile {
     fn new(authority: &str) -> Arc<Self> {
+        Self::in_namespace(authority, authority)
+    }
+
+    fn in_namespace(authority: &str, namespace: &str) -> Arc<Self> {
         Arc::new(Self {
+            namespace: namespace.into(),
             authority: authority.into(),
             files: Mutex::new(BTreeMap::new()),
             revisions: Mutex::new(BTreeMap::new()),
@@ -254,7 +260,7 @@ impl FileBackend for MemFile {
             .unwrap_or(requested);
         Ok(PathIdentity {
             authority: self.authority.clone(),
-            namespace: self.authority.clone(),
+            namespace: self.namespace.clone(),
             logical_path: logical.clone(),
             verified: logical.to_string_lossy().into_owned(),
         })
@@ -3146,4 +3152,142 @@ async fn workspace_scope_rejection_respects_reliable_event_budget() {
         "rejected notice must not consume or exceed an unavailable budget"
     );
     assert_eq!(files.read_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_file_operations_do_not_use_host_paths() {
+    use protocol::{ConversationItem, ConversationResponse, ToolCall};
+    use sampler::{SamplingEvent, ScriptedResponse};
+    for remote in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.join("mention"), "HOST-SECRET").unwrap();
+        std::fs::write(outside.path().join("target"), "HOST-SECRET").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("target"), cwd.join("edit")).unwrap();
+        let namespace = if remote { "remote" } else { "native" };
+        let editor = MemFile::in_namespace("editor", namespace)
+            .insert(cwd.join("mention"), "EDITOR-MENTION")
+            .insert(cwd.join("edit"), "EDITOR-ORIGINAL");
+        let workspace = WorkspaceIdentity::new(namespace.into(), cwd.clone(), vec![]).unwrap();
+        let policy = SessionPolicy {
+            enforce_workspace_boundary: true,
+            ..Default::default()
+        };
+        let wiring = wiring().with_policy(policy).with_backends(
+            workspace,
+            ToolBackends {
+                files: editor.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: editor.clone(),
+            },
+        );
+        let mut calls = Vec::new();
+        if remote {
+            calls.push(ToolCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"edit"}"#.into(),
+            });
+        }
+        calls.push(ToolCall {
+            id: "edit".into(),
+            name: "write_file".into(),
+            arguments: r#"{"path":"edit","content":"edited"}"#.into(),
+        });
+        let events = |calls| {
+            vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("done", calls),
+            }]
+        };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, probe) = scripted_handle(vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: events(vec![]),
+            },
+            ScriptedResponse::Events(events(calls)),
+            ScriptedResponse::Events(events(vec![])),
+        ]);
+        let chat = chat::ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            cwd.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            wiring,
+        );
+        let mut notices = handle.subscribe().unwrap();
+        let first = handle.submit_prompt("read @mention".into()).unwrap();
+        let _ = first.accepted.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "steer".into(),
+            text: "inspect @edit".into(),
+            image_spans: vec![],
+            respond_to: tx,
+            route: shell::FollowUpRoute::SteerCurrent {
+                expected_target: handle.running_turn().unwrap(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = notices.recv().await {
+                if matches!(event, shell::SessionEvent::PromptQueueState { queued, .. } if queued.iter().any(|row| row.prompt_id == "steer" && row.inject)) { return; }
+            }
+        }).await.unwrap();
+        release.notify_one();
+        assert!(matches!(
+            rx.await.unwrap(),
+            shell::TurnOutcome::Steered { .. }
+        ));
+        assert!(matches!(
+            first.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let requests = probe.captured_requests();
+        let users: Vec<_> = requests[1]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(user) => Some(&user.content),
+                _ => None,
+            })
+            .collect();
+        assert!(users.iter().all(|content| !content.contains("HOST-SECRET")));
+        assert_eq!(
+            users
+                .iter()
+                .any(|content| content.contains("EDITOR-MENTION")),
+            !remote
+        );
+        assert_eq!(
+            users
+                .iter()
+                .any(|content| content.contains("EDITOR-ORIGINAL")),
+            !remote
+        );
+        assert_eq!(
+            editor.text(&cwd.join("edit")).as_deref(),
+            Some("edited"),
+            "{:?}",
+            chat.items().await.unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("target")).unwrap(),
+            "HOST-SECRET"
+        );
+        handle.shutdown().await.unwrap();
+    }
 }

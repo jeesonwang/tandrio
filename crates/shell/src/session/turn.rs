@@ -25,13 +25,15 @@ use tools::{
 
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{attach_mentions, emit_attach_skip_notices, AttachResult};
+use super::mentions::{
+    attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult, SteerFileReads,
+};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
 use super::tool_calls::{
-    execute_tool_calls_with_batch, fail_truncated_tool_calls_with_batch,
-    fail_truncated_tool_calls_with_prepared, StreamToolDispatcher, ToolBatch,
+    execute_batch_with_reads, fail_truncated_tool_calls_with_batch,
+    fail_truncated_tool_calls_with_prepared, BatchFileReads, StreamToolDispatcher, ToolBatch,
 };
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
@@ -691,6 +693,7 @@ async fn inject_at_safe_point(
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
     close_if_empty: bool,
+    steer_reads: &mut SteerFileReads,
 ) -> Result<bool, TurnOutcome> {
     let injected = if let Some(drainer) = &ctx.inbox_drainer {
         let user_injected = super::steer::inject_pending_steers_with_empty_pause(
@@ -698,6 +701,7 @@ async fn inject_at_safe_point(
             target,
             cancel,
             false,
+            steer_reads,
             !close_if_empty,
         )
         .await?;
@@ -717,7 +721,12 @@ async fn inject_at_safe_point(
         let mut any_injected = user_injected || agent_injected > 0;
         if close_if_empty && !any_injected {
             let late_user = super::steer::inject_pending_steers_with_empty_pause(
-                ctx, target, cancel, true, true,
+                ctx,
+                target,
+                cancel,
+                true,
+                steer_reads,
+                true,
             )
             .await?;
             if late_user {
@@ -730,7 +739,8 @@ async fn inject_at_safe_point(
         }
         any_injected
     } else {
-        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?
+        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty, steer_reads)
+            .await?
     };
     if injected {
         identical_tool_calls.reset();
@@ -833,8 +843,7 @@ pub(crate) async fn process_conversation_turn(
     }
     ctx.compact.begin_prompt();
     let attached = if !input.is_background_wake {
-        let effective_policy = ctx.effective_policy();
-        let attached = attach_mentions(&ctx.cwd, &effective_policy, &input.content);
+        let attached = attach_for_turn(&ctx, &cancel, &input.content).await;
         if input.persisted_prompt_index.is_none() {
             if let Err(error) = ctx
                 .chat
@@ -867,6 +876,7 @@ pub(crate) async fn process_conversation_turn(
         AttachResult::default()
     };
 
+    let mut steer_reads = SteerFileReads::new();
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
     let mut paused_turn_continuations = 0u32;
@@ -878,7 +888,16 @@ pub(crate) async fn process_conversation_turn(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
-        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
+        match inject_at_safe_point(
+            &ctx,
+            &target,
+            &cancel,
+            &mut identical_tool_calls,
+            false,
+            &mut steer_reads,
+        )
+        .await
+        {
             Ok(true) => {
                 last_paused_text = None;
             }
@@ -920,14 +939,22 @@ pub(crate) async fn process_conversation_turn(
             Ok(req) => req,
             Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
         };
-        if let Some(index) = prompt_index {
-            if req
-                .append_user_attachments(index, &attached.blocks)
-                .is_err()
-            {
-                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
-            }
-        }
+        let attachment_row = match prompt_index {
+            Some(index) => match req.append_user_attachments(index, &attached.blocks) {
+                Ok(row) => row,
+                Err(_) => {
+                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                }
+            },
+            None => None,
+        };
+        let reads = request_reads(
+            ctx.bridge.file_reads(),
+            &req.items,
+            chat_request.live_rows.as_slice(),
+            attachment_row.map(|row| (row, attached.reads.as_slice())),
+            &steer_reads,
+        );
         let (token_estimate, images_omitted) =
             match budget_filtered_request(&mut req, ctx.accepts_images) {
                 Ok(estimate) => estimate,
@@ -1056,9 +1083,10 @@ pub(crate) async fn process_conversation_turn(
         if let Some(drainer) = &ctx.inbox_drainer {
             drainer.on_sampling_submitted(&agent_message_ids);
         }
+        let reads = BatchFileReads::new(&ctx, reads);
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
         let stream_dispatch =
-            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &mut stream_dispatcher));
+            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &reads, &mut stream_dispatcher));
         let (mut response, opened_text) = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -1224,8 +1252,15 @@ pub(crate) async fn process_conversation_turn(
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                 return empty_or_last_paused(&last_paused_text);
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
-                .await
+            match inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                true,
+                &mut steer_reads,
+            )
+            .await
             {
                 Ok(true) => {
                     last_paused_text = None;
@@ -1361,8 +1396,15 @@ pub(crate) async fn process_conversation_turn(
                     final_text: effective_final_text,
                 };
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
-                .await
+            match inject_at_safe_point(
+                &ctx,
+                &target,
+                &cancel,
+                &mut identical_tool_calls,
+                true,
+                &mut steer_reads,
+            )
+            .await
             {
                 Ok(true) => {
                     last_paused_text = None;
@@ -1433,12 +1475,13 @@ pub(crate) async fn process_conversation_turn(
                 )
                 .await
             } else {
-                execute_tool_calls_with_batch(
+                execute_batch_with_reads(
                     tool_calls,
                     committed_batch.as_ref(),
                     &ctx,
                     &cancel,
                     &exec.tools,
+                    reads.clone(),
                 )
                 .await
             }
@@ -1455,9 +1498,9 @@ pub(crate) async fn process_conversation_turn(
             )
             .await
         } else {
-            let dispatcher = stream_dispatcher
-                .take()
-                .unwrap_or_else(|| StreamToolDispatcher::new(&ctx, &cancel, &exec.tools));
+            let dispatcher = stream_dispatcher.take().unwrap_or_else(|| {
+                StreamToolDispatcher::with_reads(&ctx, &cancel, &exec.tools, reads.clone())
+            });
             dispatcher.finish_batch(tool_calls).await
         };
         match batch {
@@ -1529,7 +1572,12 @@ pub(crate) async fn drain_sample(
     events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
-    mut stream_dispatch: Option<(&TurnCtx, &TurnExecution, &mut Option<StreamToolDispatcher>)>,
+    mut stream_dispatch: Option<(
+        &TurnCtx,
+        &TurnExecution,
+        &BatchFileReads,
+        &mut Option<StreamToolDispatcher>,
+    )>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
@@ -1555,7 +1603,7 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
-                if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
                     }
@@ -1631,15 +1679,15 @@ pub(crate) async fn drain_sample(
                     }
                     match &event {
                         SamplingEvent::ToolCallReady { call, .. } => {
-                            if let Some((ctx, exec, ref mut dispatcher)) = stream_dispatch {
+                            if let Some((ctx, exec, reads, ref mut dispatcher)) = stream_dispatch {
                                 let d = dispatcher.get_or_insert_with(|| {
-                                    StreamToolDispatcher::new(ctx, cancel, &exec.tools)
+                                    StreamToolDispatcher::with_reads(ctx, cancel, &exec.tools, reads.clone())
                                 });
                                 d.push(call.clone());
                             }
                         }
                         SamplingEvent::Retrying { .. } => {
-                            if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                            if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                                 if let Some(d) = dispatcher.take() {
                                     d.abort_discard().await;
                                 }
@@ -1657,7 +1705,7 @@ pub(crate) async fn drain_sample(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     sampler.release_lagged(skipped);
-                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -1665,7 +1713,7 @@ pub(crate) async fn drain_sample(
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }

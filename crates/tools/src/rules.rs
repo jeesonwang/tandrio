@@ -804,17 +804,15 @@ impl SessionPolicy {
         let enforce_workspace_boundary =
             self.enforce_workspace_boundary || live.enforce_workspace_boundary;
 
-        let canonicalize_roots = |roots: &[PathBuf]| -> Vec<PathBuf> {
+        let policy = self.policy.tighten_with(&live.policy);
+        let normalize_roots = |roots: &[PathBuf]| -> Vec<PathBuf> {
             roots
                 .iter()
-                .map(|root| {
-                    canonicalize_nearest_existing(root)
-                        .unwrap_or_else(|_| normalize_lexically(root))
-                })
+                .map(|root| policy.path_identity(root))
                 .collect()
         };
-        let self_canon = canonicalize_roots(&self.writable_roots);
-        let live_canon = canonicalize_roots(&live.writable_roots);
+        let self_canon = normalize_roots(&self.writable_roots);
+        let live_canon = normalize_roots(&live.writable_roots);
         let mut candidates = Vec::new();
         for s in &self_canon {
             for l in &live_canon {
@@ -843,8 +841,6 @@ impl SessionPolicy {
             })
             .map(|(_, c)| c.clone())
             .collect();
-
-        let policy = self.policy.tighten_with(&live.policy);
 
         SessionPolicy {
             policy,

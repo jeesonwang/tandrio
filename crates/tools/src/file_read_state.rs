@@ -134,6 +134,34 @@ pub enum FileReadEvidence {
 }
 
 impl FileReadEvidence {
+    /// Admission for versioned display metadata. A path that cannot be
+    /// represented as JSON text cannot supply persisted evidence.
+    pub fn fits_display_metadata(&self) -> bool {
+        let key = self.key();
+        let (Some(root), Some(path)) = (key.workspace_root.to_str(), key.path.to_str()) else {
+            return false;
+        };
+        // JSON escapes a single input byte to at most six bytes. Reserve room
+        // for both digests, counts, the range, version and field names.
+        let escaped_len = |text: &str| {
+            text.bytes()
+                .map(|byte| match byte {
+                    b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                    0..=31 => 6,
+                    _ => 1,
+                })
+                .sum::<usize>()
+        };
+        [key.namespace.as_str(), root, path]
+            .into_iter()
+            .try_fold(1024usize, |n, part| {
+                (part.len() <= crate::MAX_DISPLAY_BYTES)
+                    .then(|| n.saturating_add(escaped_len(part)))
+                    .filter(|size| *size <= crate::MAX_DISPLAY_BYTES)
+            })
+            .is_some()
+    }
+
     pub fn key(&self) -> &FileReadKey {
         match self {
             Self::Read { key, .. } | Self::Write { key, .. } | Self::Replace { key, .. } => key,
@@ -168,6 +196,20 @@ impl FileReadEntry {
             entry.covered_lines.push(1..=total_lines);
         }
         entry
+    }
+
+    pub fn merge_coverage(&mut self, other: &Self) {
+        if self.digest != other.digest || self.total_lines != other.total_lines {
+            return;
+        }
+        if other.full_read {
+            self.full_read = true;
+            self.covered_lines.clone_from(&other.covered_lines);
+        } else {
+            for range in &other.covered_lines {
+                self.cover(range);
+            }
+        }
     }
 
     fn cover(&mut self, range: &RangeInclusive<usize>) {
@@ -227,6 +269,14 @@ impl FileReadState {
         let entry = inner.entries.get_mut(key)?;
         entry.lru_stamp = stamp;
         Some(entry.clone())
+    }
+
+    pub fn remove(&self, key: &FileReadKey) {
+        self.inner
+            .lock()
+            .expect("file read state")
+            .entries
+            .remove(key);
     }
 
     pub fn snapshot(&self) -> FileReadSnapshot {

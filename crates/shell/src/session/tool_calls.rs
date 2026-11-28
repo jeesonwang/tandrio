@@ -10,14 +10,14 @@ use tokio_util::sync::CancellationToken;
 use tools::{
     format_agents_md_discovery_reminder, grant_for_registered_mode, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for,
+    parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for_checked,
     resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
-    truncate_head_tail, within_write_boundary, ApprovedAccessSet, ExecutionOwner,
-    FileOpLockReleaser, LoadSkillTool, McpResultPreview, PendingFileOpLock, PermissionDecision,
-    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
-    RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry, ToolAccess, ToolContext,
-    ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
-    MCP_STATUS_RUNNING,
+    truncate_head_tail, ApprovedAccessSet, EditOpKind, ExecutionOwner, FileOpLockReleaser,
+    FileReadEvidence, FileReadPathMode, FileReadState, LoadSkillTool, McpResultPreview,
+    PendingFileOpLock, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
+    ReadGuardPhase, ReadPathGuard, RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry,
+    ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
+    WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
 };
 
 use super::events::SessionSendError;
@@ -316,7 +316,7 @@ pub enum ToolBatch {
     Stop(TurnOutcome),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MutationLockKey {
     None,
     SharedPath(String),
@@ -325,6 +325,17 @@ enum MutationLockKey {
 }
 
 impl MutationLockKey {
+    fn conflicts_with_edit(&self, edit: &Self) -> bool {
+        match (self, edit) {
+            (Self::None, _) | (_, Self::None) => false,
+            (Self::Exclusive, _) | (_, Self::Exclusive) => true,
+            (Self::SharedPath(a) | Self::WritePath(a), Self::WritePath(b)) => {
+                tools::file_paths_overlap(a.as_ref(), b.as_ref())
+            }
+            _ => false,
+        }
+    }
+
     fn is_mutating(&self) -> bool {
         matches!(self, Self::WritePath(_) | Self::Exclusive)
     }
@@ -334,7 +345,22 @@ fn is_mutating_slot(tool_name: &str, lock_key: &MutationLockKey) -> bool {
     tool_name == "todo_write" || lock_key.is_mutating()
 }
 
+#[derive(Clone)]
+pub(crate) struct BatchFileReads {
+    mode: FileReadPathMode,
+    state: FileReadState,
+}
+
+impl BatchFileReads {
+    pub(crate) fn new(ctx: &TurnCtx, state: FileReadState) -> Self {
+        let mode =
+            FileReadPathMode::for_workspace(ctx.workspace.as_ref(), ctx.bridge.files().as_deref());
+        Self { mode, state }
+    }
+}
+
 struct PreparedCall {
+    reads: BatchFileReads,
     display_id: String,
     call: ToolCall,
     args: serde_json::Value,
@@ -347,6 +373,7 @@ struct PreparedCall {
 }
 
 struct ExecutedCall {
+    evidence: Option<FileReadEvidence>,
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
@@ -367,6 +394,7 @@ impl ExecutedCall {
         let (preview, preview_truncated) = tool_result_preview(name, &content);
         let preview = preview.to_string();
         Self {
+            evidence: None,
             ok: outcome == InvocationOutcome::Succeeded,
             outcome,
             summary: content.clone(),
@@ -422,7 +450,14 @@ impl ExecutedCall {
         } else {
             truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
         };
+        let evidence = (result.ok
+            && matches!(origin, ToolOrigin::Builtin)
+            && matches!(name, "read_file" | "write_file" | "search_replace"))
+        .then_some(result.file_read_evidence)
+        .flatten()
+        .filter(FileReadEvidence::fits_display_metadata);
         let mut executed = Self {
+            evidence,
             ok: result.ok,
             outcome: result.outcome,
             content,
@@ -458,6 +493,9 @@ enum Preflight {
 }
 
 struct Slot {
+    lock_key: MutationLockKey,
+    applied: bool,
+    selected_call_matches: bool,
     id: String,
     display_id: String,
     binding: Option<chat::ToolResultBinding>,
@@ -483,6 +521,9 @@ impl Slot {
         binding: Option<chat::ToolResultBinding>,
     ) -> Self {
         Self {
+            lock_key: MutationLockKey::None,
+            applied: false,
+            selected_call_matches: true,
             id: call.id.clone(),
             display_id,
             binding,
@@ -716,6 +757,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
             executed.content,
             Vec::new(),
             executed.display.as_ref(),
+            None,
             ToolResultStatus {
                 ok: false,
                 outcome: InvocationOutcome::Failed,
@@ -824,6 +866,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
             executed.content,
             Vec::new(),
             executed.display.as_ref(),
+            None,
             ToolResultStatus {
                 ok: false,
                 outcome: InvocationOutcome::Failed,
@@ -843,6 +886,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
 enum EarlyState {
     Ready(ExecutedCall),
     Running {
+        lock_key: MutationLockKey,
         handle: JoinHandle<()>,
         lock_releaser: Option<FileOpLockReleaser>,
     },
@@ -911,6 +955,7 @@ fn spawn_prepared_call(
 }
 
 pub struct StreamToolDispatcher {
+    reads: BatchFileReads,
     ctx: TurnCtx,
     parent_cancel: CancellationToken,
     batch_cancel: CancellationToken,
@@ -927,6 +972,15 @@ pub struct StreamToolDispatcher {
 
 impl StreamToolDispatcher {
     pub fn new(ctx: &TurnCtx, cancel: &CancellationToken, tools: &tools::ToolSnapshot) -> Self {
+        Self::with_reads(ctx, cancel, tools, committed_reads(ctx))
+    }
+
+    pub(crate) fn with_reads(
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+        tools: &tools::ToolSnapshot,
+        reads: BatchFileReads,
+    ) -> Self {
         let batch_cancel = cancel.child_token();
         let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
         let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
@@ -934,6 +988,7 @@ impl StreamToolDispatcher {
         let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let worker_ctx = ctx.clone();
+        let worker_reads = reads.clone();
         let worker_cancel = batch_cancel.clone();
         let worker_tools = tools.clone();
         let worker_done_tx = done_tx.clone();
@@ -980,6 +1035,7 @@ impl StreamToolDispatcher {
                         &worker_ctx,
                         &worker_cancel,
                         &worker_tools,
+                        &worker_reads,
                     );
                     tokio::pin!(preflight);
                     tokio::select! {
@@ -1011,6 +1067,7 @@ impl StreamToolDispatcher {
                         });
                     }
                     Preflight::Run(prepared) => {
+                        let lock_key = prepared.lock_key.clone();
                         let (handle, lock_releaser, _mutating) = spawn_prepared_call(
                             &worker_ctx,
                             &worker_cancel,
@@ -1022,6 +1079,7 @@ impl StreamToolDispatcher {
                         dispatched.push(EarlyDispatched {
                             call,
                             state: EarlyState::Running {
+                                lock_key,
                                 handle,
                                 lock_releaser,
                             },
@@ -1033,6 +1091,7 @@ impl StreamToolDispatcher {
         });
 
         Self {
+            reads,
             ctx: ctx.clone(),
             parent_cancel: cancel.clone(),
             batch_cancel,
@@ -1124,6 +1183,7 @@ impl StreamToolDispatcher {
                 if let EarlyState::Running {
                     handle,
                     ref mut lock_releaser,
+                    ..
                 } = &mut slot.state
                 {
                     handle.abort();
@@ -1135,6 +1195,7 @@ impl StreamToolDispatcher {
         }
 
         struct ReconciledItem {
+            selected_call_matches: bool,
             call: ToolCall,
             early_state: Option<EarlyState>,
         }
@@ -1152,7 +1213,13 @@ impl StreamToolDispatcher {
                         ),
                     });
                 }
+                let selected_call_matches = early.call.name == call.name
+                    && (final_args == early.call.arguments
+                        || parse_tool_arguments(&final_args).is_ok_and(|args| {
+                            parse_tool_arguments(&early.call.arguments) == Ok(args)
+                        }));
                 reconciled.push(ReconciledItem {
+                    selected_call_matches,
                     call: early.call,
                     early_state: Some(early.state),
                 });
@@ -1160,6 +1227,7 @@ impl StreamToolDispatcher {
                 let repaired = repaired_tool_arguments(&call.arguments)
                     .unwrap_or_else(|| call.arguments.clone());
                 reconciled.push(ReconciledItem {
+                    selected_call_matches: true,
                     call: ToolCall {
                         id: call.id,
                         name: call.name,
@@ -1184,7 +1252,9 @@ impl StreamToolDispatcher {
                         });
                     }
                 };
-            slots.push(Slot::pending(&item.call, &self.tools, display_id));
+            let mut slot = Slot::pending(&item.call, &self.tools, display_id);
+            slot.selected_call_matches = item.selected_call_matches;
+            slots.push(slot);
         }
 
         let reconciled_names: Vec<String> = reconciled
@@ -1211,9 +1281,11 @@ impl StreamToolDispatcher {
                     coord.finish_once(index, executed).await;
                 }
                 Some(EarlyState::Running {
+                    lock_key,
                     handle,
                     lock_releaser,
                 }) => {
+                    coord.slots[index].lock_key = lock_key;
                     coord.slots[index].mutating = false;
                     coord.slots[index].lock_releaser = lock_releaser;
                     coord.slots[index].handle = Some(handle);
@@ -1247,7 +1319,10 @@ impl StreamToolDispatcher {
                     break;
                 }
                 None | Some(EarlyState::NotPreflighted) => {
-                    if self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled() {
+                    if !coord
+                        .before_edit(index, &item.call, &self.tools, &self.reads)
+                        .await
+                    {
                         force_cancel = true;
                         finish_unstarted(
                             &mut coord,
@@ -1265,6 +1340,7 @@ impl StreamToolDispatcher {
                         &self.ctx,
                         &self.batch_cancel,
                         &self.tools,
+                        &self.reads,
                     );
                     tokio::pin!(preflight);
                     let outcome = loop {
@@ -1313,6 +1389,7 @@ impl StreamToolDispatcher {
                         Preflight::Run(prepared) => {
                             let ordered_todo = prepared.call.name == "todo_write";
                             let ask_user = prepared.call.name == "ask_user";
+                            coord.slots[index].lock_key = prepared.lock_key.clone();
                             let (handle, lock_releaser, mutating) = spawn_prepared_call(
                                 &self.ctx,
                                 &self.batch_cancel,
@@ -1372,6 +1449,24 @@ pub async fn execute_tool_calls_with_batch(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
+    execute_batch_with_reads(calls, batch, ctx, cancel, tools, committed_reads(ctx)).await
+}
+
+pub(crate) fn committed_reads(ctx: &TurnCtx) -> BatchFileReads {
+    let reads = FileReadState::default();
+    reads.replace(ctx.bridge.file_reads().snapshot());
+    BatchFileReads::new(ctx, reads)
+}
+
+pub(crate) async fn execute_batch_with_reads(
+    calls: Vec<ToolCall>,
+    batch: Option<&chat::ToolBatchRecord>,
+    ctx: &TurnCtx,
+    parent: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+    reads: BatchFileReads,
+) -> ToolBatch {
+    let cancel = &parent.child_token();
     if let Some(batch) = batch {
         let (calls, slots) = if true {
             if batch.entries.len() != calls.len()
@@ -1451,7 +1546,7 @@ pub async fn execute_tool_calls_with_batch(
         let mut force_cancel = false;
         let mut stop = false;
         for (index, call) in calls.iter().enumerate() {
-            if cancel.is_cancelled() {
+            if !coord.before_edit(index, call, tools, &reads).await {
                 force_cancel = true;
                 finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled")
                     .await;
@@ -1459,7 +1554,7 @@ pub async fn execute_tool_calls_with_batch(
             }
 
             let display_id = coord.slots[index].display_id.clone();
-            let preflight = preflight_one(call, &display_id, ctx, cancel, tools);
+            let preflight = preflight_one(call, &display_id, ctx, cancel, tools, &reads);
             tokio::pin!(preflight);
             let outcome = loop {
                 tokio::select! {
@@ -1505,6 +1600,7 @@ pub async fn execute_tool_calls_with_batch(
                 Preflight::Run(prepared) => {
                     let ordered_todo = prepared.call.name == "todo_write";
                     let ask_user = prepared.call.name == "ask_user";
+                    coord.slots[index].lock_key = prepared.lock_key.clone();
                     let (handle, lock_releaser, mutating) = spawn_prepared_call(
                         ctx,
                         cancel,
@@ -1537,7 +1633,7 @@ pub async fn execute_tool_calls_with_batch(
         return persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await;
     }
 
-    let mut dispatcher = StreamToolDispatcher::new(ctx, cancel, tools);
+    let mut dispatcher = StreamToolDispatcher::with_reads(ctx, cancel, tools, reads);
     for call in &calls {
         dispatcher.push(call.clone());
     }
@@ -1635,6 +1731,63 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
+    async fn before_edit(
+        &mut self,
+        index: usize,
+        call: &ToolCall,
+        tools: &tools::ToolSnapshot,
+        reads: &BatchFileReads,
+    ) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        let Some(tool) = tools.get(&call.name) else {
+            return true;
+        };
+        if tool.origin != ToolOrigin::Builtin || !is_edit_tool(tool.tool.id()) {
+            return true;
+        }
+        let Ok(args) = parse_tool_arguments(&call.arguments) else {
+            return true;
+        };
+        let logical_edit = logical_operation(self.ctx, false);
+        let key = mutation_lock_key(&tool, &self.ctx.cwd, &args, logical_edit);
+        // A split editor can read a lexical workspace alias while the disk edit
+        // locks its canonical target. Both operations share the lexical read key.
+        let editor_key = (!logical_edit
+            && reads.mode == FileReadPathMode::Logical
+            && logical_operation(self.ctx, true))
+        .then(|| mutation_lock_key(&tool, &self.ctx.cwd, &args, true));
+        for prior in 0..index {
+            let slot = &self.slots[prior];
+            let same_editor_path = slot.name == "read_file"
+                && editor_key
+                    .as_ref()
+                    .is_some_and(|key| slot.lock_key.conflicts_with_edit(key));
+            if !slot.lock_key.conflicts_with_edit(&key) && !same_editor_path {
+                continue;
+            }
+            while !self.slots[prior].finished {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return false,
+                    Some(completion) = self.done_rx.recv() => self.apply_completion(completion).await,
+                }
+            }
+            if !self.slots[prior].applied {
+                if let Some(proof) = self.slots[prior]
+                    .outcome
+                    .as_ref()
+                    .and_then(|result| result.evidence.as_ref())
+                {
+                    reads.state.apply(proof);
+                }
+                self.slots[prior].applied = true;
+            }
+        }
+        !self.cancel.is_cancelled()
+    }
+
     async fn wait_for_slot(&mut self, index: usize) {
         while !self.slots[index].finished {
             let completion = self
@@ -1685,11 +1838,14 @@ impl Coordinator<'_> {
         }
     }
 
-    async fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
+    async fn finish_once(&mut self, index: usize, mut executed: ExecutedCall) {
         if self.slots[index].finished {
             return;
         }
         self.slots[index].finished = true;
+        if !self.slots[index].selected_call_matches {
+            executed.evidence = None;
+        }
         debug_assert_eq!(
             executed.ok,
             executed.outcome == InvocationOutcome::Succeeded
@@ -1879,7 +2035,7 @@ pub(crate) fn evaluate_effective_policy(
     let outside_boundary = is_edit_tool(tool_name)
         && policy.enforce_workspace_boundary
         && accesses.iter().any(|a| {
-            matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, cwd, &policy.writable_roots))
+            matches!(a, ToolAccess::Edit(p) if !policy.policy.contains_write_path(p, cwd, &policy.writable_roots))
         });
     if let Some(PolicyVerdict::Deny(reason)) = &verdict {
         return (evaluated, Some(format!("permission denied: {reason}")));
@@ -1899,6 +2055,7 @@ async fn preflight_one(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
+    reads: &BatchFileReads,
 ) -> Preflight {
     let published = tokio::select! {
         biased;
@@ -1941,7 +2098,10 @@ async fn preflight_one(
         PreparedInvocation::Skill(_) => args,
     };
     let accesses = prepared.accesses;
-    let effective_policy = ctx.effective_policy();
+    let standalone_read =
+        call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
+    let effective_policy = operation_policy(ctx, standalone_read);
+    let logical = effective_policy.policy.uses_remote_paths();
     let (evaluated, denied) =
         evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
     if let Some(reason) = denied {
@@ -1952,24 +2112,7 @@ async fn preflight_one(
     }
     let verdict = evaluated.verdict.clone();
 
-    let standalone_read =
-        call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
-    let tool_ctx = guarded_context(
-        ctx,
-        &effective_policy,
-        cancel,
-        None,
-        ReadGuardPhase::Preview,
-        standalone_read,
-    );
-    let preview = permission_preview_for(&tool_ctx, display_id, &registered, &args).await;
-    let summary = preview.summary.clone();
-    let grant = grant_for_registered_mode(
-        &ctx.cwd,
-        &registered,
-        &args,
-        ctx.policy.policy.uses_remote_paths(),
-    );
+    let grant = grant_for_registered_mode(&ctx.cwd, &registered, &args, logical);
     let remembered = grant.as_ref().map(|grant| {
         let scope = approval_scope(
             &ctx.executor_session_id,
@@ -1991,6 +2134,50 @@ async fn preflight_one(
         );
     }
 
+    let tool_ctx = guarded_context(
+        ctx,
+        &effective_policy,
+        cancel,
+        None,
+        ReadGuardPhase::Preview,
+        standalone_read,
+        reads,
+    );
+    let checked = if registered.origin == ToolOrigin::Builtin && is_edit_tool(registered.tool.id())
+    {
+        let Some(path) = accesses.iter().find_map(|access| match access {
+            ToolAccess::Edit(path) => Some(path),
+            _ => None,
+        }) else {
+            return Preflight::Ready(ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Failed,
+                "missing edit path argument",
+            ));
+        };
+        let op = if registered.tool.id() == "write_file" {
+            EditOpKind::WriteFile
+        } else {
+            EditOpKind::SearchReplace
+        };
+        match tools::validate_edit_precondition(&tool_ctx, path, op).await {
+            Ok(checked) => Some(checked),
+            Err(error) => {
+                return Preflight::Ready(ExecutedCall::from_result(
+                    &call.name,
+                    error.tool_result(&call.name),
+                    &registered.origin,
+                    &args,
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let preview =
+        permission_preview_for_checked(&tool_ctx, display_id, &registered, &args, checked.as_ref())
+            .await;
+    let summary = preview.summary.clone();
     let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
     let decision = match &verdict {
         Some(PolicyVerdict::Allow) => PermissionDecision::Allow,
@@ -2026,13 +2213,9 @@ async fn preflight_one(
 
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
+            reads: reads.clone(),
             display_id: display_id.to_string(),
-            lock_key: mutation_lock_key(
-                &registered,
-                &ctx.cwd,
-                &args,
-                ctx.policy.policy.uses_remote_paths(),
-            ),
+            lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
             call: call.clone(),
             args,
             accesses,
@@ -2046,13 +2229,9 @@ async fn preflight_one(
                 ctx.permission.grant(g);
             }
             Preflight::Run(Box::new(PreparedCall {
+                reads: reads.clone(),
                 display_id: display_id.to_string(),
-                lock_key: mutation_lock_key(
-                    &registered,
-                    &ctx.cwd,
-                    &args,
-                    ctx.policy.policy.uses_remote_paths(),
-                ),
+                lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
                 call: call.clone(),
                 args,
                 accesses,
@@ -2098,7 +2277,8 @@ async fn execute_prepared(
         return cancelled_execution(&name, &prepared.origin, &prepared.args);
     }
 
-    let effective_policy = ctx.effective_policy();
+    let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
+    let effective_policy = operation_policy(&ctx, standalone);
     let (_, denied) =
         evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
     if let Some(reason) = denied {
@@ -2215,7 +2395,8 @@ async fn execute_prepared(
         &cancel,
         Some(out_tx),
         ReadGuardPhase::Execute(approved),
-        prepared.call.name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin),
+        standalone,
+        &prepared.reads,
     )
     .with_call_id(call_id.clone())
     .with_turn_id(current_turn_id)
@@ -2311,7 +2492,9 @@ async fn execute_prepared(
             .mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
-    executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
+    if !logical_operation(&ctx, standalone) {
+        executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
+    }
     executed
 }
 
@@ -2366,6 +2549,7 @@ async fn persist_slots(
             content.to_string(),
             images,
             display,
+            executed.and_then(|outcome| outcome.evidence.as_ref()),
             ToolResultStatus { ok, outcome },
             control,
             slot.binding.clone(),
@@ -2380,6 +2564,24 @@ async fn persist_slots(
                 return ToolBatch::Stop(TurnOutcome::Error { message });
             }
             return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        }
+        if let Some(proof) = executed.and_then(|outcome| outcome.evidence.as_ref()) {
+            let committed = ctx.bridge.file_reads();
+            if let FileReadEvidence::Replace {
+                key, before_digest, ..
+            } = proof
+            {
+                if committed
+                    .get(key)
+                    .is_some_and(|prior| prior.digest == *before_digest)
+                {
+                    committed.apply(proof);
+                } else {
+                    committed.remove(key);
+                }
+            } else {
+                committed.apply(proof);
+            }
         }
         let terminal_ids = terminal_task_ids_from_slot(slot);
         if !terminal_ids.is_empty() {
@@ -2463,16 +2665,49 @@ fn slot_pauses(slot: &Slot) -> bool {
     })
 }
 
-fn guarded_context(
+pub(crate) fn logical_operation(ctx: &TurnCtx, standalone: bool) -> bool {
+    let files = ctx.bridge.files();
+    let source = files.as_ref().and_then(|files| {
+        standalone
+            .then(|| files.standalone_source_reader())
+            .flatten()
+    });
+    ctx.workspace
+        .as_ref()
+        .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
+        || source
+            .as_ref()
+            .or(files.as_ref())
+            .is_some_and(|backend| !matches!(backend.authority().as_str(), "native" | "local"))
+}
+
+pub(crate) fn operation_policy(ctx: &TurnCtx, standalone: bool) -> SessionPolicy {
+    let logical = logical_operation(ctx, standalone);
+    let select_mode = |mut policy: SessionPolicy| {
+        policy.policy = policy.policy.with_workspace_path_mode(logical);
+        policy
+    };
+    let policy = select_mode(ctx.policy.clone());
+    if let Some(root) = &ctx.live_root_policy {
+        let live = root.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        policy.tighten_with(&select_mode(live.clone()))
+    } else {
+        policy
+    }
+}
+
+pub(crate) fn guarded_context(
     ctx: &TurnCtx,
     effective_policy: &tools::SessionPolicy,
     cancel: &CancellationToken,
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
     standalone_read: bool,
+    reads: &BatchFileReads,
 ) -> ToolContext {
     let turn_id = ctx.change_turn.lock().expect("change turn").clone();
     let mut context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
+        .with_file_reads(reads.mode, reads.state.clone())
         .with_output(output)
         .with_read_phase(phase)
         .with_execution(ExecutionOwner {
@@ -2622,13 +2857,19 @@ async fn push_tool_result(
     content: String,
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
+    evidence: Option<&FileReadEvidence>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
     binding: Option<chat::ToolResultBinding>,
 ) -> chat::ChatResult<()> {
     let ToolResultStatus { ok, outcome } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
-    let display = display.map(serde_json::to_value).transpose()?;
+    let mut display = display.map(serde_json::to_value).transpose()?;
+    if let (Some(serde_json::Value::Object(object)), Some(proof)) = (&mut display, evidence) {
+        let mut metadata = serde_json::to_value(proof)?;
+        metadata["version"] = 1.into();
+        object.insert("file_read_evidence".into(), metadata);
+    }
     let item = ToolResultItem {
         ok: Some(ok),
         tool_call_id: tool_call_id.to_string(),
@@ -2638,13 +2879,10 @@ async fn push_tool_result(
         outcome: Some(outcome),
         control,
     };
-    if let Some(binding) = binding {
-        ctx.chat
-            .push_tool_result_with_binding(item, Some(binding))
-            .await
-    } else {
-        ctx.chat.push_tool_result(item).await
-    }
+    ctx.chat
+        .push_tool_result_marked(item, binding, evidence.is_some())
+        .await
+        .map(|_| ())
 }
 
 fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
@@ -4554,6 +4792,7 @@ mod tests {
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
         run_tool_calls(
             vec![
+                tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
                 tool_call(
                     "c1",
                     "search_replace",
@@ -4575,7 +4814,7 @@ mod tests {
             "serialized same-path replaces must both apply; concurrent lost-update leaves XB or AY"
         );
         let results = tool_results(&chat.items().await.unwrap());
-        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results.len(), 3, "{results:?}");
         assert!(
             results.iter().all(|c| !c.contains("permission denied")),
             "{results:?}"
@@ -4622,6 +4861,7 @@ mod tests {
         let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
         run_tool_calls(
             vec![
+                tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
                 tool_call(
                     "c1",
                     "search_replace",
@@ -4818,6 +5058,10 @@ mod tests {
         let results = tool_results(&chat.items().await.unwrap());
         assert_eq!(results.len(), 1);
         assert!(results[0].contains("content_a"));
+        assert!(
+            ctx.bridge.file_reads().snapshot().is_empty(),
+            "the selected request names a different read target"
+        );
     }
 
     #[tokio::test]
@@ -4855,6 +5099,198 @@ mod tests {
         }
         async fn call(&self, _: tools::ToolContext, _: serde_json::Value) -> ToolRunResult {
             ToolRunResult::new(true, "", "")
+        }
+    }
+
+    #[test]
+    fn edit_wait_uses_lock_path_overlap() {
+        let snapshot = ToolBridge::mvp().snapshot();
+        let root = std::path::Path::new("/workspace");
+        let lock = |name: &str, args: &str| {
+            let parsed = super::parse_tool_arguments(args).unwrap();
+            super::mutation_lock_key(&snapshot.get(name).unwrap(), root, &parsed, true)
+        };
+        let edit = lock("search_replace", r#"{"file_path":"src/a"}"#);
+        for (name, args, overlaps) in [
+            ("read_file", r#"{"target_file":"src/a"}"#, true),
+            ("list_dir", r#"{"target_directory":"src"}"#, true),
+            ("grep", r#"{"path":"src"}"#, true),
+            ("list_dir", r#"{"target_directory":"src2"}"#, false),
+            ("write_file", r#"{"path":"src/b"}"#, false),
+            ("bash", r#"{"command":"pwd"}"#, true),
+        ] {
+            assert_eq!(
+                lock(name, args).conflicts_with_edit(&edit),
+                overlaps,
+                "{name} {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn same_batch_edit_waits_for_conflicts_and_respects_cancel() {
+        for persisted in [false, true] {
+            for interrupt in [false, true] {
+                for directory_slot in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = dir.path().canonicalize().unwrap();
+                    std::fs::create_dir(root.join("src")).unwrap();
+                    std::fs::write(root.join("src/a"), "old").unwrap();
+                    let permission = Arc::new(ScriptedPermission::new([
+                        PermissionDecision::Allow,
+                        PermissionDecision::Allow,
+                    ]));
+                    let (ctx, chat, mut events) =
+                        turn_ctx_with_events(root.clone(), permission.clone(), empty_policy())
+                            .await;
+                    let snapshot = ctx.bridge.snapshot();
+                    // Pin the prior slot at execution admission. A disjoint write can still complete.
+                    let gate = ctx
+                        .bridge
+                        .file_op_lock()
+                        .wait_for_path(root.join("src").to_str().unwrap())
+                        .await;
+                    let source = if directory_slot {
+                        tool_call("prior", "list_dir", r#"{"target_directory":"src"}"#)
+                    } else {
+                        tool_call("prior", "read_file", r#"{"target_file":"src/a"}"#)
+                    };
+                    let target = if directory_slot { "src/new" } else { "src/a" };
+                    let calls = vec![
+                        source,
+                        tool_call(
+                            "disjoint",
+                            "write_file",
+                            r#"{"path":"other","content":"X"}"#,
+                        ),
+                        tool_call(
+                            "edit",
+                            "write_file",
+                            &serde_json::json!({"path":target,"content":"new"}).to_string(),
+                        ),
+                    ];
+                    let token = CancellationToken::new();
+                    let job = if persisted {
+                        let anchor = chat
+                            .build_request(vec![], ctx.provider_scope.clone())
+                            .await
+                            .unwrap()
+                            .anchor;
+                        let batch = chat
+                            .commit_sample_with_batch(
+                                anchor,
+                                vec![ConversationItem::assistant("", calls.clone())],
+                                protocol::TokenUsage::default(),
+                                "",
+                                None,
+                                Some(chat::ToolBatchRequest {
+                                    mode: chat::ToolBatchMode::Normal,
+                                    turn_id: "turn".into(),
+                                    executor_id: "test".into(),
+                                    session_id: "session".into(),
+                                }),
+                            )
+                            .await
+                            .unwrap()
+                            .tool_batch
+                            .unwrap();
+                        let ctx = ctx.clone();
+                        let cancel = token.clone();
+                        tokio::spawn(async move {
+                            super::execute_tool_calls_with_batch(
+                                calls,
+                                Some(&batch),
+                                &ctx,
+                                &cancel,
+                                &snapshot,
+                            )
+                            .await
+                        })
+                    } else {
+                        let mut dispatcher = StreamToolDispatcher::new(&ctx, &token, &snapshot);
+                        for call in &calls {
+                            dispatcher.push(call.clone());
+                        }
+                        tokio::spawn(dispatcher.finish_batch(calls))
+                    };
+                    timeout(Duration::from_secs(5), async {
+                        while let Some(event) = events.recv().await {
+                            if matches!(event, SessionEvent::ToolFinished { ref name, outcome: protocol::InvocationOutcome::Succeeded, .. } if name == "write_file") { break; }
+                        }
+                    }).await.unwrap();
+                    assert_eq!(permission.seen.lock().unwrap().len(), 1);
+                    assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "X");
+                    if interrupt {
+                        token.cancel();
+                        assert!(matches!(
+                            timeout(Duration::from_secs(5), job).await.unwrap().unwrap(),
+                            ToolBatch::Stop(TurnOutcome::Cancelled)
+                        ));
+                        assert_eq!(permission.seen.lock().unwrap().len(), 1);
+                        drop(gate);
+                    } else {
+                        drop(gate);
+                        assert!(matches!(
+                            timeout(Duration::from_secs(5), job).await.unwrap().unwrap(),
+                            ToolBatch::Continue
+                        ));
+                        assert_eq!(std::fs::read_to_string(root.join(target)).unwrap(), "new");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discarded_early_read_does_not_authorize_later_edits() {
+        for persist_failure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a"), "old").unwrap();
+            let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
+            let (ctx, chat) =
+                turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+            let snap = ctx.bridge.snapshot();
+            let cancel = CancellationToken::new();
+            let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &snap);
+            let call = tool_call("early", "read_file", r#"{"target_file":"a"}"#);
+            dispatcher.push(call.clone());
+            // Wait for the actual read to finish; reconciliation has not happened yet.
+            let done = timeout(
+                Duration::from_secs(5),
+                dispatcher.done_rx.as_mut().unwrap().recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                matches!(&done.result, super::TaskOutcome::Finished(result) if result.evidence.is_some())
+            );
+            assert!(dispatcher.done_tx.send(done).is_ok());
+            if persist_failure {
+                chat.shutdown_history().await.unwrap();
+            }
+            let outcome = dispatcher
+                .finish_batch(if persist_failure { vec![call] } else { vec![] })
+                .await;
+            assert_eq!(matches!(outcome, ToolBatch::Stop(_)), persist_failure);
+            assert!(ctx.bridge.file_reads().snapshot().is_empty());
+            if !persist_failure {
+                run_tool_calls(
+                    vec![tool_call(
+                        "write",
+                        "write_file",
+                        r#"{"path":"a","content":"bad"}"#,
+                    )],
+                    &ctx,
+                    &cancel,
+                )
+                .await;
+                assert!(permission.seen.lock().unwrap().is_empty());
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a")).unwrap(),
+                "old"
+            );
         }
     }
 
@@ -5112,6 +5548,7 @@ mod tests {
                 turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
             let batch = run_tool_calls(
                 vec![
+                    tool_call("baseline", "read_file", r#"{"target_file":"a.txt"}"#),
                     tool_call(
                         &format!("w_{i}"),
                         "write_file",
@@ -5125,14 +5562,14 @@ mod tests {
             .await;
             assert!(matches!(batch, ToolBatch::Continue));
             let results = tool_results(&chat.items().await.unwrap());
-            assert_eq!(results.len(), 2);
+            assert_eq!(results.len(), 3);
             assert!(
-                results[1].contains("NEW"),
+                results[2].contains("NEW"),
                 "read_file must observe NEW on iteration {i}, got: {}",
-                results[1]
+                results[2]
             );
             assert!(
-                !results[1].contains("OLD"),
+                !results[2].contains("OLD"),
                 "read_file must not observe OLD on iteration {i}"
             );
             drop(ctx);
@@ -5552,11 +5989,18 @@ mod tests {
 
         // First write_file gets AllowSession -> grants locally & succeeds; second uses grant without prompting; turn_probe reads turn_id.
         run_tool_calls(
-            vec![tool_call(
-                "c1",
-                "write_file",
-                r#"{"path":"docs/secret.txt","content":"updated-1"}"#,
-            )],
+            vec![
+                tool_call(
+                    "baseline",
+                    "read_file",
+                    r#"{"target_file":"docs/secret.txt"}"#,
+                ),
+                tool_call(
+                    "c1",
+                    "write_file",
+                    r#"{"path":"docs/secret.txt","content":"updated-1"}"#,
+                ),
+            ],
             &ctx,
             &CancellationToken::new(),
         )
@@ -5588,7 +6032,7 @@ mod tests {
             std::fs::read_to_string(docs.join("secret.txt")).unwrap(),
             "updated-2"
         );
-        assert_eq!(r1[2], "probed");
+        assert_eq!(r1[3], "probed");
 
         // Tighten live_root_policy with Deny for secret.txt and turn ON bypass -> still denied!
         permission.set_bypass(true);
@@ -5618,9 +6062,9 @@ mod tests {
         .await;
         let r2 = tool_results(&chat.items().await.unwrap());
         assert!(
-            r2[3].contains("permission denied"),
+            r2[4].contains("permission denied"),
             "live_root_policy Deny must override local grant and bypass: {}",
-            r2[3]
+            r2[4]
         );
 
         // 3. Tighten live_root_policy DURING permission approval wait -> execute_prepared must reject both bash (RequireSandbox) and read (Deny)

@@ -70,6 +70,28 @@ impl Deref for RequestBuilder {
     }
 }
 impl RequestBuilder {
+    pub fn selected_indices<'a>(
+        source: &'a [ConversationItem],
+        excluded: &'a BTreeSet<u64>,
+    ) -> impl Iterator<Item = usize> + Clone + 'a {
+        let mut skipping = false;
+        source
+            .iter()
+            .enumerate()
+            .filter(move |(_, item)| {
+                if let ConversationItem::User(u) = item {
+                    skipping = u.prompt_index.is_some_and(|i| excluded.contains(&i));
+                }
+                matches!(
+                    item,
+                    ConversationItem::System(_)
+                        | ConversationItem::SessionMeta(_)
+                        | ConversationItem::Route(_)
+                ) || !skipping
+            })
+            .map(|(index, _)| index)
+    }
+
     /// Compatibility adoption pays retained storage; earlier DTO production is
     /// deliberately not a claim of preallocation admission.
     pub fn adopt(
@@ -96,7 +118,7 @@ impl RequestBuilder {
         session: Option<&Path>,
         budget: Option<&Arc<ContentBudget>>,
     ) -> Result<Self, BudgetExceeded> {
-        let selected = || selected_items(source, excluded);
+        let selected = || Self::selected_indices(source, excluded).map(|index| &source[index]);
         let count = selected().count();
         let has_system = matches!(selected().next(), Some(ConversationItem::System(_)));
         let insert = !extension.is_empty() && !has_system;
@@ -194,11 +216,17 @@ impl RequestBuilder {
         &mut self,
         prompt_index: u64,
         blocks: &[String],
-    ) -> Result<(), BudgetExceeded> {
+    ) -> Result<Option<usize>, BudgetExceeded> {
         if blocks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let Some(index) = self.items.iter().position(|item| matches!(item, ConversationItem::User(u) if u.prompt_index == Some(prompt_index))) else { return Ok(()); };
+        let mut matches = self.items.iter().enumerate().filter(|(_, item)| matches!(item, ConversationItem::User(u) if u.prompt_index == Some(prompt_index)));
+        let Some((index, _)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Ok(None);
+        }
         let ConversationItem::User(user) = &self.items[index] else {
             unreachable!()
         };
@@ -224,7 +252,7 @@ impl RequestBuilder {
         }
         user.content = next;
         self.retire_bytes(retired);
-        Ok(())
+        Ok(Some(index))
     }
     pub fn filter_images(&mut self, accepts: bool) -> Result<bool, BudgetExceeded> {
         if accepts {
@@ -389,23 +417,6 @@ fn omission(item: &ConversationItem) -> Option<(&str, &'static str)> {
         )),
         _ => None,
     }
-}
-fn selected_items<'a>(
-    source: &'a [ConversationItem],
-    excluded: &'a BTreeSet<u64>,
-) -> impl Iterator<Item = &'a ConversationItem> {
-    let mut skipping = false;
-    source.iter().filter(move |item| {
-        if let ConversationItem::User(u) = item {
-            skipping = u.prompt_index.is_some_and(|i| excluded.contains(&i));
-        }
-        matches!(
-            item,
-            ConversationItem::System(_)
-                | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-        ) || !skipping
-    })
 }
 fn reserve(
     budget: Option<&Arc<ContentBudget>>,

@@ -882,9 +882,23 @@ impl ChatStateHandle {
     }
 
     pub async fn push_items_batch(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
+        self.push_items_batch_marking_last(items, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn push_items_batch_marking_last(
+        &self,
+        items: Vec<ConversationItem>,
+        mark_live: bool,
+    ) -> ChatResult<Option<crate::LiveRowId>> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(ChatCommand::PushBatch { items, reply })
+            .send(ChatCommand::PushBatch {
+                items,
+                mark_live,
+                reply,
+            })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
@@ -902,9 +916,21 @@ impl ChatStateHandle {
         item: ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
     ) -> ChatResult<()> {
+        self.push_tool_result_marked(item, binding, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn push_tool_result_marked(
+        &self,
+        item: ToolResultItem,
+        binding: Option<crate::ToolResultBinding>,
+        mark_live: bool,
+    ) -> ChatResult<Option<crate::LiveRowId>> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushToolResultWithBinding {
+                mark_live,
                 item,
                 binding,
                 reply,

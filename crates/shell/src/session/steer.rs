@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{SessionCommand, SteerResolveReason, TurnKey};
-use super::mentions::{attach_mentions, emit_attach_skip_notices};
+use super::mentions::{attach_for_turn, emit_attach_skip_notices, SteerFileReads};
 use super::turn::persistence_outcome;
 use super::{TurnCtx, TurnOutcome};
 
@@ -97,8 +97,10 @@ pub(crate) async fn inject_pending_steers(
     target: &TurnKey,
     cancel: &CancellationToken,
     close_if_empty: bool,
+    steer_reads: &mut SteerFileReads,
 ) -> Result<bool, TurnOutcome> {
-    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, true).await
+    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, steer_reads, true)
+        .await
 }
 
 pub(crate) async fn inject_pending_steers_with_empty_pause(
@@ -106,6 +108,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
     target: &TurnKey,
     cancel: &CancellationToken,
     close_if_empty: bool,
+    steer_reads: &mut SteerFileReads,
     fire_empty_pause: bool,
 ) -> Result<bool, TurnOutcome> {
     if cancel.is_cancelled() {
@@ -140,13 +143,12 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
     lease.handoff_to_execution_guard();
     await_inject_pause(ctx, |pause| pause.after_lease.clone()).await;
 
-    let policy = ctx.effective_policy();
     for item in lease.items {
         if cancel.is_cancelled() {
             guard.resolve(SteerResolveReason::Cancelled);
             return Err(TurnOutcome::Cancelled);
         }
-        let attached = attach_mentions(&ctx.cwd, &policy, &item.text);
+        let attached = attach_for_turn(ctx, cancel, &item.text).await;
         emit_attach_skip_notices(&ctx.events, &attached.skips);
         let mut content = item.text;
         if !attached.blocks.is_empty() {
@@ -165,8 +167,15 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
                 interjection: true,
             }),
         ];
-        match ctx.chat.push_items_batch(batch).await {
-            Ok(()) => {
+        match ctx
+            .chat
+            .push_items_batch_marking_last(batch, !attached.reads.is_empty())
+            .await
+        {
+            Ok(row) => {
+                if let Some(id) = row {
+                    steer_reads.insert(id, attached.reads);
+                }
                 guard.mark_persisted(item.prompt_id);
                 await_inject_pause(ctx, |pause| pause.after_persist.clone()).await;
             }

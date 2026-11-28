@@ -1,6 +1,10 @@
+use serde::Deserialize;
 use std::path::{Component, Path};
 
-use tools::{resolve_path, workspace_display_path, ReadGuardPhase, ReadPathGuard, SessionPolicy};
+use tools::{
+    resolve_path, workspace_display_path, FileReadEvidence, FileReadKey, FileReadState,
+    ReadGuardPhase, ReadPathGuard, SessionPolicy,
+};
 
 use super::events::{SessionEvent, SessionEventSender};
 
@@ -24,6 +28,7 @@ pub enum AttachSkip {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AttachResult {
     pub blocks: Vec<String>,
+    pub reads: Vec<AttachedFileRead>,
     pub skips: Vec<(String, AttachSkip)>,
 }
 
@@ -103,76 +108,246 @@ pub fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, A
     }
 }
 
-pub fn attach_mentions(cwd: &Path, policy: &SessionPolicy, text: &str) -> AttachResult {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFileRead {
+    evidence: FileReadEvidence,
+    /// The committed version already present when this attachment was captured.
+    committed_digest: Option<[u8; 32]>,
+}
+
+pub(crate) type SteerFileReads = std::collections::HashMap<chat::LiveRowId, Vec<AttachedFileRead>>;
+
+pub(crate) async fn attach_for_turn(
+    ctx: &super::TurnCtx,
+    cancel: &tokio_util::sync::CancellationToken,
+    text: &str,
+) -> AttachResult {
+    if !text.split_whitespace().any(|token| token.starts_with('@'))
+        || ctx
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
+    {
+        return AttachResult::default();
+    }
+    let policy = super::tool_calls::operation_policy(ctx, true);
+    let reads = super::tool_calls::BatchFileReads::new(ctx, ctx.bridge.file_reads().clone());
+    let tool_ctx = super::tool_calls::guarded_context(
+        ctx,
+        &policy,
+        cancel,
+        None,
+        ReadGuardPhase::Preview,
+        true,
+        &reads,
+    );
+    if !super::tool_calls::logical_operation(ctx, true) {
+        return attach_native(&ctx.cwd, &policy, text, &tool_ctx);
+    }
+    let mut result = AttachResult::default();
+    for mention in parse_file_mentions(text) {
+        let path = resolve_path(&ctx.cwd, &mention.path);
+        if has_parent_segment(&mention.path) || !path.starts_with(&ctx.cwd) {
+            continue;
+        }
+        let display = workspace_display_path(&ctx.cwd, &mention.path);
+        match tool_ctx.read_text_snapshot(&path).await {
+            Ok(tools::TextSnapshot::Present { text, .. }) => {
+                result.push(&display, &mention, &text, &tool_ctx, &path)
+            }
+            Err(error) if error.kind() == tools::BackendErrorKind::Denied => {
+                result.skips.push((display, AttachSkip::Denied))
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+fn attach_mentions(cwd: &Path, policy: &SessionPolicy, text: &str) -> AttachResult {
+    let ctx = tools::ToolContext::new(cwd.to_owned(), tokio_util::sync::CancellationToken::new())
+        .with_file_reads(tools::FileReadPathMode::Native, FileReadState::default());
+    attach_native(cwd, policy, text, &ctx)
+}
+
+fn attach_native(
+    cwd: &Path,
+    policy: &SessionPolicy,
+    text: &str,
+    ctx: &tools::ToolContext,
+) -> AttachResult {
     let mut result = AttachResult::default();
     let Ok(cwd_canon) = cwd.canonicalize() else {
         return result;
     };
     let guard = ReadPathGuard::from_policy(policy, cwd.to_path_buf());
     for mention in parse_file_mentions(text) {
-        match attach_one(cwd, &cwd_canon, &guard, &mention) {
-            AttachOne::Block(block) => result.blocks.push(block),
-            AttachOne::Skip(path, skip) => result.skips.push((path, skip)),
-            AttachOne::Omit => {}
+        if mention.path.is_empty() || has_parent_segment(&mention.path) {
+            continue;
+        }
+        let resolved = resolve_path(cwd, &mention.path);
+        let Ok(canon) = resolved.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(&cwd_canon) || !canon.is_file() {
+            continue;
+        }
+        let display = workspace_display_path(cwd, &mention.path);
+        if guard.blocks_read(&resolved, &ReadGuardPhase::Preview) {
+            result.skips.push((display, AttachSkip::Denied));
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(canon) else {
+            continue;
+        };
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => result.push(&display, &mention, text, ctx, &resolved),
+            Err(_) => result.skips.push((display, AttachSkip::Binary)),
         }
     }
     result
 }
 
-enum AttachOne {
-    Block(String),
-    Skip(String, AttachSkip),
-    Omit,
+impl AttachResult {
+    fn push(
+        &mut self,
+        display: &str,
+        mention: &FileMention,
+        text: &str,
+        ctx: &tools::ToolContext,
+        path: &Path,
+    ) {
+        if text.as_bytes()[..text.len().min(NUL_SCAN_BYTES)].contains(&0) {
+            self.skips.push((display.to_owned(), AttachSkip::Binary));
+            return;
+        }
+        let body = match mention.start {
+            Some(start) => {
+                std::borrow::Cow::Owned(slice_lines(text, start, mention.end.unwrap_or(start)))
+            }
+            None => std::borrow::Cow::Borrowed(text),
+        };
+        if body.len() > MAX_ATTACH_BYTES {
+            self.skips.push((display.to_owned(), AttachSkip::TooLarge));
+            return;
+        }
+        self.blocks
+            .push(format_block(display, mention.start, mention.end, &body));
+        let total_lines = text.lines().count();
+        let start = mention.start.unwrap_or(1) as usize;
+        let end = mention
+            .start
+            .map_or(total_lines, |start| mention.end.unwrap_or(start) as usize)
+            .min(total_lines);
+        if start > end && (total_lines != 0 || mention.start.is_some()) {
+            return;
+        }
+        if let Some(key) = ctx.file_read_key(path) {
+            let committed_digest = ctx
+                .file_reads
+                .as_ref()
+                .and_then(|state| state.get(&key))
+                .map(|entry| entry.digest);
+            self.reads.push(AttachedFileRead {
+                committed_digest,
+                evidence: FileReadEvidence::Read {
+                    key,
+                    digest: tools::file_read_digest(text),
+                    total_lines,
+                    covered_range: (start <= end).then_some(start..=end),
+                    truncated_for_context: false,
+                },
+            });
+        }
+    }
+}
+
+/// Replay only observed results following a visible attachment for that path.
+/// The live row IDs originate at successful chat persistence, prior to projection.
+pub(crate) fn request_reads(
+    committed: &FileReadState,
+    items: &[protocol::ConversationItem],
+    live_rows: &[(usize, chat::LiveRowId)],
+    ordinary: Option<(usize, &[AttachedFileRead])>,
+    steers: &SteerFileReads,
+) -> FileReadState {
+    let reads = FileReadState::default();
+    reads.replace(committed.snapshot());
+    if ordinary.is_none() && steers.is_empty() {
+        return reads;
+    }
+    let mut original = std::collections::HashMap::<FileReadKey, Option<[u8; 32]>>::new();
+    let mut live = live_rows.iter().copied().peekable();
+    for (index, item) in items.iter().enumerate() {
+        let id = live.next_if(|(row, _)| *row == index).map(|(_, id)| id);
+        let attachments = ordinary
+            .filter(|(row, _)| *row == index)
+            .map(|(_, reads)| reads)
+            .or_else(|| steers.get(&id?).map(Vec::as_slice));
+        if let Some(attachments) = attachments {
+            for attachment in attachments {
+                original.insert(
+                    attachment.evidence.key().clone(),
+                    attachment.committed_digest,
+                );
+                reads.apply(&attachment.evidence);
+            }
+        } else if id.is_some() && !original.is_empty() {
+            let protocol::ConversationItem::ToolResult(result) = item else {
+                continue;
+            };
+            let Some(metadata) = result
+                .display
+                .as_ref()
+                .and_then(|display| display.get("file_read_evidence"))
+            else {
+                continue;
+            };
+            if metadata["version"] != 1 {
+                continue;
+            }
+            if let Ok(proof) = FileReadEvidence::deserialize(metadata) {
+                if original.contains_key(proof.key()) {
+                    if let FileReadEvidence::Replace {
+                        key, before_digest, ..
+                    } = &proof
+                    {
+                        if reads
+                            .get(key)
+                            .is_none_or(|entry| entry.digest != *before_digest)
+                        {
+                            reads.remove(key);
+                            continue;
+                        }
+                    }
+                    reads.apply(&proof);
+                }
+            }
+        }
+    }
+    let mut result = reads.snapshot();
+    for (key, at_capture) in original {
+        if let Some(latest) = committed.get(&key) {
+            if let Some(entry) = result
+                .get_mut(&key)
+                .filter(|entry| entry.digest == latest.digest)
+            {
+                entry.merge_coverage(&latest);
+            } else if Some(latest.digest) != at_capture || !result.contains_key(&key) {
+                // A later confirmed version is absent from this projected attachment chain.
+                result.insert(key, latest);
+            }
+        }
+    }
+    reads.replace(result);
+    reads
 }
 
 fn has_parent_segment(path: &str) -> bool {
     Path::new(path)
         .components()
         .any(|c| matches!(c, Component::ParentDir))
-}
-
-fn under_root(root: &Path, path: &Path) -> bool {
-    path == root || path.strip_prefix(root).is_ok()
-}
-
-fn attach_one(
-    cwd: &Path,
-    cwd_canon: &Path,
-    guard: &ReadPathGuard,
-    mention: &FileMention,
-) -> AttachOne {
-    if mention.path.is_empty() || has_parent_segment(&mention.path) {
-        return AttachOne::Omit;
-    }
-    let resolved = resolve_path(cwd, &mention.path);
-    let Ok(canon) = resolved.canonicalize() else {
-        return AttachOne::Omit;
-    };
-    if !under_root(cwd_canon, &canon) || !canon.is_file() {
-        return AttachOne::Omit;
-    }
-    let display = workspace_display_path(cwd, &mention.path);
-    if guard.blocks_read(&resolved, &ReadGuardPhase::Preview) {
-        return AttachOne::Skip(display, AttachSkip::Denied);
-    }
-    let Ok(bytes) = std::fs::read(&canon) else {
-        return AttachOne::Omit;
-    };
-    let scan = bytes.len().min(NUL_SCAN_BYTES);
-    if bytes[..scan].contains(&0) {
-        return AttachOne::Skip(display, AttachSkip::Binary);
-    }
-    let Ok(text) = String::from_utf8(bytes) else {
-        return AttachOne::Skip(display, AttachSkip::Binary);
-    };
-    let body = match mention.start {
-        Some(start) => slice_lines(&text, start, mention.end.unwrap_or(start)),
-        None => text,
-    };
-    if body.len() > MAX_ATTACH_BYTES {
-        return AttachOne::Skip(display, AttachSkip::TooLarge);
-    }
-    AttachOne::Block(format_block(&display, mention.start, mention.end, &body))
 }
 
 fn slice_lines(text: &str, start: u32, end: u32) -> String {
@@ -370,6 +545,102 @@ mod tests {
         let result = attach_mentions(dir.path(), &allow_policy(), "@bad.txt");
         assert_eq!(result.blocks, vec![] as Vec<String>);
         assert_eq!(result.skips, vec![("bad.txt".into(), AttachSkip::Binary)]);
+    }
+
+    #[test]
+    fn attachment_evidence_matches_returned_text() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, bytes) in [
+            ("data", "a\r\nb\r\nc"),
+            ("empty", ""),
+            (".env", "secret"),
+            ("bin", "a\0"),
+        ] {
+            std::fs::write(dir.path().join(path), bytes).unwrap();
+        }
+        std::fs::write(dir.path().join("big"), vec![b'q'; MAX_ATTACH_BYTES + 1]).unwrap();
+        let attached = attach_mentions(
+            dir.path(),
+            &deny_env_policy(),
+            "@data:2-7 @empty @data:4 @empty:2 @.env @bin @big @missing",
+        );
+        assert_eq!(attached.reads.len(), 2);
+        assert!(
+            matches!(&attached.reads[0].evidence, FileReadEvidence::Read { total_lines: 3, covered_range: Some(range), digest, .. }
+            if range == &(2..=3) && digest == &tools::file_read_digest("a\nb\nc"))
+        );
+        assert!(matches!(
+            attached.reads[1].evidence,
+            FileReadEvidence::Read {
+                total_lines: 0,
+                covered_range: None,
+                ..
+            }
+        ));
+        assert_eq!(attached.skips.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn compacted_request_keeps_only_verified_attachment_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data"), "disk").unwrap();
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let attach = attach_mentions(dir.path(), &allow_policy(), "@data");
+        let mut user = protocol::ConversationItem::user("steer");
+        if let protocol::ConversationItem::User(row) = &mut user {
+            row.interjection = true;
+            row.created_at = Some("2026-01-01T00:00:00Z".into());
+            row.content.push_str(&attach.blocks[0]);
+        }
+        let id = chat
+            .push_items_batch_marking_last(vec![user.clone()], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let steers = SteerFileReads::from([(id, attach.reads.clone())]);
+        let key = attach.reads[0].evidence.key();
+        let scope =
+            protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "model");
+        for (duplicate, keep, expected) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            if duplicate {
+                chat.push_item(user.clone()).await.unwrap();
+            }
+            let snapshot = chat.snapshot_for_compact().await.unwrap();
+            let mut candidate = vec![protocol::ConversationItem::system("compacted")];
+            if keep {
+                candidate.push(user.clone());
+            }
+            chat.commit_compact(
+                snapshot,
+                candidate,
+                chat::CompactCommitBudget {
+                    context_window: 9999,
+                    estimate: std::sync::Arc::new(|_| 1),
+                },
+            )
+            .await
+            .unwrap();
+            let submitted = chat.build_request(vec![], scope.clone()).await.unwrap();
+            let mut req = submitted.request.into_builder().unwrap();
+            assert!(req
+                .append_user_attachments(999, &attach.blocks)
+                .unwrap()
+                .is_none());
+            let reads = request_reads(
+                &FileReadState::default(),
+                &req.items,
+                submitted.live_rows.as_slice(),
+                None,
+                &steers,
+            );
+            assert_eq!(reads.get(key).is_some(), expected);
+        }
     }
 
     #[test]

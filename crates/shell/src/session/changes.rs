@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(file(&loaded, "note.txt").status, FileChangeStatus::Added);
         assert_eq!(file(&loaded, "note.txt").additions, Some(2));
         assert_eq!(loaded.totals(), Some((2, 0)));
-        let outcome = prompt(&resumed, "p2", "edit").await;
+        let outcome = prompt(&resumed, "p2", "edit @note.txt").await;
         assert!(
             matches!(outcome, TurnOutcome::Completed { .. }),
             "{outcome:?}"
@@ -3210,7 +3210,7 @@ mod tests {
             ],
         )
         .await;
-        let outcome = prompt(&handle, "p1", "edit").await;
+        let outcome = prompt(&handle, "p1", "edit @keep.txt").await;
         assert!(
             matches!(outcome, TurnOutcome::Completed { .. }),
             "{outcome:?}"
@@ -3244,7 +3244,7 @@ mod tests {
         .await;
         let loaded = resumed.changes();
         assert!(loaded.files.is_empty(), "{loaded:?}");
-        let outcome = prompt(&resumed, "p2", "again").await;
+        let outcome = prompt(&resumed, "p2", "again @keep.txt").await;
         assert!(
             matches!(outcome, TurnOutcome::Completed { .. }),
             "{outcome:?}"
@@ -3626,7 +3626,7 @@ mod tests {
         )
         .await;
         assert!(matches!(
-            prompt(&handle, "p1", "write").await,
+            prompt(&handle, "p1", "write @a.txt @b.txt").await,
             TurnOutcome::Completed { .. }
         ));
         let before = ready_changes(&handle).await;
@@ -3731,7 +3731,7 @@ mod tests {
             ],
         )
         .await;
-        let outcome = prompt(&resumed, "p2", "edit").await;
+        let outcome = prompt(&resumed, "p2", "edit @note.txt").await;
         assert!(
             matches!(outcome, TurnOutcome::Completed { .. }),
             "{outcome:?}"
