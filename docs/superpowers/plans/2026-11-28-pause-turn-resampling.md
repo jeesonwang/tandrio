@@ -4,7 +4,7 @@
 
 **Goal:** 为 `tandrio` 实现 `StopReason::PauseTurn` 识别、Responses `AssistantPhase` 回放保真、会话循环连续 8 次无工具重采样上限（遇工具调用清零），以及 TUI / 子代理 / ACP v2 多轮无工具流式分段对齐。
 
-**Architecture:** 自底向上分层落地：`protocol` 定义 `StopReason::PauseTurn` 与向后兼容的 `AssistantItem.phase` 并加固 Responses 跨响应 `fc_...` ID 边界；`sampler` 在 Responses 流解码器识别 `end_turn: false` 与无可见输出的已完成 `web_search_call` 并按 `phase` 安全分段；`shell` 在 `process_conversation_turn` 实现 `MAX_PAUSED_TURN_CONTINUATIONS = 8` 续跑循环、`last_non_empty_text` 保真与子代理 `StreamStarted` 镜像；`acp` 与 `tandrio` TUI 分别在 `StreamStarted` 封口旧气泡并按单向游标去重子代理回放。
+**Architecture:** 自底向上分层落地：`protocol` 定义 `StopReason::PauseTurn` 与向后兼容的 `AssistantItem.phase` 并加固 Responses 跨响应 `fc_...` ID 边界；`sampler` 在 Responses 流解码器支持 data-only SSE 与 `response.done`，识别 `end_turn: false` 与无非空白输出的已完成 `web_search_call` 并按 `phase` 安全分段；`shell` 在 `process_conversation_turn` 实现 `MAX_PAUSED_TURN_CONTINUATIONS = 8` 续跑循环、`last_paused_text` 保真与子代理 `StreamStarted` 镜像；`acp` 与 `tandrio` TUI 分别在 `StreamStarted` 封口旧气泡并按单向游标去重子代理回放。
 
 **Tech Stack:** Rust 2021、Tokio、Serde / `serde_json`、`wiremock`、`tempfile`、现有 workspace crates（`protocol`、`sampler`、`chat`、`shell`、`acp`、`tandrio`）。
 
@@ -23,7 +23,7 @@
 ## Review Focus
 
 1. **第 9 次请求（满 8 次 `PauseTurn` 上限）恰好触发 `over_window`**：若不跳过 `over_window` 硬压缩续跑，会多发第 10 次模型请求突破硬上限 → 由 **Task 3** 单测 `pause_turn_cap_skips_over_window_recompact_tenth_sample` 锁定。
-2. **第 1 轮 `PauseTurn` 输出了正文，续跑终结轮仅含 `Reasoning` 或空 `items`**：若 `final_text` 仅取尾轮 `response.text()`，`headless` 与子代理 `TurnResult` 会变为空串；反之尾轮有新文本时不得把前序进度话拼进 `final_text` → 由 **Task 3** 单测 `pause_turn_preserves_last_non_empty_text_only_when_terminal_has_no_text` 锁定。
+2. **第 1 轮 `PauseTurn` 输出了正文，续跑终结轮仅含 `Reasoning` 或空 `items`**：若 `final_text` 仅取尾轮 `response.text()`，`headless` 与子代理 `TurnResult` 会变为空串；反之尾轮有新文本时不得把前序进度话拼进 `final_text`，且非 `PauseTurn` 轮次不得污染既有 `TurnOutcome::Empty` 语义 → 由 **Task 3** 单测 `pause_turn_preserves_last_paused_text_only_when_terminal_has_no_text` 锁定。
 3. **Responses 终态输出 `[function_call, message(phase)]` 与同响应后跨 `PauseTurn` 的 `[Reasoning("rs_1"), Assistant(Commentary, [])]` + `[Assistant(tool_calls: ["c2|fc_2"])]`**：前者拆分会破坏 `notice::tool_group_end` 抛 `UnfinishedToolGroup`，后者不清零 `can_replay_tool_item_ids` 会发出孤立 `"id": "fc_2"` 触发 Responses 400 → 分别由 **Task 2** 与 **Task 1** 单测锁定。
 4. **子代理多轮 `PauseTurn` 产出完全相同的进度文案（如连续两轮 `"still working"`，第 1 轮已落盘、第 2 轮正在流式输出）**：无游标的 `.any()` 查找会误吞正在流式输出的第 2 轮 → 由 **Task 5** 单测 `subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress` 锁定。
 5. **`PauseTurn` 期间有用户 steer 入队**：若续跑错误关闭注入窗口，steer 会被拆成独立新轮而非注入第 2 次采样；若 steer 错误清零 `paused_turn_continuations`，持续暂停的后端会绕过 8 次上限 → 由 **Task 3** 单测 `pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap` 锁定。
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | Task 1 | `crates/protocol/src/conversation.rs`、`crates/protocol/src/conversation/responses.rs`、`crates/protocol/tests/{responses,messages,chat_completions}.rs` 及 workspace 40 处 `AssistantItem` 字面量 | 定义 `StopReason::PauseTurn`、`AssistantPhase`、`AssistantItem.phase`、`ConversationItem::assistant_with_phase`；Responses 编码回写 `phase` 并按 `Assistant` 边界清零 `can_replay_tool_item_ids` |
 | Task 2 | `crates/sampler/src/stream/responses.rs`、`crates/sampler/tests/responses_sse.rs` | Responses 解码 `end_turn: false`、无可见输出的已完成 `web_search_call`、`phase` 分段与 `output_item.added` 兜底 |
-| Task 3 | `crates/shell/src/session/turn.rs`、`crates/shell/src/subagents/manager.rs`、`crates/shell/tests/turn_loop.rs`、`crates/shell/src/subagents/manager_tests.rs` | `MAX_PAUSED_TURN_CONTINUATIONS = 8` 重采样循环、`last_non_empty_text` 保真、满上限跳过 `over_window`、子代理 `mirrored_child_event` 放行 `StreamStarted` |
+| Task 3 | `crates/shell/src/session/turn.rs`、`crates/shell/src/subagents/manager.rs`、`crates/shell/tests/turn_loop.rs`、`crates/shell/src/subagents/manager_tests.rs` | `MAX_PAUSED_TURN_CONTINUATIONS = 8` 重采样循环、`last_paused_text` 保真、满上限跳过 `over_window`、子代理 `mirrored_child_event` 放行 `StreamStarted` |
 | Task 4 | `crates/acp/src/events/v2.rs`、`crates/acp/src/session_receipt_tests.rs` | ACP v2 在 `StreamStarted` 封口旧 `assistant`/`thought` 并验证 `PauseTurn` 映射 `EndTurn` 与独立 `messageId` |
 | Task 5 | `crates/tandrio/src/tui/transcript.rs`、`crates/tandrio/src/tui/app/subagent_transcript.rs`、`crates/tandrio/src/tui/app/tests/subagents.rs` | 主会话 `StreamStarted` 封口气泡 + `append_assistant` 仅追加 `live: true`；子代理按 `StreamStarted` 单向游标去重与 `window_matches_turn` 多段拼接匹配 |
 
@@ -185,7 +185,7 @@ git commit -m "feat(protocol): add StopReason::PauseTurn, AssistantPhase, and Re
 ### Task 2: `sampler` Responses `PauseTurn` 判定与 `phase` 提取
 
 **Files:**
-- Modify: `crates/sampler/src/stream/responses.rs:243-360, 427-445, 566-652`
+- Modify: `crates/sampler/src/stream/responses.rs:243-360, 399-445, 566-652`
 - Test: `crates/sampler/tests/responses_sse.rs`
 
 **Interfaces:**
@@ -235,8 +235,16 @@ fn completed_end_turn_false_with_function_call_prefers_tool_calls() {
 fn completed_web_search_without_visible_output_maps_to_pause_turn() {
     // 1) web_search_call status="completed" 且无 message/function_call -> Some(StopReason::PauseTurn)
     // 2) web_search_call 省略 status 且无 message/function_call -> Some(StopReason::PauseTurn)
-    // 3) web_search_call status="completed" + message("done") -> Some(StopReason::Stop)
-    // 4) web_search_call status="in_progress" 且无 message -> Some(StopReason::Stop)
+    // 3) web_search_call status="completed" + 仅空白 message(" \n\t") -> Some(StopReason::PauseTurn)
+    // 4) web_search_call status="completed" + message("done") -> Some(StopReason::Stop)
+    // 5) web_search_call status="in_progress" 且无 message -> Some(StopReason::Stop)
+}
+
+#[test]
+fn data_only_sse_and_response_done_dispatch_end_turn_and_status() {
+    // 1) 省略 `event:` 行的 data-only SSE（SseParser 输出 event="message"，type 在 JSON body 内）携带 response.done + end_turn: false -> Some(StopReason::PauseTurn)
+    // 2) response.completed + end_turn: true -> Some(StopReason::Stop)
+    // 3) response.done + status: "incomplete" -> Some(StopReason::MaxTokens)（不误升为 PauseTurn）
 }
 
 #[test]
@@ -269,13 +277,14 @@ Expected: FAIL（`stop_reason` 当前为 `Some(StopReason::Stop)` 且 `phase` �
 3. 更新 `items_from_output`：
    - 维护 `pending_phase: Option<AssistantPhase> = None`，在 `Some("reasoning")`、`Some(_)`（`BackendToolCall`）及函数末尾统一调用 `flush_assistant_with_phase`。
    - 在 `Some("message")` 分支：提取 `item_phase = parse_assistant_phase(item["phase"].as_str())`。**仅当** `tool_calls.is_empty() && !text.is_empty() && pending_phase != item_phase` 时先调用 `flush_assistant_with_phase`；随后若 `pending_phase.is_none()` 则设置 `pending_phase = item_phase`（当 `tool_calls` 非空且此前未设 `phase` 时也允许附着 `item_phase`），再追加 `output_text`。
-4. 在 `ResponsesAccumulator` 新增字段 `end_turn: Option<bool>` 与 `streamed_phase: Option<AssistantPhase>`：
+4. 在 `ResponsesAccumulator` 新增字段 `end_turn: Option<bool>` 与 `streamed_phase: Option<AssistantPhase>`，并加固 `apply_at` 与终态事件分发：
+   - `apply_at` 入口解析 `let event_type = if event == "message" { data.get("type").and_then(|v| v.as_str()).unwrap_or(event) } else { event };`，后续 `match event_type` 覆盖无 `event:` 行的 data-only SSE。
    - `response.output_item.added`：若 `item["type"].as_str() == Some("message")`，记录 `self.streamed_phase = parse_assistant_phase(item["phase"].as_str())` 后返回 `Ok(vec![])`。
-   - `response.completed`：记录 `self.end_turn = data.pointer("/response/end_turn").and_then(serde_json::Value::as_bool)`。
+   - `"response.completed" | "response.done"`：根据 `data.pointer("/response/status").and_then(serde_json::Value::as_str)` 分派终态原因（`Some("incomplete")` 映射为 `StopReason::MaxTokens`，其余为 `StopReason::Stop`），并记录 `self.end_turn = data.pointer("/response/end_turn").and_then(serde_json::Value::as_bool)`（保留对 `usage` / `output_items` 的提取）。
    - `into_response`：
      - 先根据 `self.output_items` 计算 `has_completed_web_search`（存在 `item.value["type"].as_str() == Some("web_search_call")` 且 `matches!(item.value.get("status").and_then(|s| s.as_str()), None | Some("completed"))`）。
      - `self.output_items == None` 兜底构造时使用 `ConversationItem::assistant_with_phase(self.content, tools, self.streamed_phase)`。
-     - 组装 `response` 后，若 `response.stop_reason == Some(StopReason::Stop) && response.tool_calls().is_empty()`，且满足 `self.end_turn == Some(false) || (has_completed_web_search && response.text().is_empty())`，将 `response.stop_reason = Some(StopReason::PauseTurn)`。
+     - 组装 `response` 后，若 `response.stop_reason == Some(StopReason::Stop) && response.tool_calls().is_empty()`，且满足 `self.end_turn == Some(false) || (has_completed_web_search && response.text().trim().is_empty())`，将 `response.stop_reason = Some(StopReason::PauseTurn)`。
 
 - [ ] **Step 4: Run sampler tests**
 
@@ -294,7 +303,7 @@ git commit -m "feat(sampler): decode Responses pause_turn and assistant phase"
 ### Task 3: `shell` 暂停轮重采样上限、文本保真与子代理 `StreamStarted` 镜像
 
 **Files:**
-- Modify: `crates/shell/src/session/turn.rs:845-875, 1115-1315`
+- Modify: `crates/shell/src/session/turn.rs:855-875, 1115-1315`
 - Modify: `crates/shell/src/subagents/manager.rs:214-235`
 - Test: `crates/shell/tests/turn_loop.rs`、`crates/shell/src/subagents/manager_tests.rs`
 
@@ -318,6 +327,7 @@ async fn pause_turn_replays_assistant_with_phase_and_resamples_until_stop() {
     // 断言：
     // - TurnOutcome::Completed { final_text: "All done." }
     // - 共收到 2 次模型请求
+    // - 整个 turn 期间 SessionEvent::TurnEnded 仅发出 1 次
     // - 第 2 次请求的 req.items 末尾为 Assistant("Scanning...", phase=Some(Commentary))，中间无合成 User/ToolResult
 }
 
@@ -345,7 +355,7 @@ async fn pause_turn_counter_resets_when_intervening_tool_call_runs() {
 }
 
 #[tokio::test]
-async fn pause_turn_preserves_last_non_empty_text_only_when_terminal_has_no_text() {
+async fn pause_turn_preserves_last_paused_text_only_when_terminal_has_no_text() {
     // 子用例 A：Sample 1 PauseTurn("First answer.") -> Sample 2 Stop([Reasoning("done")])
     //   => TurnOutcome::Completed { final_text: "First answer." }
     // 子用例 B：Sample 1 PauseTurn("First answer.") -> Sample 2 Stop(items=[])
@@ -386,18 +396,19 @@ Expected: FAIL（当前仅发 1 次请求就结束了 turn）。
 
 1. 在 `crates/shell/src/session/turn.rs`：
    - 定义 `pub(crate) const MAX_PAUSED_TURN_CONTINUATIONS: u32 = 8;`。
-   - 在 `process_conversation_turn` 的 `loop` 前声明 `let mut paused_turn_continuations = 0u32;` 和 `let mut last_non_empty_text: Option<String> = None;`。
-   - 顶部 `inject_at_safe_point(..., false)` 返回 `Ok(true)` 时执行 `last_non_empty_text = None;`（保持 `paused_turn_continuations` 不变）。
+   - 在 `process_conversation_turn` 的 `loop` 前声明 `let mut paused_turn_continuations = 0u32;` 和 `let mut last_paused_text: Option<String> = None;`（仅在进入 `PauseTurn` 续跑时写入，避免影响非 `PauseTurn` 路径的 `TurnOutcome::Empty` 语义）。
+   - 顶部 `inject_at_safe_point(..., false)` 返回 `Ok(true)` 时执行 `last_paused_text = None;`（保持 `paused_turn_continuations` 不变）。
+   - 上下文溢出硬压缩路径（`reported_overflow_input` 空项分支与 `over_window` 分支）：若 `HardCompactAction::Continue` 触发重采样，清空 `last_paused_text = None;`。
    - `if response.items.is_empty()` 分支：
      - 定义 `let empty_or_last = |last: &Option<String>| match last { Some(text) => TurnOutcome::Completed { final_text: text.clone() }, None => TurnOutcome::Empty };`。
-     - 若 `stop_reason == Some(StopReason::PauseTurn) && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：若 `ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)` 返回 `empty_or_last(&last_non_empty_text)`；否则 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`。
-     - 否则走原 `max_turns` + `inject_at_safe_point(..., true)`：注入返回 `Ok(true)` 时清空 `last_non_empty_text = None;`、`loop_turn_count += 1; continue;`；返回 `Ok(false)` 或触及 `max_turns` 时返回 `empty_or_last(&last_non_empty_text)`。
+     - 若 `stop_reason == Some(StopReason::PauseTurn) && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：若 `ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)` 返回 `empty_or_last(&last_paused_text)`；否则 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`。
+     - 否则走原 `max_turns` + `inject_at_safe_point(..., true)`：注入返回 `Ok(true)` 时清空 `last_paused_text = None;`、`loop_turn_count += 1; continue;`；返回 `Ok(false)` 或触及 `max_turns` 时返回 `empty_or_last(&last_paused_text)`。
    - `if tool_calls.is_empty()` 分支（已落盘非空响应）：
-     - 若 `!final_text.is_empty()` 则 `last_non_empty_text = Some(final_text.clone());`；计算 `let effective_final_text = if !final_text.is_empty() { final_text } else { last_non_empty_text.clone().unwrap_or_default() };`。
+     - 计算 `let effective_final_text = if !final_text.is_empty() { final_text.clone() } else { last_paused_text.clone().unwrap_or_default() };`（注意此处不提前更新 `last_paused_text`）。
      - 清理 `stream_dispatcher`。
-     - 若 `stop_reason == Some(StopReason::PauseTurn) && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：若 `ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)` 返回 `TurnOutcome::Completed { final_text: effective_final_text }`；否则 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`（不调用 `inject_at_safe_point(..., true)`）。
-     - 若 `stop_reason != Some(StopReason::PauseTurn)`（未触发暂停上限的常规结束），执行原 `over_window` 兜底检查（其返回与后续结束均使用 `effective_final_text`）；若 `stop_reason == Some(StopReason::PauseTurn)`（已满 8 次上限），**跳过** `over_window` 块直接进入 `ctx.max_turns` 与 `inject_at_safe_point(..., true)`（`Ok(true)` 时清空 `last_non_empty_text = None;` 后 `continue`，`Ok(false)` 返回 `TurnOutcome::Completed { final_text: effective_final_text }`）。
-   - `!tool_calls.is_empty()` 分支进入工具执行前：`paused_turn_continuations = 0; last_non_empty_text = None;`。
+     - 若 `stop_reason == Some(StopReason::PauseTurn) && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：若 `ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)` 返回 `TurnOutcome::Completed { final_text: effective_final_text }`；否则仅在 `!final_text.is_empty()` 时更新 `last_paused_text = Some(final_text);`，再执行 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`（不调用 `inject_at_safe_point(..., true)`）。
+     - 若 `stop_reason != Some(StopReason::PauseTurn)`（未触发暂停上限的常规结束），执行原 `over_window` 兜底检查（其返回与后续结束均使用 `effective_final_text`，若 `HardCompactAction::Continue` 触发则清空 `last_paused_text = None;`）；若 `stop_reason == Some(StopReason::PauseTurn)`（已满 8 次上限），**跳过** `over_window` 块直接进入 `ctx.max_turns` 与 `inject_at_safe_point(..., true)`（`Ok(true)` 时清空 `last_paused_text = None;` 后 `continue`，`Ok(false)` 返回 `TurnOutcome::Completed { final_text: effective_final_text }`）。
+   - `!tool_calls.is_empty()` 分支进入工具执行前：`paused_turn_continuations = 0; last_paused_text = None;`。
 2. 在 `crates/shell/src/subagents/manager.rs:214` 的 `mirrored_child_event` 匹配中加入 `SessionEvent::StreamStarted`。
 
 - [ ] **Step 4: Run shell tests**
@@ -422,7 +433,7 @@ git commit -m "feat(shell): resample pause_turn up to 8 times and mirror StreamS
 
 **Interfaces:**
 - Consumes: `shell` 对 `StopReason::PauseTurn` 的续跑循环与 `SessionEvent::StreamStarted` / `DisplayStarted`（来自 Task 3）
-- Produces: ACP v2 `Translator::translate_inner` 在 `SessionEvent::StreamStarted` 重置 `self.thought = None; self.assistant = None;`
+- Produces: ACP v2 `V2Events::translate_inner` 在 `SessionEvent::StreamStarted` 重置 `self.thought = None; self.assistant = None;`
 
 - [ ] **Step 1: Write failing ACP v2 tests**
 
@@ -430,7 +441,7 @@ git commit -m "feat(shell): resample pause_turn up to 8 times and mirror StreamS
 ```rust
 #[test]
 fn stream_started_opens_new_message_id_across_toolless_resamples() {
-    let mut translator = Translator::default(); // 使用现有测试构造器
+    let mut translator = V2Events::default();
     let u1 = translator.translate(&SessionEvent::StreamStarted).unwrap();
     assert!(u1.is_empty());
     let u2 = translator.translate(&SessionEvent::TextDelta { text: "Scanning...".into() }).unwrap();

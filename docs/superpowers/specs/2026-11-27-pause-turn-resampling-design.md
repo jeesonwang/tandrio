@@ -99,12 +99,13 @@
      - 在 `items_from_output` 遍历终态 `output` 时维护 `pending_phase: Option<AssistantPhase>`（每次 flush 时一并消费重置）：
        - 仅当 `tool_calls.is_empty() && !text.is_empty() && pending_phase != item_phase` 时，在遇到新的 `"message"` item 前先调用 `flush_assistant` 将前一段落定为独立无工具 `AssistantItem`，再开始累积新段并记录 `pending_phase = item_phase`。
        - 若 `tool_calls` 已非空（例如 `[function_call, message]` 或夹带工具调用的段），**禁止**在后续 `"message"` 前提前 flush 带 `tool_calls` 的 `AssistantItem`——确保带 `tool_calls` 的 `AssistantItem` 与其后的 `ToolResult` 之间永远不会插入额外的无工具 `AssistantItem`（严格满足 `protocol::notice::tool_group_end` 不变量）。
-   - **`PauseTurn` 判定**：
-     - `ResponsesAccumulator` 记录 `end_turn: Option<bool>`（在 `response.completed` 中读取 `/response/end_turn` 的布尔值）。
+   - **SSE 事件兜底、`response.done` 与 `PauseTurn` 判定**：
+     - 在 `apply_at` 入口处理无 `event:` 行的 data-only SSE：`let event_type = if event == "message" { data.get("type").and_then(|v| v.as_str()).unwrap_or(event) } else { event };`（匹配 `SseParser` 缺省 `event: "message"` 的行为），并同步使用 `event_type` 分派所有事件。
+     - `ResponsesAccumulator` 记录 `end_turn: Option<bool>`：统一处理 `"response.completed" | "response.done"`（与 `oh-my-pi` 的 `openai-shared.ts` 对齐），根据 `/response/status` 分派终态原因（`Some("incomplete")` 映射为 `StopReason::MaxTokens`，其余为 `StopReason::Stop`），并读取 `/response/end_turn` 的布尔值。
      - 在 `into_response` 组装完 `items` 后计算最终 `stop_reason`：
        - 若 `self.stop_reason == Some(StopReason::Stop)` 且响应不含客户端 `tool_calls`（`response.tool_calls().is_empty()`）：
          - 当 `self.end_turn == Some(false)` 时，升级为 `StopReason::PauseTurn`；
-         - 或当终态 `output_items` 中包含至少一个已完成的 `"web_search_call"`（`item["type"] == "web_search_call"` 且 `status` 为 `None` 或 `Some("completed")`），且响应无可见 assistant 文本（`response.text().is_empty()`）时，升级为 `StopReason::PauseTurn`。
+         - 或当终态 `output_items` 中包含至少一个已完成的 `"web_search_call"`（`item["type"] == "web_search_call"` 且 `status` 为 `None` 或 `Some("completed")`），且响应无非空白可见 assistant 文本（`response.text().trim().is_empty()`，与 `oh-my-pi` 的 `hasVisibleAssistantContent` 一致）时，升级为 `StopReason::PauseTurn`。
    - **客户端工具调用优先**：`crates/sampler/src/actor.rs` 的 `StreamSession::into_response` 保持现有规则——只要 `!response.tool_calls().is_empty()` 且不是 `MaxTokens` / `ModelContextWindowExceeded`，统一设为 `StopReason::ToolCalls`（因此即使 `end_turn: false` 同时带了 `function_call`，也会走工具执行分支并清零暂停计数）。
 
 ### 5.3 `crates/shell`：会话循环重采样、计数上限与 `final_text` 保真
@@ -113,25 +114,25 @@
 
 1. 定义常量 `pub(crate) const MAX_PAUSED_TURN_CONTINUATIONS: u32 = 8;`，并在进入 `loop` 前初始化：
    - `let mut paused_turn_continuations = 0u32;`
-   - `let mut last_non_empty_text: Option<String> = None;`（记录当前无工具连续采样段内最近一次非空 `response.text()`）。
-2. **顶部安全点注入**：若循环顶部 `inject_at_safe_point(..., false)` 返回 `Ok(true)`（有新 user steer / agent 消息注入），清空 `last_non_empty_text = None`（注意 `paused_turn_continuations` **不**在此处清零，严格仅在工具分支清零）。
-3. **上下文溢出预判（`reported_overflow_input`）**：保持现有逻辑——当 `response.items.is_empty()` 且 `input > window` 时，`StopReason::PauseTurn` 与 `StopReason::Stop` 一样先尝试硬压缩恢复，不误消耗暂停计数。
+   - `let mut last_paused_text: Option<String> = None;`（**仅**在进入 `PauseTurn` 续跑时记录非空进度话，避免改变既有非暂停路径的 `TurnOutcome::Empty` 语义）。
+2. **顶部安全点注入**：若循环顶部 `inject_at_safe_point(..., false)` 返回 `Ok(true)`（有新 user steer / agent 消息注入），清空 `last_paused_text = None`（注意 `paused_turn_continuations` **不**在此处清零，严格仅在工具分支清零）。
+3. **上下文溢出预判（`reported_overflow_input`）**：保持现有逻辑——当 `response.items.is_empty()` 且 `input > window` 时，`StopReason::PauseTurn` 与 `StopReason::Stop` 一样先尝试硬压缩恢复，不误消耗暂停计数；当 `HardCompactAction::Continue` 触发重采样时清空 `last_paused_text = None`。
 4. **空 `response.items` 分支（`response.items.is_empty()`）**：
    - 若 `stop_reason == Some(StopReason::PauseTurn)` 且 `paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：
-     - 先检查 `if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)`：若已达上限，当 `last_non_empty_text` 为 `Some(text)` 时返回 `TurnOutcome::Completed { final_text: text }`，否则返回 `TurnOutcome::Empty`；
+     - 先检查 `if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)`：若已达上限，当 `last_paused_text` 为 `Some(text)` 时返回 `TurnOutcome::Completed { final_text: text }`，否则返回 `TurnOutcome::Empty`；
      - 未达上限则 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`（无需落盘空项，直接进入下一轮完整请求）。
-   - 若已达 8 次上限或非 `PauseTurn`：执行 `inject_at_safe_point(..., true)`；若注入了新消息则清空 `last_non_empty_text = None`、递增 `loop_turn_count` 并 `continue`；若无注入，当 `last_non_empty_text` 为 `Some(text)` 时返回 `TurnOutcome::Completed { final_text: text }`，否则返回 `TurnOutcome::Empty`。
+   - 若已达 8 次上限或非 `PauseTurn`：执行 `inject_at_safe_point(..., true)`；若注入了新消息则清空 `last_paused_text = None`、递增 `loop_turn_count` 并 `continue`；若无注入，当 `last_paused_text` 为 `Some(text)` 时返回 `TurnOutcome::Completed { final_text: text }`，否则返回 `TurnOutcome::Empty`。
 5. **非空响应落盘后无工具分支（`tool_calls.is_empty()`）**：
-   - 若当次 `!final_text.is_empty()`，更新 `last_non_empty_text = Some(final_text.clone())`；计算本段有效输出 `effective_final_text`（当 `final_text` 非空时取 `final_text`，否则回退 `last_non_empty_text.clone().unwrap_or_default()`）。
+   - 计算本轮终结兜底文本 `let effective_final_text = if !final_text.is_empty() { final_text.clone() } else { last_paused_text.clone().unwrap_or_default() };`（注意：此处**不**提前写入 `last_paused_text`，仅在确认继续 `PauseTurn` 续跑时更新）。
    - 先清理 `stream_dispatcher`。
    - 若 `stop_reason == Some(StopReason::PauseTurn)` 且 `paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS`：
      - 若 `ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit)`，直接返回 `TurnOutcome::Completed { final_text: effective_final_text }`；
-     - 否则递增 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`（**不调用** `inject_at_safe_point(..., true)`，回到 `loop` 顶部走 `inject_at_safe_point(..., false)`、预检 `auto || hard` 压缩与新 `request_id` 采样）。
+     - 否则仅当 `!final_text.is_empty()` 时更新 `last_paused_text = Some(final_text)`，再递增 `paused_turn_continuations += 1; loop_turn_count += 1; continue;`（**不调用** `inject_at_safe_point(..., true)`，回到 `loop` 顶部走 `inject_at_safe_point(..., false)`、预检 `auto || hard` 压缩与新 `request_id` 采样）。
    - 若 `stop_reason == Some(StopReason::PauseTurn)` 且已达 `MAX_PAUSED_TURN_CONTINUATIONS` 上限：
-     - **跳过** `over_window` 兜底重采样分支（确保失控暂停后端最多触发 `1 + 8 = 9` 次请求，不会因硬压缩多跑第 10 次），直接检查 `ctx.max_turns` 与 `inject_at_safe_point(..., true)`（若有外部注入则清空 `last_non_empty_text = None`、递增 `loop_turn_count` 并 `continue`；若无外部注入则返回 `TurnOutcome::Completed { final_text: effective_final_text }`）。
-   - 若非 `PauseTurn`（常规 `Stop` / `MaxTokens` 无工具）：沿用原有 `over_window` 兜底检查 + `inject_at_safe_point(..., true)`（有注入时清空 `last_non_empty_text = None`），结束时返回 `TurnOutcome::Completed { final_text: effective_final_text }`。
+     - **跳过** `over_window` 兜底重采样分支（确保失控暂停后端最多触发 `1 + 8 = 9` 次请求，不会因硬压缩多跑第 10 次），直接检查 `ctx.max_turns` 与 `inject_at_safe_point(..., true)`（若有外部注入则清空 `last_paused_text = None`、递增 `loop_turn_count` 并 `continue`；若无外部注入则返回 `TurnOutcome::Completed { final_text: effective_final_text }`）。
+   - 若非 `PauseTurn`（常规 `Stop` / `MaxTokens` 无工具）：沿用原有 `over_window` 兜底检查（若 `HardCompactAction::Continue` 触发则清空 `last_paused_text = None`）+ `inject_at_safe_point(..., true)`（有注入时清空 `last_paused_text = None`），结束时返回 `TurnOutcome::Completed { final_text: effective_final_text }`。
 6. **含工具调用分支（`!tool_calls.is_empty()`）**：
-   - 进入工具处理前执行 `paused_turn_continuations = 0; last_non_empty_text = None;`（无论正常执行工具还是因 `MaxTokens` 将截断工具标记失败，只要该轮模型产出了工具调用即重置连续无工具暂停计数与前序文本缓存）。
+   - 进入工具处理前执行 `paused_turn_continuations = 0; last_paused_text = None;`（无论正常执行工具还是因 `MaxTokens` 将截断工具标记失败，只要该轮模型产出了工具调用即重置连续无工具暂停计数与前序暂停文本缓存）。
 
 ### 5.4 `crates/shell` 子代理镜像与 `crates/tandrio` TUI 多轮无工具流式分段对齐
 
@@ -148,7 +149,7 @@
 ### 5.5 `crates/acp`：v2 流式分段与终态停止原因对齐
 
 1. **v2 `StreamStarted` 消息分段（`crates/acp/src/events/v2.rs`）**
-   - `Translator::translate_inner` 收到 `SessionEvent::StreamStarted` 时清空 `self.thought = None; self.assistant = None;`（从第 709 行无操作分支拆出），使非 `DisplayStarted` 路径与无工具 `PauseTurn` 连续采样都在每轮新采样开启新的 v2 `messageId`；当 `drain_sample` 已发 `DisplayStarted` 时，后续 `DisplayStarted` 仍按既有逻辑以服务端分配的权威 ID 覆盖。
+   - `V2Events::translate_inner` 收到 `SessionEvent::StreamStarted` 时清空 `self.thought = None; self.assistant = None;`（从第 709 行无操作分支拆出），使非 `DisplayStarted` 路径与无工具 `PauseTurn` 连续采样都在每轮新采样开启新的 v2 `messageId`；当 `drain_sample` 已发 `DisplayStarted` 时，后续 `DisplayStarted` 仍按既有逻辑以服务端分配的权威 ID 覆盖。
 2. **停止原因映射（`crates/acp/src/session.rs`、`crates/acp/src/events/v2.rs`）**
    - `StopReason::PauseTurn` 不设置 `StopCause::ProviderRefusal` / `TokenLimit` / `RequestLimit` / `Stationarity` / `Error`；无论续跑正常完成还是触及 8 次上限干净收尾，ACP v1/v2 均按 `TurnOutcome::Completed` / `Empty` 映射为 `end_turn`。
 
