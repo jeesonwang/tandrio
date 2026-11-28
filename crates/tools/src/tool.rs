@@ -562,7 +562,8 @@ impl ToolContext {
         let authority = backend.authority();
         let mut op = self.backend_operation();
         // Creating a directory entry needs no content read. Blind writes have no read grant.
-        if create_only
+        if matches!(op.phase, ReadGuardPhase::WriteOnly)
+            || create_only
             || (precondition == WritePrecondition::None
                 && self.read_guard.as_ref().is_some_and(|guard| {
                     guard.blocks_read(&self.policy_path(path), &ReadGuardPhase::Preview)

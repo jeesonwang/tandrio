@@ -667,6 +667,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confidential_write_stays_write_only_after_observer_removes_protected_alias() {
+        use crate::implementations::write_file::{WriteFileArgs, WriteFileTool};
+        use crate::{
+            FileChangeObserver, FileChangeToken, FileReadPathMode, FileReadState, PermissionPolicy,
+            PermissionRule, RuleAction, RuleTool, Tool, ToolContext,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct RemoveAlias;
+        #[async_trait]
+        impl FileChangeObserver for RemoveAlias {
+            async fn before_write(
+                &self,
+                ctx: &ToolContext,
+                path: &Path,
+            ) -> Option<FileChangeToken> {
+                let guard = ctx.read_guard.as_ref().unwrap();
+                assert!(guard.blocks_read(path, &ctx.read_phase));
+                fs::remove_file(path).unwrap();
+                assert!(!guard.blocks_read(path, &ctx.read_phase));
+                None
+            }
+            async fn after_write(&self, _: &ToolContext, _: FileChangeToken, _: bool) {}
+        }
+
+        for tracked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let protected = root.join("secret");
+            let alias = root.join("alias");
+            fs::write(&protected, "protected").unwrap();
+            std::os::unix::fs::symlink(&protected, &alias).unwrap();
+            let session = SessionPolicy {
+                policy: PermissionPolicy::compile(&[PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: RuleTool::Read,
+                    pattern: Some("secret".into()),
+                }])
+                .unwrap(),
+                ..SessionPolicy::default()
+            };
+            let mut ctx = ToolContext::new(root.clone(), CancellationToken::new())
+                .with_files(Arc::new(backend(&root)))
+                .with_guards(Some(ReadPathGuard::from_policy(&session, root)), None)
+                .with_changes(Arc::new(RemoveAlias));
+            if tracked {
+                ctx = ctx.with_file_reads(FileReadPathMode::Native, FileReadState::default());
+            }
+            let opened = Arc::new(AtomicBool::new(false));
+            crate::anchored::fault::set_before_open_for(alias.clone(), {
+                let opened = opened.clone();
+                move || opened.store(true, Ordering::SeqCst)
+            });
+            let result = WriteFileTool
+                .run(
+                    &ctx,
+                    WriteFileArgs {
+                        path: "alias".into(),
+                        content: "mine".into(),
+                    },
+                )
+                .await;
+            assert!(result.ok, "{result:?}");
+            assert!(
+                !opened.load(Ordering::SeqCst),
+                "blind commit read after the alias changed"
+            );
+            crate::anchored::fault::take_before_open(&alias);
+            assert_eq!(fs::read_to_string(&protected).unwrap(), "protected");
+            assert_eq!(fs::read_to_string(&alias).unwrap(), "mine");
+            assert!(
+                matches!(result.display, Some(crate::ToolDisplayData::Edit(edit)) if edit.prior_existence_unknown)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn conditional_create_raced_symlink_before_backend_resolve_is_occupied() {
         for pinned in [false, true] {
             for leaf in ["inside", "dangling", "outside"] {

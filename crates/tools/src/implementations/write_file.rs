@@ -89,11 +89,20 @@ impl Tool for WriteFileTool {
                 }
             }
         };
+        // Pin a blind write's access before observers or other writers can change the path.
+        let write_only_ctx = kind.is_none().then(|| {
+            ctx.clone()
+                .with_read_phase(crate::ReadGuardPhase::WriteOnly)
+        });
+        let commit_ctx = write_only_ctx.as_ref().unwrap_or(ctx);
         let key = ctx.file_read_key(&path);
         let token = ctx.observe_change_before(&path).await;
         let mut evidence = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
-        let mut write_result = match ctx.commit_text(&path, &args.content, precondition).await {
+        let mut write_result = match commit_ctx
+            .commit_text(&path, &args.content, precondition)
+            .await
+        {
             Ok(receipt) => {
                 evidence = key.and_then(|key| {
                     let digest = crate::file_read_digest(&args.content);
