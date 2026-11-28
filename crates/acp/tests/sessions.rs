@@ -846,12 +846,16 @@ async fn subprocess_resume_helper() {
     .await;
     rig.initialize().await;
     let before = rig.trace().frames.len();
-    let loaded = rig
-        .call(
+    let load_id = rig
+        .begin_call(
             "session/load",
             json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}),
         )
         .await;
+    let loaded = rig
+        .try_wait_id(&load_id, std::time::Duration::from_secs(30))
+        .await
+        .expect("subprocess session/load timed out");
     assert!(loaded["result"]["configOptions"].is_array(), "{loaded}");
     if std::env::var_os("TANDRIO_TEST_LARGE_REPLAY").is_some() {
         use base64::Engine;
