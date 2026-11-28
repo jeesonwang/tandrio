@@ -1,3 +1,4 @@
+use chat::AttachedFileRead;
 use serde::Deserialize;
 use std::path::{Component, Path};
 
@@ -107,15 +108,6 @@ pub fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, A
         let _ = events.send(SessionEvent::Notice { text });
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachedFileRead {
-    evidence: FileReadEvidence,
-    /// The committed version already present when this attachment was captured.
-    committed_digest: Option<[u8; 32]>,
-}
-
-pub(crate) type SteerFileReads = std::collections::HashMap<chat::LiveRowId, Vec<AttachedFileRead>>;
 
 pub(crate) async fn attach_for_turn(
     ctx: &super::TurnCtx,
@@ -264,27 +256,33 @@ impl AttachResult {
 }
 
 /// Replay only observed results following a visible attachment for that path.
-/// The live row IDs originate at successful chat persistence, prior to projection.
+/// The live row marks originate at successful chat persistence, prior to projection.
 pub(crate) fn request_reads(
     committed: &FileReadState,
     items: &[protocol::ConversationItem],
-    live_rows: &[(usize, chat::LiveRowId)],
+    live_rows: &[(usize, chat::LiveRequestRow)],
     ordinary: Option<(usize, &[AttachedFileRead])>,
-    steers: &SteerFileReads,
 ) -> FileReadState {
     let reads = FileReadState::default();
     reads.replace(committed.snapshot());
-    if ordinary.is_none() && steers.is_empty() {
+    if ordinary.is_none()
+        && !live_rows
+            .iter()
+            .any(|(_, row)| matches!(row, chat::LiveRequestRow::Steer(_)))
+    {
         return reads;
     }
     let mut original = std::collections::HashMap::<FileReadKey, Option<[u8; 32]>>::new();
-    let mut live = live_rows.iter().copied().peekable();
+    let mut live = live_rows.iter().peekable();
     for (index, item) in items.iter().enumerate() {
-        let id = live.next_if(|(row, _)| *row == index).map(|(_, id)| id);
+        let marker = live.next_if(|(row, _)| *row == index).map(|(_, mark)| mark);
         let attachments = ordinary
             .filter(|(row, _)| *row == index)
             .map(|(_, reads)| reads)
-            .or_else(|| steers.get(&id?).map(Vec::as_slice));
+            .or_else(|| match marker {
+                Some(chat::LiveRequestRow::Steer(reads)) => Some(reads.as_slice()),
+                _ => None,
+            });
         if let Some(attachments) = attachments {
             for attachment in attachments {
                 original.insert(
@@ -293,7 +291,8 @@ pub(crate) fn request_reads(
                 );
                 reads.apply(&attachment.evidence);
             }
-        } else if id.is_some() && !original.is_empty() {
+        } else if matches!(marker, Some(chat::LiveRequestRow::ObservedTool)) && !original.is_empty()
+        {
             let protocol::ConversationItem::ToolResult(result) = item else {
                 continue;
             };
@@ -584,9 +583,6 @@ mod tests {
     async fn compacted_request_keeps_only_verified_attachment_rows() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("data"), "disk").unwrap();
-        let chat = chat::ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
-            .await
-            .unwrap();
         let attach = attach_mentions(dir.path(), &allow_policy(), "@data");
         let mut user = protocol::ConversationItem::user("steer");
         if let protocol::ConversationItem::User(row) = &mut user {
@@ -594,12 +590,6 @@ mod tests {
             row.created_at = Some("2026-01-01T00:00:00Z".into());
             row.content.push_str(&attach.blocks[0]);
         }
-        let id = chat
-            .push_items_batch_marking_last(vec![user.clone()], true)
-            .await
-            .unwrap()
-            .unwrap();
-        let steers = SteerFileReads::from([(id, attach.reads.clone())]);
         let key = attach.reads[0].evidence.key();
         let scope =
             protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "model");
@@ -608,6 +598,13 @@ mod tests {
             (true, true, false),
             (false, false, false),
         ] {
+            let path = dir.path().join(format!("chat-{duplicate}-{keep}.jsonl"));
+            let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            chat.push_items_batch_with_steer_reads(vec![user.clone()], attach.reads.clone())
+                .await
+                .unwrap();
             if duplicate {
                 chat.push_item(user.clone()).await.unwrap();
             }
@@ -637,10 +634,46 @@ mod tests {
                 &req.items,
                 submitted.live_rows.as_slice(),
                 None,
-                &steers,
             );
             assert_eq!(reads.get(key).is_some(), expected);
+            if expected {
+                let fork = chat::ChatStateHandle::spawn_forked(
+                    dir.path().join("child.jsonl"),
+                    chat.items().await.unwrap().to_vec(),
+                )
+                .await
+                .unwrap();
+                chat.shutdown_history().await.unwrap();
+                let cold = chat::ChatStateHandle::load(path, "sys".into())
+                    .await
+                    .unwrap();
+                for actor in [fork, cold] {
+                    let submitted = actor.build_request(vec![], scope.clone()).await.unwrap();
+                    let req = submitted.request.into_builder().unwrap();
+                    assert!(req.items.iter().any(|row| row == &user));
+                    assert!(submitted.live_rows.as_slice().is_empty());
+                }
+            }
         }
+        let failed = chat::ChatStateHandle::spawn_with_writer(
+            dir.path().join("failed"),
+            tokio::io::sink(),
+            "sys".into(),
+        )
+        .await
+        .unwrap();
+        failed.push_item(user.clone()).await.unwrap();
+        assert!(failed
+            .push_items_batch_with_steer_reads(vec![user], attach.reads)
+            .await
+            .is_err());
+        assert!(failed
+            .build_request(vec![], scope)
+            .await
+            .unwrap()
+            .live_rows
+            .as_slice()
+            .is_empty());
     }
 
     #[test]

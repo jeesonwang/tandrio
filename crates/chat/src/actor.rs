@@ -1043,7 +1043,11 @@ pub(crate) async fn run(
                         binding,
                     )
                     .await
-                    .map(|()| mark_live.then(|| items.mark_last_live_row()).flatten()),
+                    .map(|()| {
+                        if mark_live {
+                            items.mark_last_live_row(crate::LiveRequestRow::ObservedTool);
+                        }
+                    }),
                 );
             }
             ChatCommand::AppendClientUser {
@@ -1135,9 +1139,22 @@ pub(crate) async fn run(
             }
             ChatCommand::PushBatch {
                 items: batch,
-                mark_live,
+                steer_reads,
                 reply,
             } => {
+                let steer = if !steer_reads.is_empty()
+                    && matches!(batch.last(), Some(ConversationItem::User(user)) if user.interjection)
+                {
+                    match crate::SteerReads::new(steer_reads, items.budget()) {
+                        Ok(reads) => Some(crate::LiveRequestRow::Steer(reads)),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let before = items.len();
                 let _ = reply.send(
                     push_batch(
@@ -1150,9 +1167,11 @@ pub(crate) async fn run(
                     )
                     .await
                     .map(|()| {
-                        (mark_live && items.len() > before)
-                            .then(|| items.mark_last_live_row())
-                            .flatten()
+                        if items.len() > before {
+                            if let Some(row) = steer {
+                                items.mark_last_live_row(row);
+                            }
+                        }
                     }),
                 );
             }
@@ -2444,7 +2463,7 @@ async fn repair_and_build(
     let live_rows = crate::commands::LiveRequestRows::collect(
         selected
             .enumerate()
-            .filter_map(|(row, index)| Some((row + usize::from(insert), items.live_id(index)?))),
+            .filter_map(|(row, index)| Some((row + usize::from(insert), items.live_row(index)?))),
         items.budget(),
     )?;
     let request = protocol::RequestBuilder::copy_model_context(

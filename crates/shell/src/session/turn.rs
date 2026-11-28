@@ -25,9 +25,7 @@ use tools::{
 
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{
-    attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult, SteerFileReads,
-};
+use super::mentions::{attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
@@ -693,7 +691,6 @@ async fn inject_at_safe_point(
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
     close_if_empty: bool,
-    steer_reads: &mut SteerFileReads,
 ) -> Result<bool, TurnOutcome> {
     let injected = if let Some(drainer) = &ctx.inbox_drainer {
         let user_injected = super::steer::inject_pending_steers_with_empty_pause(
@@ -701,7 +698,6 @@ async fn inject_at_safe_point(
             target,
             cancel,
             false,
-            steer_reads,
             !close_if_empty,
         )
         .await?;
@@ -721,12 +717,7 @@ async fn inject_at_safe_point(
         let mut any_injected = user_injected || agent_injected > 0;
         if close_if_empty && !any_injected {
             let late_user = super::steer::inject_pending_steers_with_empty_pause(
-                ctx,
-                target,
-                cancel,
-                true,
-                steer_reads,
-                true,
+                ctx, target, cancel, true, true,
             )
             .await?;
             if late_user {
@@ -739,8 +730,7 @@ async fn inject_at_safe_point(
         }
         any_injected
     } else {
-        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty, steer_reads)
-            .await?
+        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?
     };
     if injected {
         identical_tool_calls.reset();
@@ -876,7 +866,6 @@ pub(crate) async fn process_conversation_turn(
         AttachResult::default()
     };
 
-    let mut steer_reads = SteerFileReads::new();
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
     let mut paused_turn_continuations = 0u32;
@@ -888,16 +877,7 @@ pub(crate) async fn process_conversation_turn(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
-        match inject_at_safe_point(
-            &ctx,
-            &target,
-            &cancel,
-            &mut identical_tool_calls,
-            false,
-            &mut steer_reads,
-        )
-        .await
-        {
+        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
             Ok(true) => {
                 last_paused_text = None;
             }
@@ -953,7 +933,6 @@ pub(crate) async fn process_conversation_turn(
             &req.items,
             chat_request.live_rows.as_slice(),
             attachment_row.map(|row| (row, attached.reads.as_slice())),
-            &steer_reads,
         );
         let (token_estimate, images_omitted) =
             match budget_filtered_request(&mut req, ctx.accepts_images) {
@@ -1252,15 +1231,8 @@ pub(crate) async fn process_conversation_turn(
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                 return empty_or_last_paused(&last_paused_text);
             }
-            match inject_at_safe_point(
-                &ctx,
-                &target,
-                &cancel,
-                &mut identical_tool_calls,
-                true,
-                &mut steer_reads,
-            )
-            .await
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
             {
                 Ok(true) => {
                     last_paused_text = None;
@@ -1396,15 +1368,8 @@ pub(crate) async fn process_conversation_turn(
                     final_text: effective_final_text,
                 };
             }
-            match inject_at_safe_point(
-                &ctx,
-                &target,
-                &cancel,
-                &mut identical_tool_calls,
-                true,
-                &mut steer_reads,
-            )
-            .await
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
             {
                 Ok(true) => {
                     last_paused_text = None;

@@ -3210,6 +3210,7 @@ async fn remote_file_operations_do_not_use_host_paths() {
                 release: release.clone(),
                 events: events(vec![]),
             },
+            ScriptedResponse::Events(events(vec![])),
             ScriptedResponse::Events(events(calls)),
             ScriptedResponse::Events(events(vec![])),
         ]);
@@ -3256,7 +3257,15 @@ async fn remote_file_operations_do_not_use_host_paths() {
             first.completion.await.unwrap(),
             shell::TurnOutcome::Completed { .. }
         ));
+        let second = handle
+            .submit_prompt("edit the file described by the steer".into())
+            .unwrap();
+        assert!(matches!(
+            second.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
         let requests = probe.captured_requests();
+        assert!(requests[2].items.iter().any(|item| matches!(item, ConversationItem::User(row) if row.interjection && row.content.contains("inspect @edit"))));
         let users: Vec<_> = requests[1]
             .items
             .iter()

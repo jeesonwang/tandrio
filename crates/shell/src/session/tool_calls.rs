@@ -648,7 +648,7 @@ fn lock_shared_path_key(
 ) -> MutationLockKey {
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
-            if !raw.is_empty() {
+            if !raw.is_empty() || *key == "target_directory" {
                 let path = resolve_path(cwd, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
@@ -1036,6 +1036,7 @@ impl StreamToolDispatcher {
                         &worker_cancel,
                         &worker_tools,
                         &worker_reads,
+                        false,
                     );
                     tokio::pin!(preflight);
                     tokio::select! {
@@ -1257,9 +1258,13 @@ impl StreamToolDispatcher {
             slots.push(slot);
         }
 
-        let reconciled_names: Vec<String> = reconciled
-            .iter()
-            .map(|item| item.call.name.clone())
+        let mut selected: Vec<_> = reconciled
+            .into_iter()
+            .map(|item| SelectedCall {
+                call: item.call,
+                early: item.early_state,
+                automatic_only: false,
+            })
             .collect();
         let done_rx = self
             .done_rx
@@ -1272,154 +1277,17 @@ impl StreamToolDispatcher {
             done_rx,
         };
 
-        let mut force_cancel = false;
-        let mut stop = false;
-
-        for (index, mut item) in reconciled.into_iter().enumerate() {
-            match item.early_state.take() {
-                Some(EarlyState::Ready(executed)) => {
-                    coord.finish_once(index, executed).await;
-                }
-                Some(EarlyState::Running {
-                    lock_key,
-                    handle,
-                    lock_releaser,
-                }) => {
-                    coord.slots[index].lock_key = lock_key;
-                    coord.slots[index].mutating = false;
-                    coord.slots[index].lock_releaser = lock_releaser;
-                    coord.slots[index].handle = Some(handle);
-                }
-                Some(EarlyState::Rejected { tool_name }) => {
-                    stop = true;
-                    let denied = coord.slots[index]
-                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
-                    coord.finish_once(index, denied).await;
-                    for (rest, name) in reconciled_names.iter().enumerate().skip(index + 1) {
-                        let skipped = coord.slots[rest].mcp_terminal(
-                            InvocationOutcome::Skipped,
-                            skipped_after_rejection_message(name),
-                        );
-                        coord.finish_once(rest, skipped).await;
-                    }
-                    break;
-                }
-                Some(EarlyState::Cancelled) => {
-                    force_cancel = true;
-                    let executed =
-                        coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                    coord.finish_once(index, executed).await;
-                    finish_unstarted(
-                        &mut coord,
-                        index + 1,
-                        InvocationOutcome::Cancelled,
-                        "cancelled",
-                    )
-                    .await;
-                    break;
-                }
-                None | Some(EarlyState::NotPreflighted) => {
-                    if !coord
-                        .before_edit(index, &item.call, &self.tools, &self.reads)
-                        .await
-                    {
-                        force_cancel = true;
-                        finish_unstarted(
-                            &mut coord,
-                            index,
-                            InvocationOutcome::Cancelled,
-                            "cancelled",
-                        )
-                        .await;
-                        break;
-                    }
-                    let display_id = coord.slots[index].display_id.clone();
-                    let preflight = preflight_one(
-                        &item.call,
-                        &display_id,
-                        &self.ctx,
-                        &self.batch_cancel,
-                        &self.tools,
-                        &self.reads,
-                    );
-                    tokio::pin!(preflight);
-                    let outcome = loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut preflight => break result,
-                            Some(completion) = coord.done_rx.recv() => {
-                                coord.apply_completion(completion).await;
-                            }
-                        }
-                    };
-
-                    match outcome {
-                        Preflight::Ready(executed) => coord.finish_once(index, executed).await,
-                        Preflight::Cancelled => {
-                            force_cancel = true;
-                            let executed = coord.slots[index]
-                                .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                            coord.finish_once(index, executed).await;
-                            finish_unstarted(
-                                &mut coord,
-                                index + 1,
-                                InvocationOutcome::Cancelled,
-                                "cancelled",
-                            )
-                            .await;
-                            break;
-                        }
-                        Preflight::Rejected { tool_name } => {
-                            stop = true;
-                            let denied = coord.slots[index].mcp_terminal(
-                                InvocationOutcome::Denied,
-                                user_rejected_message(&tool_name),
-                            );
-                            coord.finish_once(index, denied).await;
-                            for (rest, name) in reconciled_names.iter().enumerate().skip(index + 1)
-                            {
-                                let skipped = coord.slots[rest].mcp_terminal(
-                                    InvocationOutcome::Skipped,
-                                    skipped_after_rejection_message(name),
-                                );
-                                coord.finish_once(rest, skipped).await;
-                            }
-                            break;
-                        }
-                        Preflight::Run(prepared) => {
-                            let ordered_todo = prepared.call.name == "todo_write";
-                            let ask_user = prepared.call.name == "ask_user";
-                            coord.slots[index].lock_key = prepared.lock_key.clone();
-                            let (handle, lock_releaser, mutating) = spawn_prepared_call(
-                                &self.ctx,
-                                &self.batch_cancel,
-                                &self.tools,
-                                &self.done_tx,
-                                &self.running_handles,
-                                prepared,
-                            );
-                            coord.slots[index].mutating = mutating;
-                            coord.slots[index].lock_releaser = lock_releaser;
-                            coord.slots[index].handle = Some(handle);
-                            if ordered_todo || ask_user {
-                                coord.wait_for_slot(index).await;
-                            }
-                            if ask_user && slot_pauses(&coord.slots[index]) {
-                                finish_unstarted(
-                                    &mut coord,
-                                    index + 1,
-                                    InvocationOutcome::Skipped,
-                                    "skipped until the user answers",
-                                )
-                                .await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let end = coord
+            .dispatch_selected(
+                &mut selected,
+                &self.tools,
+                &self.reads,
+                &self.done_tx,
+                &self.running_handles,
+            )
+            .await;
+        let force_cancel = end == DispatchEnd::Cancelled;
+        let stop = end == DispatchEnd::Rejected;
         drop(self.done_tx);
         coord.wait_remaining(&self.batch_cancel, force_cancel).await;
         persist_slots(
@@ -1543,91 +1411,19 @@ pub(crate) async fn execute_batch_with_reads(
             }
         }
 
-        let mut force_cancel = false;
-        let mut stop = false;
-        for (index, call) in calls.iter().enumerate() {
-            if !coord.before_edit(index, call, tools, &reads).await {
-                force_cancel = true;
-                finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled")
-                    .await;
-                break;
-            }
-
-            let display_id = coord.slots[index].display_id.clone();
-            let preflight = preflight_one(call, &display_id, ctx, cancel, tools, &reads);
-            tokio::pin!(preflight);
-            let outcome = loop {
-                tokio::select! {
-                    biased;
-                    result = &mut preflight => break result,
-                    Some(completion) = coord.done_rx.recv() => {
-                        coord.apply_completion(completion).await;
-                    }
-                }
-            };
-
-            match outcome {
-                Preflight::Ready(executed) => coord.finish_once(index, executed).await,
-                Preflight::Cancelled => {
-                    force_cancel = true;
-                    let executed =
-                        coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                    coord.finish_once(index, executed).await;
-                    finish_unstarted(
-                        &mut coord,
-                        index + 1,
-                        InvocationOutcome::Cancelled,
-                        "cancelled",
-                    )
-                    .await;
-                    break;
-                }
-                Preflight::Rejected { tool_name } => {
-                    stop = true;
-                    let denied = coord.slots[index]
-                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
-                    coord.finish_once(index, denied).await;
-                    #[allow(clippy::needless_range_loop)]
-                    for rest in index + 1..calls.len() {
-                        let skipped = coord.slots[rest].mcp_terminal(
-                            InvocationOutcome::Skipped,
-                            skipped_after_rejection_message(&calls[rest].name),
-                        );
-                        coord.finish_once(rest, skipped).await;
-                    }
-                    break;
-                }
-                Preflight::Run(prepared) => {
-                    let ordered_todo = prepared.call.name == "todo_write";
-                    let ask_user = prepared.call.name == "ask_user";
-                    coord.slots[index].lock_key = prepared.lock_key.clone();
-                    let (handle, lock_releaser, mutating) = spawn_prepared_call(
-                        ctx,
-                        cancel,
-                        tools,
-                        &done_tx,
-                        &running_handles,
-                        prepared,
-                    );
-                    coord.slots[index].mutating = mutating;
-                    coord.slots[index].lock_releaser = lock_releaser;
-                    coord.slots[index].handle = Some(handle);
-                    if ordered_todo || ask_user {
-                        coord.wait_for_slot(index).await;
-                    }
-                    if ask_user && slot_pauses(&coord.slots[index]) {
-                        finish_unstarted(
-                            &mut coord,
-                            index + 1,
-                            InvocationOutcome::Skipped,
-                            "skipped until the user answers",
-                        )
-                        .await;
-                        break;
-                    }
-                }
-            }
-        }
+        let mut selected: Vec<_> = calls
+            .into_iter()
+            .map(|call| SelectedCall {
+                call,
+                early: None,
+                automatic_only: false,
+            })
+            .collect();
+        let end = coord
+            .dispatch_selected(&mut selected, tools, &reads, &done_tx, &running_handles)
+            .await;
+        let force_cancel = end == DispatchEnd::Cancelled;
+        let stop = end == DispatchEnd::Rejected;
         drop(done_tx);
         coord.wait_remaining(cancel, force_cancel).await;
         return persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await;
@@ -1730,62 +1526,240 @@ struct Coordinator<'a> {
     done_rx: mpsc::UnboundedReceiver<Completion>,
 }
 
-impl Coordinator<'_> {
-    async fn before_edit(
-        &mut self,
-        index: usize,
-        call: &ToolCall,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchEnd {
+    Complete,
+    Cancelled,
+    Rejected,
+}
+
+struct SelectedCall {
+    call: ToolCall,
+    early: Option<EarlyState>,
+    automatic_only: bool,
+}
+
+impl SelectedCall {
+    fn edit_keys(
+        &self,
+        ctx: &TurnCtx,
         tools: &tools::ToolSnapshot,
         reads: &BatchFileReads,
-    ) -> bool {
-        if self.cancel.is_cancelled() {
-            return false;
+    ) -> Option<(MutationLockKey, Option<MutationLockKey>)> {
+        if !matches!(self.early, None | Some(EarlyState::NotPreflighted))
+            || !is_edit_tool(&self.call.name)
+        {
+            return None;
         }
-        let Some(tool) = tools.get(&call.name) else {
-            return true;
-        };
+        let tool = tools.get(&self.call.name)?;
         if tool.origin != ToolOrigin::Builtin || !is_edit_tool(tool.tool.id()) {
-            return true;
+            return None;
         }
-        let Ok(args) = parse_tool_arguments(&call.arguments) else {
-            return true;
-        };
-        let logical_edit = logical_operation(self.ctx, false);
-        let key = mutation_lock_key(&tool, &self.ctx.cwd, &args, logical_edit);
-        // A split editor can read a lexical workspace alias while the disk edit
-        // locks its canonical target. Both operations share the lexical read key.
-        let editor_key = (!logical_edit
-            && reads.mode == FileReadPathMode::Logical
-            && logical_operation(self.ctx, true))
-        .then(|| mutation_lock_key(&tool, &self.ctx.cwd, &args, true));
-        for prior in 0..index {
-            let slot = &self.slots[prior];
+        let args = parse_tool_arguments(&self.call.arguments).ok()?;
+        let logical = logical_operation(ctx, false);
+        let key = mutation_lock_key(&tool, &ctx.cwd, &args, logical);
+        // A split editor reads lexical aliases while disk writes lock canonical paths.
+        let editor =
+            (!logical && reads.mode == FileReadPathMode::Logical && logical_operation(ctx, true))
+                .then(|| mutation_lock_key(&tool, &ctx.cwd, &args, true));
+        Some((key, editor))
+    }
+}
+
+impl Coordinator<'_> {
+    fn edit_ready(
+        &mut self,
+        index: usize,
+        key: &MutationLockKey,
+        editor: Option<&MutationLockKey>,
+        reads: &BatchFileReads,
+    ) -> bool {
+        for slot in &mut self.slots[..index] {
             let same_editor_path = slot.name == "read_file"
-                && editor_key
-                    .as_ref()
-                    .is_some_and(|key| slot.lock_key.conflicts_with_edit(key));
-            if !slot.lock_key.conflicts_with_edit(&key) && !same_editor_path {
+                && editor.is_some_and(|key| slot.lock_key.conflicts_with_edit(key));
+            if !slot.lock_key.conflicts_with_edit(key) && !same_editor_path {
                 continue;
             }
-            while !self.slots[prior].finished {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => return false,
-                    Some(completion) = self.done_rx.recv() => self.apply_completion(completion).await,
-                }
+            if !slot.finished {
+                return false;
             }
-            if !self.slots[prior].applied {
-                if let Some(proof) = self.slots[prior]
+            if !slot.applied {
+                if let Some(proof) = slot
                     .outcome
                     .as_ref()
                     .and_then(|result| result.evidence.as_ref())
                 {
                     reads.state.apply(proof);
                 }
-                self.slots[prior].applied = true;
+                slot.applied = true;
             }
         }
-        !self.cancel.is_cancelled()
+        true
+    }
+
+    /// Admit edits in sample order. Only individually auto-authorized edits
+    /// may pass a waiting edit, and only across disjoint active and queued paths.
+    async fn next_selected(
+        &mut self,
+        pending: &mut std::collections::VecDeque<usize>,
+        selected: &mut [SelectedCall],
+        tools: &tools::ToolSnapshot,
+        reads: &BatchFileReads,
+    ) -> Option<usize> {
+        let first = *pending.front()?;
+        loop {
+            // Early worker handles are reattached even on cancellation so the
+            // coordinator harvests and releases them through the normal path.
+            let Some((key, editor)) = selected[first].edit_keys(self.ctx, tools, reads) else {
+                return pending.pop_front();
+            };
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            if self.edit_ready(first, &key, editor.as_ref(), reads) {
+                return pending.pop_front();
+            }
+            if !tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => false,
+                published = self.ctx.permission.wait_child_publication() => published,
+            } {
+                return None;
+            }
+            for (pos, &index) in pending.iter().enumerate() {
+                let current = &mut selected[index];
+                let Some((key, editor)) = current.edit_keys(self.ctx, tools, reads) else {
+                    break;
+                };
+                let Ok(admission) = classify_call(&current.call, self.ctx, tools) else {
+                    break;
+                };
+                if !admission.automatic(self.ctx, &current.call.name) {
+                    break;
+                }
+                self.slots[index].lock_key = key.clone();
+                if pos > 0 && self.edit_ready(index, &key, editor.as_ref(), reads) {
+                    for &crossed in pending.iter().take(pos + 1) {
+                        selected[crossed].automatic_only = true;
+                    }
+                    return pending.remove(pos);
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                Some(done) = self.done_rx.recv() => self.apply_completion(done).await,
+            }
+        }
+    }
+
+    async fn dispatch_selected(
+        &mut self,
+        selected: &mut [SelectedCall],
+        tools: &tools::ToolSnapshot,
+        reads: &BatchFileReads,
+        done_tx: &mpsc::UnboundedSender<Completion>,
+        running_handles: &RunningHandles,
+    ) -> DispatchEnd {
+        let mut pending = (0..selected.len()).collect();
+        while let Some(index) = self
+            .next_selected(&mut pending, selected, tools, reads)
+            .await
+        {
+            let current = &mut selected[index];
+            let outcome = match current.early.take() {
+                Some(EarlyState::Ready(result)) => Preflight::Ready(result),
+                Some(EarlyState::Running {
+                    lock_key,
+                    handle,
+                    lock_releaser,
+                }) => {
+                    let slot = &mut self.slots[index];
+                    slot.lock_key = lock_key;
+                    slot.lock_releaser = lock_releaser;
+                    slot.handle = Some(handle);
+                    continue;
+                }
+                Some(EarlyState::Rejected { tool_name }) => Preflight::Rejected { tool_name },
+                Some(EarlyState::Cancelled) => Preflight::Cancelled,
+                None | Some(EarlyState::NotPreflighted) => {
+                    let display_id = self.slots[index].display_id.clone();
+                    let preflight = preflight_one(
+                        &current.call,
+                        &display_id,
+                        self.ctx,
+                        self.cancel,
+                        tools,
+                        reads,
+                        current.automatic_only,
+                    );
+                    tokio::pin!(preflight);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut preflight => break result,
+                            Some(done) = self.done_rx.recv() => self.apply_completion(done).await,
+                        }
+                    }
+                }
+            };
+            match outcome {
+                Preflight::Ready(result) => self.finish_once(index, result).await,
+                Preflight::Cancelled => {
+                    finish_unstarted(self, 0, InvocationOutcome::Cancelled, "cancelled").await;
+                    return DispatchEnd::Cancelled;
+                }
+                Preflight::Rejected { tool_name } => {
+                    let denied = self.slots[index]
+                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                    self.finish_once(index, denied).await;
+                    for rest in pending {
+                        let slot = &self.slots[rest];
+                        let skipped = slot.mcp_terminal(
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&slot.name),
+                        );
+                        self.finish_once(rest, skipped).await;
+                    }
+                    return DispatchEnd::Rejected;
+                }
+                Preflight::Run(prepared) => {
+                    let ordered_todo = prepared.call.name == "todo_write";
+                    let ask_user = prepared.call.name == "ask_user";
+                    let slot = &mut self.slots[index];
+                    slot.lock_key = prepared.lock_key.clone();
+                    let (handle, lock_releaser, mutating) = spawn_prepared_call(
+                        self.ctx,
+                        self.cancel,
+                        tools,
+                        done_tx,
+                        running_handles,
+                        prepared,
+                    );
+                    slot.mutating = mutating;
+                    slot.lock_releaser = lock_releaser;
+                    slot.handle = Some(handle);
+                    if ordered_todo || ask_user {
+                        self.wait_for_slot(index).await;
+                    }
+                    if ask_user && slot_pauses(&self.slots[index]) {
+                        finish_unstarted(
+                            self,
+                            index + 1,
+                            InvocationOutcome::Skipped,
+                            "skipped until the user answers",
+                        )
+                        .await;
+                        return DispatchEnd::Complete;
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            finish_unstarted(self, 0, InvocationOutcome::Cancelled, "cancelled").await;
+            return DispatchEnd::Cancelled;
+        }
+        DispatchEnd::Complete
     }
 
     async fn wait_for_slot(&mut self, index: usize) {
@@ -2049,49 +2023,61 @@ pub(crate) fn evaluate_effective_policy(
     (evaluated, None)
 }
 
-async fn preflight_one(
-    call: &ToolCall,
-    display_id: &str,
-    ctx: &TurnCtx,
-    cancel: &CancellationToken,
-    tools: &tools::ToolSnapshot,
-    reads: &BatchFileReads,
-) -> Preflight {
-    let published = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => false,
-        published = ctx.permission.wait_child_publication() => published,
-    };
-    if !published {
-        return Preflight::Cancelled;
-    }
-    let args: serde_json::Value = match parse_tool_arguments(&call.arguments) {
-        Ok(args) => args,
-        Err(message) => {
-            return Preflight::Ready(ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Failed,
-                message,
-            ));
-        }
-    };
+struct CallAdmission {
+    registered: RegisteredTool,
+    invocation: PreparedInvocation,
+    args: serde_json::Value,
+    accesses: Vec<ToolAccess>,
+    evaluated: PolicyEvaluation,
+    grant: Option<tools::PermissionGrant>,
+    remembered_allow: bool,
+    effective_policy: SessionPolicy,
+}
 
-    let Some(registered) = tools.get(&call.name) else {
-        return Preflight::Ready(ExecutedCall::terminal(
+impl CallAdmission {
+    fn automatic(&self, ctx: &TurnCtx, name: &str) -> bool {
+        let bypass = ctx.permission.bypass();
+        let forced_ask = matches!(self.evaluated.verdict, Some(PolicyVerdict::Ask(_))) && !bypass;
+        matches!(self.evaluated.verdict, Some(PolicyVerdict::Allow))
+            || self.remembered_allow
+            || (!forced_ask
+                && (is_auto_allow(name)
+                    || bypass
+                    || (ctx.permission.accept_edits() && is_edit_tool(name))
+                    || self
+                        .grant
+                        .as_ref()
+                        .is_some_and(|grant| ctx.permission.is_granted(grant))))
+    }
+}
+
+fn classify_call(
+    call: &ToolCall,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+) -> Result<CallAdmission, Box<ExecutedCall>> {
+    let args = parse_tool_arguments(&call.arguments).map_err(|message| {
+        Box::new(ExecutedCall::terminal(
+            &call.name,
+            InvocationOutcome::Failed,
+            message,
+        ))
+    })?;
+    let registered = tools.get(&call.name).ok_or_else(|| {
+        Box::new(ExecutedCall::terminal(
             &call.name,
             InvocationOutcome::Failed,
             format!("unknown tool: {}", call.name),
-        ));
-    };
-    let prepared = match registered.prepare_access(&ctx.cwd, args.clone()) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            return Preflight::Ready(
+        ))
+    })?;
+    let prepared = registered
+        .prepare_access(&ctx.cwd, args.clone())
+        .map_err(|error| {
+            Box::new(
                 ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, error.to_string())
                     .with_mcp_identity(&registered.origin, &args, false),
-            );
-        }
-    };
+            )
+        })?;
     let invocation = prepared.invocation;
     let args = match &invocation {
         PreparedInvocation::ToolArgs(value) => value.clone(),
@@ -2105,12 +2091,11 @@ async fn preflight_one(
     let (evaluated, denied) =
         evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
     if let Some(reason) = denied {
-        return Preflight::Ready(
+        return Err(Box::new(
             ExecutedCall::terminal(&call.name, InvocationOutcome::Denied, reason)
                 .with_mcp_identity(&registered.origin, &args, false),
-        );
+        ));
     }
-    let verdict = evaluated.verdict.clone();
 
     let grant = grant_for_registered_mode(&ctx.cwd, &registered, &args, logical);
     let remembered = grant.as_ref().map(|grant| {
@@ -2124,19 +2109,70 @@ async fn preflight_one(
         ctx.permission.remembered_decision(&scope)
     });
     if matches!(remembered, Some(Some(PermissionDecision::Deny))) {
-        return Preflight::Ready(
+        return Err(Box::new(
             ExecutedCall::terminal(
                 &call.name,
                 InvocationOutcome::Denied,
                 "permission denied: remembered rejection",
             )
             .with_mcp_identity(&registered.origin, &args, false),
-        );
+        ));
     }
 
+    Ok(CallAdmission {
+        effective_policy,
+        registered,
+        invocation,
+        args,
+        accesses,
+        evaluated,
+        grant,
+        remembered_allow: matches!(remembered, Some(Some(PermissionDecision::Allow))),
+    })
+}
+
+async fn preflight_one(
+    call: &ToolCall,
+    display_id: &str,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+    reads: &BatchFileReads,
+    automatic_only: bool,
+) -> Preflight {
+    let published = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        published = ctx.permission.wait_child_publication() => published,
+    };
+    if !published {
+        return Preflight::Cancelled;
+    }
+    let admission = match classify_call(call, ctx, tools) {
+        Ok(admission) => admission,
+        Err(result) => return Preflight::Ready(*result),
+    };
+    // A later edit may already have executed. If permissions changed, retry
+    // this edit in a fresh batch where a human decision can fence later calls.
+    let permission_changed = || {
+        Preflight::Ready(ExecutedCall::terminal(
+            &call.name,
+            InvocationOutcome::Denied,
+            "permission changed while this edit was waiting; retry the edit",
+        ))
+    };
+    if automatic_only && !admission.automatic(ctx, &call.name) {
+        return permission_changed();
+    }
+    let registered = &admission.registered;
+    let args = &admission.args;
+    let accesses = &admission.accesses;
+    let standalone_read = call.name == "read_file" && registered.origin == ToolOrigin::Builtin;
+    let effective_policy = &admission.effective_policy;
+    let logical = effective_policy.policy.uses_remote_paths();
     let tool_ctx = guarded_context(
         ctx,
-        &effective_policy,
+        effective_policy,
         cancel,
         None,
         ReadGuardPhase::Preview,
@@ -2167,7 +2203,7 @@ async fn preflight_one(
                     &call.name,
                     error.tool_result(&call.name),
                     &registered.origin,
-                    &args,
+                    args,
                 ))
             }
         }
@@ -2175,42 +2211,36 @@ async fn preflight_one(
         None
     };
     let preview =
-        permission_preview_for_checked(&tool_ctx, display_id, &registered, &args, checked.as_ref())
+        permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
             .await;
     let summary = preview.summary.clone();
-    let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
-    let decision = match &verdict {
-        Some(PolicyVerdict::Allow) => PermissionDecision::Allow,
-        _ => {
-            let remembered_allow = matches!(remembered, Some(Some(PermissionDecision::Allow)));
-            let auto = remembered_allow
-                || (!forced_ask
-                    && (is_auto_allow(&call.name)
-                        || ctx.permission.bypass()
-                        || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
-                        || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g))));
-            if auto {
-                PermissionDecision::Allow
-            } else {
-                let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-                    call_id: display_id.to_string(),
-                    phase: InvocationPhase::AwaitingPermission,
-                });
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                    decision = ctx.permission.request_preview(&call.name, &preview, grant.clone()) => {
-                        if cancel.is_cancelled() {
-                            PermissionDecision::Cancelled
-                        } else {
-                            decision
-                        }
-                    }
-                }
+    let decision = if admission.automatic(ctx, &call.name) {
+        PermissionDecision::Allow
+    } else if automatic_only {
+        return permission_changed();
+    } else {
+        let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+            call_id: display_id.to_string(),
+            phase: InvocationPhase::AwaitingPermission,
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PermissionDecision::Cancelled,
+            decision = ctx.permission.request_preview(&call.name, &preview, admission.grant.clone()) => {
+                if cancel.is_cancelled() { PermissionDecision::Cancelled } else { decision }
             }
         }
     };
 
+    let CallAdmission {
+        registered,
+        invocation,
+        args,
+        accesses,
+        evaluated,
+        grant,
+        ..
+    } = admission;
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
             reads: reads.clone(),
@@ -2882,7 +2912,6 @@ async fn push_tool_result(
     ctx.chat
         .push_tool_result_marked(item, binding, evidence.is_some())
         .await
-        .map(|_| ())
 }
 
 fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
@@ -5114,6 +5143,7 @@ mod tests {
         for (name, args, overlaps) in [
             ("read_file", r#"{"target_file":"src/a"}"#, true),
             ("list_dir", r#"{"target_directory":"src"}"#, true),
+            ("list_dir", r#"{"target_directory":""}"#, true),
             ("grep", r#"{"path":"src"}"#, true),
             ("list_dir", r#"{"target_directory":"src2"}"#, false),
             ("write_file", r#"{"path":"src/b"}"#, false),
@@ -5130,19 +5160,37 @@ mod tests {
     #[tokio::test]
     async fn same_batch_edit_waits_for_conflicts_and_respects_cancel() {
         for persisted in [false, true] {
-            for interrupt in [false, true] {
+            for (interrupt, interactive, tighten) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
                 for directory_slot in [false, true] {
                     let dir = tempfile::tempdir().unwrap();
                     let root = dir.path().canonicalize().unwrap();
                     std::fs::create_dir(root.join("src")).unwrap();
                     std::fs::write(root.join("src/a"), "old").unwrap();
-                    let permission = Arc::new(ScriptedPermission::new([
-                        PermissionDecision::Allow,
-                        PermissionDecision::Allow,
-                    ]));
-                    let (ctx, chat, mut events) =
-                        turn_ctx_with_events(root.clone(), permission.clone(), empty_policy())
-                            .await;
+                    let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
+                    permission.set_accept_edits(true);
+                    let mut ask = empty_policy();
+                    ask.policy = PermissionPolicy::compile(&[PermissionRule {
+                        action: RuleAction::Ask,
+                        tool: RuleTool::Edit,
+                        pattern: Some("**/src/**".into()),
+                    }])
+                    .unwrap();
+                    let policy = if interactive {
+                        ask.clone()
+                    } else {
+                        empty_policy()
+                    };
+                    let (mut ctx, chat, mut events) =
+                        turn_ctx_with_events(root.clone(), permission.clone(), policy).await;
+                    let live_policy = Arc::new(std::sync::RwLock::new(empty_policy()));
+                    if tighten {
+                        ctx.live_root_policy = Some(live_policy.clone());
+                    }
                     let snapshot = ctx.bridge.snapshot();
                     // Pin the prior slot at execution admission. A disjoint write can still complete.
                     let gate = ctx
@@ -5159,14 +5207,14 @@ mod tests {
                     let calls = vec![
                         source,
                         tool_call(
-                            "disjoint",
-                            "write_file",
-                            r#"{"path":"other","content":"X"}"#,
-                        ),
-                        tool_call(
                             "edit",
                             "write_file",
                             &serde_json::json!({"path":target,"content":"new"}).to_string(),
+                        ),
+                        tool_call(
+                            "disjoint",
+                            "write_file",
+                            r#"{"path":"other","content":"X"}"#,
                         ),
                     ];
                     let token = CancellationToken::new();
@@ -5213,20 +5261,84 @@ mod tests {
                         }
                         tokio::spawn(dispatcher.finish_batch(calls))
                     };
+                    if interactive {
+                        // A requires a human decision even in accept-edits mode. Once its
+                        // read finishes, rejecting A must still skip auto-authorized B.
+                        timeout(Duration::from_secs(5), async {
+                            while let Some(event) = events.recv().await {
+                                if matches!(
+                                    event,
+                                    SessionEvent::ToolPhaseChanged {
+                                        phase: protocol::InvocationPhase::WaitingForExecution,
+                                        ..
+                                    }
+                                ) {
+                                    return;
+                                }
+                            }
+                            panic!("missing prior slot");
+                        })
+                        .await
+                        .unwrap();
+                        drop(gate);
+                        assert!(matches!(
+                            timeout(Duration::from_secs(5), job).await.unwrap().unwrap(),
+                            ToolBatch::Stop(TurnOutcome::PermissionDenied)
+                        ));
+                        assert_eq!(permission.seen.lock().unwrap().len(), 1);
+                        assert!(!root.join("other").exists());
+                        let items = chat.items().await.unwrap();
+                        let results: Vec<_> = items
+                            .iter()
+                            .filter_map(|item| match item {
+                                ConversationItem::ToolResult(result) => {
+                                    Some((result.tool_call_id.as_str(), result.outcome))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(
+                            results,
+                            [
+                                ("prior", Some(protocol::InvocationOutcome::Succeeded)),
+                                ("edit", Some(protocol::InvocationOutcome::Denied)),
+                                ("disjoint", Some(protocol::InvocationOutcome::Skipped)),
+                            ]
+                        );
+                        continue;
+                    }
                     timeout(Duration::from_secs(5), async {
                         while let Some(event) = events.recv().await {
                             if matches!(event, SessionEvent::ToolFinished { ref name, outcome: protocol::InvocationOutcome::Succeeded, .. } if name == "write_file") { break; }
                         }
                     }).await.unwrap();
-                    assert_eq!(permission.seen.lock().unwrap().len(), 1);
+                    assert_eq!(permission.seen.lock().unwrap().len(), 0);
                     assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "X");
-                    if interrupt {
+                    if tighten {
+                        // The disjoint write has completed. Tightening policy while A
+                        // waits must not spend an obsolete automatic admission.
+                        *live_policy.write().unwrap() = ask;
+                        drop(gate);
+                        assert!(matches!(
+                            timeout(Duration::from_secs(5), job).await.unwrap().unwrap(),
+                            ToolBatch::Continue
+                        ));
+                        let items = chat.items().await.unwrap();
+                        assert!(items.iter().any(|row| matches!(row, ConversationItem::ToolResult(result)
+                            if result.tool_call_id == "edit" && result.outcome == Some(protocol::InvocationOutcome::Denied))));
+                        assert_eq!(permission.seen.lock().unwrap().len(), 0);
+                        if directory_slot {
+                            assert!(!root.join(target).exists());
+                        } else {
+                            assert_eq!(std::fs::read_to_string(root.join(target)).unwrap(), "old");
+                        }
+                    } else if interrupt {
                         token.cancel();
                         assert!(matches!(
                             timeout(Duration::from_secs(5), job).await.unwrap().unwrap(),
                             ToolBatch::Stop(TurnOutcome::Cancelled)
                         ));
-                        assert_eq!(permission.seen.lock().unwrap().len(), 1);
+                        assert_eq!(permission.seen.lock().unwrap().len(), 0);
                         drop(gate);
                     } else {
                         drop(gate);
@@ -5367,7 +5479,7 @@ mod tests {
             &serde_json::json!({"target_directory":""}),
             false,
         );
-        assert_eq!(key, super::MutationLockKey::None);
+        assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
         assert!(!super::is_mutating_slot("list_dir", &key));
 
         // 3. grep

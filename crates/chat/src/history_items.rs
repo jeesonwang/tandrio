@@ -5,12 +5,60 @@ use crate::{ChatError, ChatResult};
 use protocol::{ContentBudget, ContentReservation, ConversationItem};
 use std::{mem::size_of, ops::Deref, sync::Arc};
 
-/// Process-local identity for one persisted live history occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LiveRowId(std::num::NonZeroU64);
+/// Evidence captured from the same bytes used to render a live user attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFileRead {
+    pub evidence: tools::FileReadEvidence,
+    pub committed_digest: Option<[u8; 32]>,
+}
+
+pub struct SteerReads {
+    reads: Vec<AttachedFileRead>,
+    _claim: Option<ContentReservation>,
+}
+
+impl SteerReads {
+    pub(crate) fn new(
+        reads: Vec<AttachedFileRead>,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> ChatResult<Arc<Self>> {
+        let bytes = reads.iter().fold(
+            reads
+                .capacity()
+                .saturating_mul(size_of::<AttachedFileRead>())
+                .saturating_add(size_of::<Self>() + 2 * size_of::<usize>()),
+            |bytes, read| bytes.saturating_add(read.evidence.key().heap_bytes()),
+        );
+        let claim = budget
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        Ok(Arc::new(Self {
+            reads,
+            _claim: claim,
+        }))
+    }
+
+    pub fn as_slice(&self) -> &[AttachedFileRead] {
+        &self.reads
+    }
+}
+
+impl std::fmt::Debug for SteerReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+/// Process-local provenance owned by a single successfully persisted history slot.
+#[derive(Clone, Debug)]
+pub enum LiveRequestRow {
+    ObservedTool,
+    Steer(Arc<SteerReads>),
+}
 
 struct SlotOwner {
-    live_id: Option<LiveRowId>,
+    live_row: Option<LiveRequestRow>,
     // Item payload is dropped by HistoryItems before its claim.
     _content: Option<ContentReservation>,
     proof: Option<NativeOccurrenceProof>,
@@ -68,7 +116,7 @@ impl HistoryItems {
         let owners = (0..items.len())
             .map(|_| SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,
@@ -86,19 +134,10 @@ impl HistoryItems {
     pub(crate) fn budget(&self) -> Option<&Arc<ContentBudget>> {
         self.budget.as_ref()
     }
-    pub(crate) fn mark_last_live_row(&mut self) -> Option<LiveRowId> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let owner = self.owners.last_mut()?;
-        let value = NEXT
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |value| value.checked_add(1),
-            )
-            .ok()?;
-        let id = LiveRowId(std::num::NonZeroU64::new(value)?);
-        owner.live_id = Some(id);
-        Some(id)
+    pub(crate) fn mark_last_live_row(&mut self, row: LiveRequestRow) {
+        if let Some(owner) = self.owners.last_mut() {
+            owner.live_row = Some(row);
+        }
     }
 
     /// Compaction builds fresh payloads. Preserve a live mark only when the
@@ -119,18 +158,18 @@ impl HistoryItems {
                 continue;
             };
             let owner = &source.owners[index];
-            if owner.live_id.is_some()
+            if owner.live_row.is_some()
                 && matches.next().is_none()
                 && self.owners[dest].tool_result_binding == owner.tool_result_binding
                 && self.items.iter().filter(|row| *row == item).take(2).count() == 1
             {
-                self.owners[dest].live_id = owner.live_id;
+                self.owners[dest].live_row = owner.live_row.clone();
             }
         }
     }
 
-    pub(crate) fn live_id(&self, index: usize) -> Option<LiveRowId> {
-        self.owners.get(index)?.live_id
+    pub(crate) fn live_row(&self, index: usize) -> Option<LiveRequestRow> {
+        self.owners.get(index)?.live_row.clone()
     }
 
     pub(crate) fn tool_batch(&self, index: usize) -> Option<&crate::ToolBatchRecord> {
@@ -318,7 +357,7 @@ impl HistoryItems {
                     1,
                     slot_heap_bytes(item, batch.as_ref(), binding.as_ref(), false),
                 )?,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: batch,
                 tool_result_binding: binding,
@@ -439,7 +478,7 @@ impl HistoryItems {
             item,
             owner: SlotOwner {
                 _content: content,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: binding,
@@ -526,7 +565,7 @@ impl HistoryItems {
             item,
             owner: SlotOwner {
                 _content: Some(actual),
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,
@@ -557,7 +596,7 @@ impl HistoryItems {
             item,
             owner: SlotOwner {
                 _content: Some(content),
-                live_id: None,
+                live_row: None,
                 proof,
                 tool_batch: None,
                 tool_result_binding: None,
@@ -598,7 +637,7 @@ impl HistoryItems {
             items.push(item.clone());
             owners.push(SlotOwner {
                 _content: paid,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,
@@ -673,7 +712,7 @@ impl HistoryItems {
             items.push(item.clone());
             owners.push(SlotOwner {
                 _content: paid,
-                live_id: owner.live_id,
+                live_row: owner.live_row.clone(),
                 proof: owner.proof,
                 tool_batch: owner.tool_batch.clone(),
                 tool_result_binding: owner.tool_result_binding.clone(),
@@ -749,7 +788,7 @@ impl HistoryItems {
             self.items.push(item.clone());
             self.owners.push(SlotOwner {
                 _content: paid,
-                live_id: owner.live_id,
+                live_row: owner.live_row.clone(),
                 proof: owner.proof,
                 tool_batch: owner.tool_batch.clone(),
                 tool_result_binding: owner.tool_result_binding.clone(),
@@ -941,7 +980,7 @@ impl HistoryItems {
             items.push(copy);
             owners.push(SlotOwner {
                 _content: paid,
-                live_id: None,
+                live_row: None,
                 proof,
                 tool_batch,
                 tool_result_binding,
@@ -1050,7 +1089,7 @@ impl HistoryItems {
                     item,
                     owner: SlotOwner {
                         _content: content,
-                        live_id: None,
+                        live_row: None,
                         proof: None,
                         tool_batch: None,
                         tool_result_binding: binding,
@@ -1516,14 +1555,14 @@ mod tests {
         let owners_trailing = vec![
             SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,
             },
             SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: Some(batch.clone()),
                 tool_result_binding: None,
@@ -1551,21 +1590,21 @@ mod tests {
         let owners_with_msg = vec![
             SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,
             },
             SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: Some(batch),
                 tool_result_binding: None,
             },
             SlotOwner {
                 _content: None,
-                live_id: None,
+                live_row: None,
                 proof: None,
                 tool_batch: None,
                 tool_result_binding: None,

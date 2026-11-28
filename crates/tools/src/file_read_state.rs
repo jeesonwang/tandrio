@@ -53,6 +53,13 @@ pub struct FileReadKey {
 }
 
 impl FileReadKey {
+    pub fn heap_bytes(&self) -> usize {
+        self.namespace
+            .capacity()
+            .saturating_add(self.workspace_root.capacity())
+            .saturating_add(self.path.capacity())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

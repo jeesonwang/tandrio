@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{SessionCommand, SteerResolveReason, TurnKey};
-use super::mentions::{attach_for_turn, emit_attach_skip_notices, SteerFileReads};
+use super::mentions::{attach_for_turn, emit_attach_skip_notices};
 use super::turn::persistence_outcome;
 use super::{TurnCtx, TurnOutcome};
 
@@ -97,10 +97,8 @@ pub(crate) async fn inject_pending_steers(
     target: &TurnKey,
     cancel: &CancellationToken,
     close_if_empty: bool,
-    steer_reads: &mut SteerFileReads,
 ) -> Result<bool, TurnOutcome> {
-    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, steer_reads, true)
-        .await
+    inject_pending_steers_with_empty_pause(ctx, target, cancel, close_if_empty, true).await
 }
 
 pub(crate) async fn inject_pending_steers_with_empty_pause(
@@ -108,7 +106,6 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
     target: &TurnKey,
     cancel: &CancellationToken,
     close_if_empty: bool,
-    steer_reads: &mut SteerFileReads,
     fire_empty_pause: bool,
 ) -> Result<bool, TurnOutcome> {
     if cancel.is_cancelled() {
@@ -169,13 +166,10 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
         ];
         match ctx
             .chat
-            .push_items_batch_marking_last(batch, !attached.reads.is_empty())
+            .push_items_batch_with_steer_reads(batch, attached.reads)
             .await
         {
-            Ok(row) => {
-                if let Some(id) = row {
-                    steer_reads.insert(id, attached.reads);
-                }
+            Ok(()) => {
                 guard.mark_persisted(item.prompt_id);
                 await_inject_pause(ctx, |pause| pause.after_persist.clone()).await;
             }

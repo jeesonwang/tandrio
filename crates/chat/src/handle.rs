@@ -882,21 +882,20 @@ impl ChatStateHandle {
     }
 
     pub async fn push_items_batch(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
-        self.push_items_batch_marking_last(items, false)
+        self.push_items_batch_with_steer_reads(items, Vec::new())
             .await
-            .map(|_| ())
     }
 
-    pub async fn push_items_batch_marking_last(
+    pub async fn push_items_batch_with_steer_reads(
         &self,
         items: Vec<ConversationItem>,
-        mark_live: bool,
-    ) -> ChatResult<Option<crate::LiveRowId>> {
+        steer_reads: Vec<crate::AttachedFileRead>,
+    ) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushBatch {
                 items,
-                mark_live,
+                steer_reads,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -916,9 +915,7 @@ impl ChatStateHandle {
         item: ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
     ) -> ChatResult<()> {
-        self.push_tool_result_marked(item, binding, false)
-            .await
-            .map(|_| ())
+        self.push_tool_result_marked(item, binding, false).await
     }
 
     pub async fn push_tool_result_marked(
@@ -926,7 +923,7 @@ impl ChatStateHandle {
         item: ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
         mark_live: bool,
-    ) -> ChatResult<Option<crate::LiveRowId>> {
+    ) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushToolResultWithBinding {

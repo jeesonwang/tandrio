@@ -192,4 +192,4 @@ pub use native_append::{
     NATIVE_FALLBACK_DISPLAY_ID_BYTES,
 };
 
-pub use history_items::LiveRowId;
+pub use history_items::{AttachedFileRead, LiveRequestRow, SteerReads};

@@ -34,13 +34,13 @@ impl std::fmt::Debug for LiveRequestRows {
 }
 
 struct LiveRequestRowStorage {
-    rows: Vec<(usize, crate::LiveRowId)>,
+    rows: Vec<(usize, crate::LiveRequestRow)>,
     _claim: Option<protocol::ContentReservation>,
 }
 
 impl LiveRequestRows {
     pub(crate) fn collect(
-        rows: impl Iterator<Item = (usize, crate::LiveRowId)> + Clone,
+        rows: impl Iterator<Item = (usize, crate::LiveRequestRow)> + Clone,
         budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
         let n = rows.clone().count();
@@ -48,7 +48,7 @@ impl LiveRequestRows {
             return Ok(Self::default());
         }
         let bytes = n
-            .saturating_mul(std::mem::size_of::<(usize, crate::LiveRowId)>())
+            .saturating_mul(std::mem::size_of::<(usize, crate::LiveRequestRow)>())
             .saturating_add(
                 std::mem::size_of::<LiveRequestRowStorage>() + 2 * std::mem::size_of::<usize>(),
             );
@@ -64,7 +64,7 @@ impl LiveRequestRows {
         }))))
     }
 
-    pub fn as_slice(&self) -> &[(usize, crate::LiveRowId)] {
+    pub fn as_slice(&self) -> &[(usize, crate::LiveRequestRow)] {
         self.0.as_ref().map_or(&[], |storage| &storage.rows)
     }
 }
@@ -123,7 +123,7 @@ pub(crate) enum ChatCommand {
         item: protocol::ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
         mark_live: bool,
-        reply: oneshot::Sender<ChatResult<Option<crate::LiveRowId>>>,
+        reply: oneshot::Sender<ChatResult<()>>,
     },
     AppendRoute {
         item: RouteItem,
@@ -137,8 +137,8 @@ pub(crate) enum ChatCommand {
     },
     PushBatch {
         items: Vec<ConversationItem>,
-        mark_live: bool,
-        reply: oneshot::Sender<ChatResult<Option<crate::LiveRowId>>>,
+        steer_reads: Vec<crate::AttachedFileRead>,
+        reply: oneshot::Sender<ChatResult<()>>,
     },
     BuildRequest {
         tools: Vec<ToolSpec>,
