@@ -1165,31 +1165,35 @@ pub(crate) async fn process_conversation_turn(
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
         let mut early_prepared_ids = std::collections::HashMap::new();
-        if let Some(input) = reported_overflow_input(&response, window) {
-            if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
-                if let Some(d) = stream_dispatcher.take() {
-                    early_prepared_ids = d.abort_discard().await;
-                }
-                match try_hard_compact(
-                    &ctx,
-                    &cancel,
-                    &exec,
-                    &mut turn,
-                    HardCompactWindow {
-                        window,
-                        has_compaction_continuation,
-                    },
-                    &images_omitted_emitted,
-                    sampling.as_ref(),
-                )
-                .await
-                {
-                    HardCompactAction::Continue => {
-                        last_paused_text = None;
-                        continue;
+        let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
+            && paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS;
+        if !pause_turn_capped {
+            if let Some(input) = reported_overflow_input(&response, window) {
+                if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
+                    if let Some(d) = stream_dispatcher.take() {
+                        early_prepared_ids = d.abort_discard().await;
                     }
-                    HardCompactAction::Return(outcome) => return outcome,
-                    HardCompactAction::FallThrough => {}
+                    match try_hard_compact(
+                        &ctx,
+                        &cancel,
+                        &exec,
+                        &mut turn,
+                        HardCompactWindow {
+                            window,
+                            has_compaction_continuation,
+                        },
+                        &images_omitted_emitted,
+                        sampling.as_ref(),
+                    )
+                    .await
+                    {
+                        HardCompactAction::Continue => {
+                            last_paused_text = None;
+                            continue;
+                        }
+                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::FallThrough => {}
+                    }
                 }
             }
         }

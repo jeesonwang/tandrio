@@ -9301,6 +9301,105 @@ async fn pause_turn_cap_skips_over_window_recompact_tenth_sample() {
 }
 
 #[tokio::test]
+async fn pause_turn_cap_skips_empty_reported_overflow_recompact_tenth_sample() {
+    let mut scripts: Vec<_> = (1..=8)
+        .map(|i| paused_text(&format!("step {i}"), None))
+        .collect();
+    scripts.push(completed_with_stop_usage(
+        "",
+        vec![],
+        Some(StopReason::PauseTurn),
+        Some(USAGE_WINDOW + 1_000),
+        Some(0),
+        None,
+        Some(USAGE_WINDOW + 1_000),
+    ));
+    scripts.push(completed_compact_summary("should-not-compact"));
+    scripts.push(completed_text("should-not-tenth"));
+
+    let (h, probe, chat) = spawn_session_with_chat_context(scripts, USAGE_WINDOW).await;
+    seed_user_turns(&chat, 2).await;
+
+    let outcome = prompt_and_wait(&h, "p-pause-empty-reported-overflow", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(summarizer_submit_count(&probe), 0);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "step 8".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_under_cap_empty_reported_overflow_compacts_without_burning_cap() {
+    // Subcase A: hard compact on Continue clears last_paused_text.
+    let (h_a, probe_a, chat_a) = spawn_session_with_chat_context(
+        vec![
+            paused_text("step 1", None),
+            completed_with_stop_usage(
+                "",
+                vec![],
+                Some(StopReason::PauseTurn),
+                Some(USAGE_WINDOW + 1_000),
+                Some(0),
+                None,
+                Some(USAGE_WINDOW + 1_000),
+            ),
+            completed_compact_summary("under-cap-clear"),
+            completed_with_stop_usage(
+                "",
+                vec![],
+                Some(StopReason::Stop),
+                Some(100),
+                Some(10),
+                None,
+                Some(110),
+            ),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat_a, 2).await;
+
+    let out_a = prompt_and_wait(&h_a, "p-pause-under-cap-clear", "go").await;
+    assert_eq!(probe_a.submits.load(Ordering::SeqCst), 4);
+    assert_eq!(summarizer_submit_count(&probe_a), 1);
+    assert_eq!(out_a, TurnOutcome::Empty);
+
+    // Subcase B: hard compact retry does not burn pause_turn_continuations.
+    let mut scripts_b = vec![
+        paused_text("step 1", None),
+        completed_with_stop_usage(
+            "",
+            vec![],
+            Some(StopReason::PauseTurn),
+            Some(USAGE_WINDOW + 1_000),
+            Some(0),
+            None,
+            Some(USAGE_WINDOW + 1_000),
+        ),
+        completed_compact_summary("under-cap-count"),
+    ];
+    scripts_b.extend((2..=8).map(|i| paused_text(&format!("resumed {i}"), None)));
+    scripts_b.push(paused_text("final paused 10", None));
+    scripts_b.push(completed_text("should-not-eleventh"));
+
+    let (h_b, probe_b, chat_b) = spawn_session_with_chat_context(scripts_b, USAGE_WINDOW).await;
+    seed_user_turns(&chat_b, 2).await;
+
+    let out_b = prompt_and_wait(&h_b, "p-pause-under-cap-count", "go").await;
+    assert_eq!(probe_b.submits.load(Ordering::SeqCst), 11);
+    assert_eq!(summarizer_submit_count(&probe_b), 1);
+    assert_eq!(
+        out_b,
+        TurnOutcome::Completed {
+            final_text: "final paused 10".into(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn pause_turn_counter_resets_when_intervening_tool_call_runs() {
     let mut scripts: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
     scripts.push(completed_with_calls(
