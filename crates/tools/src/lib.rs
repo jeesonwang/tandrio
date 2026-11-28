@@ -82,8 +82,8 @@ pub use file_op_lock::{
     LocalFilePin, PendingFileOpLock, TrackedWorkspaceWrite, WorkspaceMutationCoordinator,
 };
 pub use file_read_state::{
-    file_read_digest, track_key, validate_edit_precondition, EditGuardError, EditOpKind,
-    EditPrecondition, FileReadEntry, FileReadEvidence, FileReadKey, FileReadPathMode,
+    admissible_track_key, file_read_digest, track_key, validate_edit_precondition, EditGuardError,
+    EditOpKind, EditPrecondition, FileReadEntry, FileReadEvidence, FileReadKey, FileReadPathMode,
     FileReadSnapshot, FileReadState, MAX_FILE_READS,
 };
 pub use implementations::bash::{truncate_head_tail, BashTool};

@@ -380,6 +380,14 @@ impl ChatStateHandle {
     }
 
     pub async fn spawn_forked(path: PathBuf, items: Vec<ConversationItem>) -> ChatResult<Self> {
+        Self::spawn_forked_with_identities(path, items, crate::ForkToolHistory::default()).await
+    }
+
+    pub async fn spawn_forked_with_identities(
+        path: PathBuf,
+        items: Vec<ConversationItem>,
+        history: crate::ForkToolHistory,
+    ) -> ChatResult<Self> {
         let io_budget = persist::HistoryIoFunding::new(None);
         tokio::task::spawn_blocking(move || {
             persist::on_history_io_lane(io_budget, || {
@@ -390,16 +398,36 @@ impl ChatStateHandle {
                     let lease = SessionWriteLease::acquire(&path)?;
                     persist::recover_history_stage(&path)?;
                     crate::session_transactions::check_session_admission(&path)?;
-                    persist::write_jsonl_file_atomic(&path, &items).await?;
+                    let version = if history.is_v4 {
+                        persist::JSONL_SCHEMA_VERSION
+                    } else {
+                        persist::jsonl_header_for_items(&items)
+                    };
+                    let ids = history.materialize(
+                        &items,
+                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("child"),
+                        version >= persist::JSONL_SCHEMA_VERSION,
+                    )?;
+                    persist::write_jsonl_file_atomic_keeping_raw_v4(
+                        &path,
+                        &items,
+                        &[],
+                        persist::V4WriteView {
+                            version_floor: version,
+                            watermark: ids.watermark.as_ref(),
+                            tool_batches: &ids.batches,
+                            tool_result_bindings: &ids.bindings,
+                        },
+                    )
+                    .await?;
                     let file = persist::open_private_append(&path).await?;
-                    let version = persist::jsonl_header_for_items(&items);
                     let format = persist::PersistenceFormat::from_schema_version(version);
                     let persistence = actor::ChatPersistence::File {
                         path: path.clone(),
                         writer: file,
                         format,
                         version_floor: version,
-                        watermark: None,
+                        watermark: ids.watermark,
                         prepend_record_separator: false,
                         skipped_raw_lines: Vec::new(),
                     };
@@ -410,14 +438,13 @@ impl ChatStateHandle {
                         TokenLedger::default(),
                     );
                     let (notices, _) = usage::reconcile_notice_book(&meta, &items);
-                    let len = items.len();
                     Self::start(
                         path.clone(),
                         Some(path),
                         persistence,
                         items,
-                        vec![None; len],
-                        vec![None; len],
+                        ids.batches,
+                        ids.bindings,
                         TokenLedger::default(),
                         next_prompt_index,
                         0,

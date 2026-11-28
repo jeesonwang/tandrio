@@ -6177,9 +6177,11 @@ impl SessionActor {
         let current = self.current_route_memory();
         let provider_origins = self.catalog_provider_origins.clone();
         let startup_origin = self.startup_provider_origin.clone();
+        let cancel = CancellationToken::new();
+        let reconciliation_cancel = cancel.clone();
         let work = async move {
             await_rewind_test_hold(&ctx).await;
-            let report = run_rewind(&ctx, target).await;
+            let report = run_rewind(&ctx, target, &reconciliation_cancel).await;
             let mut origin = None;
             let bind = if report.message == "rewound" {
                 let recorded = match ctx.chat.items().await {
@@ -6235,16 +6237,19 @@ impl SessionActor {
 
                     None => {
                         mailbox_closed = true;
+                        cancel.cancel();
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
                     Some(SessionCommand::Shutdown) => {
+                        cancel.cancel();
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                        cancel.cancel();
                         shutting_down = true;
                         self.note_shutdown_reply(respond_to);
                         self.fail_queue(TurnOutcome::Cancelled);
@@ -6254,6 +6259,7 @@ impl SessionActor {
                         let _ = respond_to.send(Err("session is busy".into()));
                     }
                     Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                        cancel.cancel();
                         shutting_down = true;
                         self.note_shutdown_with_report_reply(respond_to);
                         self.fail_queue(TurnOutcome::Cancelled);
@@ -6354,6 +6360,7 @@ impl SessionActor {
                             self.publish_queue_state();
                         }
                         self.cancel_extension_op();
+                        cancel.cancel();
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
@@ -6398,6 +6405,7 @@ impl SessionActor {
                         reason,
                     }) => {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
+                            cancel.cancel();
                             shutting_down = true;
                         }
                     }
@@ -6464,6 +6472,7 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
+                        cancel.cancel();
                         shutting_down = true;
                         delete_reply = Some(respond_to);
                         self.fail_queue(TurnOutcome::Cancelled);

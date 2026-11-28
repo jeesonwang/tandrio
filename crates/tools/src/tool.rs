@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use crate::backends::{
 };
 use crate::changes::{FileChangeObserver, FileChangeToken};
 use crate::file_op_lock::{workspace_mutations, FileOpLock};
-use crate::file_read_state::{track_key, FileReadKey, FileReadPathMode, FileReadState};
+use crate::file_read_state::{FileReadKey, FileReadPathMode, FileReadState};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -257,20 +257,13 @@ impl ToolContext {
     /// the lexical key, so use a direct path to obtain proof for a tracked edit.
     pub fn file_read_key(&self, path: &Path) -> Option<FileReadKey> {
         self.file_reads.as_ref()?;
-        if self.files.is_none()
-            && self
-                .policy_path(path)
-                .components()
-                .any(|part| part == Component::ParentDir)
-        {
-            return None;
-        }
-        Some(track_key(
+        crate::admissible_track_key(
             &self.cwd,
             self.workspace.as_ref(),
             self.file_read_path_mode,
             path,
-        ))
+            self.files.is_none(),
+        )
     }
 
     pub fn with_guards(
@@ -711,8 +704,9 @@ impl LocalToolFiles {
     fn snapshot(&self, path: &Path) -> Result<TextSnapshot, Box<BackendError>> {
         match self.read_bytes(path) {
             Ok(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|err| BackendError::io(format!("file is not utf-8: {err}")))?;
+                let text = String::from_utf8(bytes).map_err(|err| {
+                    BackendError::unsupported(format!("file is not utf-8: {err}"))
+                })?;
                 Ok(TextSnapshot::Present {
                     revision: TextRevision {
                         token: local_revision(text.as_bytes()),

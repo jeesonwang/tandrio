@@ -858,6 +858,7 @@ pub(crate) async fn load_child_chat(
     child_control_slot: Option<Arc<dyn AgentControl>>,
     inherited: Option<SessionInheritance>,
     precomputed_overrides: Option<Option<subagent_fork::ChildBridgeOverrides>>,
+    fork_identities: chat::ForkToolHistory,
 ) -> Result<LoadedChildChat, HostError> {
     let overrides = match precomputed_overrides {
         Some(overrides) => overrides,
@@ -887,7 +888,7 @@ pub(crate) async fn load_child_chat(
         )
         .await?
     } else if let Some(items) = initial_items {
-        ChatStateHandle::spawn_forked(session_path, items).await?
+        ChatStateHandle::spawn_forked_with_identities(session_path, items, fork_identities).await?
     } else {
         ChatStateHandle::spawn_with_environment_budget(
             session_path,

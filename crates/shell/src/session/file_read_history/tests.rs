@@ -83,6 +83,7 @@ fn scope() -> ReplayScope<'static> {
         cwd: Path::new("/workspace"),
         workspace: None,
         path_mode: FileReadPathMode::Logical,
+        native_fallback: false,
     }
 }
 fn result(
@@ -142,7 +143,7 @@ fn read_args(start: usize, limit: usize) -> ToolCall {
 #[test]
 fn compact_ignores_full_write_and_ranges_from_old_versions() {
     let scope = scope();
-    let key = scope.key("f");
+    let key = scope.key("f").unwrap();
     let mut lanes = std::array::from_fn(|_| ReplayLane {
         needs_bodies: true,
         ..Default::default()
@@ -251,7 +252,7 @@ fn replay_ignores_search_replace_path_alias() {
         needs_bodies: true,
         ..Default::default()
     });
-    let key = scope.key("f");
+    let key = scope.key("f").unwrap();
     apply_call(
         &mut lanes,
         &scope,
@@ -290,7 +291,7 @@ fn replay_ignores_search_replace_path_alias() {
 #[test]
 fn legacy_read_requires_exact_text_and_line_numbers() {
     let scope = scope();
-    let key = scope.key("f");
+    let key = scope.key("f").unwrap();
     let mut truncated = read("value", 1, 1, "1|value", None);
     truncated.display.as_mut().unwrap()["data"]["truncated"] = true.into();
     for (args, output) in [
@@ -348,8 +349,8 @@ async fn alternative_terminal_newline_candidates_share_one_eviction_limit() {
     );
     let keys: HashSet<_> = candidates.0.iter().flat_map(|lane| lane.keys()).collect();
     assert_eq!(keys.len(), tools::MAX_FILE_READS);
-    assert!(!keys.contains(&scope().key("f0")));
-    assert!(keys.contains(&scope().key("f")));
+    assert!(!keys.contains(&scope().key("f0").unwrap()));
+    assert!(keys.contains(&scope().key("f").unwrap()));
 }
 
 #[tokio::test]
@@ -423,4 +424,150 @@ async fn compaction_drops_evicted_proof_even_when_rewind_keeps_its_rows() {
         .snapshot()
         .keys()
         .all(|key| key.path().ends_with("retained")));
+}
+
+#[tokio::test]
+async fn fork_reopens_with_only_committed_visible_versions_across_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, parent) = super::super::tool_calls::tests::turn_ctx(
+        dir.path().into(),
+        std::sync::Arc::new(tools::AtomicPermission::allow_all()),
+        tools::SessionPolicy::default(),
+    )
+    .await;
+    for (index, (path, body)) in [
+        ("kept", "first"),
+        ("evicted", "discarded"),
+        ("hidden", "refused"),
+        ("stale", "old"),
+        ("kept", "second"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        parent
+            .push_indexed_user_message(format!("write {path} {body}"), index as u64 + 1)
+            .await
+            .unwrap();
+        parent
+            .push_item(ConversationItem::assistant(
+                "",
+                vec![call(
+                    "write_file",
+                    serde_json::json!({"path":path,"content":body}),
+                )],
+            ))
+            .await
+            .unwrap();
+        parent
+            .push_item(ConversationItem::ToolResult(result("wrote", None, None)))
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join(path), body).unwrap();
+        if path != "evicted" {
+            ctx.bridge.file_reads().apply(&FileReadEvidence::Write {
+                key: super::scope(&ctx).key(path).unwrap(),
+                digest: file_read_digest(if path == "stale" { "new" } else { body }),
+                total_lines: 1,
+            });
+        }
+    }
+    let committed = ctx.bridge.file_reads().snapshot();
+    let source = parent.working_replay_bundle(false).await.unwrap().0;
+    assert!(!source.is_v4);
+    for mid_turn in [false, true] {
+        let mut bundle = source.clone();
+        let mut inherited = committed.clone();
+        let mut excluded = BTreeSet::from([3]);
+        let mut parent_batch = None;
+        for generation in 1..=2 {
+            ctx.bridge.file_reads().replace(inherited);
+            let mut items = bundle.items.to_vec();
+            for item in &mut items {
+                if let ConversationItem::User(user) = item {
+                    user.prompt_index = None;
+                }
+            }
+            let copied = (0..items.len()).map(|i| (i, i)).collect::<Vec<_>>();
+            if generation == 1 && mid_turn {
+                items.push(ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+                    reason: "fork_boundary".into(),
+                }));
+            }
+            let (expected, identities) = ForkReadHistory::new(
+                &ctx,
+                bundle,
+                std::mem::take(&mut excluded),
+            )
+            .inherited(&copied, &mut items, mid_turn && generation == 1);
+            assert_eq!(expected.len(), 1);
+            let path = dir
+                .path()
+                .join(format!("child-{mid_turn}-{generation}.jsonl"));
+            let child = chat::ChatStateHandle::spawn_forked_with_identities(
+                path.clone(),
+                items,
+                identities,
+            )
+            .await
+            .unwrap();
+            child.shutdown_history().await.unwrap();
+            ctx.chat = chat::ChatStateHandle::load(path, "sys".into())
+                .await
+                .unwrap();
+            bundle = ctx.chat.working_replay_bundle(false).await.unwrap().0;
+            assert_eq!(bundle.is_v4, mid_turn);
+            if mid_turn {
+                assert_eq!(observed_calls(&bundle).len(), 5);
+                let batch = bundle.tool_batches[0].1.batch_id.clone();
+                assert_ne!(parent_batch.as_ref(), Some(&batch));
+                parent_batch = Some(batch);
+            }
+            *ctx.bridge.file_read_initialization().lock().await = FileReadInitialization::Pending;
+            ctx.bridge.file_reads().replace(Default::default());
+            ensure_file_reads_restored(&ctx, &CancellationToken::new())
+                .await
+                .unwrap();
+            inherited = ctx.bridge.file_reads().snapshot();
+            let key = super::scope(&ctx).key("kept").unwrap();
+            assert_eq!(inherited.len(), 1);
+            assert_eq!(inherited[&key].digest, expected[&key].digest);
+            assert!(inherited[&key].full_read);
+        }
+        // Rewind/compact to the original version and change the workspace to
+        // match. The fork's newer committed digest still constrains this prefix.
+        std::fs::write(dir.path().join("kept"), "first").unwrap();
+        let snap = ctx.chat.snapshot_for_compact().await.unwrap();
+        let end = snap
+            .items
+            .iter()
+            .position(|i| matches!(i, ConversationItem::ToolResult(_)))
+            .unwrap();
+        let prefix = snap.items[..=end].to_vec();
+        let cut = ctx
+            .chat
+            .commit_compact(
+                snap,
+                prefix,
+                chat::CompactCommitBudget {
+                    context_window: 10000,
+                    estimate: std::sync::Arc::new(|_| 1),
+                },
+            )
+            .await
+            .unwrap();
+        let mut state = ctx.bridge.file_read_initialization().lock().await;
+        compact_file_reads(&ctx, &cut, &mut state, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ctx.bridge.file_reads().snapshot().is_empty());
+        *state = FileReadInitialization::Pending;
+        drop(state);
+        ensure_file_reads_restored(&ctx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ctx.bridge.file_reads().snapshot().is_empty());
+        ctx.chat.shutdown_history().await.unwrap();
+        std::fs::write(dir.path().join("kept"), "second").unwrap();
+    }
 }

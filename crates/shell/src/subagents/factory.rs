@@ -527,9 +527,16 @@ impl ChildSessionFactory {
             &req.parent_items,
             req.parent_is_mid_turn,
         )?;
-        let inherited_reads = parent_reads
-            .map(|reads| reads.inherited(&copied_rows, &initial_items, req.parent_is_mid_turn))
-            .unwrap_or_default();
+        let (inherited_reads, fork_identities) = if let Some(reads) = parent_reads {
+            reads.inherited(&copied_rows, &mut initial_items, req.parent_is_mid_turn)
+        } else {
+            crate::session::file_read_history::restrict_copied_file_reads(
+                &copied_rows,
+                &mut initial_items,
+                &Default::default(),
+            );
+            Default::default()
+        };
         if items_have_path_images(&initial_items) {
             let parent_session_path = req.parent_session_path.clone();
             let child_images_dir_for_copy = child_images_dir.clone();
@@ -598,6 +605,7 @@ impl ChildSessionFactory {
                 req.child_control_slot,
                 Some(overrides),
                 inherited_reads,
+                fork_identities,
             )
             .await
             .map_err(|err| match err {
@@ -666,6 +674,7 @@ impl ChildSessionFactory {
             req.child_control_slot,
             None,
             Default::default(),
+            Default::default(),
         )
         .await
         .map_err(|err| match err {
@@ -729,6 +738,7 @@ impl ChildSessionFactory {
         child_control_slot: Option<Arc<dyn AgentControl>>,
         precomputed_overrides: Option<Option<ChildBridgeOverrides>>,
         inherited_reads: tools::FileReadSnapshot,
+        fork_identities: chat::ForkToolHistory,
     ) -> Result<SessionHandle, HostError> {
         let remote = self.inherited.as_ref().is_some_and(|inherited| {
             !matches!(inherited.workspace.namespace(), "native" | "local")
@@ -852,6 +862,7 @@ impl ChildSessionFactory {
             child_control_slot,
             self.inherited.clone(),
             precomputed_overrides,
+            fork_identities,
         )
         .await?;
 
@@ -2055,6 +2066,10 @@ mod tests {
                 *bridge.file_read_initialization().lock().await,
                 tools::FileReadInitialization::Ready
             );
+            // Reconstruct from the child transcript just as a cold first turn does.
+            bridge.file_reads().replace(Default::default());
+            *bridge.file_read_initialization().lock().await =
+                tools::FileReadInitialization::Pending;
             let child_turn = child.submit_prompt("try editing".into()).unwrap();
             assert!(matches!(
                 tokio::time::timeout(std::time::Duration::from_secs(6), child_turn.completion)

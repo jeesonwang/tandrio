@@ -355,3 +355,169 @@ async fn resume_does_not_promote_default_page_after_truncate() {
         assert!(chat.items().await.unwrap().iter().any(|item|matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id=="write" && r.content.contains("before editing"))));
     }
 }
+
+#[tokio::test]
+async fn refusal_removes_read_proof_from_both_refusal_forms() {
+    for terminal_response in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name| call(name, "read_file", serde_json::json!({"target_file":name}));
+        let write = |name| {
+            call(
+                name,
+                "write_file",
+                serde_json::json!({"path":name,"content":"changed"}),
+            )
+        };
+        for name in ["visible", "refused"] {
+            std::fs::write(dir.path().join(name), "before").unwrap();
+        }
+        let refusal = if terminal_response {
+            let mut r = ConversationResponse::assistant("refused", vec![]);
+            r.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: r,
+            }])
+        } else {
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::ProviderRefusal {
+                    message: "refused".into(),
+                },
+            }])
+        };
+        let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let h = scripted_session(
+            dir.path(),
+            chat.clone(),
+            vec![
+                response(vec![read("visible")]),
+                response(vec![]),
+                response(vec![read("refused")]),
+                refusal,
+                response(vec![write("visible"), write("refused")]),
+                response(vec![]),
+            ],
+        );
+        prompt(&h, "first", "read visible").await;
+        let (tx, rx) = oneshot::channel();
+        h.send(SessionCommand::Prompt {
+            prompt_id: "refusal".into(),
+            text: "hidden request".into(),
+            route: FollowUpRoute::Queue,
+            accepted_to: None,
+            client_submission: None,
+            respond_to: tx,
+            image_spans: vec![],
+        });
+        rx.await.unwrap();
+        assert!(!chat
+            .model_context_items()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i,ConversationItem::User(u) if u.content=="hidden request")));
+        prompt(&h, "third", "overwrite").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("visible")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("refused")).unwrap(),
+            "before",
+            "terminal_response={terminal_response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn binary_candidate_does_not_block_restoration_of_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    for name in ["good", "binary"] {
+        std::fs::write(dir.path().join(name), "text").unwrap();
+    }
+    let reads = ["good", "binary"]
+        .map(|name| call(name, "read_file", serde_json::json!({"target_file":name})));
+    let h = scripted_session(
+        dir.path(),
+        chat.clone(),
+        vec![response(reads.into()), response(vec![])],
+    );
+    prompt(&h, "before", "read both").await;
+    chat.shutdown_history().await.unwrap();
+    std::fs::write(dir.path().join("binary"), [255, 254]).unwrap();
+    let chat = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        dir.path(),
+        chat,
+        vec![
+            response(vec![call(
+                "write",
+                "write_file",
+                serde_json::json!({"path":"good","content":"changed"}),
+            )]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "after", "write good").await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("good")).unwrap(),
+        "changed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_parent_directory_read_does_not_seed_lexical_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("physical/sub")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("physical/sub"), dir.path().join("link")).unwrap();
+    for path in ["physical/f", "f"] {
+        std::fs::write(dir.path().join(path), "same bytes").unwrap();
+    }
+    let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        dir.path(),
+        chat.clone(),
+        vec![
+            response(vec![call(
+                "read",
+                "read_file",
+                serde_json::json!({"target_file":"link/../f"}),
+            )]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "before", "read physical f").await;
+    assert!(chat.items().await.unwrap().iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.content=="1|same bytes" && r.display.as_ref().unwrap().get("file_read_evidence").is_none())));
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        dir.path(),
+        chat,
+        vec![
+            response(vec![call(
+                "write",
+                "write_file",
+                serde_json::json!({"path":"f","content":"changed"}),
+            )]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "after", "write sibling").await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f")).unwrap(),
+        "same bytes"
+    );
+}

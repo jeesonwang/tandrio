@@ -30,7 +30,11 @@ enum RewindHistory {
     Unconfirmed,
 }
 
-pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindReport {
+pub(crate) async fn run_rewind(
+    ctx: &TurnCtx,
+    target: Option<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> RewindReport {
     let recovered_transaction = match recover_incomplete_rewind(&ctx.chat.path()).await {
         Ok(recovered) => recovered.recovered,
         Err(error) => {
@@ -151,7 +155,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         advisory_taints.push(chat::rewind::CheckpointTaint::BackgroundTask);
     }
 
-    let mut report = commit_rewind(ctx, txn, chat_guard, &new_items).await;
+    let mut report = commit_rewind(ctx, txn, chat_guard, &new_items, cancel).await;
     report.recovered_transaction |= recovered_transaction;
     if report.message == "rewound" {
         report.prompt_text = Some(prompt_text);
@@ -166,6 +170,7 @@ async fn commit_rewind(
     txn: RewindTransaction,
     guard: ChatRewindGuard,
     surviving_items: &[ConversationItem],
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> RewindReport {
     let mut init = ctx.bridge.file_read_initialization().lock().await;
     let (report, history) = apply_rewind(
@@ -187,7 +192,7 @@ async fn commit_rewind(
         RewindHistory::Committed => {
             ctx.bridge.file_reads().replace(Default::default());
             *init = tools::FileReadInitialization::Pending;
-            if let Ok(restored) = super::file_read_history::rewound_file_reads(ctx).await {
+            if let Ok(restored) = super::file_read_history::rewound_file_reads(ctx, cancel).await {
                 ctx.bridge.file_reads().replace(restored);
                 *init = tools::FileReadInitialization::Ready;
             }
@@ -394,7 +399,7 @@ mod tests {
             if break_rollback {
                 std::fs::remove_file(txn.journal.points_backup.as_ref().unwrap()).unwrap();
             }
-            let report = commit_rewind(&ctx, txn, guard, &cut).await;
+            let report = commit_rewind(&ctx, txn, guard, &cut, &CancellationToken::new()).await;
             if break_rollback {
                 assert!(report.message.contains("recovery required"), "{report:?}");
                 assert_eq!(

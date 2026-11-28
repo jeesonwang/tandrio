@@ -65,6 +65,24 @@ impl FileReadKey {
     }
 }
 
+pub fn admissible_track_key(
+    cwd: &Path,
+    workspace: Option<&WorkspaceIdentity>,
+    mode: FileReadPathMode,
+    path: &Path,
+    native_fallback: bool,
+) -> Option<FileReadKey> {
+    if native_fallback
+        && cwd
+            .join(path)
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    Some(track_key(cwd, workspace, mode, path))
+}
+
 pub fn track_key(
     cwd: &Path,
     workspace: Option<&WorkspaceIdentity>,

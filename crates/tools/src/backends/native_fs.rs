@@ -276,8 +276,9 @@ impl NativeFileBackend {
     fn read_snapshot(&self, logical: &Path) -> Result<TextSnapshot, Box<BackendError>> {
         match self.read_bytes(logical) {
             Ok(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|err| BackendError::io(format!("file is not utf-8: {err}")))?;
+                let text = String::from_utf8(bytes).map_err(|err| {
+                    BackendError::unsupported(format!("file is not utf-8: {err}"))
+                })?;
                 Ok(TextSnapshot::Present {
                     revision: TextRevision {
                         token: revision_token(text.as_bytes()),

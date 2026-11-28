@@ -95,6 +95,163 @@ pub struct ReplayHistoryBundle {
     pub tool_result_bindings: Vec<(usize, ToolResultBinding)>,
 }
 
+/// Exact parent batch/binding positions projected onto a subagent's copied rows.
+#[derive(Default)]
+pub struct ForkToolHistory {
+    pub is_v4: bool,
+    pub tool_batches: Vec<(usize, ToolBatchRecord)>,
+    pub tool_result_bindings: Vec<(usize, ToolResultBinding)>,
+    /// Closed, unambiguous legacy observations, used only when the child needs V4.
+    pub legacy_observed: Vec<(usize, usize, usize)>,
+}
+
+pub(crate) struct ForkIdentities {
+    pub watermark: Option<IdentityWatermark>,
+    pub batches: Vec<Option<ToolBatchRecord>>,
+    pub bindings: Vec<Option<ToolResultBinding>>,
+}
+
+impl ForkToolHistory {
+    pub(crate) fn materialize(
+        self,
+        items: &[ConversationItem],
+        executor: &str,
+        use_v4: bool,
+    ) -> ChatResult<ForkIdentities> {
+        let mut batches = vec![None; items.len()];
+        let mut bindings = vec![None; items.len()];
+        let mut watermark = IdentityWatermark {
+            version: IDENTITY_WATERMARK_VERSION,
+            namespace: fresh_namespace(),
+            history_epoch: 0,
+            next_sequence: 1,
+        };
+        let mut coordinates = HashMap::new();
+        for (row, mut batch) in self.tool_batches {
+            let parent_id = batch.batch_id.clone();
+            batch.batch_id = format!("b:{}:{}", watermark.namespace, watermark.next_sequence);
+            batch.turn_id = format!("fork:{}:{row}", watermark.namespace);
+            batch.executor_id = executor.to_owned();
+            batch.history_epoch = 0;
+            for entry in batch.entries.iter_mut().filter(|entry| entry.selected) {
+                let sequence = watermark.next_sequence;
+                watermark.next_sequence += 1;
+                entry.sequence = Some(sequence);
+                let display =
+                    format_v4_tool_display_id(&watermark.namespace, executor, 0, sequence);
+                entry.display_id = Some(display.clone());
+                coordinates.insert(
+                    (parent_id.clone(), entry.assistant_offset, entry.raw_index),
+                    (batch.batch_id.clone(), display),
+                );
+            }
+            *batches
+                .get_mut(row)
+                .ok_or_else(|| ChatError::PersistenceFailed("invalid fork batch row".into()))? =
+                Some(batch);
+        }
+        for (row, mut binding) in self.tool_result_bindings {
+            let (batch, display) = coordinates
+                .get(&(
+                    binding.batch_id.clone(),
+                    binding.assistant_offset,
+                    binding.raw_index,
+                ))
+                .ok_or_else(|| ChatError::PersistenceFailed("missing fork batch entry".into()))?;
+            binding.batch_id = batch.clone();
+            binding.display_id = display.clone();
+            *bindings
+                .get_mut(row)
+                .ok_or_else(|| ChatError::PersistenceFailed("invalid fork result row".into()))? =
+                Some(binding);
+        }
+        if use_v4 && !self.is_v4 {
+            let mut groups = std::collections::BTreeMap::<usize, Vec<(usize, usize, usize)>>::new();
+            let mut group = None;
+            let mut group_by_assistant = HashMap::new();
+            let mut last_by_group = HashMap::new();
+            for (row, item) in items.iter().enumerate() {
+                match item {
+                    ConversationItem::Assistant(_) => {
+                        let first = *group.get_or_insert(row);
+                        group_by_assistant.insert(row, first);
+                        last_by_group.insert(first, row);
+                    }
+                    ConversationItem::User(_)
+                    | ConversationItem::ToolResult(_)
+                    | ConversationItem::TurnAborted(_) => group = None,
+                    _ => {}
+                }
+            }
+            for (row, slot, result) in self.legacy_observed {
+                if let Some(first) = group_by_assistant.get(&row) {
+                    groups.entry(*first).or_default().push((row, slot, result));
+                }
+            }
+            for (first, observations) in groups {
+                let last = last_by_group[&first];
+                let request = ToolBatchRequest {
+                    mode: ToolBatchMode::Normal,
+                    turn_id: format!("fork:{}:{first}", watermark.namespace),
+                    executor_id: executor.into(),
+                    session_id: executor.into(),
+                };
+                let (planned, next) = plan_tool_batch(
+                    &[],
+                    &[],
+                    &[],
+                    &items[first..=last],
+                    &request,
+                    0,
+                    Some(&watermark),
+                    None,
+                    None,
+                )?;
+                let Some((batch, offset)) = planned else {
+                    continue;
+                };
+                let rows = batch_assistant_indices(
+                    items,
+                    |_| false,
+                    first + offset,
+                    batch.assistant_count,
+                )?;
+                for (row, slot, result) in observations {
+                    let offset = rows.binary_search(&row).map_err(|_| {
+                        ChatError::PersistenceFailed("invalid legacy fork assistant".into())
+                    })?;
+                    let entry = batch
+                        .entries
+                        .iter()
+                        .find(|e| e.assistant_offset == offset && e.raw_index == slot && e.selected)
+                        .ok_or_else(|| {
+                            ChatError::PersistenceFailed("invalid legacy fork slot".into())
+                        })?;
+                    *bindings.get_mut(result).ok_or_else(|| {
+                        ChatError::PersistenceFailed("invalid legacy fork result".into())
+                    })? = Some(ToolResultBinding {
+                        version: TOOL_RESULT_BINDING_VERSION,
+                        batch_id: batch.batch_id.clone(),
+                        assistant_offset: offset,
+                        raw_index: slot,
+                        display_id: entry.display_id.clone().unwrap(),
+                        provider_call_id: entry.provider_call_id.clone(),
+                        source: ToolResultSource::Observed,
+                    });
+                }
+                batches[first + offset] = Some(batch);
+                watermark = next;
+            }
+        }
+        validate_history_identities(items, &batches, &bindings)?;
+        Ok(ForkIdentities {
+            watermark: (self.is_v4 || batches.iter().any(Option::is_some)).then_some(watermark),
+            batches,
+            bindings,
+        })
+    }
+}
+
 pub(crate) fn is_valid_namespace(namespace: &str) -> bool {
     namespace.len() == 32 && namespace.bytes().all(|b| b.is_ascii_hexdigit())
 }

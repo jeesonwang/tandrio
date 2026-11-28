@@ -1097,10 +1097,9 @@ pub(crate) async fn process_conversation_turn(
                 if matches!(error, SamplingError::ProviderRefusal { .. }) {
                     ctx.events
                         .set_stop_cause(super::events::StopCause::ProviderRefusal);
-                    if let Err(exclude_error) = ctx
-                        .chat
-                        .exclude_turn_from_model_context(&target.prompt_id)
-                        .await
+                    if let Err(exclude_error) =
+                        super::file_read_history::exclude_file_read_turn(&ctx, &target.prompt_id)
+                            .await
                     {
                         return persistence_outcome(&ctx.events, exclude_error);
                     }
@@ -1157,10 +1156,8 @@ pub(crate) async fn process_conversation_turn(
         if stop_reason == Some(StopReason::ProviderRefusal) {
             ctx.events
                 .set_stop_cause(super::events::StopCause::ProviderRefusal);
-            if let Err(error) = ctx
-                .chat
-                .exclude_turn_from_model_context(&target.prompt_id)
-                .await
+            if let Err(error) =
+                super::file_read_history::exclude_file_read_turn(&ctx, &target.prompt_id).await
             {
                 return persistence_outcome(&ctx.events, error);
             }

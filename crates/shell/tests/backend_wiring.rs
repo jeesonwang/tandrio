@@ -3395,3 +3395,95 @@ async fn cancelled_read_history_restore_is_retryable() {
         tools::FileReadInitialization::Ready
     );
 }
+
+#[tokio::test]
+async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let files = MemFile::new("editor")
+        .insert(cwd.join("kept"), "kept")
+        .insert(cwd.join("future"), "future");
+    let script = |calls| {
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", calls),
+        }])
+    };
+    let read = |name: &str| protocol::ToolCall {
+        id: name.into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"target_file":name}).to_string(),
+    };
+    let (sampler, _) = sampler::scripted_handle(vec![
+        script(vec![read("kept")]),
+        script(vec![]),
+        script(vec![read("future")]),
+        script(vec![]),
+        script(vec![]),
+    ]);
+    let chat = chat::ChatStateHandle::spawn(cwd.join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let ws = WorkspaceIdentity::new("editor".into(), cwd.clone(), vec![]).unwrap();
+    let h = AgentHost::new_session_with_handles(
+        cwd,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(
+            ws,
+            ToolBackends {
+                files: files.clone(),
+                discovery_files: MemFile::new("discovery"),
+                commands: Arc::new(NativeCommandBackend::new()),
+            },
+        ),
+    );
+    for msg in ["first", "second"] {
+        let p = h.submit_prompt(msg.into()).unwrap();
+        assert!(matches!(
+            p.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+    }
+    let reads = files.read_attempts.load(Ordering::SeqCst);
+    let gate = files.hold_reads();
+    let (tx, rx) = oneshot::channel();
+    h.send(SessionCommand::Rewind {
+        target: Some(2),
+        respond_to: tx,
+    });
+    wait_flag(|| files.read_attempts.load(Ordering::SeqCst) > reads).await;
+    let (tx, ack) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
+    *files.hold.lock().unwrap() = None;
+    gate.notify_waiters();
+    assert_eq!(
+        outcome
+            .expect("rewind waited for file backend after cancel")
+            .unwrap()
+            .message,
+        "rewound"
+    );
+    ack.await.unwrap();
+    let bridge = h.tool_bridge().unwrap();
+    assert_eq!(
+        *bridge.file_read_initialization().lock().await,
+        tools::FileReadInitialization::Pending
+    );
+    assert!(bridge.file_reads().snapshot().is_empty());
+    let p = h.submit_prompt("continue".into()).unwrap();
+    assert!(matches!(
+        p.completion.await.unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    let surviving = bridge.file_reads().snapshot();
+    assert_eq!(surviving.len(), 1);
+    assert!(surviving.keys().any(|k| k.path().ends_with("kept")));
+}
