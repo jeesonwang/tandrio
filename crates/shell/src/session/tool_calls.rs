@@ -360,6 +360,7 @@ impl BatchFileReads {
 }
 
 struct PreparedCall {
+    automatic_only: bool,
     reads: BatchFileReads,
     display_id: String,
     call: ToolCall,
@@ -2154,15 +2155,8 @@ async fn preflight_one(
     };
     // A later edit may already have executed. If permissions changed, retry
     // this edit in a fresh batch where a human decision can fence later calls.
-    let permission_changed = || {
-        Preflight::Ready(ExecutedCall::terminal(
-            &call.name,
-            InvocationOutcome::Denied,
-            "permission changed while this edit was waiting; retry the edit",
-        ))
-    };
     if automatic_only && !admission.automatic(ctx, &call.name) {
-        return permission_changed();
+        return Preflight::Ready(changed_automatic_permission(&call.name));
     }
     let registered = &admission.registered;
     let args = &admission.args;
@@ -2217,7 +2211,7 @@ async fn preflight_one(
     let decision = if admission.automatic(ctx, &call.name) {
         PermissionDecision::Allow
     } else if automatic_only {
-        return permission_changed();
+        return Preflight::Ready(changed_automatic_permission(&call.name));
     } else {
         let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
             call_id: display_id.to_string(),
@@ -2243,6 +2237,7 @@ async fn preflight_one(
     } = admission;
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
+            automatic_only,
             reads: reads.clone(),
             display_id: display_id.to_string(),
             lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2259,6 +2254,7 @@ async fn preflight_one(
                 ctx.permission.grant(g);
             }
             Preflight::Run(Box::new(PreparedCall {
+                automatic_only,
                 reads: reads.clone(),
                 display_id: display_id.to_string(),
                 lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2276,6 +2272,14 @@ async fn preflight_one(
         },
         PermissionDecision::Cancelled => Preflight::Cancelled,
     }
+}
+
+fn changed_automatic_permission(name: &str) -> ExecutedCall {
+    ExecutedCall::terminal(
+        name,
+        InvocationOutcome::Denied,
+        "permission changed while this edit was waiting; retry the edit",
+    )
 }
 
 fn cancelled_execution(name: &str, origin: &ToolOrigin, args: &serde_json::Value) -> ExecutedCall {
@@ -2308,22 +2312,29 @@ async fn execute_prepared(
     }
 
     let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
-    let effective_policy = operation_policy(&ctx, standalone);
-    let (_, denied) =
-        evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
-    if let Some(reason) = denied {
-        return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason).with_mcp_identity(
-            &prepared.origin,
-            &prepared.args,
-            false,
-        );
-    }
+    let (effective_policy, evaluated) = if prepared.automatic_only {
+        // Async preview and lock acquisition can outlive an automatic grant.
+        // Use one fresh classification for authorization and exact read scopes.
+        let admission = match classify_call(&prepared.call, &ctx, &tools) {
+            Ok(admission) => admission,
+            Err(result) => return *result,
+        };
+        if !admission.automatic(&ctx, &name) {
+            return changed_automatic_permission(&name);
+        }
+        (admission.effective_policy, admission.evaluated)
+    } else {
+        let effective_policy = operation_policy(&ctx, standalone);
+        let (_, denied) =
+            evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
+        if let Some(reason) = denied {
+            return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                .with_mcp_identity(&prepared.origin, &prepared.args, false);
+        }
 
-    let approved = ApprovedAccessSet::for_call(
-        &prepared.call.id,
-        &prepared.call.name,
-        &prepared.evaluated.ask_matches,
-    );
+        (effective_policy, prepared.evaluated)
+    };
+    let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
     let started = started_display_for(&prepared.origin, &name, &prepared.args);
     let started_summary = if let Some(ToolDisplayData::Mcp(mcp)) = &started {
         mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
@@ -5154,6 +5165,107 @@ mod tests {
                 overlaps,
                 "{name} {args}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn reordered_edit_rechecks_automatic_permission_after_execution_lock() {
+        for (new_ask, bypass) in [
+            (Some(RuleTool::Edit), false),
+            (Some(RuleTool::Read), false),
+            (Some(RuleTool::Read), true),
+            (None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let target = root.join("target");
+            std::fs::write(&target, "old").unwrap();
+            let permission = Arc::new(ScriptedPermission::new([]));
+            if new_ask.is_some() {
+                permission.set_accept_edits(true);
+            } else {
+                permission.grant(PermissionGrant::Path {
+                    tool: "write_file".into(),
+                    path: target.to_string_lossy().into_owned(),
+                });
+            }
+            let (mut ctx, _chat, mut events) =
+                turn_ctx_with_events(root, permission.clone(), empty_policy()).await;
+            let live = Arc::new(std::sync::RwLock::new(empty_policy()));
+            ctx.live_root_policy = Some(live.clone());
+            let cancel = CancellationToken::new();
+            run_tool_calls(
+                vec![tool_call(
+                    "read",
+                    "read_file",
+                    r#"{"target_file":"target"}"#,
+                )],
+                &ctx,
+                &cancel,
+            )
+            .await;
+            let call = if new_ask != Some(RuleTool::Read) {
+                tool_call("edit", "write_file", r#"{"path":"target","content":"new"}"#)
+            } else {
+                tool_call(
+                    "edit",
+                    "search_replace",
+                    r#"{"file_path":"target","old_string":"old","new_string":"new"}"#,
+                )
+            };
+            let tools = ctx.bridge.snapshot();
+            let reads = super::committed_reads(&ctx);
+            let super::Preflight::Run(prepared) =
+                super::preflight_one(&call, "edit", &ctx, &cancel, &tools, &reads, true).await
+            else {
+                panic!("expected an automatic edit")
+            };
+            let gate = ctx
+                .bridge
+                .file_op_lock()
+                .wait_for_path(target.to_str().unwrap())
+                .await;
+            let pending =
+                super::reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            let job = tokio::spawn(super::execute_prepared(
+                ctx, *prepared, pending, cancel, tools,
+            ));
+            timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, SessionEvent::ToolPhaseChanged {call_id, phase: protocol::InvocationPhase::WaitingForExecution} if call_id == "edit") {
+                        return;
+                    }
+                }
+                panic!("edit did not wait for its lock");
+            }).await.unwrap();
+
+            if let Some(tool) = new_ask {
+                live.write().unwrap().policy = PermissionPolicy::compile(&[PermissionRule {
+                    action: RuleAction::Ask,
+                    tool,
+                    pattern: Some("**/target".into()),
+                }])
+                .unwrap();
+            } else {
+                permission.grants.lock().unwrap().clear();
+            }
+            permission.set_bypass(bypass);
+            drop(gate);
+            let result = timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(target).unwrap(),
+                if bypass { "new" } else { "old" },
+                "{new_ask:?}, bypass={bypass}"
+            );
+            assert_eq!(
+                result.outcome,
+                if bypass {
+                    protocol::InvocationOutcome::Succeeded
+                } else {
+                    protocol::InvocationOutcome::Denied
+                }
+            );
+            assert!(permission.seen.lock().unwrap().is_empty());
         }
     }
 
