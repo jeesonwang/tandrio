@@ -4683,3 +4683,146 @@ fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_alig
         "reply already on disk before TurnEnded must not duplicate"
     );
 }
+
+#[test]
+fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("go"),
+            ConversationItem::assistant("still working", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-dup-live".into(),
+        text: "go".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::StreamStarted));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "still working".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::StreamStarted));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "still working".into(),
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+    let assistants: Vec<(&str, bool)> = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistants,
+        vec![("still working", false), ("still working", true)],
+        "first persisted stream must be skipped while duplicate live progress stream replays"
+    );
+}
+
+#[test]
+fn subagent_window_matches_turn_accepts_multi_phase_split_assistant_items() {
+    let items = vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Checking.",
+            vec![],
+            Some(protocol::AssistantPhase::Commentary),
+        ),
+        ConversationItem::assistant_with_phase(
+            "Ready.",
+            vec![],
+            Some(protocol::AssistantPhase::FinalAnswer),
+        ),
+    ];
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(items),
+    });
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    let turn_events = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-phase".into(),
+            text: "go".into(),
+            skill_name: None,
+        },
+        SessionEvent::StreamStarted,
+        SessionEvent::TextDelta {
+            text: "Checking.".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "Ready.".into(),
+        },
+        SessionEvent::TurnEnded {
+            prompt_id: "p-phase".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "Checking.Ready.".into(),
+            },
+        },
+    ];
+    for ev in &turn_events {
+        v.apply_event(&child_stream_event(ev.clone()));
+    }
+    assert!(matches!(
+        super::subagent_transcript::check_turn_slice_persisted(
+            &reader.items.lock().unwrap(),
+            &turn_events,
+            1,
+        ),
+        super::subagent_transcript::TurnPersistMatch::Persisted
+    ));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+    let user_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "go"))
+        .count();
+    let assistants: Vec<(&str, bool)> = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_count, 1, "persisted user prompt must appear once");
+    assert_eq!(
+        assistants,
+        vec![("Checking.", false), ("Ready.", false)],
+        "multi-phase split assistant items must match Completed final_text as Persisted without replaying text"
+    );
+}

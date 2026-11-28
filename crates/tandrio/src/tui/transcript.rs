@@ -485,8 +485,11 @@ impl TranscriptModel {
             } => {
                 self.running_prompt_id = running_prompt_id.clone();
             }
-            SessionEvent::StreamStarted
-            | SessionEvent::ToolCallWriting { .. }
+            SessionEvent::StreamStarted => {
+                self.finish_thought(tick);
+                self.finish_assistant();
+            }
+            SessionEvent::ToolCallWriting { .. }
             | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
@@ -1447,16 +1450,13 @@ impl TranscriptModel {
     }
 
     fn append_assistant(&mut self, text: &str, now: DateTime<Local>) {
-        let mut merged = false;
         if let Some(TranscriptEntry::Assistant {
-            text: buf, live, ..
+            text: buf,
+            live: true,
+            ..
         }) = self.entries.last_mut()
         {
             buf.push_str(text);
-            *live = true;
-            merged = true;
-        }
-        if merged {
             self.bump_revision();
             return;
         }
@@ -6960,5 +6960,119 @@ mod tests {
             entry,
             TranscriptEntry::Tool { name, .. } if name == "read_file"
         )));
+    }
+
+    #[test]
+    fn stream_started_seals_previous_assistant_for_pause_turn_resampling() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "Scanning...".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "All done.".into(),
+            },
+            now(),
+            tick(),
+        );
+        let assistants: Vec<(&str, bool)> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistants,
+            vec![("Scanning...", false), ("All done.", true)]
+        );
+    }
+
+    #[test]
+    fn zero_output_retry_stream_started_does_not_create_empty_bubble() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(&SessionEvent::Retrying { attempt: 1 }, now(), tick());
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "ok".into() },
+            now(),
+            tick(),
+        );
+        let assistants: Vec<(&str, bool)> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec![("ok", true)]);
+    }
+
+    #[test]
+    fn stream_started_seals_open_thought_and_sealed_assistant_is_not_merged() {
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "think 1".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "think 2".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "part 1".into(),
+            },
+            now(),
+            tick(),
+        );
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(&SessionEvent::Retrying { attempt: 1 }, now(), tick());
+        t.apply_event(&SessionEvent::StreamStarted, now(), tick());
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "part 2".into(),
+            },
+            now(),
+            tick(),
+        );
+
+        let thoughts: Vec<(Option<&str>, bool)> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Thought { text, live, .. } => Some((text.as_deref(), *live)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thoughts,
+            vec![(Some("think 1"), false), (Some("think 2"), false)]
+        );
+        let assistants: Vec<(&str, bool)> = t
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants, vec![("part 1", false), ("part 2", true)]);
     }
 }

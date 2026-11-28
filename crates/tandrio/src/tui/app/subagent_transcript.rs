@@ -1354,15 +1354,7 @@ fn replay_post_persisted_mirror_events(
         })
         .map_or(first_turn_end, |rel| step_start + rel);
 
-    let mut step_live_text = String::new();
-    let mut step_live_reasoning = String::new();
-    for ev in &replay_slice[step_start..step_end] {
-        match ev {
-            SessionEvent::TextDelta { text } => step_live_text.push_str(text),
-            SessionEvent::ReasoningDelta { text } => step_live_reasoning.push_str(text),
-            _ => {}
-        }
-    }
+    let sample_steps = segment_toolless_sample_steps(replay_slice, step_start, step_end);
 
     let tail_items = &items[active_turn_start..];
     let after_tool_result = tail_items
@@ -1397,25 +1389,41 @@ fn replay_post_persisted_mirror_events(
         }
         _ => false,
     };
-    let response_text_persisted = !step_live_text.is_empty()
-        && tail_after_results.iter().any(
-            |item| matches!(item, ConversationItem::Assistant(a) if a.content == step_live_text),
-        );
-    let reasoning_persisted = !step_live_reasoning.is_empty()
-        && tail_after_results.iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::Reasoning(r) if r.text.as_deref() == Some(step_live_reasoning.as_str())
-            )
-        });
     let starter_matches_for_sample = match replay_slice.first() {
         Some(SessionEvent::PromptStarted { .. }) => tail_starter_matches,
         _ => true,
     };
-    let skip_persisted_step_text =
-        response_text_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
-    let skip_persisted_step_reasoning =
-        reasoning_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
+    let mut skipped_step_end: Option<usize> = None;
+    if persisted_step_cutoff.is_some() || starter_matches_for_sample {
+        let mut cursor = 0usize;
+        for step in &sample_steps {
+            let mut next_cursor = cursor;
+            if !step.live_reasoning.is_empty() {
+                let Some(rel_pos) = tail_after_results[next_cursor..].iter().position(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Reasoning(r)
+                            if r.text.as_deref() == Some(step.live_reasoning.as_str())
+                    )
+                }) else {
+                    break;
+                };
+                next_cursor += rel_pos + 1;
+            }
+            if !step.live_text.is_empty() {
+                let Some(end_pos) = find_toolless_assistant_text_from(
+                    tail_after_results,
+                    next_cursor,
+                    &step.live_text,
+                ) else {
+                    break;
+                };
+                next_cursor = end_pos;
+            }
+            cursor = next_cursor;
+            skipped_step_end = Some(step.range.end);
+        }
+    }
 
     let skip_first_prompt = persisted_step_cutoff.is_some() || tail_starter_matches;
 
@@ -1431,14 +1439,16 @@ fn replay_post_persisted_mirror_events(
         {
             continue;
         }
-        if idx >= step_start && idx < step_end {
-            if skip_persisted_step_text && matches!(event, SessionEvent::TextDelta { .. }) {
-                continue;
-            }
-            if skip_persisted_step_reasoning && matches!(event, SessionEvent::ReasoningDelta { .. })
-            {
-                continue;
-            }
+        if idx >= step_start
+            && skipped_step_end.is_some_and(|end| idx < end)
+            && matches!(
+                event,
+                SessionEvent::TextDelta { .. }
+                    | SessionEvent::ReasoningDelta { .. }
+                    | SessionEvent::StreamStarted
+            )
+        {
+            continue;
         }
         match event {
             SessionEvent::ToolCallPrepared { call_id, .. }
@@ -1461,7 +1471,95 @@ fn replay_post_persisted_mirror_events(
     }
 }
 
-enum TurnPersistMatch {
+struct ToollessSampleStep {
+    range: std::ops::Range<usize>,
+    live_text: String,
+    live_reasoning: String,
+}
+
+fn segment_toolless_sample_steps(
+    events: &[SessionEvent],
+    start: usize,
+    end: usize,
+) -> Vec<ToollessSampleStep> {
+    let mut steps = Vec::new();
+    let mut cur_start = start;
+    let mut live_text = String::new();
+    let mut live_reasoning = String::new();
+
+    for (offset, ev) in events[start..end].iter().enumerate() {
+        let idx = start + offset;
+        match ev {
+            SessionEvent::StreamStarted => {
+                // Only split when the current step already has content so leading
+                // StreamStarted events and zero-output retries fold into one step.
+                if !live_text.is_empty() || !live_reasoning.is_empty() {
+                    steps.push(ToollessSampleStep {
+                        range: cur_start..idx,
+                        live_text: std::mem::take(&mut live_text),
+                        live_reasoning: std::mem::take(&mut live_reasoning),
+                    });
+                    cur_start = idx;
+                }
+            }
+            SessionEvent::TextDelta { text } => live_text.push_str(text),
+            SessionEvent::ReasoningDelta { text } => live_reasoning.push_str(text),
+            _ => {}
+        }
+    }
+    if !live_text.is_empty() || !live_reasoning.is_empty() {
+        steps.push(ToollessSampleStep {
+            range: cur_start..end,
+            live_text,
+            live_reasoning,
+        });
+    }
+    steps
+}
+
+fn find_toolless_assistant_text_from(
+    items: &[ConversationItem],
+    start: usize,
+    target: &str,
+) -> Option<usize> {
+    for (idx, item) in items.iter().enumerate().skip(start) {
+        let ConversationItem::Assistant(a) = item else {
+            continue;
+        };
+        if !a.tool_calls.is_empty() {
+            continue;
+        }
+        if a.content == target {
+            return Some(idx + 1);
+        }
+        if !target.starts_with(&a.content) {
+            continue;
+        }
+        let mut combined = a.content.clone();
+        for (end_idx, next) in items.iter().enumerate().skip(idx + 1) {
+            let ConversationItem::Assistant(na) = next else {
+                break;
+            };
+            if !na.tool_calls.is_empty() {
+                break;
+            }
+            combined.push_str(&na.content);
+            if combined == target {
+                return Some(end_idx + 1);
+            }
+            if !target.starts_with(&combined) {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn window_contains_toolless_assistant_text(window: &[ConversationItem], target: &str) -> bool {
+    find_toolless_assistant_text_from(window, 0, target).is_some()
+}
+
+pub(super) enum TurnPersistMatch {
     Persisted,
     UnpersistedAtStarter(usize),
     Unpersisted,
@@ -1522,13 +1620,7 @@ fn window_matches_turn(
 
     match outcome {
         shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
-            window.iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Assistant(a)
-                        if a.tool_calls.is_empty() && a.content == *final_text
-                )
-            })
+            window_contains_toolless_assistant_text(window, final_text)
         }
         shell::TurnOutcome::Cancelled => {
             if has_later_turn_on_disk
@@ -1582,7 +1674,7 @@ fn window_matches_turn(
     }
 }
 
-fn check_turn_slice_persisted(
+pub(super) fn check_turn_slice_persisted(
     items: &[ConversationItem],
     turn_slice: &[SessionEvent],
     same_prompt_count: usize,
@@ -1842,4 +1934,134 @@ fn id_suffix(agent_id: &str) -> String {
         .rev()
         .collect();
     format!("…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{ApiBackend, AssistantPhase, ProviderScope, ReasoningItem, ToolCall};
+
+    fn reasoning_item(text: &str) -> ConversationItem {
+        ConversationItem::Reasoning(ReasoningItem {
+            scope: ProviderScope::new(ApiBackend::Responses, "test", "test-model"),
+            text: Some(text.to_string()),
+            encrypted: None,
+            id: None,
+            raw: None,
+            duration_ms: None,
+        })
+    }
+
+    #[test]
+    fn window_contains_toolless_assistant_text_requires_contiguous_toolless_items() {
+        let split_items = vec![
+            ConversationItem::assistant_with_phase(
+                "Checking.",
+                vec![],
+                Some(AssistantPhase::Commentary),
+            ),
+            ConversationItem::assistant_with_phase(
+                "Ready.",
+                vec![],
+                Some(AssistantPhase::FinalAnswer),
+            ),
+        ];
+        assert!(window_contains_toolless_assistant_text(
+            &split_items,
+            "Checking.Ready."
+        ));
+
+        let broken_by_tool = vec![
+            ConversationItem::assistant("Checking.", vec![]),
+            ConversationItem::assistant(
+                "mid",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "ok"),
+            ConversationItem::assistant("Ready.", vec![]),
+        ];
+        assert!(!window_contains_toolless_assistant_text(
+            &broken_by_tool,
+            "Checking.Ready."
+        ));
+        assert!(!window_contains_toolless_assistant_text(
+            &broken_by_tool,
+            "Checking.mid"
+        ));
+    }
+
+    #[test]
+    fn replay_cursor_handles_reasoning_plus_text_steps_and_partial_mismatch() {
+        let items = vec![
+            ConversationItem::user("go"),
+            reasoning_item("think 1"),
+            ConversationItem::assistant("step 1", vec![]),
+        ];
+        let events = vec![
+            SessionEvent::PromptStarted {
+                prompt_id: "p1".into(),
+                text: "go".into(),
+                skill_name: None,
+            },
+            SessionEvent::StreamStarted,
+            SessionEvent::ReasoningDelta {
+                text: "think 1".into(),
+            },
+            SessionEvent::TextDelta {
+                text: "step 1".into(),
+            },
+            SessionEvent::StreamStarted,
+            SessionEvent::ReasoningDelta {
+                text: "think 2".into(),
+            },
+            SessionEvent::TextDelta {
+                text: "step 2".into(),
+            },
+        ];
+        let mut transcript = TranscriptModel::default();
+        transcript.replace_items(&items);
+        replay_post_persisted_mirror_events(&mut transcript, &items, &events);
+
+        let thoughts: Vec<(Option<&str>, bool)> = transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Thought { text, live, .. } => Some((text.as_deref(), *live)),
+                _ => None,
+            })
+            .collect();
+        let assistants: Vec<(&str, bool)> = transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Assistant { text, live, .. } => Some((text.as_str(), *live)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thoughts,
+            vec![(Some("think 1"), false), (Some("think 2"), false)]
+        );
+        assert_eq!(assistants, vec![("step 1", false), ("step 2", true)]);
+
+        // Partial step mismatch (reasoning on disk, assistant text not yet persisted)
+        // must break without half-skipping the step's reasoning deltas.
+        let partial_items = vec![ConversationItem::user("go"), reasoning_item("think 1")];
+        let mut partial_transcript = TranscriptModel::default();
+        partial_transcript.replace_items(&partial_items);
+        replay_post_persisted_mirror_events(&mut partial_transcript, &partial_items, &events[..4]);
+        let partial_thoughts: Vec<Option<&str>> = partial_transcript
+            .entries()
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Thought { text, .. } => Some(text.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(partial_thoughts, vec![Some("think 1"), Some("think 1")]);
+    }
 }
