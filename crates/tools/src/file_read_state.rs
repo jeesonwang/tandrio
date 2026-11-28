@@ -390,7 +390,7 @@ pub async fn validate_edit_precondition(
     }
 
     let snapshot = ctx
-        .read_text_snapshot(path)
+        .read_text_snapshot(&policy_path)
         .await
         .map_err(EditGuardError::Backend)?;
     let TextSnapshot::Present { text, revision } = snapshot else {
@@ -962,6 +962,51 @@ mod tests {
             matches!(&ambiguous, Err(EditGuardError::Backend(error))
                 if error.kind() == crate::BackendErrorKind::Denied),
             "{ambiguous:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_guard_reads_relative_path_from_context_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("child");
+        std::fs::create_dir(&cwd).unwrap();
+        let path = Path::new("file.txt");
+        std::fs::write(root.path().join(path), "primary root text").unwrap();
+        let target = cwd.join(path);
+        let expected = "context working directory text";
+        std::fs::write(&target, expected).unwrap();
+
+        let workspace =
+            WorkspaceIdentity::new("native".into(), root.path().into(), vec![]).unwrap();
+        let backend = crate::NativeFileBackend::new(
+            workspace.clone(),
+            SessionPolicy::default(),
+            crate::FileOpLock::new(),
+        );
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(cwd, CancellationToken::new())
+            .with_workspace(workspace)
+            .with_files(Arc::new(backend))
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        reads.apply(&FileReadEvidence::Write {
+            key: ctx.file_read_key(path).unwrap(),
+            digest: file_read_digest(expected),
+            total_lines: 1,
+        });
+
+        let TextSnapshot::Present { revision, .. } = ctx.read_text_snapshot(&target).await.unwrap()
+        else {
+            panic!("context target must exist");
+        };
+        assert_eq!(
+            validate_edit_precondition(&ctx, path, EditOpKind::WriteFile)
+                .await
+                .unwrap(),
+            EditPrecondition::Verified {
+                text: expected.into(),
+                revision
+            }
         );
     }
 
