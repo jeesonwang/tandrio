@@ -2588,7 +2588,7 @@ async fn persist_slots(
             _ => None,
         });
         let publication = ctx.bridge.file_read_initialization().lock().await;
-        if let Err(error) = push_tool_result(
+        let visible = match push_tool_result(
             ctx,
             &slot.id,
             content.to_string(),
@@ -2601,16 +2601,22 @@ async fn persist_slots(
         )
         .await
         {
-            if force_cancel || cancel.is_cancelled() {
-                let message = format!("failed to persist cancellation: {error}");
-                let _ = ctx.events.send(SessionEvent::Error {
-                    message: message.clone(),
-                });
-                return ToolBatch::Stop(TurnOutcome::Error { message });
+            Ok(visible) => visible,
+            Err(error) => {
+                if force_cancel || cancel.is_cancelled() {
+                    let message = format!("failed to persist cancellation: {error}");
+                    let _ = ctx.events.send(SessionEvent::Error {
+                        message: message.clone(),
+                    });
+                    return ToolBatch::Stop(TurnOutcome::Error { message });
+                }
+                return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
             }
-            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
-        }
-        if let Some(proof) = executed.and_then(|outcome| outcome.evidence.as_ref()) {
+        };
+        if let Some(proof) = executed
+            .and_then(|outcome| outcome.evidence.as_ref())
+            .filter(|_| visible)
+        {
             let committed = ctx.bridge.file_reads();
             if let FileReadEvidence::Replace {
                 key, before_digest, ..
@@ -2907,7 +2913,7 @@ async fn push_tool_result(
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
     binding: Option<chat::ToolResultBinding>,
-) -> chat::ChatResult<()> {
+) -> chat::ChatResult<bool> {
     let ToolResultStatus { ok, outcome } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let mut display = display.map(serde_json::to_value).transpose()?;
@@ -2926,7 +2932,7 @@ async fn push_tool_result(
         control,
     };
     ctx.chat
-        .push_tool_result_marked(item, binding, evidence.is_some())
+        .push_tool_result_with_visibility(item, binding, evidence.is_some())
         .await
 }
 

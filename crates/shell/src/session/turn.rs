@@ -761,6 +761,7 @@ pub(crate) async fn process_conversation_turn(
     {
         return outcome;
     }
+    let prior_file_reads = ctx.bridge.file_reads().snapshot();
     if !input.is_background_wake {
         if let Some(drainer) = ctx.inbox_drainer.as_ref() {
             if let Err(message) = drainer.drain_ready(false, false, "").await {
@@ -1097,9 +1098,12 @@ pub(crate) async fn process_conversation_turn(
                 if matches!(error, SamplingError::ProviderRefusal { .. }) {
                     ctx.events
                         .set_stop_cause(super::events::StopCause::ProviderRefusal);
-                    if let Err(exclude_error) =
-                        super::file_read_history::exclude_file_read_turn(&ctx, &target.prompt_id)
-                            .await
+                    if let Err(exclude_error) = super::file_read_history::exclude_file_read_turn(
+                        &ctx,
+                        &target.prompt_id,
+                        &prior_file_reads,
+                    )
+                    .await
                     {
                         return persistence_outcome(&ctx.events, exclude_error);
                     }
@@ -1156,8 +1160,12 @@ pub(crate) async fn process_conversation_turn(
         if stop_reason == Some(StopReason::ProviderRefusal) {
             ctx.events
                 .set_stop_cause(super::events::StopCause::ProviderRefusal);
-            if let Err(error) =
-                super::file_read_history::exclude_file_read_turn(&ctx, &target.prompt_id).await
+            if let Err(error) = super::file_read_history::exclude_file_read_turn(
+                &ctx,
+                &target.prompt_id,
+                &prior_file_reads,
+            )
+            .await
             {
                 return persistence_outcome(&ctx.events, error);
             }

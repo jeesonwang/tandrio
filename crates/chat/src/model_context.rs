@@ -57,6 +57,26 @@ impl ModelContextBoundary {
         self.excluded.insert(prompt_id.to_string());
     }
 
+    pub(crate) fn trailing_tool_is_visible(&self, items: &[ConversationItem], epoch: u64) -> bool {
+        if self.history_epoch != epoch || self.excluded.is_empty() {
+            return true;
+        }
+        let index = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ConversationItem::User(user) => Some(user.prompt_index),
+                _ => None,
+            })
+            .flatten();
+        index.is_none_or(|index| {
+            !self
+                .excluded
+                .iter()
+                .any(|id| self.associated_prompt_index(id) == Some(index))
+        })
+    }
+
     pub fn excluded_indexes(&self) -> BTreeSet<u64> {
         self.excluded
             .iter()

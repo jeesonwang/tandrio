@@ -951,6 +951,18 @@ impl ChatStateHandle {
         binding: Option<crate::ToolResultBinding>,
         mark_live: bool,
     ) -> ChatResult<()> {
+        self.push_tool_result_with_visibility(item, binding, mark_live)
+            .await
+            .map(|_| ())
+    }
+
+    /// Commits the result and reports whether its row belongs to model-visible history.
+    pub async fn push_tool_result_with_visibility(
+        &self,
+        item: ToolResultItem,
+        binding: Option<crate::ToolResultBinding>,
+        mark_live: bool,
+    ) -> ChatResult<bool> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushToolResultWithBinding {

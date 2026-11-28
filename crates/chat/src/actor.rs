@@ -1044,9 +1044,11 @@ pub(crate) async fn run(
                     )
                     .await
                     .map(|()| {
-                        if mark_live {
+                        let visible = boundary.trailing_tool_is_visible(&items, history_epoch);
+                        if mark_live && visible {
                             items.mark_last_live_row(crate::LiveRequestRow::ObservedTool);
                         }
+                        visible
                     }),
                 );
             }

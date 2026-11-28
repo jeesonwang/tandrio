@@ -521,3 +521,86 @@ async fn legacy_parent_directory_read_does_not_seed_lexical_sibling() {
         "same bytes"
     );
 }
+
+#[tokio::test]
+async fn refused_terminal_tools_execute_without_publishing_hidden_reads() {
+    for persisted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["hidden", "later"] {
+            std::fs::write(dir.path().join(name), "before").unwrap();
+        }
+        let read = |id, name| call(id, "read_file", serde_json::json!({"target_file":name}));
+        let write = |id, name, body| {
+            call(
+                id,
+                "write_file",
+                serde_json::json!({"path":name,"content":body}),
+            )
+        };
+        let first = read("terminal-read", "hidden");
+        let mut terminal = ConversationResponse::assistant(
+            "refusal",
+            vec![
+                first.clone(),
+                write("terminal-edit", "hidden", "same batch"),
+            ],
+        );
+        terminal.stop_reason = Some(protocol::StopReason::ProviderRefusal);
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let h = scripted_session_mode(
+            dir.path(),
+            chat.clone(),
+            vec![
+                ScriptedResponse::Events(vec![
+                    SamplingEvent::ToolCallReady {
+                        request_id: String::new(),
+                        tool_index: 0,
+                        call: first,
+                    },
+                    SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: terminal,
+                    },
+                ]),
+                response(vec![read("later-read", "later")]),
+                response(vec![]),
+                response(vec![
+                    write("next-hidden", "hidden", "wrong"),
+                    write("next-later", "later", "wrong"),
+                ]),
+                response(vec![]),
+            ],
+            persisted,
+        );
+        prompt(&h, "refused", "tools in a refused turn").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hidden")).unwrap(),
+            "same batch"
+        );
+        let rows = chat.items().await.unwrap();
+        for id in ["terminal-read", "terminal-edit", "later-read"] {
+            assert!(rows.iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.tool_call_id==id && r.ok==Some(true))),"{id}");
+        }
+        assert!(!chat.model_context_items().await.unwrap().iter().any(
+            |i| matches!(i,ConversationItem::ToolResult(r) if r.tool_call_id=="terminal-read")
+        ));
+        if persisted {
+            h.send(SessionCommand::ReleaseTurn {
+                prompt_id: "refused".into(),
+            });
+        }
+        prompt(&h, "next", "write both").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hidden")).unwrap(),
+            "same batch",
+            "persisted={persisted}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("later")).unwrap(),
+            "before",
+            "persisted={persisted}"
+        );
+    }
+}

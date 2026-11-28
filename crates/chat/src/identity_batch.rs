@@ -98,6 +98,7 @@ pub struct ReplayHistoryBundle {
 /// Exact parent batch/binding positions projected onto a subagent's copied rows.
 #[derive(Default)]
 pub struct ForkToolHistory {
+    /// Keep a V4 child envelope for source identities or selected legacy proof.
     pub is_v4: bool,
     pub tool_batches: Vec<(usize, ToolBatchRecord)>,
     pub tool_result_bindings: Vec<(usize, ToolResultBinding)>,
@@ -165,7 +166,7 @@ impl ForkToolHistory {
                 .ok_or_else(|| ChatError::PersistenceFailed("invalid fork result row".into()))? =
                 Some(binding);
         }
-        if use_v4 && !self.is_v4 {
+        if use_v4 && !self.legacy_observed.is_empty() {
             let mut groups = std::collections::BTreeMap::<usize, Vec<(usize, usize, usize)>>::new();
             let mut group = None;
             let mut group_by_assistant = HashMap::new();

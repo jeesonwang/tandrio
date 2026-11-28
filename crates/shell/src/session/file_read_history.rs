@@ -18,6 +18,29 @@ use super::tool_calls::{guarded_context, operation_policy, BatchFileReads};
 use super::{TurnCtx, TurnOutcome};
 use tools::FileReadInitialization;
 
+const FORK_DIGESTS: &str = "fork_file_read_digests";
+// A serialized SHA-256 array is at most 129 bytes. The ancestry field stays
+// below 4.2 KiB even when every digest needs all three decimal digits per byte.
+const MAX_FORK_DIGESTS: usize = 32;
+
+fn fork_digests(value: &serde_json::Value) -> Option<Vec<[u8; 32]>> {
+    let depth = value.as_array()?.len();
+    if !(1..=MAX_FORK_DIGESTS).contains(&depth) {
+        return None;
+    }
+    // Deserialize from the borrowed tree; malformed/nested input is never cloned.
+    Vec::<[u8; 32]>::deserialize(value).ok()
+}
+
+fn can_copy_fork_digests(display: Option<&serde_json::Value>, digest: &[u8; 32]) -> bool {
+    display
+        .and_then(|d| d.get(FORK_DIGESTS))
+        .is_none_or(|value| {
+            fork_digests(value)
+                .is_some_and(|caps| caps.len() < MAX_FORK_DIGESTS || caps.first() == Some(digest))
+        })
+}
+
 /// (assistant row, raw call slot, observed result row).
 fn observed_calls(bundle: &ReplayHistoryBundle) -> Vec<(usize, usize, usize)> {
     if !bundle.is_v4 {
@@ -155,7 +178,8 @@ fn legacy_calls(items: &[ConversationItem]) -> Vec<(usize, usize, usize)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FileReadReplayMode {
+enum FileReadReplayMode<'a> {
+    AfterExclusion(&'a FileReadSnapshot),
     Cold,
     Compact,
     Fork,
@@ -259,7 +283,7 @@ fn retained_rows(items: &[ConversationItem], excluded: &BTreeSet<u64>) -> Vec<bo
 fn replay_file_reads(
     bundle: &ReplayHistoryBundle,
     scope: &ReplayScope<'_>,
-    mode: FileReadReplayMode,
+    mode: FileReadReplayMode<'_>,
     retained: &[bool],
 ) -> ReplayCandidates {
     let observed = observed_calls(bundle);
@@ -302,16 +326,13 @@ fn replay_file_reads(
         }
         let call = &a.tool_calls[slot];
         let mut limited_key = None;
-        let limits = result
-            .display
-            .as_ref()
-            .and_then(|d| d.get("fork_file_read_digests"));
+        let limits = result.display.as_ref().and_then(|d| d.get(FORK_DIGESTS));
         if limits.is_some() || !fork_limits.is_empty() {
             if let Some(key) = call_key(scope, call) {
                 let next: Vec<[u8; 32]> = match limits {
-                    Some(value) => match serde_json::from_value(value.clone()) {
-                        Ok(limits) => limits,
-                        Err(_) => continue,
+                    Some(value) => match fork_digests(value) {
+                        Some(limits) => limits,
+                        None => continue,
                     },
                     None => Vec::new(),
                 };
@@ -436,7 +457,7 @@ fn builtin_args<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, se
 fn apply_call(
     lanes: &mut [ReplayLane; 2],
     scope: &ReplayScope<'_>,
-    mode: FileReadReplayMode,
+    mode: FileReadReplayMode<'_>,
     call: &ToolCall,
     result: &ToolResultItem,
 ) -> Option<FileReadKey> {
@@ -568,7 +589,18 @@ fn apply_call(
                             lane.remove(&key);
                             continue;
                         }
-                        if mode != FileReadReplayMode::Compact
+                        // A surviving compacted edit can retain its target version
+                        // across a refusal if it was already authorized before this prompt.
+                        let retained_version = match mode {
+                            FileReadReplayMode::Compact => true,
+                            FileReadReplayMode::AfterExclusion(prior) => {
+                                prior.get(&key).is_some_and(|entry| {
+                                    entry.digest == after_digest && entry.total_lines == total_lines
+                                })
+                            }
+                            _ => false,
+                        };
+                        if !retained_version
                             && predecessor
                                 .as_ref()
                                 .is_none_or(|e| e.digest != before_digest)
@@ -656,7 +688,7 @@ async fn rebuild_file_reads_from_history(
     ctx: &TurnCtx,
     bundle: &ReplayHistoryBundle,
     excluded: &BTreeSet<u64>,
-    mode: FileReadReplayMode,
+    mode: FileReadReplayMode<'_>,
     cancel: &CancellationToken,
 ) -> Result<FileReadSnapshot, TurnOutcome> {
     let candidates = replay_file_reads(
@@ -725,7 +757,11 @@ async fn rebuild_file_reads_from_history(
 
 /// Refusal hides a whole prompt, including tool results already published by
 /// earlier samples. Serialize the boundary change with their proof publication.
-pub(crate) async fn exclude_file_read_turn(ctx: &TurnCtx, prompt_id: &str) -> chat::ChatResult<()> {
+pub(crate) async fn exclude_file_read_turn(
+    ctx: &TurnCtx,
+    prompt_id: &str,
+    prior: &FileReadSnapshot,
+) -> chat::ChatResult<()> {
     let mut init = ctx.bridge.file_read_initialization().lock().await;
     let current = ctx.bridge.file_reads().snapshot();
     ctx.bridge.file_reads().replace(Default::default());
@@ -735,7 +771,7 @@ pub(crate) async fn exclude_file_read_turn(ctx: &TurnCtx, prompt_id: &str) -> ch
     let candidates = replay_file_reads(
         &bundle,
         &scope(ctx),
-        FileReadReplayMode::Fork,
+        FileReadReplayMode::AfterExclusion(prior),
         &vec![true; bundle.items.len()],
     );
     ctx.bridge
@@ -840,6 +876,30 @@ impl ForkReadHistory {
                 retained[parent] = true;
             }
         }
+        // If a new boundary cannot be encoded, remove this source before deriving
+        // the child's live proof as well as before persisting its copied row.
+        let observed = observed_calls(&self.bundle);
+        for &(row, slot, index) in &observed {
+            let ConversationItem::ToolResult(result) = &self.bundle.items[index] else {
+                continue;
+            };
+            if result
+                .display
+                .as_ref()
+                .and_then(|d| d.get(FORK_DIGESTS))
+                .is_none()
+            {
+                continue;
+            }
+            let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
+                continue;
+            };
+            if let Some(entry) =
+                call_key(&scope, &a.tool_calls[slot]).and_then(|key| self.committed.get(&key))
+            {
+                retained[index] &= can_copy_fork_digests(result.display.as_ref(), &entry.digest);
+            }
+        }
         let replay = replay_file_reads(&self.bundle, &scope, FileReadReplayMode::Fork, &retained);
         let mut inherited = replay.intersect(&self.committed);
         if mid_turn {
@@ -849,7 +909,7 @@ impl ForkReadHistory {
         }
         let rows: HashMap<_, _> = copied.iter().copied().collect();
         let mut identities = chat::ForkToolHistory {
-            is_v4: self.bundle.is_v4,
+            is_v4: self.bundle.is_v4 || !inherited.is_empty(),
             ..Default::default()
         };
         for (row, batch) in self.bundle.tool_batches.iter() {
@@ -865,7 +925,7 @@ impl ForkReadHistory {
             }
         }
         let mut allowed = HashMap::new();
-        for (row, slot, result) in observed_calls(&self.bundle) {
+        for (row, slot, result) in observed {
             let (Some(&assistant_idx), Some(&result_idx)) = (rows.get(&row), rows.get(&result))
             else {
                 continue;
@@ -918,8 +978,14 @@ pub(crate) fn restrict_copied_file_reads(
             continue;
         };
         if !file_call_ids.contains(&result.tool_call_id) {
+            if let Some(fields) = result.display.as_mut().and_then(|d| d.as_object_mut()) {
+                fields.remove(FORK_DIGESTS);
+            }
             continue;
         }
+        let digest = allowed
+            .get(&index)
+            .filter(|digest| can_copy_fork_digests(result.display.as_ref(), digest));
         let display = result.display.get_or_insert_with(|| serde_json::json!({}));
         if !display.is_object() {
             // Invalid presentation payloads have no typed rendering but still
@@ -927,9 +993,9 @@ pub(crate) fn restrict_copied_file_reads(
             *display = serde_json::json!({});
         }
         let fields = display.as_object_mut().expect("object above");
-        if let Some(digest) = allowed.get(&index) {
+        if let Some(digest) = digest {
             let caps = fields
-                .entry("fork_file_read_digests")
+                .entry(FORK_DIGESTS)
                 .or_insert_with(|| serde_json::json!([]));
             if let Some(caps) = caps.as_array_mut() {
                 let digest = serde_json::json!(digest);
@@ -939,6 +1005,7 @@ pub(crate) fn restrict_copied_file_reads(
             }
         } else {
             // An explicitly absent observation is never eligible for legacy inference.
+            fields.remove(FORK_DIGESTS);
             fields.insert("file_read_evidence".into(), serde_json::Value::Null);
         }
     }

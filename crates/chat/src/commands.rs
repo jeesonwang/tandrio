@@ -123,7 +123,7 @@ pub(crate) enum ChatCommand {
         item: protocol::ToolResultItem,
         binding: Option<crate::ToolResultBinding>,
         mark_live: bool,
-        reply: oneshot::Sender<ChatResult<()>>,
+        reply: oneshot::Sender<ChatResult<bool>>,
     },
     AppendRoute {
         item: RouteItem,
