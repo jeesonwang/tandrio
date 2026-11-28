@@ -13,6 +13,7 @@ use skills::SkillCatalog;
 use crate::backends::{CommandBackend, FileBackend, NativeCommandBackend};
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
+use crate::file_read_state::FileReadState;
 use crate::implementations::load_skill::LoadSkillTool;
 use crate::implementations::todo::{TodoItem, TodoState};
 use crate::interaction::InteractionHandle;
@@ -438,6 +439,7 @@ pub struct ToolBridge {
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
+    file_reads: FileReadState,
     files: Option<Arc<dyn FileBackend>>,
     commands: Arc<dyn CommandBackend>,
     interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
@@ -455,6 +457,7 @@ impl ToolBridge {
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
+            file_reads: FileReadState::default(),
             files: None,
             commands: Arc::new(NativeCommandBackend::new()),
             interaction: Arc::new(Mutex::new(None)),
@@ -469,6 +472,10 @@ impl ToolBridge {
 
     pub fn interaction(&self) -> Option<Arc<dyn InteractionHandle>> {
         self.interaction.lock().expect("interaction").clone()
+    }
+
+    pub fn file_reads(&self) -> &FileReadState {
+        &self.file_reads
     }
 
     pub fn files(&self) -> Option<Arc<dyn FileBackend>> {

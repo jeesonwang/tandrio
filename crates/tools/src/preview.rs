@@ -320,6 +320,8 @@ mod permission_preview_tests {
             output_observer: None,
             workspace: None,
             read_guard: None,
+            file_read_path_mode: crate::FileReadPathMode::default(),
+            file_reads: None,
             read_phase: crate::ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,

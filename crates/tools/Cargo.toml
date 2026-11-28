@@ -16,6 +16,7 @@ rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 similar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

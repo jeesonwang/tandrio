@@ -19,6 +19,7 @@ mod bridge;
 mod changes;
 mod dispatch;
 mod file_op_lock;
+mod file_read_state;
 pub mod implementations;
 pub mod interaction;
 pub use interaction::run_pattern_worker;
@@ -79,6 +80,11 @@ pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
     workspace_mutations, FileOpLock, FileOpLockGuard, FileOpLockReleaser, LocalFilePin,
     PendingFileOpLock, TrackedWorkspaceWrite, WorkspaceMutationCoordinator,
+};
+pub use file_read_state::{
+    file_read_digest, track_key, validate_edit_precondition, EditGuardError, EditOpKind,
+    EditPrecondition, FileReadEntry, FileReadEvidence, FileReadKey, FileReadPathMode,
+    FileReadSnapshot, FileReadState,
 };
 pub use implementations::bash::{truncate_head_tail, BashTool};
 pub use implementations::load_skill::LoadSkillTool;

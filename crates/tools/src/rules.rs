@@ -187,6 +187,13 @@ pub struct WritePathGuard {
     enforce_workspace_boundary: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadPathAccess {
+    Allowed,
+    Denied,
+    Unapproved,
+}
+
 impl ReadPathGuard {
     pub fn from_policy(session: &SessionPolicy, cwd: PathBuf) -> Self {
         Self {
@@ -199,23 +206,34 @@ impl ReadPathGuard {
         self.policy.blocked_read_globs(phase)
     }
 
+    pub fn is_read_denied(&self, path: &Path) -> bool {
+        self.access(path, &ReadGuardPhase::Preview) == ReadPathAccess::Denied
+    }
+
     pub fn blocks_read(&self, path: &Path, phase: &ReadGuardPhase) -> bool {
+        self.access(path, phase) != ReadPathAccess::Allowed
+    }
+
+    pub(crate) fn access(&self, path: &Path, phase: &ReadGuardPhase) -> ReadPathAccess {
         let evaluated = self
             .policy
             .evaluate_path_inner(path, &self.cwd, RuleTool::Read);
         match evaluated.verdict {
-            Some(PolicyVerdict::Deny(_)) => true,
-            Some(PolicyVerdict::Ask(_)) => match phase {
-                ReadGuardPhase::Preview => true,
-                ReadGuardPhase::Execute(set) => {
+            Some(PolicyVerdict::Deny(_)) => ReadPathAccess::Denied,
+            Some(PolicyVerdict::Ask(_)) => {
+                if let ReadGuardPhase::Execute(set) = phase {
                     let canonical = self.policy.path_identity(path);
-                    !evaluated
+                    if evaluated
                         .ask_matches
                         .iter()
                         .all(|m| set.allows(m.rule_index, &canonical))
+                    {
+                        return ReadPathAccess::Allowed;
+                    }
                 }
-            },
-            Some(PolicyVerdict::Allow) | None => false,
+                ReadPathAccess::Unapproved
+            }
+            Some(PolicyVerdict::Allow) | None => ReadPathAccess::Allowed,
         }
     }
 }

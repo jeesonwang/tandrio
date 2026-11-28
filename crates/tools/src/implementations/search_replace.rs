@@ -372,6 +372,8 @@ mod tests {
                 &session,
                 dir.path().to_path_buf(),
             )),
+            file_read_path_mode: crate::FileReadPathMode::default(),
+            file_reads: None,
             read_phase: ReadGuardPhase::Preview,
             write_guard: Some(WritePathGuard::from_policy(
                 &session,
@@ -446,6 +448,8 @@ mod tests {
                 &session,
                 cwd.path().to_path_buf(),
             )),
+            file_read_path_mode: crate::FileReadPathMode::default(),
+            file_reads: None,
             read_phase: ReadGuardPhase::Preview,
             write_guard: Some(WritePathGuard::from_policy(
                 &session,

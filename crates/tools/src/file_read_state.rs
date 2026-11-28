@@ -1,0 +1,873 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::paths::{canonicalize_nearest_existing, logical_workspace_path, normalize_lexically};
+use crate::rules::ReadPathAccess;
+use crate::{
+    BackendError, FileBackend, ReadGuardPhase, TextRevision, TextSnapshot, ToolContext,
+    WorkspaceIdentity,
+};
+
+const MAX_FILE_READS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileReadPathMode {
+    #[default]
+    Native,
+    Logical,
+}
+
+impl FileReadPathMode {
+    /// Use one mode for both the edit and standalone text authorities.
+    pub fn for_workspace(
+        workspace: Option<&WorkspaceIdentity>,
+        edit_backend: Option<&dyn FileBackend>,
+    ) -> Self {
+        let nonlocal = |name: &str| !matches!(name, "native" | "local");
+        if workspace.is_some_and(|workspace| nonlocal(workspace.namespace()))
+            || edit_backend.is_some_and(|backend| {
+                nonlocal(&backend.authority())
+                    || backend
+                        .standalone_source_reader()
+                        .is_some_and(|reader| nonlocal(&reader.authority()))
+            })
+        {
+            Self::Logical
+        } else {
+            Self::Native
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileReadKey {
+    namespace: String,
+    workspace_root: PathBuf,
+    path: PathBuf,
+}
+
+impl FileReadKey {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub fn track_key(
+    cwd: &Path,
+    workspace: Option<&WorkspaceIdentity>,
+    mode: FileReadPathMode,
+    path: &Path,
+) -> FileReadKey {
+    let namespace = workspace.map_or("native", WorkspaceIdentity::namespace);
+    let namespace = if namespace == "local" {
+        "native"
+    } else {
+        namespace
+    };
+    let workspace_root = workspace
+        .and_then(|workspace| workspace.roots().first().map(PathBuf::as_path))
+        .unwrap_or(cwd);
+    let path = logical_workspace_path(cwd, path);
+    let (workspace_root, path) = match mode {
+        FileReadPathMode::Native => {
+            let root = canonicalize_nearest_existing(workspace_root)
+                .unwrap_or_else(|_| normalize_lexically(workspace_root));
+            let path = match (path.parent(), path.file_name()) {
+                (Some(parent), Some(leaf)) => canonicalize_nearest_existing(parent)
+                    .map(|parent| parent.join(leaf))
+                    .unwrap_or(path),
+                _ => path,
+            };
+            (root, path)
+        }
+        FileReadPathMode::Logical => (normalize_lexically(workspace_root), path),
+    };
+    FileReadKey {
+        namespace: namespace.to_owned(),
+        workspace_root,
+        path,
+    }
+}
+
+/// Digest the precise text from an operation after removing a leading UTF-8 BOM
+/// and normalizing CRLF. Other bytes, including lone CR and final LF, matter.
+pub fn file_read_digest(text: &str) -> [u8; 32] {
+    let mut remaining = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut digest = Sha256::new();
+    while let Some((prefix, suffix)) = remaining.split_once("\r\n") {
+        digest.update(prefix.as_bytes());
+        digest.update(b"\n");
+        remaining = suffix;
+    }
+    digest.update(remaining.as_bytes());
+    digest.finalize().into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileReadEvidence {
+    Read {
+        key: FileReadKey,
+        digest: [u8; 32],
+        total_lines: usize,
+        covered_range: Option<RangeInclusive<usize>>,
+        truncated_for_context: bool,
+    },
+    Write {
+        key: FileReadKey,
+        digest: [u8; 32],
+        total_lines: usize,
+    },
+    Replace {
+        key: FileReadKey,
+        before_digest: [u8; 32],
+        after_digest: [u8; 32],
+        total_lines: usize,
+        retain_partial_ranges: bool,
+    },
+}
+
+impl FileReadEvidence {
+    pub fn key(&self) -> &FileReadKey {
+        match self {
+            Self::Read { key, .. } | Self::Write { key, .. } | Self::Replace { key, .. } => key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReadEntry {
+    pub digest: [u8; 32],
+    pub total_lines: usize,
+    pub covered_lines: Vec<RangeInclusive<usize>>,
+    pub full_read: bool,
+    lru_stamp: u64,
+}
+
+impl FileReadEntry {
+    fn new(digest: [u8; 32], total_lines: usize) -> Self {
+        Self {
+            digest,
+            total_lines,
+            covered_lines: Vec::new(),
+            full_read: false,
+            lru_stamp: 0,
+        }
+    }
+
+    fn full(digest: [u8; 32], total_lines: usize) -> Self {
+        let mut entry = Self::new(digest, total_lines);
+        entry.full_read = true;
+        if total_lines != 0 {
+            entry.covered_lines.push(1..=total_lines);
+        }
+        entry
+    }
+
+    fn cover(&mut self, range: &RangeInclusive<usize>) {
+        if self.full_read
+            || range.is_empty()
+            || *range.start() == 0
+            || *range.end() > self.total_lines
+        {
+            return;
+        }
+
+        let mut start = *range.start();
+        let mut end = *range.end();
+        let first = self
+            .covered_lines
+            .partition_point(|existing| existing.end().saturating_add(1) < start);
+        let mut next = first;
+        while let Some(existing) = self.covered_lines.get(next) {
+            if *existing.start() > end.saturating_add(1) {
+                break;
+            }
+            start = start.min(*existing.start());
+            end = end.max(*existing.end());
+            next += 1;
+        }
+        self.covered_lines.splice(first..next, [start..=end]);
+        self.full_read = start == 1 && end == self.total_lines;
+    }
+}
+
+pub type FileReadSnapshot = HashMap<FileReadKey, FileReadEntry>;
+
+#[derive(Default)]
+struct FileReadStateInner {
+    entries: FileReadSnapshot,
+    stamp: u64,
+}
+
+impl FileReadStateInner {
+    fn next_stamp(&mut self) -> u64 {
+        self.stamp = self.stamp.saturating_add(1);
+        self.stamp
+    }
+}
+
+/// Version evidence for a session or batch. Clone shares the state. A snapshot
+/// can be installed in a separate default state to give it an independent copy.
+#[derive(Clone, Default)]
+pub struct FileReadState {
+    inner: Arc<Mutex<FileReadStateInner>>,
+}
+
+impl FileReadState {
+    pub fn get(&self, key: &FileReadKey) -> Option<FileReadEntry> {
+        let mut inner = self.inner.lock().expect("file read state");
+        let stamp = inner.next_stamp();
+        let entry = inner.entries.get_mut(key)?;
+        entry.lru_stamp = stamp;
+        Some(entry.clone())
+    }
+
+    pub fn snapshot(&self) -> FileReadSnapshot {
+        self.inner.lock().expect("file read state").entries.clone()
+    }
+
+    pub fn replace(&self, mut entries: FileReadSnapshot) {
+        if entries.len() > MAX_FILE_READS {
+            let mut ordered: Vec<_> = entries.into_iter().collect();
+            ordered.sort_unstable_by_key(|(_, entry)| Reverse(entry.lru_stamp));
+            entries = ordered.into_iter().take(MAX_FILE_READS).collect();
+        }
+        let stamp = entries
+            .values()
+            .map(|entry| entry.lru_stamp)
+            .max()
+            .unwrap_or(0);
+        *self.inner.lock().expect("file read state") = FileReadStateInner { entries, stamp };
+    }
+
+    pub fn apply(&self, evidence: &FileReadEvidence) {
+        let mut inner = self.inner.lock().expect("file read state");
+        let key = evidence.key();
+        let previous = inner.entries.remove(key);
+        let mut entry = match evidence {
+            FileReadEvidence::Read {
+                digest,
+                total_lines,
+                covered_range,
+                truncated_for_context,
+                ..
+            } => {
+                let mut entry = previous
+                    .filter(|entry| entry.digest == *digest && entry.total_lines == *total_lines)
+                    .unwrap_or_else(|| FileReadEntry::new(*digest, *total_lines));
+                if !truncated_for_context {
+                    if let Some(range) = covered_range {
+                        entry.cover(range);
+                    } else if *total_lines == 0 {
+                        entry.full_read = true;
+                    }
+                }
+                entry
+            }
+            FileReadEvidence::Write {
+                digest,
+                total_lines,
+                ..
+            } => FileReadEntry::full(*digest, *total_lines),
+            FileReadEvidence::Replace {
+                before_digest,
+                after_digest,
+                total_lines,
+                retain_partial_ranges,
+                ..
+            } => match previous.filter(|entry| entry.digest == *before_digest) {
+                Some(entry) if entry.full_read => FileReadEntry::full(*after_digest, *total_lines),
+                Some(mut entry)
+                    if entry.total_lines == *total_lines
+                        && (before_digest == after_digest || *retain_partial_ranges) =>
+                {
+                    entry.digest = *after_digest;
+                    entry
+                }
+                _ => FileReadEntry::new(*after_digest, *total_lines),
+            },
+        };
+        if inner.entries.len() == MAX_FILE_READS {
+            if let Some(oldest) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.lru_stamp)
+                .map(|(key, _)| key.clone())
+            {
+                inner.entries.remove(&oldest);
+            }
+        }
+        entry.lru_stamp = inner.next_stamp();
+        inner.entries.insert(key.clone(), entry);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOpKind {
+    WriteFile,
+    SearchReplace,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditPrecondition {
+    Untracked,
+    ConfidentialWrite,
+    DeferredReadApproval,
+    Missing,
+    Verified {
+        text: String,
+        revision: TextRevision,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EditGuardError {
+    #[error("read this file with read_file before editing it")]
+    Unread,
+    #[error("the file changed since it was read. Read it again with read_file before editing it")]
+    Stale,
+    #[error("read the entire file with read_file before overwriting it")]
+    IncompleteCoverage,
+    #[error("read denied by permission policy")]
+    BlockedRead,
+    #[error("{}", .0.user_message())]
+    Backend(#[source] BackendError),
+}
+
+pub async fn validate_edit_precondition(
+    ctx: &ToolContext,
+    path: &Path,
+    op: EditOpKind,
+) -> Result<EditPrecondition, EditGuardError> {
+    let path = ctx.policy_path(path);
+    ctx.check_write_path(&path)
+        .map_err(|error| EditGuardError::Backend(error.into()))?;
+    let Some(reads) = &ctx.file_reads else {
+        return Ok(EditPrecondition::Untracked);
+    };
+
+    // write_file requests only Edit access. An approval of Read belongs to
+    // search_replace and cannot authorize a write_file snapshot.
+    let phase = match op {
+        EditOpKind::WriteFile => &ReadGuardPhase::Preview,
+        EditOpKind::SearchReplace => &ctx.read_phase,
+    };
+    let access = ctx
+        .read_guard
+        .as_ref()
+        .map_or(ReadPathAccess::Allowed, |guard| guard.access(&path, phase));
+    if access == ReadPathAccess::Denied {
+        return match op {
+            EditOpKind::WriteFile => Ok(EditPrecondition::ConfidentialWrite),
+            EditOpKind::SearchReplace => Err(EditGuardError::BlockedRead),
+        };
+    }
+
+    let key = track_key(
+        &ctx.cwd,
+        ctx.workspace.as_ref(),
+        ctx.file_read_path_mode,
+        &path,
+    );
+    let baseline = reads.get(&key);
+    if access == ReadPathAccess::Unapproved {
+        let baseline = baseline.ok_or(EditGuardError::Unread)?;
+        return match op {
+            EditOpKind::SearchReplace if matches!(phase, ReadGuardPhase::Preview) => {
+                Ok(EditPrecondition::DeferredReadApproval)
+            }
+            EditOpKind::WriteFile if !baseline.full_read => Err(EditGuardError::IncompleteCoverage),
+            _ => Err(EditGuardError::BlockedRead),
+        };
+    }
+
+    let snapshot = ctx
+        .read_text_snapshot(&path)
+        .await
+        .map_err(EditGuardError::Backend)?;
+    let TextSnapshot::Present { text, revision } = snapshot else {
+        return Ok(EditPrecondition::Missing);
+    };
+    let baseline = baseline.ok_or(EditGuardError::Unread)?;
+    if file_read_digest(&text) != baseline.digest {
+        return Err(EditGuardError::Stale);
+    }
+    if op == EditOpKind::WriteFile && !baseline.full_read {
+        return Err(EditGuardError::IncompleteCoverage);
+    }
+    Ok(EditPrecondition::Verified { text, revision })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::{
+        ApprovedAccessSet, BackendError, BackendOperationContext, BackendResult, DirectoryEntry,
+        FileBackend, FileIntent, PathIdentity, PermissionPolicy, PermissionRule, ReadGuardPhase,
+        ReadPathGuard, RuleAction, RuleTool, SessionPolicy, TextRevision, TextSnapshot, ToolAccess,
+        ToolContext, WorkspaceIdentity, WritePathGuard, WritePrecondition, WriteReceipt,
+    };
+
+    fn key(cwd: &Path, path: &str) -> FileReadKey {
+        track_key(cwd, None, FileReadPathMode::Logical, Path::new(path))
+    }
+
+    #[test]
+    fn read_state_merges_ranges_only_for_matching_digest() {
+        let cwd = Path::new("/workspace");
+        let state = FileReadState::default();
+        let target = key(cwd, "file.txt");
+        let read = |digest, total_lines, covered_range, truncated_for_context| {
+            state.apply(&FileReadEvidence::Read {
+                key: target.clone(),
+                digest,
+                total_lines,
+                covered_range,
+                truncated_for_context,
+            });
+        };
+        let replace = |before_digest, after_digest, total_lines, retain_partial_ranges| {
+            state.apply(&FileReadEvidence::Replace {
+                key: target.clone(),
+                before_digest,
+                after_digest,
+                total_lines,
+                retain_partial_ranges,
+            });
+        };
+        read([1; 32], 4, Some(1..=2), false);
+        read([1; 32], 4, Some(3..=4), true);
+        let partial = state.get(&target).unwrap();
+        assert_eq!(partial.covered_lines, vec![1..=2]);
+        assert!(!partial.full_read);
+
+        read([1; 32], 4, Some(3..=4), false);
+        let full = state.get(&target).unwrap();
+        assert_eq!(full.covered_lines, vec![1..=4]);
+        assert!(full.full_read);
+        replace([1; 32], [2; 32], 3, false);
+        let full = state.get(&target).unwrap();
+        assert_eq!(full.covered_lines, vec![1..=3]);
+        assert!(full.full_read);
+
+        replace([9; 32], [3; 32], 3, true);
+        let unchained = state.get(&target).unwrap();
+        assert_eq!(unchained.digest, [3; 32]);
+        assert!(unchained.covered_lines.is_empty());
+        assert!(!unchained.full_read);
+
+        read([3; 32], 3, Some(1..=1), false);
+        replace([3; 32], [3; 32], 3, false);
+        assert_eq!(state.get(&target).unwrap().covered_lines, vec![1..=1]);
+        replace([3; 32], [4; 32], 3, true);
+        assert_eq!(state.get(&target).unwrap().covered_lines, vec![1..=1]);
+        read([5; 32], 3, Some(2..=3), false);
+        assert_eq!(state.get(&target).unwrap().covered_lines, vec![2..=3]);
+        read([6; 32], 3, Some(1..=3), true);
+        let truncated = state.get(&target).unwrap();
+        assert_eq!(truncated.digest, [6; 32]);
+        assert!(truncated.covered_lines.is_empty());
+
+        read(file_read_digest(""), 0, None, false);
+        let empty = state.get(&target).unwrap();
+        assert_eq!(empty.total_lines, 0);
+        assert!(empty.full_read);
+    }
+
+    #[test]
+    fn read_state_evicts_the_least_recently_used_entry_at_capacity() {
+        let cwd = Path::new("/workspace");
+        let state = FileReadState::default();
+        let store = |idx| {
+            state.apply(&FileReadEvidence::Write {
+                key: key(cwd, &format!("{idx}.txt")),
+                digest: [7; 32],
+                total_lines: 2,
+            });
+        };
+        for idx in 0..4096 {
+            store(idx);
+        }
+        let hot = key(cwd, "0.txt");
+        let written = state.get(&hot).unwrap();
+        assert!(written.full_read);
+        assert_eq!(written.covered_lines, vec![1..=2]);
+
+        store(4096);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.len(), 4096);
+        assert!(snapshot.contains_key(&hot));
+        assert!(!snapshot.contains_key(&key(cwd, "1.txt")));
+
+        let restored = FileReadState::default();
+        restored.replace(snapshot);
+        assert_eq!(restored.get(&hot).unwrap().digest, [7; 32]);
+        assert_eq!(restored.snapshot().len(), 4096);
+    }
+
+    #[test]
+    fn read_state_normalizes_bom_and_crlf() {
+        assert_eq!(
+            file_read_digest("\u{feff}a\r\nb\r\n"),
+            file_read_digest("a\nb\n")
+        );
+        assert_ne!(file_read_digest("a\rb\n"), file_read_digest("a\nb\n"));
+        assert_ne!(file_read_digest("a\nb"), file_read_digest("a\nc"));
+        assert_eq!(
+            file_read_digest("abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logical_keys_ignore_host_symlink_layout() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        fs::create_dir(cwd.join("real")).unwrap();
+        fs::write(cwd.join("real/file.txt"), "hello").unwrap();
+        symlink(cwd.join("real"), cwd.join("alias")).unwrap();
+        symlink(cwd.join("real/file.txt"), cwd.join("real/leaf.txt")).unwrap();
+
+        let workspace = WorkspaceIdentity::new("ssh:other".into(), cwd.into(), vec![]).unwrap();
+        let mode = FileReadPathMode::for_workspace(Some(&workspace), None);
+        assert_eq!(mode, FileReadPathMode::Logical);
+        let native_workspace = WorkspaceIdentity::new("native".into(), cwd.into(), vec![]).unwrap();
+        let backend = CountingBackend::default();
+        assert_eq!(
+            FileReadPathMode::for_workspace(Some(&native_workspace), Some(&backend)),
+            FileReadPathMode::Logical
+        );
+        let split = CountingBackend {
+            native_edit_with_editor_read: true,
+            ..CountingBackend::default()
+        };
+        assert_eq!(split.authority(), "native");
+        assert_eq!(
+            FileReadPathMode::for_workspace(Some(&native_workspace), Some(&split)),
+            FileReadPathMode::Logical
+        );
+        assert_eq!(
+            FileReadPathMode::for_workspace(Some(&native_workspace), None),
+            FileReadPathMode::Native
+        );
+
+        let logical_key = |path| track_key(cwd, Some(&workspace), mode, Path::new(path));
+        assert_ne!(logical_key("alias/file.txt"), logical_key("real/file.txt"));
+        assert_eq!(
+            logical_key("alias/file.txt"),
+            track_key(cwd, Some(&workspace), mode, &cwd.join("alias/file.txt"))
+        );
+
+        let native_key = |path| {
+            track_key(
+                cwd,
+                Some(&native_workspace),
+                FileReadPathMode::Native,
+                Path::new(path),
+            )
+        };
+        assert_eq!(native_key("alias/file.txt"), native_key("real/file.txt"));
+        assert_eq!(
+            native_key("alias/new/file.txt"),
+            native_key("real/new/file.txt")
+        );
+        assert_ne!(native_key("real/file.txt"), native_key("real/leaf.txt"));
+    }
+
+    const WORKSPACE: &str = "/workspace";
+    const TARGET: &str = "/workspace/file.txt";
+
+    #[derive(Default)]
+    struct CountingBackend {
+        resolves: AtomicUsize,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+        first_error: Option<BackendError>,
+        native_edit_with_editor_read: bool,
+    }
+
+    #[async_trait]
+    impl FileBackend for CountingBackend {
+        fn authority(&self) -> String {
+            if self.native_edit_with_editor_read {
+                "native".into()
+            } else {
+                "fake:editor".into()
+            }
+        }
+
+        fn standalone_source_reader(&self) -> Option<Arc<dyn FileBackend>> {
+            self.native_edit_with_editor_read
+                .then(|| Arc::new(Self::default()) as Arc<dyn FileBackend>)
+        }
+
+        async fn resolve(
+            &self,
+            path: &Path,
+            intent: FileIntent,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<PathIdentity> {
+            assert_eq!(path, Path::new(TARGET));
+            assert_eq!(intent, FileIntent::Read);
+            self.resolves.fetch_add(1, Ordering::SeqCst);
+            Ok(PathIdentity {
+                authority: self.authority(),
+                namespace: "fake".into(),
+                logical_path: path.to_path_buf(),
+                verified: "resolved".into(),
+            })
+        }
+
+        async fn read_text(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<TextSnapshot> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(error) = &self.first_error {
+                    return Err(error.clone());
+                }
+            }
+            Ok(TextSnapshot::Present {
+                text: "old\nother\n".into(),
+                revision: TextRevision {
+                    token: "current".into(),
+                },
+            })
+        }
+
+        async fn write_text(
+            &self,
+            _path: &PathIdentity,
+            _text: &str,
+            _precondition: WritePrecondition,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<WriteReceipt> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            panic!("precondition checks cannot write");
+        }
+
+        async fn read_binary(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<u8>> {
+            panic!("unexpected binary read");
+        }
+
+        async fn list_dir(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<DirectoryEntry>> {
+            panic!("unexpected directory list");
+        }
+    }
+
+    fn context(
+        session: &SessionPolicy,
+        phase: ReadGuardPhase,
+        backend: Arc<CountingBackend>,
+        reads: &FileReadState,
+    ) -> ToolContext {
+        let cwd = PathBuf::from(WORKSPACE);
+        ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_files(backend)
+            .with_read_phase(phase)
+            .with_guards(
+                Some(ReadPathGuard::from_policy(session, cwd.clone())),
+                Some(WritePathGuard::from_policy(session, cwd)),
+            )
+            .with_file_reads(FileReadPathMode::Logical, reads.clone())
+    }
+
+    fn session_with_rules(rules: &[(RuleAction, RuleTool)]) -> SessionPolicy {
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|&(action, tool)| PermissionRule {
+                action,
+                tool,
+                pattern: Some("file.txt".into()),
+            })
+            .collect();
+        SessionPolicy {
+            policy: PermissionPolicy::compile(&rules)
+                .unwrap()
+                .with_remote_paths(),
+            ..SessionPolicy::default()
+        }
+    }
+
+    fn record_read(
+        reads: &FileReadState,
+        text: &str,
+        covered_range: std::ops::RangeInclusive<usize>,
+    ) {
+        reads.apply(&FileReadEvidence::Read {
+            key: key(Path::new(WORKSPACE), "file.txt"),
+            digest: file_read_digest(text),
+            total_lines: 2,
+            covered_range: Some(covered_range),
+            truncated_for_context: false,
+        });
+    }
+
+    #[tokio::test]
+    async fn read_ask_write_requires_current_read_proof() {
+        let backend = Arc::new(CountingBackend::default());
+        let reads = FileReadState::default();
+        let session = session_with_rules(&[(RuleAction::Ask, RuleTool::Read)]);
+        let preview = context(&session, ReadGuardPhase::Preview, backend.clone(), &reads);
+        let path = Path::new(TARGET);
+        assert!(!preview.read_guard.as_ref().unwrap().is_read_denied(path));
+
+        assert!(matches!(
+            validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::Unread)
+        ));
+        record_read(&reads, "old\nother\n", 1..=1);
+        assert!(matches!(
+            validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::IncompleteCoverage)
+        ));
+        record_read(&reads, "old\nother\n", 2..=2);
+        assert!(matches!(
+            validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::BlockedRead)
+        ));
+        assert!(matches!(
+            validate_edit_precondition(&preview, path, EditOpKind::SearchReplace).await,
+            Ok(EditPrecondition::DeferredReadApproval)
+        ));
+        let execution = preview
+            .clone()
+            .with_read_phase(ReadGuardPhase::Execute(ApprovedAccessSet::default()));
+        assert!(matches!(
+            validate_edit_precondition(&execution, path, EditOpKind::SearchReplace).await,
+            Err(EditGuardError::BlockedRead)
+        ));
+        assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+
+        let ask = session.policy.evaluate_all(
+            &[
+                ToolAccess::Read(Some(path.to_path_buf())),
+                ToolAccess::Edit(path.to_path_buf()),
+            ],
+            Path::new(WORKSPACE),
+        );
+        let approved = ApprovedAccessSet::for_call("call", "search_replace", &ask.ask_matches);
+        let execution = preview.with_read_phase(ReadGuardPhase::Execute(approved));
+        assert!(matches!(
+            validate_edit_precondition(&execution, path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::BlockedRead)
+        ));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            validate_edit_precondition(&execution, path, EditOpKind::SearchReplace)
+                .await
+                .unwrap(),
+            EditPrecondition::Verified {
+                text: "old\nother\n".into(),
+                revision: TextRevision {
+                    token: "current".into()
+                },
+            }
+        );
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn edit_guard_respects_hard_read_and_edit_denials() {
+        let backend = Arc::new(CountingBackend::default());
+        let reads = FileReadState::default();
+        let session = session_with_rules(&[(RuleAction::Deny, RuleTool::Read)]);
+        let ctx = context(&session, ReadGuardPhase::Preview, backend.clone(), &reads);
+        let path = Path::new(TARGET);
+        assert!(ctx.read_guard.as_ref().unwrap().is_read_denied(path));
+        assert!(matches!(
+            validate_edit_precondition(&ctx, path, EditOpKind::WriteFile).await,
+            Ok(EditPrecondition::ConfidentialWrite)
+        ));
+        assert!(matches!(
+            validate_edit_precondition(&ctx, path, EditOpKind::SearchReplace).await,
+            Err(EditGuardError::BlockedRead)
+        ));
+
+        let session = session_with_rules(&[
+            (RuleAction::Deny, RuleTool::Read),
+            (RuleAction::Deny, RuleTool::Edit),
+        ]);
+        let ctx = context(&session, ReadGuardPhase::Preview, backend.clone(), &reads);
+        assert!(matches!(
+            validate_edit_precondition(&ctx, path, EditOpKind::WriteFile).await,
+            Err(EditGuardError::Backend(error)) if error.kind() == crate::BackendErrorKind::Denied
+        ));
+        assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn edit_guard_returns_snapshot_error_without_retry() {
+        let error = BackendError::io("sensitive backend detail").with_untrusted_detail();
+        let backend = Arc::new(CountingBackend {
+            first_error: Some(error.clone()),
+            ..CountingBackend::default()
+        });
+        let reads = FileReadState::default();
+        record_read(&reads, "old\nother\n", 1..=2);
+        let ctx = context(
+            &SessionPolicy::default(),
+            ReadGuardPhase::Preview,
+            backend.clone(),
+            &reads,
+        );
+        let result =
+            validate_edit_precondition(&ctx, Path::new(TARGET), EditOpKind::WriteFile).await;
+        assert!(matches!(result, Err(EditGuardError::Backend(ref returned)) if returned == &error));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn edit_guard_compares_content_before_providing_a_revision() {
+        let backend = Arc::new(CountingBackend::default());
+        let reads = FileReadState::default();
+        record_read(&reads, "new\nother\n", 1..=2);
+        let ctx = context(
+            &SessionPolicy::default(),
+            ReadGuardPhase::Preview,
+            backend.clone(),
+            &reads,
+        );
+        assert!(matches!(
+            validate_edit_precondition(&ctx, Path::new(TARGET), EditOpKind::SearchReplace).await,
+            Err(EditGuardError::Stale)
+        ));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+}

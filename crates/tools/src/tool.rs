@@ -15,6 +15,7 @@ use crate::backends::{
 };
 use crate::changes::{FileChangeObserver, FileChangeToken};
 use crate::file_op_lock::{workspace_mutations, FileOpLock};
+use crate::file_read_state::{FileReadPathMode, FileReadState};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -100,6 +101,8 @@ pub struct ToolContext {
     pub output_observer: Option<Arc<dyn ToolOutputObserver>>,
     pub read_guard: Option<ReadPathGuard>,
     pub read_phase: ReadGuardPhase,
+    pub file_read_path_mode: FileReadPathMode,
+    pub file_reads: Option<FileReadState>,
     pub write_guard: Option<WritePathGuard>,
     pub snapshot: Option<Arc<dyn SnapshotObserver>>,
     pub image_store: Option<Arc<dyn ImageStore>>,
@@ -150,6 +153,8 @@ impl ToolContext {
             output_observer: None,
             read_guard: None,
             read_phase: ReadGuardPhase::Preview,
+            file_read_path_mode: FileReadPathMode::default(),
+            file_reads: None,
             write_guard: None,
             snapshot: None,
             image_store: None,
@@ -238,6 +243,12 @@ impl ToolContext {
 
     pub fn with_read_phase(mut self, phase: ReadGuardPhase) -> Self {
         self.read_phase = phase;
+        self
+    }
+
+    pub fn with_file_reads(mut self, mode: FileReadPathMode, state: FileReadState) -> Self {
+        self.file_read_path_mode = mode;
+        self.file_reads = Some(state);
         self
     }
 
@@ -360,7 +371,7 @@ impl ToolContext {
         None
     }
 
-    fn policy_path(&self, path: &Path) -> PathBuf {
+    pub(crate) fn policy_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -384,7 +395,7 @@ impl ToolContext {
         Ok(())
     }
 
-    fn check_write_path(&self, path: &Path) -> Result<(), Box<BackendError>> {
+    pub(crate) fn check_write_path(&self, path: &Path) -> Result<(), Box<BackendError>> {
         if self.cancel.is_cancelled() {
             return Err(Box::new(BackendError::cancelled_before_start()));
         }

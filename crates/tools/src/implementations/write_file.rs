@@ -133,6 +133,8 @@ mod tests {
             output_observer: None,
             workspace: None,
             read_guard: None,
+            file_read_path_mode: crate::FileReadPathMode::default(),
+            file_reads: None,
             read_phase: crate::rules::ReadGuardPhase::Preview,
             write_guard: Some(WritePathGuard::from_policy(
                 &session,
