@@ -571,25 +571,22 @@ async fn fast_b_finishes_while_later_permission_still_pending() {
     timeout(Duration::from_secs(2), perm_started)
         .await
         .expect("C permission should be pending");
-    assert!(
-        !events.iter().any(|event| matches!(
-            event,
-            SessionEvent::ToolFinished { call_id, .. } if call_id == "c"
-        )),
-        "C must still be pending permission: {events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
+    let awaiting_permission = |event: &SessionEvent| {
+        matches!(
             event,
             SessionEvent::ToolPhaseChanged {
                 call_id,
                 phase: InvocationPhase::AwaitingPermission,
             } if call_id == "c"
-        )),
-        "C should be awaiting permission: {events:?}"
-    );
-    perm_release.notify_waiters();
-    slow_gate.notify_waiters();
+        )
+    };
+    if !events.iter().any(awaiting_permission) {
+        recv_until(&mut rx, &mut events, awaiting_permission).await;
+    }
+    assert_eq!(count_finished(&events, "c"), 0, "{events:?}");
+    assert_eq!(write.calls.load(Ordering::SeqCst), 0);
+    perm_release.notify_one();
+    slow_gate.notify_one();
     let batch = timeout(Duration::from_secs(2), exec)
         .await
         .expect("batch")
@@ -847,36 +844,36 @@ async fn user_deny_skips_remaining_calls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_while_waiting_for_lock_is_cancelled_without_executing() {
     let dir = tempfile::tempdir().unwrap();
-    let holder_gate = Arc::new(Notify::new());
-    let perm_release = Arc::new(Notify::new());
-    let holder = FixtureTool::gated("bash", "held", holder_gate.clone());
+    let first = FixtureTool::succeeding("list_dir", "listed");
     let waiter = FixtureTool::succeeding("write_file", "wrote");
+    let perm_release = Arc::new(Notify::new());
     let permission = Arc::new(ScriptedPermission::hanging(perm_release.clone()));
-    let first_perm = permission.request_started.notified();
-    tokio::pin!(first_perm);
-    let holder_started = holder.started.notified();
-    tokio::pin!(holder_started);
+    let permission_pending = permission.request_started.notified();
     let (ctx, chat, mut rx) = turn_ctx(
         dir.path().to_path_buf(),
         permission.clone(),
         empty_policy(),
-        mvp_with([holder.clone(), waiter.clone()]),
+        mvp_with([first, waiter.clone()]),
     )
     .await;
+    let path = tools::normalize_path(dir.path().join("out.txt"));
+    let lock = ctx.bridge.file_op_lock().clone();
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
     let calls = vec![
-        tool_call("a", "bash", r#"{"command":"true"}"#),
+        tool_call("a", "list_dir", r#"{"target_directory":"."}"#),
         tool_call("b", "write_file", r#"{"path":"out.txt","content":"x"}"#),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
-    timeout(Duration::from_secs(2), first_perm)
+    timeout(Duration::from_secs(2), permission_pending)
         .await
-        .expect("bash permission");
-    perm_release.notify_one();
-    timeout(Duration::from_secs(2), holder_started)
-        .await
-        .expect("exclusive holder should start");
+        .expect("write permission requested after preflight");
+    let held = timeout(
+        Duration::from_secs(2),
+        lock.wait_for_path(path.to_str().unwrap()),
+    )
+    .await
+    .expect("hold the write path before returning approval");
     perm_release.notify_one();
     recv_until(&mut rx, &mut Vec::new(), |event| {
         matches!(
@@ -888,6 +885,8 @@ async fn cancel_while_waiting_for_lock_is_cancelled_without_executing() {
         )
     })
     .await;
+    assert_eq!(permission.seen.lock().unwrap().len(), 1);
+    assert_eq!(waiter.calls.load(Ordering::SeqCst), 0);
     cancel.cancel();
     let batch = timeout(Duration::from_secs(2), exec)
         .await
@@ -897,7 +896,7 @@ async fn cancel_while_waiting_for_lock_is_cancelled_without_executing() {
         matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
         "{batch:?}"
     );
-    holder_gate.notify_waiters();
+    drop(held);
     let mut events = Vec::new();
     let _ = timeout(Duration::from_millis(300), async {
         while let Some(event) = rx.recv().await {

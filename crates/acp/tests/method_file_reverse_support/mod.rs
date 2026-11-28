@@ -885,18 +885,30 @@ pub async fn disk_edit(read_cap: bool, write_cap: bool) {
     let mut scene = Scene::start(
         read_cap,
         write_cap,
-        vec![replace("partial-disk-edit", DISK, DISK_AFTER), done()],
+        vec![
+            read("partial-disk-baseline"),
+            replace("partial-disk-edit", DISK, DISK_AFTER),
+            done(),
+        ],
     )
     .await;
+    let original_editor = if read_cap { DISK } else { EDITOR };
+    scene.editor = original_editor.into();
     scene.turn("PARTIAL_CAPABILITY_DISK_EDIT").await;
     let evidence = scene
-        .finish(&["partial-disk-edit"], &["PARTIAL_CAPABILITY_DISK_EDIT"])
+        .finish(
+            &["partial-disk-baseline", "partial-disk-edit"],
+            &["PARTIAL_CAPABILITY_DISK_EDIT"],
+        )
         .await;
-    assert!(
-        evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty(),
-        "one complete native edit, no mixing editor before with disk commit"
+    assert_eq!(
+        evidence.fs_reads.len(),
+        usize::from(read_cap),
+        "only the standalone baseline uses a negotiated read callback"
     );
-    assert_eq!(evidence.editor, EDITOR);
+    assert!(evidence.fs_writes.is_empty(), "all edit I/O is native");
+    evidence.read_result("partial-disk-baseline", DISK, EDITOR);
+    assert_eq!(evidence.editor, original_editor);
     assert_eq!(evidence.disk, DISK_AFTER);
     assert_eq!(evidence.changes, Some((DISK.into(), DISK_AFTER.into())));
     evidence.preview("partial-disk-edit", DISK, DISK_AFTER, true);
@@ -1211,7 +1223,11 @@ pub async fn child_editor_session() {
         true,
         vec![ScriptedResponse::HangUntilCancel],
         "native",
-        Some(vec![replace("child-edit", EDITOR, EDITED), done()]),
+        Some(vec![
+            read("child-read"),
+            replace("child-edit", EDITOR, EDITED),
+            done(),
+        ]),
     )
     .await;
     scene.sequence += 1;
@@ -1291,7 +1307,8 @@ pub async fn child_editor_session() {
         .fs_writes
         .iter()
         .all(|frame| frame["params"]["sessionId"] == child_id));
-    assert!(!scene.fs_reads.is_empty() && !scene.fs_writes.is_empty());
+    assert!(!scene.fs_reads.is_empty());
+    assert_eq!(scene.fs_writes.len(), 1);
     assert_eq!(scene.editor, EDITED);
     assert_eq!(std::fs::read_to_string(&scene.path).unwrap(), DISK);
     scene
@@ -1406,7 +1423,12 @@ pub async fn outside_root_is_denied(write: bool) {
     assert_eq!(results.len(), 1);
     let result = &results[0];
     assert_eq!(result.ok, Some(false));
-    assert_eq!(result.outcome, Some(InvocationOutcome::Failed));
+    let outcome = if write {
+        InvocationOutcome::Denied
+    } else {
+        InvocationOutcome::Failed
+    };
+    assert_eq!(result.outcome, Some(outcome));
     assert!(!result.content.contains(OUTSIDE));
     assert!(
         scene
@@ -1429,8 +1451,8 @@ pub async fn outside_root_is_denied(write: bool) {
     assert!(evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty());
     assert_eq!(
         evidence.permissions.len(),
-        usize::from(write),
-        "even an explicit write permission allow cannot expand backend workspace roots"
+        0,
+        "root enforcement cannot be overridden by a permission request"
     );
     assert_eq!(evidence.disk, DISK);
     assert_eq!(evidence.editor, EDITOR);
@@ -1443,7 +1465,10 @@ pub async fn outside_root_is_denied(write: bool) {
         .collect::<Vec<_>>();
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0]["ok"], false);
-    assert_eq!(persisted[0]["outcome"], "failed");
+    assert_eq!(
+        persisted[0]["outcome"],
+        serde_json::to_value(outcome).unwrap()
+    );
     assert_eq!(persisted[0]["content"], result.content);
 }
 
@@ -1707,27 +1732,28 @@ pub async fn write_only_with_rw_mcp() {
 
 pub async fn write_only_with_read_only_mcp(namespace: &str) {
     let mcp = ScriptedWorkspaceMcp::new(false);
-    let mut scene = start_scene_with_mcp(
-        false,
-        true,
-        vec![replace("wo-ro-mcp-edit", DISK, DISK_AFTER), done()],
-        namespace,
-        mcp.clone(),
-        false,
-    )
-    .await;
+    let mut scripts = Vec::new();
+    if namespace == "native" {
+        scripts.push(read("wo-ro-mcp-baseline"));
+    }
+    scripts.extend([replace("wo-ro-mcp-edit", DISK, DISK_AFTER), done()]);
+    let mut scene = start_scene_with_mcp(false, true, scripts, namespace, mcp.clone(), false).await;
     mcp.insert(&scene.path, "MCP_READ_ONLY_CONTENT");
 
     scene.turn("WRITE_ONLY_RO_MCP").await;
     if namespace == "native" {
         let evidence = scene
-            .finish(&["wo-ro-mcp-edit"], &["WRITE_ONLY_RO_MCP"])
+            .finish(
+                &["wo-ro-mcp-baseline", "wo-ro-mcp-edit"],
+                &["WRITE_ONLY_RO_MCP"],
+            )
             .await;
         assert!(evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty());
         assert!(mcp.calls().is_empty(), "read-only mcp must not be called");
         assert_eq!(evidence.editor, EDITOR);
         assert_eq!(evidence.disk, DISK_AFTER);
         assert_eq!(evidence.changes, Some((DISK.into(), DISK_AFTER.into())));
+        evidence.read_result("wo-ro-mcp-baseline", DISK, EDITOR);
         evidence.preview("wo-ro-mcp-edit", DISK, DISK_AFTER, true);
     } else {
         let cell = scene
@@ -1779,6 +1805,7 @@ pub async fn write_only_mcp_write_disconnect() {
         false,
         true,
         vec![
+            read("mcp-disconnect-baseline"),
             replace("mcp-disconnect-1", MCP_BEFORE, MCP_AFTER),
             done(),
             replace("mcp-disconnect-2", MCP_BEFORE, "MCP_SECOND_TRY"),
@@ -1801,6 +1828,11 @@ pub async fn write_only_mcp_write_disconnect() {
         .session(&scene.session)
         .unwrap();
     let history = cell.handle().items().await.unwrap();
+    assert!(history.iter().any(|row| matches!(
+        row, ConversationItem::ToolResult(result)
+            if result.tool_call_id == "mcp-disconnect-baseline"
+                && result.ok == Some(true) && result.content.contains(MCP_BEFORE)
+    )));
     let first = history
         .iter()
         .find_map(|row| match row {

@@ -867,6 +867,7 @@ async fn granted_path_is_not_asked_again() {
             completed_with_calls(
                 "",
                 vec![
+                    tool_call("read-seed", "read_file", r#"{"target_file":"out.txt"}"#),
                     tool_call("c1", "write_file", r#"{"path":"out.txt","content":"one"}"#),
                     tool_call("c2", "write_file", r#"{"path":"out.txt","content":"two"}"#),
                 ],

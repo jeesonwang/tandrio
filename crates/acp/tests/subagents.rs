@@ -639,26 +639,35 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                     idle: false,
                     text: Some("\"status\":\"completed\""),
                     update: Some("tool_call_update"),
-                    blocked: AtomicBool::new(true),
+                    blocked: AtomicBool::new(false),
                     failed: AtomicBool::new(false),
                     entered: tokio::sync::Notify::new(),
                     waker: futures::task::AtomicWaker::new(),
                 })
             });
-            let (mut rig, factory) = rig_scripts_with_gate(
-                flavor,
-                native,
-                vec![vec![
-                    sampler::ScriptedResponse::Gated {
-                        started: started.clone(),
-                        release: release.clone(),
-                        events: vec![tool],
-                    },
-                    sampler::ScriptedResponse::Events(vec![done]),
-                ]],
-                gate.clone(),
-            )
-            .await;
+            let read = sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "child-file-read".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"target_file":relative}).to_string(),
+                    }],
+                ),
+            };
+            let first = if write { tool.clone() } else { read };
+            let mut script = vec![sampler::ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![first],
+            }];
+            if !write {
+                script.push(sampler::ScriptedResponse::Events(vec![tool]));
+            }
+            script.push(sampler::ScriptedResponse::Events(vec![done]));
+            let (mut rig, factory) =
+                rig_scripts_with_gate(flavor, native, vec![script], gate.clone()).await;
             let path = std::fs::canonicalize(rig.cwd()).unwrap().join(relative);
             if !write {
                 std::fs::write(&path, &original).unwrap();
@@ -717,6 +726,9 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             } else {
                 assert!(!path.exists());
+            }
+            if let Some(gate) = &gate {
+                gate.blocked.store(true, Ordering::SeqCst);
             }
             rig.reply(
                 permission["id"].as_str().unwrap(),

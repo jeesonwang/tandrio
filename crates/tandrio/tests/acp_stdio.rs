@@ -1171,7 +1171,23 @@ async fn configured_writable_root_is_writable_and_outside_root_is_rejected() {
             )
             .await;
         assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                let history = manifest_path(state.path(), &session)
+                    .with_file_name(format!("{session}.jsonl"));
+                let results = std::fs::read_to_string(history).unwrap_or_default();
+                let tool_results = results
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|row| row["type"] == "tool_result")
+                    .collect::<Vec<_>>();
+                panic!(
+                    "{}: {error}; persisted tool results: {tool_results:?}",
+                    path.display()
+                );
+            }),
+            text
+        );
     }
     let rejected = agent
         .call(
@@ -1190,16 +1206,27 @@ async fn configured_writable_root_is_writable_and_outside_root_is_rejected() {
 }
 
 fn write_script(path: &Path, content: &str) -> Script {
-    let arguments = serde_json::to_string(&json!({"path": path, "content": content})).unwrap();
+    file_tool_script(
+        "call_w",
+        "write_file",
+        json!({"path": path, "content": content}),
+    )
+}
+
+fn read_script(path: &Path) -> Script {
+    file_tool_script("call_r", "read_file", json!({"target_file": path}))
+}
+
+fn file_tool_script(id: &str, name: &str, arguments: Value) -> Script {
     let chunk = json!({
         "choices": [{
             "index": 0,
             "delta": {
                 "tool_calls": [{
                     "index": 0,
-                    "id": "call_w",
+                    "id": id,
                     "type": "function",
-                    "function": {"name": "write_file", "arguments": arguments}
+                    "function": {"name": name, "arguments": arguments.to_string()}
                 }]
             },
             "finish_reason": "tool_calls"
@@ -1248,6 +1275,17 @@ writable_roots = ["{profile}"]
 }
 
 fn manifest_roots(state: &Path, session_id: &str) -> Vec<PathBuf> {
+    let value: Value =
+        serde_json::from_slice(&std::fs::read(manifest_path(state, session_id)).unwrap()).unwrap();
+    value["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| PathBuf::from(root.as_str().unwrap()))
+        .collect()
+}
+
+fn manifest_path(state: &Path, session_id: &str) -> PathBuf {
     let wanted = format!("{session_id}.jsonl.manifest.json");
     let mut pending = vec![state.join(".tandrio")];
     while let Some(dir) = pending.pop() {
@@ -1260,13 +1298,7 @@ fn manifest_roots(state: &Path, session_id: &str) -> Vec<PathBuf> {
             if path.is_dir() {
                 pending.push(path);
             } else if path.file_name().and_then(|got| got.to_str()) == Some(wanted.as_str()) {
-                let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                return value["roots"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|root| PathBuf::from(root.as_str().unwrap()))
-                    .collect();
+                return path;
             }
         }
     }
@@ -1354,6 +1386,8 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
     let root = std::fs::canonicalize(remote.path()).unwrap();
     let forbidden = outside.path().join("must-not-run");
     std::fs::write(root.join("remote-marker.txt"), "remote source").unwrap();
+    let written_path = root.join("written.txt");
+    std::fs::write(&written_path, "remote original").unwrap();
     std::fs::write(root.join("AGENTS.md"), "REMOTE_AGENTS_SENTINEL\n").unwrap();
     let skill = root.join(".agents/skills/remote-demo-skill");
     std::fs::create_dir_all(&skill).unwrap();
@@ -1369,7 +1403,8 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
     let mock = Mock::spawn_with([
         Script::Tool,
         Script::Text("listed".into()),
-        write_script(&root.join("written.txt"), "remote write"),
+        read_script(&written_path),
+        write_script(&written_path, "remote write"),
         Script::Text("wrote".into()),
         bash,
         Script::Text("done".into()),
@@ -1479,6 +1514,7 @@ async fn remote_editor_write_uses_real_service_with_distinct_read_and_write_root
     std::fs::write(&note, "REMOTE_DISK_BEFORE").unwrap();
     std::fs::write(&denied, "REMOTE_OUTSIDE_BEFORE").unwrap();
     let mock = Mock::spawn_with([
+        read_script(&note),
         write_script(&note, "REMOTE_EDITOR_AFTER"),
         Script::Text("written".into()),
         write_script(&denied, "MUST_NOT_WRITE"),

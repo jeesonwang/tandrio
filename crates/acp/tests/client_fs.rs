@@ -244,11 +244,10 @@ async fn macos_var_alias_respects_nested_roots_and_rejects_conflicting_duplicate
     assert!(overlap.get("error").is_some(), "{overlap}");
 }
 
-#[cfg(target_os = "macos")]
-fn alias_e2e_route() -> shell::RouteSnapshot {
+fn live_file_route() -> shell::RouteSnapshot {
     shell::RouteSnapshot {
         route_name: "local".into(),
-        model_id: "alias-e2e-fixture".into(),
+        model_id: "live-file-fixture".into(),
         endpoint: sampler::EndpointUpdate {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: None,
@@ -256,7 +255,7 @@ fn alias_e2e_route() -> shell::RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             query_params: vec![],
-            model: "alias-e2e-fixture".into(),
+            model: "live-file-fixture".into(),
             context_window: 32_000,
             max_completion_tokens: 4_000,
             context_window_overridden: true,
@@ -322,7 +321,7 @@ async fn macos_var_alias_read_file_tool_reads_unsaved_editor_buffer_and_survives
     };
     let scripts_for_factory = Arc::clone(&scripts);
     let factory = acp::ShellSessionFactory::new(storage)
-        .with_route(alias_e2e_route())
+        .with_route(live_file_route())
         .with_sampler_factory(move || {
             let next = scripts_for_factory
                 .lock()
@@ -461,11 +460,17 @@ async fn macos_var_alias_read_file_tool_reads_unsaved_editor_buffer_and_survives
     .await;
 
     let read_frames = fs_frames(&rig, "fs/read_text_file");
-    assert_eq!(read_frames.len(), 2);
     assert_eq!(
-        Path::new(read_frames[1]["params"]["path"].as_str().unwrap()),
-        note_alias
+        read_frames.len(),
+        3,
+        "reload reconciliation and the scripted read each consult the editor"
     );
+    for frame in &read_frames[1..] {
+        assert_eq!(
+            Path::new(frame["params"]["path"].as_str().unwrap()),
+            note_alias
+        );
+    }
     let cell = rig.gateway().lifecycle().session(&alias_session).unwrap();
     let items = cell.handle().items().await.unwrap();
     let second_tool = items
@@ -509,9 +514,9 @@ async fn macos_var_alias_read_file_tool_reads_unsaved_editor_buffer_and_survives
     .await;
 
     let read_frames = fs_frames(&rig, "fs/read_text_file");
-    assert_eq!(read_frames.len(), 3);
+    assert_eq!(read_frames.len(), 4);
     assert_eq!(
-        Path::new(read_frames[2]["params"]["path"].as_str().unwrap()),
+        Path::new(read_frames[3]["params"]["path"].as_str().unwrap()),
         note_real
     );
     let cell = rig
@@ -4091,4 +4096,491 @@ async fn write_only_client_backend_rejects_check_revision_early_and_quarantines_
     assert_eq!(retry_err.kind(), BackendErrorKind::Conflict);
     assert_eq!(fs_count(&rig, "fs/write_text_file"), 1);
     assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
+}
+
+fn live_file_call(id: &str, name: &str, arguments: Value) -> protocol::ToolCall {
+    protocol::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.to_string(),
+    }
+}
+
+fn live_read(id: &str, path: &str) -> protocol::ToolCall {
+    live_file_call(id, "read_file", json!({"target_file":path}))
+}
+
+fn live_write(id: &str, path: &str, text: &str) -> protocol::ToolCall {
+    live_file_call(id, "write_file", json!({"path":path,"content":text}))
+}
+
+async fn live_file_rig(
+    flavor: ProtocolFlavor,
+    namespace: &str,
+    read_cap: bool,
+    write_cap: bool,
+    prompts: Vec<Vec<protocol::ToolCall>>,
+) -> (AcpTestRig, sampler::ScriptedProbe) {
+    let home = tempfile::tempdir().unwrap();
+    let script = prompts
+        .into_iter()
+        .flat_map(|calls| {
+            [
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("", calls),
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("done", vec![]),
+                }]),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let (sampler, probe) = sampler::scripted_handle(script);
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+        root: home.path().into(),
+    })
+    .with_route(live_file_route())
+    .with_sampler_factory(move || sampler.clone());
+    let mut rig = AcpTestRig::start_with_namespace(
+        flavor,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+        namespace,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":read_cap,"writeTextFile":write_cap}}));
+    (rig, probe)
+}
+
+async fn live_file_prompt(
+    rig: &mut AcpTestRig,
+    editor: &Editor,
+    flavor: ProtocolFlavor,
+    session: &str,
+    text: &str,
+    mut before_permission: impl FnMut(),
+) -> usize {
+    let from = rig.trace().frames.len();
+    let prior_asks = fs_count(rig, "session/request_permission");
+    let id = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
+        )
+        .await;
+    let mut approvals = HashSet::new();
+    let mut accepted = false;
+    let missing =
+        json!({"code":acp::ProtocolError::RESOURCE_NOT_FOUND,"message":"fixture file absent"});
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !accepted {
+                if let Some(reply) = rig.try_wait_id(&id, Duration::from_millis(20)).await {
+                    if flavor == ProtocolFlavor::V1 {
+                        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+                        break;
+                    }
+                    assert!(reply["result"]["messageId"].is_string(), "{reply}");
+                    accepted = true;
+                }
+            }
+            rig.collect().await;
+            for read in fs_frames(rig, "fs/read_text_file") {
+                let path = read["params"]["path"].as_str().unwrap();
+                let absent = lookup(&editor.files.lock().unwrap(), path).is_none();
+                reply_frame(rig, editor, Drive::All, absent.then_some(&missing), &read).await;
+            }
+            for write in fs_frames(rig, "fs/write_text_file") {
+                reply_frame(rig, editor, Drive::All, None, &write).await;
+            }
+            for ask in fs_frames(rig, "session/request_permission")
+                .into_iter()
+                .skip(prior_asks)
+            {
+                let ask_id = ask["id"].as_str().unwrap();
+                if approvals.insert(ask_id.to_owned()) {
+                    before_permission();
+                    rig.reply(
+                        ask_id,
+                        json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                    )
+                    .await;
+                }
+            }
+            if accepted
+                && rig.trace().frames[from..].iter().any(|frame| {
+                    frame["method"] == "session/update"
+                        && frame["params"]["sessionId"] == session
+                        && frame["params"]["update"]["sessionUpdate"] == "state_update"
+                        && frame["params"]["update"]["state"] == "idle"
+                        && frame["params"]["update"]["stopReason"] == "end_turn"
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("actual {flavor:?} file prompt stalled: {}", trace_text(rig)));
+    approvals.len()
+}
+
+async fn assert_live_file_result(
+    rig: &AcpTestRig,
+    session: &str,
+    call_id: &str,
+    outcome: protocol::InvocationOutcome,
+    message: &str,
+) {
+    let cell = rig.gateway().lifecycle().session(session).unwrap();
+    let history = cell.handle().items().await.unwrap();
+    let result = history
+        .iter()
+        .find_map(|item| match item {
+            protocol::ConversationItem::ToolResult(result) if result.tool_call_id == call_id => {
+                Some(result)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {call_id} result"));
+    assert_eq!(result.outcome, Some(outcome), "{result:?}");
+    assert!(result.content.contains(message), "{result:?}");
+}
+
+use protocol::InvocationOutcome::{Failed, Succeeded};
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_editor_authority_ignores_host_symlinks() {
+    let flavor = ProtocolFlavor::V1;
+    let (mut rig, sampler) = live_file_rig(
+        flavor,
+        "native",
+        true,
+        true,
+        vec![
+            vec![live_read("read-main", "main.txt")],
+            vec![live_write("unread-alias", "alias.txt", "wrong")],
+            vec![live_read("read-alias", "alias.txt")],
+            vec![
+                live_write("stale-main", "main.txt", "wrong"),
+                live_file_call("edit-alias", "search_replace", json!({
+                    "file_path":"alias.txt","old_string":"editor alias","new_string":"edited alias",
+                })),
+            ],
+            vec![live_write("mention-main", "main.txt", "edited mention")],
+            vec![live_write("stale-alias", "alias.txt", "wrong")],
+        ],
+    ).await;
+    let cwd = rig.cwd().canonicalize().unwrap();
+    let main = cwd.join("main.txt");
+    let alias = cwd.join("alias.txt");
+    std::fs::write(&main, "HOST_FILE_INVISIBLE").unwrap();
+    std::os::unix::fs::symlink(&main, &alias).unwrap();
+    assert_eq!(alias.canonicalize().unwrap(), main);
+    let editor = Editor::new()
+        .insert(&main, "editor original")
+        .insert(&alias, "editor original");
+    assert!(rig.initialize().await.get("result").is_some());
+    let opened = rig
+        .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+        .await;
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("canonical local session");
+
+    assert_eq!(
+        live_file_prompt(&mut rig, &editor, flavor, session, "read main", || {}).await,
+        0
+    );
+    assert_live_file_result(&rig, session, "read-main", Succeeded, "editor original").await;
+    assert_eq!(
+        live_file_prompt(&mut rig, &editor, flavor, session, "write alias", || {}).await,
+        0
+    );
+    assert_live_file_result(&rig, session, "unread-alias", Failed, "before editing").await;
+    assert_eq!(editor.text(&alias), "editor original");
+
+    editor.insert(&alias, "editor alias");
+    assert_eq!(
+        live_file_prompt(&mut rig, &editor, flavor, session, "read alias", || {}).await,
+        0
+    );
+    assert_live_file_result(&rig, session, "read-alias", Succeeded, "editor alias").await;
+    // If the alias read replaced the main path's baseline, these bytes would match it.
+    editor.insert(&main, "editor alias");
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            session,
+            "write main and edit alias",
+            || {}
+        )
+        .await,
+        1
+    );
+    assert_live_file_result(
+        &rig,
+        session,
+        "stale-main",
+        Failed,
+        "changed since it was read",
+    )
+    .await;
+    assert_live_file_result(&rig, session, "edit-alias", Succeeded, "alias.txt").await;
+    assert_eq!(editor.text(&main), "editor alias");
+    assert_eq!(editor.text(&alias), "edited alias");
+
+    editor.insert(&main, "ATTACHED_EDITOR_BUFFER_ONLY");
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            session,
+            "update @main.txt",
+            || {}
+        )
+        .await,
+        1
+    );
+    assert_live_file_result(&rig, session, "mention-main", Succeeded, "wrote").await;
+    assert!(sampler.captured_requests().iter().any(|request| {
+        let items = format!("{:?}", request.items);
+        items.contains("ATTACHED_EDITOR_BUFFER_ONLY") && !items.contains("HOST_FILE_INVISIBLE")
+    }));
+    assert_eq!(editor.text(&main), "edited mention");
+
+    editor.insert(&alias, "external buffer update");
+    assert_eq!(
+        live_file_prompt(&mut rig, &editor, flavor, session, "try alias again", || {}).await,
+        0
+    );
+    assert_live_file_result(
+        &rig,
+        session,
+        "stale-alias",
+        Failed,
+        "changed since it was read",
+    )
+    .await;
+    assert_eq!(editor.text(&alias), "external buffer update");
+    assert_eq!(std::fs::read(&main).unwrap(), b"HOST_FILE_INVISIBLE");
+    assert_eq!(std::fs::read(&alias).unwrap(), b"HOST_FILE_INVISIBLE");
+    let writes = fs_frames(&rig, "fs/write_text_file");
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0]["params"]["path"], alias.to_str().unwrap());
+    assert_eq!(writes[0]["params"]["content"], "edited alias");
+    assert_eq!(writes[1]["params"]["path"], main.to_str().unwrap());
+    assert_eq!(writes[1]["params"]["content"], "edited mention");
+    assert_eq!(fs_count(&rig, "session/request_permission"), 2);
+    rig.close_client().await;
+    rig.join_agent().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_split_reader_requires_disk_digest_match() {
+    let flavor = ProtocolFlavor::V1;
+    let (mut rig, _) = live_file_rig(
+        flavor,
+        "native",
+        true,
+        false,
+        vec![
+            vec![
+                live_read("read-same", "same.txt"),
+                live_read("read-unsaved", "unsaved.txt"),
+            ],
+            vec![
+                live_write("write-same", "same.txt", "disk edit"),
+                live_write("write-unsaved", "unsaved.txt", "wrong"),
+            ],
+            vec![live_write("create-native", "new.txt", "native creation")],
+            vec![live_write("race-native", "race.txt", "wrong")],
+        ],
+    )
+    .await;
+    let cwd = rig.cwd().canonicalize().unwrap();
+    let same = cwd.join("same.txt");
+    let unsaved = cwd.join("unsaved.txt");
+    let new = cwd.join("new.txt");
+    let race = cwd.join("race.txt");
+    std::fs::write(&same, "same bytes").unwrap();
+    std::fs::write(&unsaved, "disk original").unwrap();
+    let editor = Editor::new()
+        .insert(&same, "same bytes")
+        .insert(&unsaved, "editor unsaved");
+    assert!(rig.initialize().await.get("result").is_some());
+    let session = rig.open_session().await;
+
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            &session,
+            "read both files",
+            || {}
+        )
+        .await,
+        0
+    );
+    assert_live_file_result(&rig, &session, "read-same", Succeeded, "same bytes").await;
+    assert_live_file_result(&rig, &session, "read-unsaved", Succeeded, "editor unsaved").await;
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            &session,
+            "write both files",
+            || {}
+        )
+        .await,
+        1
+    );
+    assert_live_file_result(&rig, &session, "write-same", Succeeded, "wrote").await;
+    assert_live_file_result(
+        &rig,
+        &session,
+        "write-unsaved",
+        Failed,
+        "changed since it was read",
+    )
+    .await;
+    assert_eq!(std::fs::read(&same).unwrap(), b"disk edit");
+    assert_eq!(std::fs::read(&unsaved).unwrap(), b"disk original");
+
+    assert!(!new.exists());
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            &session,
+            "create a new file",
+            || {}
+        )
+        .await,
+        1
+    );
+    assert_live_file_result(&rig, &session, "create-native", Succeeded, "wrote").await;
+    assert_eq!(std::fs::read(&new).unwrap(), b"native creation");
+    assert_eq!(
+        live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            &session,
+            "create another file",
+            || {
+                assert!(!race.exists());
+                std::fs::write(&race, "external creation").unwrap();
+            }
+        )
+        .await,
+        1
+    );
+    assert_live_file_result(&rig, &session, "race-native", Failed, "before editing").await;
+    assert_eq!(std::fs::read(&race).unwrap(), b"external creation");
+    assert_eq!(editor.text(&same), "same bytes");
+    assert_eq!(editor.text(&unsaved), "editor unsaved");
+    assert_eq!(fs_count(&rig, "fs/read_text_file"), 2);
+    assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
+    assert_eq!(fs_count(&rig, "session/request_permission"), 3);
+    rig.close_client().await;
+    rig.join_agent().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() {
+    for (flavor, namespace, configured_mcp) in [
+        (ProtocolFlavor::V1, "native", false),
+        (ProtocolFlavor::V2, "guarded-mcp-workspace", true),
+        (ProtocolFlavor::V2, "native", false),
+    ] {
+        let (mut rig, _) = live_file_rig(
+            flavor,
+            namespace,
+            true,
+            true,
+            vec![vec![live_write("create", "missing.txt", "new bytes")]],
+        )
+        .await;
+        let mcp = MemoryMcpTransport::new();
+        if configured_mcp {
+            let binding = McpWorkspaceBinding::new(
+                namespace,
+                "workspace/read",
+                "workspace/write",
+                "",
+                "",
+                "workspace/metadata",
+                "workspace/revision",
+            )
+            .with_transport(mcp.clone(), "guarded-mcp");
+            rig.gateway().set_workspace_mcp(binding).unwrap();
+        }
+        assert!(rig.initialize().await.get("result").is_some());
+        let session = rig.open_session().await;
+        let path = rig.cwd().canonicalize().unwrap().join("missing.txt");
+        let editor = Editor::new();
+        assert!(!path.exists());
+        let native = flavor == ProtocolFlavor::V2 && !configured_mcp;
+        let asks = live_file_prompt(
+            &mut rig,
+            &editor,
+            flavor,
+            &session,
+            "create missing file",
+            || {},
+        )
+        .await;
+        if native {
+            assert_live_file_result(&rig, &session, "create", Succeeded, "wrote").await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"new bytes");
+        } else {
+            assert_live_file_result(
+                &rig,
+                &session,
+                "create",
+                Failed,
+                "cannot atomically create a file",
+            )
+            .await;
+            assert!(!path.exists());
+        }
+        assert_eq!(asks, usize::from(native));
+        assert_eq!(
+            fs_count(&rig, "session/request_permission"),
+            usize::from(native)
+        );
+        assert_eq!(
+            fs_count(&rig, "fs/read_text_file"),
+            usize::from(flavor == ProtocolFlavor::V1)
+        );
+        assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
+        assert!(editor.files.lock().unwrap().is_empty());
+        let methods = mcp.calls();
+        if configured_mcp {
+            assert!(
+                methods.iter().any(|method| method == "workspace/read"),
+                "{methods:?}"
+            );
+        } else {
+            assert!(methods.is_empty(), "{methods:?}");
+        }
+        assert!(
+            !methods.iter().any(|method| method == "workspace/write"),
+            "{methods:?}"
+        );
+        assert_eq!(mcp.text(&path), None);
+        rig.close_client().await;
+        rig.join_agent().await;
+    }
 }

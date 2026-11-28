@@ -1,4 +1,5 @@
 """Controlled MCP stdio peer for a privacy boundary test, not a production server."""
+import base64
 import json
 import os
 import sys
@@ -45,7 +46,8 @@ for line in sys.stdin:
               "data": {"nested": [{"detail": data}]}}})
         continue
     elif method == "workspace/binary":
-        result = {"bytes": ""}
+        text = b"PUBLIC_EDITOR_BEFORE" if path.endswith("privacy.txt") else b""
+        result = {"bytes": base64.b64encode(text).decode("ascii")}
     else:
         send({"jsonrpc": "2.0", "id": ident,
               "error": {"code": -32601, "message": "unsupported fixture method"}})

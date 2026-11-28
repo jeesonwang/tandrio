@@ -1833,6 +1833,11 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 "fork:none",
                 vec![vec![
                     calls_response(vec![tool_call(
+                        "cn-read",
+                        "read_file",
+                        json!({"target_file": "parent-seeded.txt"}),
+                    )]),
+                    calls_response(vec![tool_call(
                         "cn-write",
                         "write_file",
                         json!({"path": "parent-seeded.txt", "content": "child-none-edit\n"}),
@@ -6700,4 +6705,129 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             .any(|t| matches!(t, CheckpointTaint::Subagent { .. })),
         "Shutdown during active BackgroundWake must persist Subagent taint on prompt 1: {final_points:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_write_invalidates_another_childs_shared_file_baseline() {
+    let permission = QueuedAskPermission::new(true);
+    permission.push_for_path("/root/writer", PermissionDecision::Allow, None);
+    let reader_ready = Arc::new(Notify::new());
+    let release_reader = Arc::new(Notify::new());
+    let read_shared = |id| {
+        calls_response(vec![tool_call(
+            id,
+            "read_file",
+            json!({"target_file":"shared.txt"}),
+        )])
+    };
+    let overwrite_shared = |id, text| {
+        tool_call(
+            id,
+            "write_file",
+            json!({"path":"shared.txt","content":text}),
+        )
+    };
+    let reader_write = calls_response(vec![overwrite_shared("stale-writer", "wrong")]);
+    let ScriptedResponse::Events(reader_events) = reader_write else {
+        unreachable!("tool response has events");
+    };
+    let fixture = HostFixture::new(
+        vec![],
+        vec![(
+            "fork:none",
+            vec![
+                vec![
+                    read_shared("reader-baseline"),
+                    ScriptedResponse::Gated {
+                        started: reader_ready.clone(),
+                        release: release_reader.clone(),
+                        events: reader_events,
+                    },
+                    completed("reader finished"),
+                ],
+                vec![
+                    read_shared("writer-baseline"),
+                    calls_response(vec![overwrite_shared("fresh-writer", "second")]),
+                    completed("writer finished"),
+                ],
+            ],
+        )],
+        permission.clone(),
+        |wiring, _| wiring.with_background_task_auto_wake(false),
+    )
+    .await;
+    let path = fixture.cwd.join("shared.txt");
+    std::fs::write(&path, "before").unwrap();
+    let control = fixture.control();
+    let cancel = CancellationToken::new();
+    fixture.root_handle.begin_idle_checkpoint_for_test(1);
+    control
+        .spawn_agent(
+            "reader",
+            "read and then edit shared.txt".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "spawn-reader",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), reader_ready.notified())
+        .await
+        .expect("reader submitted a request after reading the shared file");
+
+    fixture.root_handle.begin_idle_checkpoint_for_test(2);
+    control
+        .spawn_agent(
+            "writer",
+            "edit shared.txt".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "spawn-writer",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let writer = wait_for_status(control.as_ref(), "/root/writer", AgentStatus::Completed).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    release_reader.notify_one();
+    let reader = wait_for_status(control.as_ref(), "/root/reader", AgentStatus::Completed).await;
+
+    for (snapshot, call_id, outcome, message) in [
+        (
+            writer,
+            "fresh-writer",
+            protocol::InvocationOutcome::Succeeded,
+            "wrote",
+        ),
+        (
+            reader,
+            "stale-writer",
+            protocol::InvocationOutcome::Failed,
+            "changed since it was read",
+        ),
+    ] {
+        let history = read_jsonl_items(&PathBuf::from(snapshot.session_path.unwrap()));
+        assert!(
+            history.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(result)
+                    if result.tool_call_id == call_id
+                        && result.outcome == Some(outcome)
+                        && result.content.contains(message)
+            )),
+            "missing {call_id} {outcome:?}: {history:?}"
+        );
+    }
+    assert_eq!(
+        permission.asked(),
+        [(Some("/root/writer".into()), "write_file".into())]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
 }

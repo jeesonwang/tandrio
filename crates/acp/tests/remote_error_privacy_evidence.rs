@@ -188,7 +188,22 @@ fn scripts(case: Case) -> Vec<ScriptedResponse> {
             response,
         },
     ]);
-    vec![call, done]
+    let mut scripts = Vec::new();
+    if case.write() {
+        scripts.push(ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "privacy-baseline".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"target_file":FILE}).to_string(),
+                }],
+            ),
+        }]));
+    }
+    scripts.extend([call, done]);
+    scripts
 }
 
 async fn mcp_child(case: Case, cwd: &std::path::Path, marker: &std::path::Path) -> Arc<McpClient> {
@@ -342,6 +357,11 @@ async fn run_case(case: Case, events: &Arc<Mutex<Vec<String>>>) {
         }
     }).await.unwrap_or_else(|_| panic!("{case:?}: timed out waiting for actual prompt; frames={}", json!(rig.trace().frames)));
 
+    assert_eq!(permissions, usize::from(case.write()));
+    assert_eq!(
+        std::fs::read_to_string(cwd.join(FILE)).unwrap(),
+        "PUBLIC_NATIVE_DISK",
+    );
     if case.client() {
         assert_eq!(injected, 1, "one actual client error reply");
         assert!(answered_reads >= 1);
@@ -377,6 +397,15 @@ async fn run_case(case: Case, events: &Arc<Mutex<Vec<String>>>) {
         .session(&session)
         .expect("real session actor");
     let history = cell.handle().items().await.expect("actual actor history");
+    if case.write() {
+        assert!(history.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(result)
+                if result.tool_call_id == "privacy-baseline"
+                    && result.ok == Some(true)
+                    && result.content.contains(PUBLIC_BEFORE)
+        )));
+    }
     let results = history
         .iter()
         .filter_map(|item| match item {

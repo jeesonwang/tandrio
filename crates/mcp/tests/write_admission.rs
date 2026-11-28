@@ -21,6 +21,7 @@ enum Behavior {
     BlockWrite,
     BlockRevision,
     FailWrite,
+    MissingTarget,
 }
 
 struct Transport {
@@ -56,6 +57,9 @@ impl McpMessageTransport for Transport {
                 "verified": "verified",
                 "logicalPath": params.unwrap()["path"]
             })),
+            "workspace/read" if matches!(self.behavior, Behavior::MissingTarget) => {
+                Ok(json!({"missing":true}))
+            }
             "workspace/revision" => {
                 if matches!(self.behavior, Behavior::BlockRevision) {
                     self.entered.notify_one();
@@ -900,4 +904,47 @@ async fn legacy_success_receipt_cannot_clear_another_concurrent_unknown() {
         "a success receipt cannot settle a different concurrent unknown even when IDs match"
     );
     assert!(tools::workspace_mutations().clear_rejected(&authority, &path, "shared-id"));
+}
+
+#[tokio::test]
+async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() {
+    use tools::{
+        validate_edit_precondition, EditGuardError, EditOpKind, FileReadPathMode, FileReadState,
+    };
+
+    let namespace = "missing-without-create";
+    let path = "/workspace/new.txt";
+    let transport = Arc::new(Transport::new(
+        Behavior::MissingTarget,
+        "unexpected-receipt",
+    ));
+    let backend = backend(namespace, transport.clone());
+    let ctx = ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+        .with_files(backend.clone())
+        .with_file_reads(FileReadPathMode::Logical, FileReadState::default());
+    let err =
+        validate_edit_precondition(&ctx, PathBuf::from(path).as_path(), EditOpKind::WriteFile)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        &err,
+        EditGuardError::Backend(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    assert!(
+        err.to_string().contains("cannot atomically create a file"),
+        "{err}"
+    );
+    assert_eq!(transport.writes.load(Ordering::SeqCst), 0);
+
+    let err = backend
+        .write_text(
+            &identity(namespace, path),
+            "unexpected bytes",
+            WritePrecondition::CreateIfAbsent,
+            &operation("missing-target"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::Unsupported);
+    assert_eq!(transport.writes.load(Ordering::SeqCst), 0);
 }

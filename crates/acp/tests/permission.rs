@@ -952,6 +952,17 @@ async fn v2_permission_contains_edit_preview() {
 }
 
 async fn permission_contains_edit_preview(version: ProtocolFlavor) {
+    let read = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "read-preview".into(),
+                name: "read_file".into(),
+                arguments: json!({"target_file": "preview.txt"}).to_string(),
+            }],
+        ),
+    }]);
     let edit = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse::assistant("", vec![ToolCall {
@@ -959,7 +970,11 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
             arguments: json!({"file_path": "preview.txt", "old_string": "before approval", "new_string": "after approval"}).to_string(),
         }]),
     }]);
-    let (mut gateway, _) = start(version, Scripts::new(vec![vec![edit, done("edited")]])).await;
+    let (mut gateway, _) = start(
+        version,
+        Scripts::new(vec![vec![read, edit, done("edited")]]),
+    )
+    .await;
     let session = gateway.open_session().await;
     let path = gateway
         .gateway()
