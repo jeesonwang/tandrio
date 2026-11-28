@@ -608,3 +608,88 @@ fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
     let body = encode_responses(&req).unwrap();
     assert!(body.get("parallel_tool_calls").is_none());
 }
+
+#[test]
+fn assistant_phase_encodes_on_responses_and_deserializes_legacy_without_phase() {
+    let legacy: ConversationItem =
+        serde_json::from_str(r#"{"type":"assistant","content":"legacy"}"#).unwrap();
+    assert!(matches!(legacy, ConversationItem::Assistant(ref a) if a.phase.is_none()));
+
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    let items = vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+        ConversationItem::assistant_with_phase(
+            "Done.",
+            vec![],
+            Some(AssistantPhase::FinalAnswer),
+        ),
+    ];
+    let body = encode_responses(&ConversationRequest::new(target, items, vec![])).unwrap();
+    let assistant_msgs: Vec<_> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["type"] == "message" && v["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant_msgs.len(), 2);
+    assert_eq!(assistant_msgs[0]["phase"], "commentary");
+    assert_eq!(assistant_msgs[1]["phase"], "final_answer");
+}
+
+#[test]
+fn stop_reason_pause_turn_serializes_as_snake_case() {
+    let encoded = serde_json::to_string(&StopReason::PauseTurn).unwrap();
+    assert_eq!(encoded, r#""pause_turn""#);
+    assert_eq!(
+        serde_json::from_str::<StopReason>(&encoded).unwrap(),
+        StopReason::PauseTurn
+    );
+}
+
+#[test]
+fn function_call_after_paused_toolless_assistant_does_not_borrow_prior_reasoning() {
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    let items = vec![
+        ConversationItem::user("scan"),
+        ConversationItem::Reasoning(ReasoningItem {
+            scope: target.clone(),
+            text: Some("plan".into()),
+            encrypted: Some("enc-1".into()),
+            id: Some("rs_1".into()),
+            raw: Some(raw(
+                r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc-1","summary":[]}"#,
+            )),
+            duration_ms: None,
+        }),
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c2|fc_next".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+    ];
+    let body = encode_responses(&ConversationRequest::new(target, items, vec![])).unwrap();
+    let call = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["call_id"], "c2");
+    assert!(
+        call.get("id").is_none(),
+        "must not borrow rs_1 across pause_turn: {call}"
+    );
+}

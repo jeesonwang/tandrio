@@ -8562,6 +8562,7 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();

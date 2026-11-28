@@ -727,3 +727,25 @@ fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
     let body = encode_chat_completions(&req).unwrap();
     assert!(body.get("parallel_tool_calls").is_none());
 }
+
+#[test]
+fn assistant_phase_is_ignored_in_chat_completions_wire_encoding() {
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
+            ConversationItem::user("go"),
+            ConversationItem::assistant_with_phase(
+                "Scanning...",
+                vec![],
+                Some(AssistantPhase::Commentary),
+            ),
+        ],
+        vec![],
+    );
+    let body = encode_chat_completions(&req).unwrap();
+    let rendered = body.to_string();
+    assert!(
+        !rendered.contains(r#""phase""#),
+        "chat completions wire encoding must ignore phase: {rendered}"
+    );
+}

@@ -800,6 +800,7 @@ async fn fork_copies_full_rewind_archive_and_keeps_native_ordinal_bindings() {
                 tool_calls: vec![],
                 created_at: None,
                 display: None,
+                phase: None,
             })
             .await
             .unwrap();
@@ -962,6 +963,7 @@ async fn fork_does_not_turn_an_uncommitted_native_binding_into_verified_history(
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();

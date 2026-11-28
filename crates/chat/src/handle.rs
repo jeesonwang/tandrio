@@ -2095,6 +2095,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();

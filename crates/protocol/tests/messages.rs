@@ -1031,3 +1031,25 @@ fn parallel_tool_calls_false_sets_disable_parallel_tool_use_in_messages() {
     let body = encode_messages(&req).unwrap();
     assert_eq!(body["tool_choice"], serde_json::json!({"type": "none"}));
 }
+
+#[test]
+fn assistant_phase_is_ignored_in_messages_wire_encoding() {
+    let req = make_req(
+        "claude-sonnet-4-5",
+        vec![
+            ConversationItem::user("go"),
+            ConversationItem::assistant_with_phase(
+                "Scanning...",
+                vec![],
+                Some(AssistantPhase::Commentary),
+            ),
+        ],
+        vec![],
+    );
+    let body = encode_messages(&req).unwrap();
+    let rendered = body.to_string();
+    assert!(
+        !rendered.contains(r#""phase""#),
+        "messages wire encoding must ignore phase: {rendered}"
+    );
+}

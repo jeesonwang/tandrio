@@ -745,6 +745,7 @@ mod tests {
             content: String::new(),
             created_at: None,
             display: None,
+            phase: None,
             tool_calls: vec![
                 protocol::ToolCall {
                     id: "bash-pending".into(),
@@ -1093,6 +1094,7 @@ mod tests {
             content: String::new(),
             created_at: None,
             display: None,
+            phase: None,
             tool_calls: vec![
                 protocol::ToolCall {
                     id: "bash-interrupted".into(),

@@ -239,6 +239,14 @@ pub struct NativeAssistantDisplay {
     pub source: crate::DisplaySource,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantPhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssistantItem {
     pub content: String,
@@ -248,6 +256,8 @@ pub struct AssistantItem {
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<NativeAssistantDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AssistantPhase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -586,6 +596,7 @@ impl ConversationRequest {
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     Stop,
+    PauseTurn,
     ToolCalls,
     MaxTokens,
     ModelContextWindowExceeded,
@@ -1218,11 +1229,19 @@ impl ConversationItem {
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self::assistant_with_phase(content, tool_calls, None)
+    }
+    pub fn assistant_with_phase(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        phase: Option<AssistantPhase>,
+    ) -> Self {
         Self::Assistant(AssistantItem {
             content: content.into(),
             tool_calls,
             created_at: None,
             display: None,
+            phase,
         })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -1522,6 +1541,7 @@ mod tests {
                 }],
                 created_at: None,
                 display: None,
+                phase: None,
             }),
             ConversationItem::ToolResult(ToolResultItem {
                 ok: None,

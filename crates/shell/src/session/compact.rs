@@ -2532,12 +2532,14 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         });
         let large_tail_b = ConversationItem::Assistant(AssistantItem {
             content: "B".repeat(4_000),
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         });
         let skeleton = vec![
             ConversationItem::system("child sys"),
@@ -2784,6 +2786,7 @@ mod tests {
                 tool_calls: vec![],
                 created_at: None,
                 display: None,
+                phase: None,
             })
             .await
             .unwrap();
@@ -2811,6 +2814,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -2886,6 +2890,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3046,6 +3051,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3062,6 +3068,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3157,6 +3164,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3267,6 +3275,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3282,6 +3291,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();
@@ -3374,6 +3384,7 @@ mod tests {
             tool_calls: vec![],
             created_at: None,
             display: None,
+            phase: None,
         })
         .await
         .unwrap();

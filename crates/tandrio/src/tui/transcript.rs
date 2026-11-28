@@ -6769,6 +6769,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 created_at: Some(raw),
                 display: None,
+                phase: None,
             }),
         ]);
         let clock = match &with_clock.entries()[0] {

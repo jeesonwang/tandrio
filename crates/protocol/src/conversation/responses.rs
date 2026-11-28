@@ -50,11 +50,15 @@ pub fn encode_responses_with_options(
             }
             ConversationItem::Assistant(a) => {
                 if !a.content.is_empty() {
-                    input.push(json!({
+                    let mut msg = json!({
                         "type": "message",
                         "role": "assistant",
                         "content": [{ "type": "output_text", "text": a.content }],
-                    }));
+                    });
+                    if let Some(phase) = a.phase {
+                        msg["phase"] = json!(phase);
+                    }
+                    input.push(msg);
                 }
                 for tc in &a.tool_calls {
                     let ids = unpack_responses_tool_id(&tc.id);
@@ -70,6 +74,7 @@ pub fn encode_responses_with_options(
                     }
                     input.push(call);
                 }
+                can_replay_tool_item_ids = false;
             }
             ConversationItem::ToolResult(t) => {
                 can_replay_tool_item_ids = false;
