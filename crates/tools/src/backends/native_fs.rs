@@ -198,6 +198,36 @@ impl NativeFileBackend {
             .ok_or_else(|| Box::new(BackendError::denied("path is outside workspace roots")))
     }
 
+    fn create_anchor(&self, logical: &Path) -> Result<PathBuf, Box<BackendError>> {
+        // The anchored walk accepts a lexical root or its canonical spelling. Never
+        // inspect the target to choose a root: the entry can already be a symlink.
+        self.boundary
+            .iter()
+            .find(|root| logical.starts_with(root))
+            .or_else(|| {
+                self.boundary.iter().find(|root| {
+                    root.canonicalize()
+                        .is_ok_and(|root| logical.starts_with(root))
+                })
+            })
+            .cloned()
+            .ok_or_else(|| Box::new(BackendError::denied("path is outside workspace roots")))
+    }
+
+    fn create_identity(&self, logical: &Path) -> Result<String, Box<BackendError>> {
+        self.write_guard
+            .check_create(logical)
+            .map_err(BackendError::denied)?;
+        if let Some(root) = self.pinned_root(logical)? {
+            Ok(root.entry_identity(logical).map_err(map_write_error)?)
+        } else {
+            Ok(crate::paths::canonical_directory_entry(logical)
+                .map_err(map_write_error)?
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+
     fn verified_identity(&self, logical: &Path) -> Result<String, Box<BackendError>> {
         if let Some(root) = self.pinned_root(logical)? {
             return root
@@ -267,6 +297,22 @@ impl FileBackend for NativeFileBackend {
         cfg!(unix)
     }
 
+    async fn resolve_for_create(
+        &self,
+        path: &Path,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        Self::ensure_active(op)?;
+        let logical_path = self.logical(path)?;
+        let verified = self.create_identity(&logical_path)?;
+        Ok(PathIdentity {
+            authority: NATIVE_AUTHORITY.into(),
+            namespace: self.workspace.namespace().into(),
+            logical_path,
+            verified,
+        })
+    }
+
     async fn is_absent_for_write(
         &self,
         path: &PathIdentity,
@@ -274,11 +320,13 @@ impl FileBackend for NativeFileBackend {
     ) -> BackendResult<bool> {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
-        self.authorize(&path.logical_path, FileIntent::Write, op)?;
+        self.write_guard
+            .check_create(&path.logical_path)
+            .map_err(BackendError::denied)?;
         match self.pinned_root(&path.logical_path)? {
             Some(root) => root.is_absent(&path.logical_path),
             None => crate::anchored::absent_nofollow(
-                &self.anchor(&path.logical_path)?,
+                &self.create_anchor(&path.logical_path)?,
                 &path.logical_path,
             ),
         }
@@ -427,14 +475,19 @@ impl FileBackend for NativeFileBackend {
     ) -> BackendResult<WriteReceipt> {
         Self::ensure_write_not_started(op)?;
         self.ensure_identity(path)?;
-        self.authorize(&path.logical_path, FileIntent::Write, op)?;
+        let create_only = precondition == WritePrecondition::CreateIfAbsent;
+        let lock_key = if create_only {
+            self.create_identity(&path.logical_path)?
+        } else {
+            self.authorize(&path.logical_path, FileIntent::Write, op)?;
+            self.verified_identity(&path.logical_path)?
+        };
         if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
             return Err(BackendError::unsupported(
                 "native file backend has no atomic compare-and-swap",
             ));
         }
         let operation_id = uuid::Uuid::now_v7().to_string();
-        let lock_key = self.verified_identity(&path.logical_path)?;
         let _guard = self.lock.wait_for_path(&lock_key).await;
         Self::ensure_write_not_started(op)?;
         if let WritePrecondition::CheckRevision(expected) = &precondition {
@@ -447,11 +500,14 @@ impl FileBackend for NativeFileBackend {
                 }
             }
         }
-        let root = self.anchor(&path.logical_path)?;
-        let create_only = precondition == WritePrecondition::CreateIfAbsent;
         let written = match self.pinned_root(&path.logical_path)? {
             Some(pinned) => pinned.write(&path.logical_path, text.as_bytes(), create_only),
             None => {
+                let root = if create_only {
+                    self.create_anchor(&path.logical_path)?
+                } else {
+                    self.anchor(&path.logical_path)?
+                };
                 write_nofollow_anchored(&root, &path.logical_path, text.as_bytes(), create_only)
             }
         };
@@ -472,6 +528,7 @@ impl FileBackend for NativeFileBackend {
             self.read_snapshot(&path.logical_path).ok()
         };
         Ok(WriteReceipt {
+            after_invalid: false,
             operation_id,
             after,
             guarantee: if create_only {
@@ -544,6 +601,114 @@ mod tests {
         let workspace =
             WorkspaceIdentity::new("shared".into(), cwd.to_path_buf(), vec![extra]).unwrap();
         NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+    }
+
+    #[tokio::test]
+    async fn protected_native_fallback_never_opens_target_for_post_write_read() {
+        use crate::implementations::write_file::{WriteFileArgs, WriteFileTool};
+        use crate::{
+            FileReadPathMode, FileReadState, PermissionPolicy, PermissionRule, RuleAction,
+            RuleTool, Tool, ToolContext,
+        };
+        let mut confidential = Vec::new();
+        for (action, existing) in [
+            (RuleAction::Deny, false),
+            (RuleAction::Deny, true),
+            (RuleAction::Ask, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = root.join("note");
+            if existing {
+                fs::write(&file, [0xff]).unwrap();
+            }
+            let session = SessionPolicy {
+                policy: PermissionPolicy::compile(&[PermissionRule {
+                    action,
+                    tool: RuleTool::Read,
+                    pattern: Some("note".into()),
+                }])
+                .unwrap(),
+                ..SessionPolicy::default()
+            };
+            let ctx = ToolContext::new(root.clone(), CancellationToken::new())
+                .with_files(std::sync::Arc::new(backend(&root)))
+                .with_guards(
+                    Some(ReadPathGuard::from_policy(&session, root.clone())),
+                    Some(WritePathGuard::from_policy(&session, root)),
+                )
+                .with_file_reads(FileReadPathMode::Native, FileReadState::default());
+            let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            crate::anchored::fault::set_before_open_for(file.clone(), {
+                let opened = opened.clone();
+                move || opened.store(true, std::sync::atomic::Ordering::SeqCst)
+            });
+            let result = WriteFileTool
+                .run(
+                    &ctx,
+                    WriteFileArgs {
+                        path: "note".into(),
+                        content: "mine".into(),
+                    },
+                )
+                .await;
+            assert!(result.ok, "{result:?}");
+            assert!(
+                !opened.load(std::sync::atomic::Ordering::SeqCst),
+                "protected bytes were opened"
+            );
+            crate::anchored::fault::take_before_open(&file);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+            if action == RuleAction::Deny {
+                confidential.push(result.display);
+            }
+        }
+        assert_eq!(confidential[0], confidential[1]);
+    }
+
+    #[tokio::test]
+    async fn conditional_create_raced_symlink_before_backend_resolve_is_occupied() {
+        for pinned in [false, true] {
+            for leaf in ["inside", "dangling", "outside"] {
+                let dir = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let file = root.join("new");
+                let backend = backend(&root);
+                let backend = if pinned {
+                    backend.with_pinned_roots().unwrap()
+                } else {
+                    backend
+                };
+                let ctx = crate::ToolContext::new(root.clone(), CancellationToken::new())
+                    .with_files(std::sync::Arc::new(backend));
+                assert!(ctx.is_absent_for_write(&file).await.unwrap());
+                let referent = if leaf == "outside" {
+                    outside.path().join("target")
+                } else {
+                    root.join("target")
+                };
+                if leaf != "dangling" {
+                    fs::write(&referent, "preserve").unwrap();
+                }
+                std::os::unix::fs::symlink(&referent, &file).unwrap();
+                assert!(!ctx
+                    .is_absent_for_write(&file)
+                    .await
+                    .expect("every occupied entry is present"));
+                let error = ctx
+                    .commit_text(&file, "mine", WritePrecondition::CreateIfAbsent)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), BackendErrorKind::Conflict);
+                assert_eq!(fs::read_link(file).unwrap(), referent);
+                if leaf == "dangling" {
+                    assert!(!referent.exists());
+                } else {
+                    assert_eq!(fs::read_to_string(&referent).unwrap(), "preserve");
+                }
+            }
+        }
     }
 
     #[tokio::test]

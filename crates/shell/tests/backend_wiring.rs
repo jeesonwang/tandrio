@@ -441,6 +441,7 @@ impl FileBackend for MemFile {
             *entry
         };
         Ok(WriteReceipt {
+            after_invalid: false,
             operation_id: format!("wrote-{revision}"),
             after: Some(TextSnapshot::Present {
                 text: text.into(),
@@ -943,6 +944,7 @@ async fn unconfirmed_write_stays_quarantined_until_receipt_or_proved_stop() {
     assert!(coordinator.is_quarantined(&authority, &normalize(&file)));
     assert_eq!(editor.text(&file).as_deref(), Some("before"));
     let receipt = WriteReceipt {
+        after_invalid: false,
         operation_id: "op-1".into(),
         after: None,
         guarantee: WriteGuarantee::BestEffort,
@@ -1247,6 +1249,7 @@ async fn quarantine_uses_resolved_logical_path() {
     assert!(!third.ok, "{}", third.prompt_text);
     assert_eq!(editor.text(&file).as_deref(), Some("before"));
     let receipt = WriteReceipt {
+        after_invalid: false,
         operation_id: "op-alias".into(),
         after: None,
         guarantee: WriteGuarantee::BestEffort,

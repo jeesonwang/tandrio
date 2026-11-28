@@ -662,6 +662,14 @@ impl PinnedRoot {
             .map(Path::to_path_buf)
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "outside pinned root"))
     }
+    pub(crate) fn entry_identity(&self, path: &Path) -> io::Result<String> {
+        Ok(format!(
+            "{}:{}",
+            self.identity,
+            self.relative(path)?.to_string_lossy()
+        ))
+    }
+
     pub(crate) fn verify(&self, path: &Path) -> io::Result<String> {
         #[cfg(not(unix))]
         {

@@ -417,11 +417,20 @@ impl ToolContext {
     }
 
     pub(crate) fn check_write_path(&self, path: &Path) -> Result<(), Box<BackendError>> {
+        self.check_write_intent(path, false)
+    }
+
+    fn check_write_intent(&self, path: &Path, create_only: bool) -> Result<(), Box<BackendError>> {
         if self.cancel.is_cancelled() {
             return Err(Box::new(BackendError::cancelled_before_start()));
         }
         if let Some(guard) = &self.write_guard {
-            guard.check(path).map_err(BackendError::denied)?;
+            if create_only {
+                guard.check_create(path)
+            } else {
+                guard.check(path)
+            }
+            .map_err(BackendError::denied)?;
         }
         if let Some(files) = &self.files {
             self.check_remote_workspace_path(path, &files.authority())?;
@@ -489,13 +498,12 @@ impl ToolContext {
     }
 
     pub(crate) async fn is_absent_for_write(&self, path: &Path) -> Result<bool, BackendError> {
-        self.check_write_path(&self.policy_path(path))?;
+        self.check_write_intent(&self.policy_path(path), true)?;
         let backend = self.file_backend();
         let op = self.backend_operation();
-        let identity =
-            select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op)).await?;
+        let identity = select_backend(&self.cancel, backend.resolve_for_create(path, &op)).await?;
         self.check_resolved_path(path, &identity, &backend.authority())?;
-        self.check_write_path(&identity.logical_path)?;
+        self.check_write_intent(&identity.logical_path, true)?;
         select_backend(&self.cancel, backend.is_absent_for_write(&identity, &op)).await
     }
 
@@ -548,11 +556,26 @@ impl ToolContext {
         text: &str,
         precondition: WritePrecondition,
     ) -> Result<WriteReceipt, BackendError> {
-        self.check_write_path(&self.policy_path(path))?;
+        let create_only = precondition == WritePrecondition::CreateIfAbsent;
+        self.check_write_intent(&self.policy_path(path), create_only)?;
         let backend = self.file_backend();
         let authority = backend.authority();
-        let op = self.backend_operation();
-        let identity = select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op))
+        let mut op = self.backend_operation();
+        // Creating a directory entry needs no content read. Blind writes have no read grant.
+        if create_only
+            || (precondition == WritePrecondition::None
+                && self.read_guard.as_ref().is_some_and(|guard| {
+                    guard.blocks_read(&self.policy_path(path), &ReadGuardPhase::Preview)
+                }))
+        {
+            op.phase = ReadGuardPhase::WriteOnly;
+        }
+        let resolution = if create_only {
+            backend.resolve_for_create(path, &op)
+        } else {
+            backend.resolve(path, FileIntent::Write, &op)
+        };
+        let identity = select_backend(&self.cancel, resolution)
             .await
             .map_err(|error| {
                 if error.kind() == BackendErrorKind::Cancelled {
@@ -562,7 +585,7 @@ impl ToolContext {
                 }
             })?;
         self.check_resolved_path(path, &identity, &authority)?;
-        self.check_write_path(&identity.logical_path)?;
+        self.check_write_intent(&identity.logical_path, create_only)?;
         let quarantine_path = identity.logical_path.clone();
         if workspace_mutations().is_quarantined(&authority, &quarantine_path) {
             return Err(BackendError::conflict(
@@ -726,6 +749,32 @@ impl FileBackend for LocalToolFiles {
         cfg!(unix)
     }
 
+    async fn resolve_for_create(
+        &self,
+        path: &Path,
+        op: &BackendOperationContext,
+    ) -> Result<PathIdentity, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled_before_start());
+        }
+        let logical_path = self.cwd.join(path);
+        if let Some(guard) = &self.write_guard {
+            guard
+                .check_create(&logical_path)
+                .map_err(BackendError::denied)?;
+        }
+        let verified = crate::paths::canonical_directory_entry(&logical_path)
+            .map_err(map_local_io)?
+            .to_string_lossy()
+            .into_owned();
+        Ok(PathIdentity {
+            authority: self.authority(),
+            namespace: "local".into(),
+            logical_path,
+            verified,
+        })
+    }
+
     async fn is_absent_for_write(
         &self,
         path: &PathIdentity,
@@ -736,7 +785,7 @@ impl FileBackend for LocalToolFiles {
         }
         if let Some(guard) = &self.write_guard {
             guard
-                .check(&path.logical_path)
+                .check_create(&path.logical_path)
                 .map_err(BackendError::denied)?;
         }
         crate::anchored::absent_nofollow(&self.create_root(&path.logical_path), &path.logical_path)
@@ -852,10 +901,14 @@ impl FileBackend for LocalToolFiles {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
+        let create_only = precondition == WritePrecondition::CreateIfAbsent;
         if let Some(guard) = &self.write_guard {
-            if let Err(reason) = guard.check(&path.logical_path) {
-                return Err(BackendError::denied(reason));
+            if create_only {
+                guard.check_create(&path.logical_path)
+            } else {
+                guard.check(&path.logical_path)
             }
+            .map_err(BackendError::denied)?;
         }
         if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
             return Err(BackendError::unsupported(
@@ -873,7 +926,6 @@ impl FileBackend for LocalToolFiles {
                 }
             }
         }
-        let create_only = precondition == WritePrecondition::CreateIfAbsent;
         if create_only {
             crate::anchored::create_nofollow(
                 &self.create_root(&path.logical_path),
@@ -885,8 +937,13 @@ impl FileBackend for LocalToolFiles {
         }
         .map_err(map_local_io)?;
         Ok(WriteReceipt {
+            after_invalid: false,
             operation_id: uuid::Uuid::now_v7().to_string(),
-            after: self.snapshot(&path.logical_path).ok(),
+            after: if matches!(op.phase, ReadGuardPhase::WriteOnly) {
+                None
+            } else {
+                self.snapshot(&path.logical_path).ok()
+            },
             guarantee: if create_only {
                 WriteGuarantee::Atomic
             } else {

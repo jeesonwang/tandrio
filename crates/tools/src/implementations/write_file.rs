@@ -92,6 +92,7 @@ impl Tool for WriteFileTool {
         let key = ctx.file_read_key(&path);
         let token = ctx.observe_change_before(&path).await;
         let mut evidence = None;
+        let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let mut write_result = match ctx.commit_text(&path, &args.content, precondition).await {
             Ok(receipt) => {
                 evidence = key.and_then(|key| {
@@ -109,7 +110,12 @@ impl Tool for WriteFileTool {
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", "write_file failed");
             }
-            Err(err) => Err(std::io::Error::other(err.user_message())),
+            Err(err) => {
+                if err.kind() == BackendErrorKind::Denied {
+                    failure_outcome = protocol::InvocationOutcome::Denied;
+                }
+                Err(std::io::Error::other(err.user_message()))
+            }
         };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
@@ -117,8 +123,8 @@ impl Tool for WriteFileTool {
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {
-            return ToolRunResult::new(
-                false,
+            return ToolRunResult::from_outcome(
+                failure_outcome,
                 format!("failed to write {}: {err}", path.display()),
                 "write_file failed",
             );

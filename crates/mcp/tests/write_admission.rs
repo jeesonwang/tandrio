@@ -834,6 +834,7 @@ async fn legacy_success_receipt_cannot_clear_another_concurrent_unknown() {
                 self.first_entered.notify_one();
                 self.release_first.notified().await;
                 Ok(tools::WriteReceipt {
+                    after_invalid: false,
                     operation_id: "shared-id".into(),
                     after: None,
                     guarantee: tools::WriteGuarantee::BestEffort,

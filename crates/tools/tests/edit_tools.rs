@@ -997,6 +997,7 @@ struct SnapshotFixture {
     reads: AtomicUsize,
     writes: AtomicUsize,
     fail_read: AtomicBool,
+    deny_write: AtomicBool,
     change_before_commit: AtomicBool,
     diverge_after_commit: AtomicBool,
 }
@@ -1071,6 +1072,9 @@ impl tools::FileBackend for SnapshotFixture {
         _op: &tools::BackendOperationContext,
     ) -> tools::BackendResult<tools::WriteReceipt> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.deny_write.load(Ordering::SeqCst) {
+            return Err(tools::BackendError::denied("private text").with_untrusted_detail());
+        }
         let mut text = self.text.lock().unwrap();
         if self.change_before_commit.swap(false, Ordering::SeqCst) {
             assert_eq!(
@@ -1091,6 +1095,7 @@ impl tools::FileBackend for SnapshotFixture {
             *text = "client buffer".into();
         }
         Ok(tools::WriteReceipt {
+            after_invalid: false,
             operation_id: "id".into(),
             guarantee: tools::WriteGuarantee::BestEffort,
             after: Some(tools::TextSnapshot::Present {
@@ -1188,4 +1193,23 @@ async fn read_before_edit_editor_buffer_must_match_disk() {
         "{edit:?}"
     );
     assert_eq!(fs::read_to_string(dir.path().join("note")).unwrap(), "disk");
+}
+
+#[tokio::test]
+async fn commit_denied_preserves_safe_outcome_for_both_edits() {
+    for whole in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SnapshotFixture::default());
+        *backend.text.lock().unwrap() = "old".into();
+        let ctx = tracked(ctx_at(&dir).with_files(backend.clone()));
+        assert!(read_note(&ctx, None, None).await.ok);
+        backend.deny_write.store(true, Ordering::SeqCst);
+        let result = edit_fixture(&ctx, whole).await;
+        assert_eq!(result.outcome, protocol::InvocationOutcome::Denied);
+        assert!(
+            result.prompt_text.contains("operation denied")
+                && !result.prompt_text.contains("private text")
+        );
+        assert!(result.file_read_evidence.is_none());
+    }
 }

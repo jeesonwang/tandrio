@@ -108,6 +108,18 @@ pub fn canonicalize_nearest_existing(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Canonicalize the parent (possibly still absent), retaining the literal leaf name.
+pub(crate) fn canonical_directory_entry(path: &Path) -> io::Result<PathBuf> {
+    let normalized = normalize_lexically(path);
+    let (Some(parent), Some(leaf)) = (normalized.parent(), normalized.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path requires a file name",
+        ));
+    };
+    Ok(canonicalize_nearest_existing(parent)?.join(leaf))
+}
+
 pub fn path_to_unix(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }

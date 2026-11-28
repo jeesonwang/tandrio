@@ -400,9 +400,22 @@ impl FileBackend for McpWorkspaceBackend {
             .with_untrusted_detail()
             .with_quarantine_recorded());
         }
+        let after = if written
+            .get("missing")
+            .is_some_and(|missing| !missing.is_boolean())
+        {
+            None
+        } else {
+            snapshot_from_value(&written).ok()
+        };
+        let after_invalid = after.is_none()
+            && ["text", "revision", "missing"]
+                .iter()
+                .any(|key| written.get(key).is_some());
         Ok(WriteReceipt {
             operation_id,
-            after: snapshot_from_value(&written).ok(),
+            after,
+            after_invalid,
             guarantee: WriteGuarantee::BestEffort,
         })
     }

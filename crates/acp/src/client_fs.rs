@@ -1127,6 +1127,14 @@ impl FileBackend for SplitReadBackend {
         self.edit.supports_conditional_create()
     }
 
+    async fn resolve_for_create(
+        &self,
+        path: &Path,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        self.edit.resolve_for_create(path, op).await
+    }
+
     async fn is_absent_for_write(
         &self,
         path: &PathIdentity,
@@ -1263,6 +1271,7 @@ fn snapshot_from_read(value: &Value) -> Result<TextSnapshot, ClientFileError> {
 
 fn receipt_for(operation_id: &str, text: &str) -> WriteReceipt {
     WriteReceipt {
+        after_invalid: false,
         operation_id: operation_id.to_string(),
         after: Some(TextSnapshot::Present {
             text: text.to_string(),

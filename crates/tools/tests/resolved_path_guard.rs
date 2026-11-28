@@ -111,6 +111,7 @@ impl FileBackend for RedirectBackend {
     ) -> BackendResult<WriteReceipt> {
         self.record("write", path);
         Ok(WriteReceipt {
+            after_invalid: false,
             operation_id: "guard-test-op".into(),
             after: None,
             guarantee: WriteGuarantee::BestEffort,

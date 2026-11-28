@@ -118,6 +118,8 @@ pub enum ReadGuardPhase {
     #[default]
     Preview,
     Execute(ApprovedAccessSet),
+    /// Backend write may not read file contents, including an optional receipt snapshot.
+    WriteOnly,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -215,6 +217,9 @@ impl ReadPathGuard {
     }
 
     pub(crate) fn access(&self, path: &Path, phase: &ReadGuardPhase) -> ReadPathAccess {
+        if matches!(phase, ReadGuardPhase::WriteOnly) {
+            return ReadPathAccess::Denied;
+        }
         let evaluated = self
             .policy
             .evaluate_path_inner(path, &self.cwd, RuleTool::Read);
@@ -259,6 +264,32 @@ impl WritePathGuard {
             && !self
                 .policy
                 .contains_write_path(path, &self.cwd, &self.writable_roots)
+        {
+            return Err("path is outside configured writable roots".into());
+        }
+        Ok(())
+    }
+
+    /// Authorize creating a directory entry, without following its leaf to a different target.
+    pub(crate) fn check_create(&self, path: &Path) -> Result<(), String> {
+        if self.policy.uses_remote_paths() {
+            return self.check(path);
+        }
+        let entry = crate::paths::canonical_directory_entry(path).map_err(|err| err.to_string())?;
+        let cwd = canonicalize_nearest_existing(&self.cwd).map_err(|err| err.to_string())?;
+        let policy = self.policy.clone().with_remote_paths();
+        for (candidate, root) in [(path, self.cwd.as_path()), (entry.as_path(), cwd.as_path())] {
+            if let Some(PolicyVerdict::Deny(reason)) =
+                policy.evaluate(&ToolAccess::Edit(candidate.to_path_buf()), root)
+            {
+                return Err(reason);
+            }
+        }
+        if self.enforce_workspace_boundary
+            && !entry.starts_with(&cwd)
+            && !self.writable_roots.iter().any(|root| {
+                canonicalize_nearest_existing(root).is_ok_and(|root| entry.starts_with(root))
+            })
         {
             return Err("path is outside configured writable roots".into());
         }
@@ -413,6 +444,9 @@ impl PermissionPolicy {
     }
 
     pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
+        if matches!(phase, ReadGuardPhase::WriteOnly) {
+            return vec!["**/*".into()];
+        }
         let mut out = Vec::new();
         let mut offset = 0usize;
         for layer in self.layers.iter() {
@@ -427,7 +461,7 @@ impl PermissionPolicy {
                 let exclude = match rule.action {
                     RuleAction::Deny => true,
                     RuleAction::Ask => match phase {
-                        ReadGuardPhase::Preview => true,
+                        ReadGuardPhase::Preview | ReadGuardPhase::WriteOnly => true,
                         ReadGuardPhase::Execute(set) => !set.allows_rule_call_wide(index),
                     },
                     RuleAction::Allow => false,

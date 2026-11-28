@@ -132,6 +132,7 @@ impl Tool for SearchReplaceTool {
 
         let key = ctx.file_read_key(&path);
         let mut evidence = None;
+        let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let token = ctx.observe_change_before(&path).await;
         let mut write_result = match ctx
             .commit_text(&path, &new, WritePrecondition::CheckRevision(revision))
@@ -171,7 +172,12 @@ impl Tool for SearchReplaceTool {
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", String::new());
             }
-            Err(err) => Err(std::io::Error::other(err.user_message())),
+            Err(err) => {
+                if err.kind() == BackendErrorKind::Denied {
+                    failure_outcome = protocol::InvocationOutcome::Denied;
+                }
+                Err(std::io::Error::other(err.user_message()))
+            }
         };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
@@ -179,8 +185,8 @@ impl Tool for SearchReplaceTool {
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {
-            return ToolRunResult::new(
-                false,
+            return ToolRunResult::from_outcome(
+                failure_outcome,
                 format!("failed to write {}: {err}", path.display()),
                 String::new(),
             );

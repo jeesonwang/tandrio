@@ -76,12 +76,17 @@ pub enum WriteGuarantee {
 pub struct WriteReceipt {
     pub operation_id: String,
     pub after: Option<TextSnapshot>,
+    /// A supplied post-write snapshot could not be verified. The commit itself is confirmed.
+    pub after_invalid: bool,
     pub guarantee: WriteGuarantee,
 }
 
 impl WriteReceipt {
     /// A supplied observation can invalidate evidence for the submitted bytes.
     pub(crate) fn confirms_digest(&self, submitted: [u8; 32]) -> bool {
+        if self.after_invalid {
+            return false;
+        }
         match &self.after {
             None => true,
             Some(TextSnapshot::Missing) => false,
@@ -276,6 +281,15 @@ pub trait FileBackend: Send + Sync {
     /// Whether this authority can publish a file without replacing a concurrent creator.
     fn supports_conditional_create(&self) -> bool {
         false
+    }
+
+    /// Resolve the directory entry for a conditional create without following its leaf.
+    async fn resolve_for_create(
+        &self,
+        path: &Path,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        self.resolve(path, FileIntent::Write, op).await
     }
 
     /// Optional write-authorized absence check. It must neither follow the leaf nor read content.

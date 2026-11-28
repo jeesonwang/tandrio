@@ -429,7 +429,10 @@ async fn review_fix_incomplete_snapshot_is_not_missing() {
         )
         .await
     {
-        Ok(receipt) if receipt.after.is_none() && receipt.operation_id == "op-bare" => {}
+        Ok(receipt)
+            if receipt.after.is_none()
+                && !receipt.after_invalid
+                && receipt.operation_id == "op-bare" => {}
         other => problems.push(format!(
             "write receipt without text or revision must keep after: None, not Missing: {other:?}"
         )),
@@ -443,7 +446,10 @@ async fn review_fix_incomplete_snapshot_is_not_missing() {
         )
         .await
     {
-        Ok(receipt) if receipt.after.is_none() => {}
+        Ok(receipt)
+            if receipt.after.is_none()
+                && receipt.after_invalid
+                && receipt.operation_id == "op-partial" => {}
         other => problems.push(format!(
             "write receipt missing revision must keep after: None: {other:?}"
         )),
@@ -1028,6 +1034,65 @@ async fn workspace_directory_entries_are_direct_children() {
             PathBuf::from("/workspace/link")
         ]
     );
+}
+
+#[tokio::test]
+async fn receipt_with_malformed_post_write_proof_keeps_commit_without_edit_evidence() {
+    use tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
+    use tools::{
+        file_read_digest, FileReadEvidence, FileReadPathMode, FileReadState, Tool, ToolContext,
+    };
+    for (after, expected) in [
+        (json!({}), true),
+        (json!({"text":"private divergence"}), false),
+        (json!({"text":"private divergence","revision":7}), false),
+        (
+            json!({"text":"submitted","revision":"r1","missing":"invalid"}),
+            false,
+        ),
+    ] {
+        let transport = Arc::new(ResultTransport::new(move |method, params| {
+            let response = match method {
+                "workspace/metadata" => json!({"verified":"ok","logicalPath":params["path"]}),
+                "workspace/read" => json!({"text":"old","revision":"r1"}),
+                "workspace/revision" => json!({"revision":"r1"}),
+                "workspace/write" => {
+                    let mut receipt = after.clone();
+                    receipt["operationId"] = json!("confirmed");
+                    receipt
+                }
+                _ => panic!("unexpected {method}"),
+            };
+            Ok(response)
+        }));
+        let backend = workspace_backend(transport);
+        let ctx = ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+            .with_files(Arc::new(backend))
+            .with_file_reads(FileReadPathMode::Logical, FileReadState::default());
+        let path = std::path::Path::new("/workspace/note");
+        ctx.file_reads
+            .as_ref()
+            .unwrap()
+            .apply(&FileReadEvidence::Read {
+                key: ctx.file_read_key(path).unwrap(),
+                digest: file_read_digest("old"),
+                total_lines: 1,
+                covered_range: Some(1..=1),
+                truncated_for_context: false,
+            });
+        let result = WriteFileTool
+            .run(
+                &ctx,
+                WriteFileArgs {
+                    path: "note".into(),
+                    content: "submitted".into(),
+                },
+            )
+            .await;
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.file_read_evidence.is_some(), expected);
+        assert!(!result.prompt_text.contains("private divergence"));
+    }
 }
 
 #[tokio::test]
