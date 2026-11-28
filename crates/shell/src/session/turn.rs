@@ -734,6 +734,17 @@ async fn inject_at_safe_point(
     Ok(injected)
 }
 
+pub(crate) const MAX_PAUSED_TURN_CONTINUATIONS: u32 = 8;
+
+fn empty_or_last_paused(last_paused_text: &Option<String>) -> TurnOutcome {
+    match last_paused_text {
+        Some(text) => TurnOutcome::Completed {
+            final_text: text.clone(),
+        },
+        None => TurnOutcome::Empty,
+    }
+}
+
 pub(crate) async fn process_conversation_turn(
     input: PreparedTurnInput,
     cancel: CancellationToken,
@@ -854,6 +865,8 @@ pub(crate) async fn process_conversation_turn(
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
+    let mut paused_turn_continuations = 0u32;
+    let mut last_paused_text: Option<String> = None;
     let mut turn = CompactTurnState {
         successful: 0,
         last_before: 0,
@@ -862,7 +875,10 @@ pub(crate) async fn process_conversation_turn(
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
         match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
-            Ok(_) => {}
+            Ok(true) => {
+                last_paused_text = None;
+            }
+            Ok(false) => {}
             Err(outcome) => return outcome,
         }
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
@@ -1101,7 +1117,10 @@ pub(crate) async fn process_conversation_turn(
                     )
                     .await
                     {
-                        HardCompactAction::Continue => continue,
+                        HardCompactAction::Continue => {
+                            last_paused_text = None;
+                            continue;
+                        }
                         HardCompactAction::Return(outcome) => return outcome,
                         HardCompactAction::FallThrough => {
                             return sample_error(&ctx.events, error).into_outcome();
@@ -1165,7 +1184,10 @@ pub(crate) async fn process_conversation_turn(
                 )
                 .await
                 {
-                    HardCompactAction::Continue => continue,
+                    HardCompactAction::Continue => {
+                        last_paused_text = None;
+                        continue;
+                    }
                     HardCompactAction::Return(outcome) => return outcome,
                     HardCompactAction::FallThrough => {}
                 }
@@ -1178,17 +1200,28 @@ pub(crate) async fn process_conversation_turn(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
+            if stop_reason == Some(StopReason::PauseTurn)
+                && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS
+            {
+                if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                    return empty_or_last_paused(&last_paused_text);
+                }
+                paused_turn_continuations += 1;
+                loop_turn_count += 1;
+                continue;
+            }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                return TurnOutcome::Empty;
+                return empty_or_last_paused(&last_paused_text);
             }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
                 Ok(true) => {
+                    last_paused_text = None;
                     loop_turn_count += 1;
                     continue;
                 }
-                Ok(false) => return TurnOutcome::Empty,
+                Ok(false) => return empty_or_last_paused(&last_paused_text),
                 Err(outcome) => return outcome,
             }
         }
@@ -1208,97 +1241,135 @@ pub(crate) async fn process_conversation_turn(
                 }
             };
         if tool_calls.is_empty() {
+            let effective_final_text = if !final_text.is_empty() {
+                final_text.clone()
+            } else {
+                last_paused_text.clone().unwrap_or_default()
+            };
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
-            let chat_request = match ctx
-                .chat
-                .build_request_with_extension_context_budget(
-                    exec.tools.definitions(),
-                    ctx.provider_scope.clone(),
-                    exec.extension_context.clone(),
-                    ctx.events.budget(),
-                )
-                .await
+            if stop_reason == Some(StopReason::PauseTurn)
+                && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS
             {
-                Ok(chat_request) => chat_request,
-                Err(error) => return persistence_outcome(&ctx.events, error),
-            };
-            let mut req = match chat_request.request.into_builder() {
-                Ok(req) => req,
-                Err(_) => {
-                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                    return TurnOutcome::Completed {
+                        final_text: effective_final_text,
+                    };
                 }
-            };
-            if let Some(index) = prompt_index {
-                if req
-                    .append_user_attachments(index, &attached.blocks)
-                    .is_err()
-                {
-                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+                if !final_text.is_empty() {
+                    last_paused_text = Some(final_text);
                 }
+                paused_turn_continuations += 1;
+                loop_turn_count += 1;
+                continue;
             }
-            let (token_estimate, _images_omitted) =
-                match budget_filtered_request(&mut req, ctx.accepts_images) {
-                    Ok(estimate) => estimate,
+            if stop_reason != Some(StopReason::PauseTurn) {
+                let chat_request = match ctx
+                    .chat
+                    .build_request_with_extension_context_budget(
+                        exec.tools.definitions(),
+                        ctx.provider_scope.clone(),
+                        exec.extension_context.clone(),
+                        ctx.events.budget(),
+                    )
+                    .await
+                {
+                    Ok(chat_request) => chat_request,
+                    Err(error) => return persistence_outcome(&ctx.events, error),
+                };
+                let mut req = match chat_request.request.into_builder() {
+                    Ok(req) => req,
                     Err(_) => {
                         return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
                     }
                 };
-            let ledger_effective = chat_request
-                .ledger
-                .effective_input_tokens(token_estimate.input_tokens());
-            let occupancy = super::compact::compact_decision_tokens(
-                ctx.accepts_images,
-                ledger_effective,
-                token_estimate,
-            );
-            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
-            let over_window = if ctx.accepts_images {
-                ledger_effective > window
-            } else {
-                occupancy > window
-            };
-            if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
-                match try_hard_compact(
-                    &ctx,
-                    &cancel,
-                    &exec,
-                    &mut turn,
-                    HardCompactWindow {
-                        window,
-                        has_compaction_continuation,
-                    },
-                    &images_omitted_emitted,
-                    sampling.as_ref(),
-                )
-                .await
-                {
-                    HardCompactAction::Continue => {
-                        if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                            return TurnOutcome::Completed { final_text };
-                        }
-                        loop_turn_count += 1;
-                        continue;
+                if let Some(index) = prompt_index {
+                    if req
+                        .append_user_attachments(index, &attached.blocks)
+                        .is_err()
+                    {
+                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
                     }
-                    HardCompactAction::Return(outcome) => return outcome,
-                    HardCompactAction::FallThrough => {}
+                }
+                let (token_estimate, _images_omitted) =
+                    match budget_filtered_request(&mut req, ctx.accepts_images) {
+                        Ok(estimate) => estimate,
+                        Err(_) => {
+                            return persistence_outcome(
+                                &ctx.events,
+                                ChatError::ContentBudgetExceeded,
+                            )
+                        }
+                    };
+                let ledger_effective = chat_request
+                    .ledger
+                    .effective_input_tokens(token_estimate.input_tokens());
+                let occupancy = super::compact::compact_decision_tokens(
+                    ctx.accepts_images,
+                    ledger_effective,
+                    token_estimate,
+                );
+                let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+                let over_window = if ctx.accepts_images {
+                    ledger_effective > window
+                } else {
+                    occupancy > window
+                };
+                if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
+                    match try_hard_compact(
+                        &ctx,
+                        &cancel,
+                        &exec,
+                        &mut turn,
+                        HardCompactWindow {
+                            window,
+                            has_compaction_continuation,
+                        },
+                        &images_omitted_emitted,
+                        sampling.as_ref(),
+                    )
+                    .await
+                    {
+                        HardCompactAction::Continue => {
+                            last_paused_text = None;
+                            if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                                return TurnOutcome::Completed {
+                                    final_text: effective_final_text,
+                                };
+                            }
+                            loop_turn_count += 1;
+                            continue;
+                        }
+                        HardCompactAction::Return(outcome) => return outcome,
+                        HardCompactAction::FallThrough => {}
+                    }
                 }
             }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                return TurnOutcome::Completed { final_text };
+                return TurnOutcome::Completed {
+                    final_text: effective_final_text,
+                };
             }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
                 Ok(true) => {
+                    last_paused_text = None;
                     loop_turn_count += 1;
                     continue;
                 }
-                Ok(false) => return TurnOutcome::Completed { final_text },
+                Ok(false) => {
+                    return TurnOutcome::Completed {
+                        final_text: effective_final_text,
+                    }
+                }
                 Err(outcome) => return outcome,
             }
         }
+
+        paused_turn_continuations = 0;
+        last_paused_text = None;
 
         let step_tool_name = tool_calls
             .first()

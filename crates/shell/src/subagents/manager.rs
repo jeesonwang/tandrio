@@ -215,6 +215,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
     matches!(
         event,
         SessionEvent::DisplayStarted { .. }
+            | SessionEvent::StreamStarted
             | SessionEvent::ToolOutputDelta { .. }
             | SessionEvent::ToolOutputBytes { .. }
             | SessionEvent::ToolPhaseChanged { .. }

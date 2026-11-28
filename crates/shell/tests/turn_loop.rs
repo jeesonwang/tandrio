@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
-    ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationRequest,
+    ApiBackend, AssistantItem, AssistantPhase, AuthScheme, ConversationItem, ConversationRequest,
     ConversationResponse, InvocationOutcome, ProviderScope, ReasoningItem, StopReason,
     ThinkingLevel, TokenUsage, ToolCall, ToolChoice, UsageCompleteness, MAX_PROVIDER_ITEM_BYTES,
 };
@@ -9153,4 +9153,362 @@ async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_pe
         assert_eq!(n.entries.len(), 1);
         assert_eq!(n.entries[0].task_id, id);
     }
+}
+
+fn paused_event(text: &str, phase: Option<AssistantPhase>) -> SamplingEvent {
+    let mut response =
+        ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+            text,
+            vec![],
+            phase,
+        )]);
+    response.stop_reason = Some(StopReason::PauseTurn);
+    SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }
+}
+
+fn paused_text(text: &str, phase: Option<AssistantPhase>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![paused_event(text, phase)])
+}
+
+fn completed_with_stop_and_phase(
+    text: &str,
+    phase: Option<AssistantPhase>,
+    stop_reason: StopReason,
+) -> ScriptedResponse {
+    let mut response =
+        ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+            text,
+            vec![],
+            phase,
+        )]);
+    response.stop_reason = Some(stop_reason);
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+#[tokio::test]
+async fn pause_turn_replays_assistant_with_phase_and_resamples_until_stop() {
+    let (h, probe, _) = spawn_session(vec![
+        paused_text("Scanning...", Some(AssistantPhase::Commentary)),
+        completed_with_stop_and_phase(
+            "All done.",
+            Some(AssistantPhase::FinalAnswer),
+            StopReason::Stop,
+        ),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+
+    let outcome = prompt_and_wait(&h, "p-pause-replay", "scan repo").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "All done.".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+
+    let mut events = recv_until_ended(&mut ev).await;
+    while let Ok(Some(extra)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        events.push(extra);
+    }
+    let ended_count = events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::TurnEnded { .. }))
+        .count();
+    assert_eq!(ended_count, 1);
+    let started_count = events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::PromptStarted { .. }))
+        .count();
+    assert_eq!(started_count, 1);
+
+    let reqs = probe.captured_requests();
+    assert_eq!(reqs.len(), 2);
+    match reqs[1].items.last() {
+        Some(ConversationItem::Assistant(a)) => {
+            assert_eq!(a.content, "Scanning...");
+            assert_eq!(a.phase, Some(AssistantPhase::Commentary));
+        }
+        other => panic!("expected trailing Assistant item, got {other:?}"),
+    }
+    assert_eq!(
+        reqs[1]
+            .items
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::User(_)) && !i.is_environment_context())
+            .count(),
+        1,
+        "must not inject synthetic user message between PauseTurn continuations"
+    );
+    assert!(!reqs[1]
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::ToolResult(_))));
+}
+
+#[tokio::test]
+async fn pause_turn_caps_at_eight_continuations_and_ends_cleanly() {
+    let scripts: Vec<_> = (0..12)
+        .map(|_| paused_text("still working", None))
+        .collect();
+    let (h, probe, _) = spawn_session(scripts).await;
+
+    let outcome = prompt_and_wait(&h, "p-pause-cap", "keep going").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "still working".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_cap_skips_over_window_recompact_tenth_sample() {
+    let mut scripts: Vec<_> = (1..=8)
+        .map(|i| paused_text(&format!("step {i}"), None))
+        .collect();
+    scripts.push(completed_with_stop_usage(
+        "step 9",
+        vec![],
+        Some(StopReason::PauseTurn),
+        Some(USAGE_WINDOW - 1_000),
+        Some(2_000),
+        None,
+        Some(USAGE_WINDOW + 1_000),
+    ));
+    scripts.push(completed_compact_summary("should-not-compact"));
+    scripts.push(completed_text("should-not-tenth"));
+
+    let (h, probe, chat) = spawn_session_with_chat_context(scripts, USAGE_WINDOW).await;
+    seed_user_turns(&chat, 2).await;
+
+    let outcome = prompt_and_wait(&h, "p-pause-over-window", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(summarizer_submit_count(&probe), 0);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "step 9".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_counter_resets_when_intervening_tool_call_runs() {
+    let mut scripts: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
+    scripts.push(completed_with_calls(
+        "",
+        vec![tool_call("c1", "list_dir", r#"{"target_directory":"."}"#)],
+    ));
+    scripts.extend((0..8).map(|_| paused_text("phase2", None)));
+    scripts.push(completed_with_stop_and_phase(
+        "done",
+        Some(AssistantPhase::FinalAnswer),
+        StopReason::Stop,
+    ));
+
+    let (h, probe, _) = spawn_session(scripts).await;
+    let outcome = prompt_and_wait(&h, "p-pause-reset", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 15);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_preserves_last_paused_text_only_when_terminal_has_no_text() {
+    // Subcase A: Sample 1 PauseTurn("First answer.") -> Sample 2 Stop([Reasoning("done")])
+    let mut reasoning_stop =
+        ConversationResponse::with_items(vec![ConversationItem::Reasoning(ReasoningItem {
+            scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            text: Some("done".into()),
+            encrypted: None,
+            id: Some("r1".into()),
+            raw: None,
+            duration_ms: None,
+        })]);
+    reasoning_stop.stop_reason = Some(StopReason::Stop);
+    let (h_a, _, _) = spawn_session(vec![
+        paused_text("First answer.", None),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: reasoning_stop,
+        }]),
+    ])
+    .await;
+    let out_a = prompt_and_wait(&h_a, "p-a", "hi").await;
+    assert_eq!(
+        out_a,
+        TurnOutcome::Completed {
+            final_text: "First answer.".into(),
+        }
+    );
+
+    // Subcase B: Sample 1 PauseTurn("First answer.") -> Sample 2 Stop(items=[])
+    let mut empty_stop = ConversationResponse::with_items(vec![]);
+    empty_stop.stop_reason = Some(StopReason::Stop);
+    let (h_b, _, _) = spawn_session(vec![
+        paused_text("First answer.", None),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: empty_stop,
+        }]),
+    ])
+    .await;
+    let out_b = prompt_and_wait(&h_b, "p-b", "hi").await;
+    assert_eq!(
+        out_b,
+        TurnOutcome::Completed {
+            final_text: "First answer.".into(),
+        }
+    );
+
+    // Subcase C: Sample 1 PauseTurn("Progress...") -> Sample 2 Stop("Final answer.")
+    let (h_c, _, _) = spawn_session(vec![
+        paused_text("Progress...", Some(AssistantPhase::Commentary)),
+        completed_with_stop_and_phase(
+            "Final answer.",
+            Some(AssistantPhase::FinalAnswer),
+            StopReason::Stop,
+        ),
+    ])
+    .await;
+    let out_c = prompt_and_wait(&h_c, "p-c", "hi").await;
+    assert_eq!(
+        out_c,
+        TurnOutcome::Completed {
+            final_text: "Final answer.".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_respects_max_turns_limit() {
+    let scripts: Vec<_> = (0..5).map(|_| paused_text("step", None)).collect();
+    let (h, probe, _) = spawn_session_with_max_turns(
+        scripts,
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(3),
+    )
+    .await;
+
+    let outcome = prompt_and_wait(&h, "p-pause-max-turns", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "step".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut scripts = vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![paused_event(
+            "Scanning...",
+            Some(AssistantPhase::Commentary),
+        )],
+    }];
+    scripts.extend((0..11).map(|_| paused_text("still working", None)));
+
+    let (h, probe, _) = spawn_session(scripts).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let p1_rx = send_prompt(&h, "p1", "initial", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("p1 sample 1 should start");
+    let key = wait_running_key(&mut ev, "p1").await;
+
+    let steer_rx = send_prompt(
+        &h,
+        "s1",
+        "focus on lib.rs",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key,
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && queued[0].prompt_id == "s1" && queued[0].inject
+    })
+    .await;
+    release.notify_one();
+
+    let p1_outcome = timeout(Duration::from_secs(5), p1_rx)
+        .await
+        .expect("p1 oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        p1_outcome,
+        TurnOutcome::Completed {
+            final_text: "still working".into(),
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), steer_rx)
+            .await
+            .expect("steer oneshot timed out")
+            .unwrap(),
+        TurnOutcome::Steered {
+            target_prompt_id: "p1".into(),
+        }
+    );
+
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    let mut events = recv_until_ended(&mut ev).await;
+    while let Ok(Some(extra)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        events.push(extra);
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::TurnEnded { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, SessionEvent::PromptStarted { prompt_id, .. } if prompt_id == "s1")
+        ),
+        "steer must not trigger a second independent turn"
+    );
+
+    let reqs = probe.captured_requests();
+    assert_eq!(reqs.len(), 9);
+    assert!(request_has_text(&reqs[1], "focus on lib.rs"));
+    assert!(has_interjection_reminder(&reqs[1].items));
+}
+
+#[tokio::test]
+async fn empty_pause_turn_retries_up_to_cap_then_returns_empty() {
+    let scripts: Vec<_> = (0..10)
+        .map(|_| {
+            let mut response = ConversationResponse::with_items(vec![]);
+            response.stop_reason = Some(StopReason::PauseTurn);
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            }])
+        })
+        .collect();
+    let (h, probe, _) = spawn_session(scripts).await;
+
+    let outcome = prompt_and_wait(&h, "p-empty-pause", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(outcome, TurnOutcome::Empty);
 }

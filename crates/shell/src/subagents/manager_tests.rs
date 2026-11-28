@@ -9363,6 +9363,14 @@ fn mirrored_child_event_forwards_task_started_and_task_completed() {
     );
 }
 
+#[test]
+fn mirrored_child_event_forwards_stream_started() {
+    assert!(
+        super::mirrored_child_event(&crate::SessionEvent::StreamStarted),
+        "StreamStarted must be mirrored to parent event stream for child PauseTurn UI status"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_initial_turns() {
     let h = TreeHarness::new(
