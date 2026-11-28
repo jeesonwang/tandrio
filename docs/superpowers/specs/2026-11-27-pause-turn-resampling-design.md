@@ -1,8 +1,8 @@
 # 暂停轮（`pause_turn`）重采样上限与回放保真设计
 
-日期：2026-11-27  
-状态：待评审  
-范围：`crates/protocol`、`crates/sampler`、`crates/shell`（含子代理事件镜像）、`crates/tandrio`（TUI 实时流与子代理回放对齐）  
+日期：2026-11-27（2026-11-28 合并 ACP 后补齐 §5.5）  
+状态：已定稿  
+范围：`crates/protocol`、`crates/sampler`、`crates/shell`（含子代理事件镜像）、`crates/acp`（v2 实时消息分段与停止原因）、`crates/tandrio`（TUI 实时流与子代理回放对齐）  
 参考：`oh-my-pi`（`packages/agent/src/agent-loop.ts`、`packages/ai/src/providers/openai-shared.ts`）
 
 ## 1. 背景与动机（Intent & Why）
@@ -63,6 +63,7 @@
          ToolCalls,
          MaxTokens,
          ModelContextWindowExceeded,
+         ProviderRefusal,
      }
      ```
 2. **`AssistantPhase` 与 `AssistantItem`（`crates/protocol/src/conversation.rs`）**
@@ -143,6 +144,13 @@
 3. **子代理面板回放去重对齐（设计拍板，`crates/tandrio/src/tui/app/subagent_transcript.rs`）**
    - 按 `StreamStarted`（忽略无任何文本/思考增量的空重试流）将无工具区间切分为有序采样步序列，并在 `.jsonl` 的 `tail_after_results` 上使用**单向推进游标（forward cursor）**依次消费匹配的已落盘项（`ReasoningItem` / `AssistantItem`）：一旦某采样步在当前游标之后未能匹配，立即停止跳过，将该步及其后的采样步完整实时回放（防止多轮 `PauseTurn` 输出相同进度文案如 `"still working"` 时，正在流式输出的新一轮被误判为已落盘旧轮而吞掉）。
    - 在 `window_matches_turn` 校验 `TurnOutcome::Completed { final_text }` 是否已落盘时，除匹配单条无工具 `AssistantItem`（`a.content == *final_text`）外，还支持匹配连续无工具 `AssistantItem` 子序列的拼接结果等于 `*final_text`（兼容单次终态响应因 `phase` 变化拆出多条 `AssistantItem` 的情况）。
+
+### 5.5 `crates/acp`：v2 流式分段与终态停止原因对齐
+
+1. **v2 `StreamStarted` 消息分段（`crates/acp/src/events/v2.rs`）**
+   - `Translator::translate_inner` 收到 `SessionEvent::StreamStarted` 时清空 `self.thought = None; self.assistant = None;`（从第 709 行无操作分支拆出），使非 `DisplayStarted` 路径与无工具 `PauseTurn` 连续采样都在每轮新采样开启新的 v2 `messageId`；当 `drain_sample` 已发 `DisplayStarted` 时，后续 `DisplayStarted` 仍按既有逻辑以服务端分配的权威 ID 覆盖。
+2. **停止原因映射（`crates/acp/src/session.rs`、`crates/acp/src/events/v2.rs`）**
+   - `StopReason::PauseTurn` 不设置 `StopCause::ProviderRefusal` / `TokenLimit` / `RequestLimit` / `Stationarity` / `Error`；无论续跑正常完成还是触及 8 次上限干净收尾，ACP v1/v2 均按 `TurnOutcome::Completed` / `Empty` 映射为 `end_turn`。
 
 ## 6. 留给实现者的细节（Left to Builder）
 
