@@ -109,8 +109,8 @@ pub use presentation::{
     SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, permission_preview, permission_preview_for, plain_text_preview,
-    preview_summary, tool_argument_summary,
+    history_summary, permission_preview, permission_preview_for, permission_preview_for_checked,
+    plain_text_preview, preview_summary, tool_argument_summary,
 };
 pub use process_group::{
     pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,

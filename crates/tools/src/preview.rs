@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use crate::EditPrecondition;
 use serde_json::Value;
 
 use crate::backends::{BackendErrorKind, TextSnapshot};
@@ -16,8 +19,18 @@ pub async fn permission_preview(
     name: &str,
     args: &Value,
 ) -> PermissionPreview {
+    permission_preview_checked(ctx, call_id, name, args, None).await
+}
+
+async fn permission_preview_checked(
+    ctx: &ToolContext,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+    checked: Option<&EditPrecondition>,
+) -> PermissionPreview {
     let (summary, display) = match name {
-        "search_replace" => search_replace_preview(ctx, args).await,
+        "search_replace" => search_replace_preview(ctx, args, checked).await,
         "bash" => (
             args.get("description")
                 .and_then(Value::as_str)
@@ -54,6 +67,17 @@ pub async fn permission_preview_for(
     registered: &RegisteredTool,
     args: &Value,
 ) -> PermissionPreview {
+    permission_preview_for_checked(ctx, call_id, registered, args, None).await
+}
+
+/// Build the diff directly from the snapshot returned by edit preflight.
+pub async fn permission_preview_for_checked(
+    ctx: &ToolContext,
+    call_id: &str,
+    registered: &RegisteredTool,
+    args: &Value,
+    checked: Option<&EditPrecondition>,
+) -> PermissionPreview {
     if let Some(display) = mcp_display_from_origin(&registered.origin, args, None) {
         let (server, tool) = match &display {
             ToolDisplayData::Mcp(mcp) => (mcp.server.clone(), mcp.tool.clone()),
@@ -69,7 +93,7 @@ pub async fn permission_preview_for(
             source_session_id: None,
         };
     }
-    permission_preview(ctx, call_id, registered.tool.id(), args).await
+    permission_preview_checked(ctx, call_id, registered.tool.id(), args, checked).await
 }
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
@@ -178,7 +202,7 @@ fn bash_summary(args: &Value) -> String {
 }
 
 async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
-    let (summary, display) = search_replace_preview(ctx, args).await;
+    let (summary, display) = search_replace_preview(ctx, args, None).await;
     plain_text_preview(&PermissionPreview {
         call_id: String::new(),
         summary,
@@ -224,8 +248,9 @@ pub fn plain_text_preview(preview: &PermissionPreview) -> String {
 async fn search_replace_preview(
     ctx: &ToolContext,
     args: &Value,
+    checked: Option<&EditPrecondition>,
 ) -> (String, Option<ToolDisplayData>) {
-    match search_replace_edit(ctx, args).await {
+    match search_replace_edit(ctx, args, checked).await {
         Ok(edit) => (
             mark_disk_edit(ctx, edit.path.clone()),
             Some(ToolDisplayData::Edit(edit)),
@@ -242,7 +267,11 @@ fn mark_disk_edit(ctx: &ToolContext, summary: String) -> String {
     }
 }
 
-async fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisplay, String> {
+async fn search_replace_edit(
+    ctx: &ToolContext,
+    args: &Value,
+    checked: Option<&EditPrecondition>,
+) -> Result<EditDisplay, String> {
     let SearchReplaceArgs {
         file_path,
         old_string,
@@ -265,20 +294,29 @@ async fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisp
             "{file_path}: old_string must not be empty; use write_file to replace the whole file"
         ));
     }
-    let src = match ctx.read_text_snapshot(&path).await {
-        Ok(TextSnapshot::Present { text, .. }) => text,
-        Ok(TextSnapshot::Missing) => {
-            return Err(format!("{file_path}: failed to read: not found"));
+    let src = match checked {
+        Some(EditPrecondition::Verified { text, .. }) => Cow::Borrowed(text.as_str()),
+        Some(EditPrecondition::Missing) => {
+            return Err(format!("{file_path}: failed to read: not found"))
         }
-        Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-            return Err(format!("{file_path}: cancelled"));
+        Some(EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite) => {
+            return Err(format!("{file_path}: permission denied"))
         }
-        Err(err) => {
-            return Err(format!(
-                "{file_path}: failed to read: {}",
-                err.user_message()
-            ))
-        }
+        Some(EditPrecondition::Untracked) | None => match ctx.read_text_snapshot(&path).await {
+            Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
+            Ok(TextSnapshot::Missing) => {
+                return Err(format!("{file_path}: failed to read: not found"))
+            }
+            Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                return Err(format!("{file_path}: cancelled"))
+            }
+            Err(err) => {
+                return Err(format!(
+                    "{file_path}: failed to read: {}",
+                    err.user_message()
+                ))
+            }
+        },
     };
     let count = src.matches(&old_string).count();
     if count == 0 {
@@ -387,6 +425,26 @@ mod permission_preview_tests {
             .iter()
             .flat_map(|h| &h.lines)
             .any(|l| l.kind == DiffLineKind::Insert && l.new_line == Some(2) && l.text == "new"));
+    }
+
+    #[tokio::test]
+    async fn permission_preview_from_verified_text_never_recaptures_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let checked = EditPrecondition::Verified {
+            text: "old".into(),
+            revision: crate::TextRevision { token: "r1".into() },
+        };
+        let args =
+            serde_json::json!({"file_path":"not-on-disk","old_string":"old","new_string":"new"});
+        let (_, display) = search_replace_preview(&ctx, &args, Some(&checked)).await;
+        assert!(
+            matches!(display, Some(ToolDisplayData::Edit(edit)) if edit.additions == 1 && edit.deletions == 1)
+        );
+        let (_, deferred) =
+            search_replace_preview(&ctx, &args, Some(&EditPrecondition::DeferredReadApproval))
+                .await;
+        assert!(deferred.is_none());
     }
 
     #[tokio::test]

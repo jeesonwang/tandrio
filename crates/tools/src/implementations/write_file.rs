@@ -4,8 +4,11 @@ use serde::Deserialize;
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
-use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
+use crate::{
+    validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition, FileReadEvidence,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WriteFileArgs {
@@ -30,46 +33,79 @@ impl Tool for WriteFileTool {
 
     fn description(&self) -> &'static str {
         "Create or overwrite a file.\n\n\
-         - Writing to an existing path replaces the file — read it first with the read_file tool.\n\
+         - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use search_replace.\n\
          - Parent directories are created for you."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let path = resolve_path(&ctx.cwd, &args.path);
-        if let Some(guard) = ctx.write_guard.as_ref() {
-            if let Err(reason) = guard.check(&path) {
-                return permission_denied(&reason);
+        let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
+            Ok(checked) => checked,
+            Err(error) => return error.tool_result("write_file failed"),
+        };
+        let (kind, precondition) = match checked {
+            EditPrecondition::Verified { revision, .. } => (
+                Some(EditKind::Update),
+                WritePrecondition::CheckRevision(revision),
+            ),
+            EditPrecondition::Missing => {
+                (Some(EditKind::Create), WritePrecondition::CreateIfAbsent)
             }
-        }
-        let read_blocked = ctx
-            .read_guard
-            .as_ref()
-            .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase));
-        let (kind, precondition) = if read_blocked {
-            // The guard hid the bytes, so this is not TextSnapshot::Missing.
-            (None, WritePrecondition::None)
-        } else {
-            match ctx.read_text_snapshot(&path).await {
-                Ok(TextSnapshot::Present { revision, .. }) => (
-                    Some(EditKind::Update),
-                    WritePrecondition::CheckRevision(revision),
-                ),
-                Ok(TextSnapshot::Missing) => (Some(EditKind::Create), WritePrecondition::None),
-                Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                    return ToolRunResult::new(false, "cancelled", "write_file failed");
-                }
-                Err(err) => {
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to read {}: {}", path.display(), err.user_message()),
-                        "write_file failed",
-                    );
+            EditPrecondition::ConfidentialWrite => (None, WritePrecondition::None),
+            EditPrecondition::DeferredReadApproval => {
+                return EditGuardError::BlockedRead.tool_result("write_file failed")
+            }
+            EditPrecondition::Untracked => {
+                if ctx
+                    .read_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase))
+                {
+                    (None, WritePrecondition::None)
+                } else {
+                    match ctx.read_text_snapshot(&path).await {
+                        Ok(TextSnapshot::Present { revision, .. }) => (
+                            Some(EditKind::Update),
+                            WritePrecondition::CheckRevision(revision),
+                        ),
+                        Ok(TextSnapshot::Missing) => {
+                            (Some(EditKind::Create), WritePrecondition::None)
+                        }
+                        Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                            return ToolRunResult::new(false, "cancelled", "write_file failed");
+                        }
+                        Err(err) => {
+                            return ToolRunResult::new(
+                                false,
+                                format!(
+                                    "failed to read {}: {}",
+                                    path.display(),
+                                    err.user_message()
+                                ),
+                                "write_file failed",
+                            )
+                        }
+                    }
                 }
             }
         };
+        let key = ctx.file_read_key(&path);
         let token = ctx.observe_change_before(&path).await;
+        let mut evidence = None;
         let mut write_result = match ctx.commit_text(&path, &args.content, precondition).await {
-            Ok(_) => Ok(()),
+            Ok(receipt) => {
+                evidence = key.and_then(|key| {
+                    let digest = crate::file_read_digest(&args.content);
+                    receipt
+                        .confirms_digest(digest)
+                        .then(|| FileReadEvidence::Write {
+                            key,
+                            digest,
+                            total_lines: args.content.lines().count(),
+                        })
+                });
+                Ok(())
+            }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", "write_file failed");
             }
@@ -94,6 +130,7 @@ impl Tool for WriteFileTool {
             format!("wrote {n} lines to {}", args.path),
             format!("{} ({n} lines)", args.path),
         )
+        .with_file_read_evidence(evidence)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.path, MAX_DISPLAY_BYTES),
             kind: kind.unwrap_or(EditKind::Update),

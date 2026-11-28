@@ -58,6 +58,8 @@ pub enum TextSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WritePrecondition {
     None,
+    /// Publish a new file only when its directory entry is still absent.
+    CreateIfAbsent,
     /// Same-origin recheck before a best-effort write. Not compare-and-swap.
     CheckRevision(TextRevision),
     /// Atomic compare-and-swap. Backends without CAS return Unsupported.
@@ -75,6 +77,17 @@ pub struct WriteReceipt {
     pub operation_id: String,
     pub after: Option<TextSnapshot>,
     pub guarantee: WriteGuarantee,
+}
+
+impl WriteReceipt {
+    /// A supplied observation can invalidate evidence for the submitted bytes.
+    pub(crate) fn confirms_digest(&self, submitted: [u8; 32]) -> bool {
+        match &self.after {
+            None => true,
+            Some(TextSnapshot::Missing) => false,
+            Some(TextSnapshot::Present { text, .. }) => crate::file_read_digest(text) == submitted,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +271,20 @@ pub trait FileBackend: Send + Sync {
     /// File authority that shares one in-process path lock. Native disk is `"native"`.
     fn authority(&self) -> BackendAuthorityId {
         "native".into()
+    }
+
+    /// Whether this authority can publish a file without replacing a concurrent creator.
+    fn supports_conditional_create(&self) -> bool {
+        false
+    }
+
+    /// Optional write-authorized absence check. It must neither follow the leaf nor read content.
+    async fn is_absent_for_write(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<bool> {
+        Ok(false)
     }
 
     async fn resolve(

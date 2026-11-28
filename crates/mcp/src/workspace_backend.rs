@@ -275,6 +275,11 @@ impl FileBackend for McpWorkspaceBackend {
             ));
         }
         match &precondition {
+            WritePrecondition::CreateIfAbsent => {
+                return Err(BackendError::unsupported(
+                    "workspace cannot atomically create a file",
+                ));
+            }
             WritePrecondition::AtomicRevision(_) => {
                 return Err(BackendError::unsupported(
                     "workspace revision method is not atomic CAS",

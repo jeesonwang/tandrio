@@ -273,6 +273,10 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
         (false, false) => {}
     }
 
+    if has_read && (has_write || has_replace) {
+        bullets.push("- Read existing files with `read_file` before editing. Read them again after an external change. Read the entire file before overwriting it.".to_string());
+    }
+
     if has_bash {
         if can_background_bash {
             bullets.push(
@@ -627,4 +631,27 @@ pub fn render_fork_boundary_message(
         xml_text(role_name),
         xml_text(&task_preview),
     )
+}
+
+#[cfg(test)]
+mod edit_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_requires_read_before_edit_only_with_matching_tools() {
+        for (names, expected) in [
+            (vec!["read_file"], false),
+            (vec!["write_file", "search_replace"], false),
+            (vec!["read_file", "write_file"], true),
+            (vec!["read_file", "search_replace"], true),
+        ] {
+            let registered = names.into_iter().map(String::from).collect();
+            let section = render_tools_section(&registered, false);
+            assert_eq!(
+                section.contains("Read existing files with"),
+                expected,
+                "{section}"
+            );
+        }
+    }
 }

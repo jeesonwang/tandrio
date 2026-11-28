@@ -68,8 +68,18 @@ pub enum AnchoredWrite {
     Unconfirmed(io::Error),
 }
 
-pub fn write_nofollow_anchored(root: &Path, path: &Path, contents: &[u8]) -> AnchoredWrite {
-    match write_nofollow(root, path, contents) {
+pub fn write_nofollow_anchored(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    create_only: bool,
+) -> AnchoredWrite {
+    let result = if create_only {
+        create_nofollow(root, path, contents)
+    } else {
+        write_nofollow(root, path, contents)
+    };
+    match result {
         Ok(()) => {
             #[cfg(test)]
             if fault::take_unconfirmed_write(path) {
@@ -81,6 +91,42 @@ pub fn write_nofollow_anchored(root: &Path, path: &Path, contents: &[u8]) -> Anc
     }
 }
 
+pub(crate) fn create_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let rel = lexical_rel_to_root(root, path)?;
+        let (parent, leaf) = walk_rel(root, &rel, Mkdir::Yes)?;
+        write_via_temp(&parent, &leaf, contents, None, true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, path, contents);
+        Err(unsupported())
+    }
+}
+
+pub(crate) fn absent_nofollow(root: &Path, path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let rel = lexical_rel_to_root(root, path)?;
+        absence_from_walk(walk_rel(root, &rel, Mkdir::No))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, path);
+        Err(unsupported())
+    }
+}
+
+#[cfg(unix)]
+fn absence_from_walk(walk: io::Result<(File, std::ffi::CString)>) -> io::Result<bool> {
+    match walk.and_then(|(parent, leaf)| kind_from_stat(parent.as_raw_fd_unix(), &leaf)) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// Like [`write_nofollow`], then `fchmod` the staged inode to `unix_mode` before rename.
 pub fn write_nofollow_with_mode(
     root: &Path,
@@ -89,7 +135,7 @@ pub fn write_nofollow_with_mode(
     unix_mode: Option<u32>,
 ) -> io::Result<()> {
     let (parent, leaf) = walk_under_root(root, path, Mkdir::Yes)?;
-    write_via_temp(&parent, &leaf, contents, unix_mode)
+    write_via_temp(&parent, &leaf, contents, unix_mode, false)
 }
 
 /// Rename `from` to `to` through anchored parent handles (`renameat`, no-follow).
@@ -699,10 +745,25 @@ impl PinnedRoot {
             read_dir_fd(&dir, max_entries)
         }
     }
-    pub(crate) fn write(&self, path: &Path, text: &[u8]) -> AnchoredWrite {
+    pub(crate) fn is_absent(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            absence_from_walk(walk_rel_from(
+                self.dir.try_clone()?,
+                &self.relative(path)?,
+                Mkdir::No,
+            ))
+        }
         #[cfg(not(unix))]
         {
-            let _ = (path, text);
+            let _ = path;
+            Err(unsupported())
+        }
+    }
+    pub(crate) fn write(&self, path: &Path, text: &[u8], create_only: bool) -> AnchoredWrite {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, text, create_only);
             AnchoredWrite::Failed(unsupported())
         }
         #[cfg(unix)]
@@ -712,7 +773,7 @@ impl PinnedRoot {
             let result = (|| {
                 let (parent, leaf) =
                     walk_rel_from(self.dir.try_clone()?, &self.relative(path)?, Mkdir::Yes)?;
-                write_via_temp(&parent, &leaf, text, None)
+                write_via_temp(&parent, &leaf, text, None, create_only)
             })();
             match result {
                 Ok(()) => {
@@ -977,6 +1038,7 @@ fn write_via_temp(
     leaf: &std::ffi::CStr,
     contents: &[u8],
     unix_mode: Option<u32>,
+    create_only: bool,
 ) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let tmp_name = format!(".tandrio-tmp-{}", uuid::Uuid::now_v7());
@@ -990,10 +1052,18 @@ fn write_via_temp(
         if let Some(mode) = unix_mode {
             fchmod(&tmp, mode)?;
         }
-        renameat(parent, &tmp_c, leaf)?;
+        if create_only {
+            let dirfd = parent.as_raw_fd();
+            // Same-directory linkat publishes the staged inode only if the leaf is absent.
+            if unsafe { libc::linkat(dirfd, tmp_c.as_ptr(), dirfd, leaf.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            renameat(parent, &tmp_c, leaf)?;
+        }
         Ok(())
     })();
-    if write_result.is_err() {
+    if create_only || write_result.is_err() {
         let _ = unlinkat(parent.as_raw_fd(), &tmp_c);
     }
     write_result
@@ -1005,6 +1075,7 @@ fn write_via_temp(
     _leaf: &std::ffi::CStr,
     _contents: &[u8],
     _unix_mode: Option<u32>,
+    _create_only: bool,
 ) -> io::Result<()> {
     Err(unsupported())
 }

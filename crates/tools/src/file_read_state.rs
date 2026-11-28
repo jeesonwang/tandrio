@@ -341,6 +341,27 @@ pub enum EditGuardError {
     Backend(#[source] BackendError),
 }
 
+impl EditGuardError {
+    pub fn tool_result(&self, summary: &str) -> crate::ToolRunResult {
+        let outcome = match self {
+            Self::BlockedRead => protocol::InvocationOutcome::Denied,
+            Self::Backend(error) if error.kind() == crate::BackendErrorKind::Denied => {
+                protocol::InvocationOutcome::Denied
+            }
+            Self::Backend(error) if error.kind() == crate::BackendErrorKind::Cancelled => {
+                protocol::InvocationOutcome::Cancelled
+            }
+            _ => protocol::InvocationOutcome::Failed,
+        };
+        let message = if outcome == protocol::InvocationOutcome::Denied {
+            format!("permission denied: {self}")
+        } else {
+            self.to_string()
+        };
+        crate::ToolRunResult::from_outcome(outcome, message, summary)
+    }
+}
+
 pub async fn validate_edit_precondition(
     ctx: &ToolContext,
     path: &Path,
@@ -379,6 +400,15 @@ pub async fn validate_edit_precondition(
     })?;
     let baseline = reads.get(&key);
     if access == ReadPathAccess::Unapproved {
+        if op == EditOpKind::WriteFile
+            && ctx.file_backend().supports_conditional_create()
+            && ctx
+                .is_absent_for_write(&policy_path)
+                .await
+                .map_err(EditGuardError::Backend)?
+        {
+            return Ok(EditPrecondition::Missing);
+        }
         let baseline = baseline.ok_or(EditGuardError::Unread)?;
         return match op {
             EditOpKind::SearchReplace if matches!(phase, ReadGuardPhase::Preview) => {
@@ -394,6 +424,11 @@ pub async fn validate_edit_precondition(
         .await
         .map_err(EditGuardError::Backend)?;
     let TextSnapshot::Present { text, revision } = snapshot else {
+        if op == EditOpKind::WriteFile && !ctx.file_backend().supports_conditional_create() {
+            return Err(EditGuardError::Backend(BackendError::unsupported(
+                "backend cannot atomically create a file",
+            )));
+        }
         return Ok(EditPrecondition::Missing);
     };
     let baseline = baseline.ok_or(EditGuardError::Unread)?;

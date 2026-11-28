@@ -5,10 +5,13 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
-use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{
     clamp_display_text, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
     MAX_DISPLAY_BYTES,
+};
+use crate::{
+    validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition, FileReadEvidence,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -42,12 +45,24 @@ impl Tool for SearchReplaceTool {
 
     fn description(&self) -> &'static str {
         "Replace an exact string in a file.\n\n\
+         - Read the current file with read_file before editing. Read it again if another writer changes it.\n\
          - `read_file` prefixes each line with \"LINE_NUMBER|\". That prefix is not part of the file: match only what comes after the |, with its exact indentation.\n\
          - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
          - Empty old_string is illegal; use write_file to replace the whole file."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        let path = resolve_path(&ctx.cwd, &args.file_path);
+        if let Err(error) = ctx.check_write_path(&path) {
+            return EditGuardError::Backend(error.into()).tool_result("");
+        }
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase))
+        {
+            return EditGuardError::BlockedRead.tool_result("");
+        }
         if args.old_string.is_empty() {
             return ToolRunResult::new(
                 false,
@@ -55,36 +70,40 @@ impl Tool for SearchReplaceTool {
                 String::new(),
             );
         }
-
-        let path = resolve_path(&ctx.cwd, &args.file_path);
-        if ctx
-            .read_guard
-            .as_ref()
-            .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
+        let checked = match validate_edit_precondition(ctx, &path, EditOpKind::SearchReplace).await
         {
-            return permission_denied("");
-        }
-        if let Some(guard) = ctx.write_guard.as_ref() {
-            if let Err(reason) = guard.check(&path) {
-                return permission_denied(&reason);
+            Ok(checked) => checked,
+            Err(error) => return error.tool_result(""),
+        };
+        let snapshot = match checked {
+            EditPrecondition::Verified { text, revision } => {
+                TextSnapshot::Present { text, revision }
             }
-        }
-        let (src, revision) = match ctx.read_text_snapshot(&path).await {
-            Ok(TextSnapshot::Present { text, revision }) => (text, revision),
-            Ok(TextSnapshot::Missing) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to read {}: not found", path.display()),
-                    String::new(),
-                );
+            EditPrecondition::Missing => TextSnapshot::Missing,
+            EditPrecondition::Untracked => match ctx.read_text_snapshot(&path).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to read {}: {}", path.display(), err.user_message()),
+                        String::new(),
+                    )
+                }
+            },
+            EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite => {
+                return EditGuardError::BlockedRead.tool_result("")
             }
-            Err(err) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to read {}: {}", path.display(), err.user_message()),
-                    String::new(),
-                );
-            }
+        };
+        let TextSnapshot::Present {
+            text: src,
+            revision,
+        } = snapshot
+        else {
+            return ToolRunResult::new(
+                false,
+                format!("failed to read {}: not found", path.display()),
+                String::new(),
+            );
         };
 
         let count = src.matches(&args.old_string).count();
@@ -111,12 +130,44 @@ impl Tool for SearchReplaceTool {
             src.replacen(&args.old_string, &args.new_string, 1)
         };
 
+        let key = ctx.file_read_key(&path);
+        let mut evidence = None;
         let token = ctx.observe_change_before(&path).await;
         let mut write_result = match ctx
             .commit_text(&path, &new, WritePrecondition::CheckRevision(revision))
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(receipt) => {
+                evidence = key.and_then(|key| {
+                    let after_digest = crate::file_read_digest(&new);
+                    if !receipt.confirms_digest(after_digest) {
+                        return None;
+                    }
+                    let before_digest = crate::file_read_digest(&src);
+                    let baseline = ctx.file_reads.as_ref()?.get(&key)?;
+                    let total_lines = new.lines().count();
+                    let retain_partial_ranges = baseline.digest == before_digest
+                        && !baseline.full_read
+                        && baseline.total_lines == total_lines
+                        && !args.old_string.contains('\n')
+                        && !args.new_string.contains('\n')
+                        && src.split_inclusive('\n').enumerate().all(|(index, line)| {
+                            !line.contains(&args.old_string)
+                                || baseline
+                                    .covered_lines
+                                    .iter()
+                                    .any(|range| range.contains(&(index + 1)))
+                        });
+                    Some(FileReadEvidence::Replace {
+                        key,
+                        before_digest,
+                        after_digest,
+                        total_lines,
+                        retain_partial_ranges,
+                    })
+                });
+                Ok(())
+            }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", String::new());
             }
@@ -143,6 +194,7 @@ impl Tool for SearchReplaceTool {
             format!("updated {}", args.file_path),
             format!("{}\n{diff}", args.file_path),
         )
+        .with_file_read_evidence(evidence)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.file_path, MAX_DISPLAY_BYTES),
             kind: EditKind::Update,

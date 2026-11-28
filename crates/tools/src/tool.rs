@@ -488,6 +488,17 @@ impl ToolContext {
         Ok(())
     }
 
+    pub(crate) async fn is_absent_for_write(&self, path: &Path) -> Result<bool, BackendError> {
+        self.check_write_path(&self.policy_path(path))?;
+        let backend = self.file_backend();
+        let op = self.backend_operation();
+        let identity =
+            select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op)).await?;
+        self.check_resolved_path(path, &identity, &backend.authority())?;
+        self.check_write_path(&identity.logical_path)?;
+        select_backend(&self.cancel, backend.is_absent_for_write(&identity, &op)).await
+    }
+
     pub async fn read_text_snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
         self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
@@ -617,6 +628,19 @@ struct LocalToolFiles {
 }
 
 impl LocalToolFiles {
+    /// Conditional creation always walks from an authorized root without following links.
+    fn create_root(&self, path: &Path) -> PathBuf {
+        if let Some(guard) = &self.write_guard {
+            if let Some(root) = guard.lexical_write_root(path) {
+                return root;
+            }
+            if !guard.enforces_boundary() {
+                return path.ancestors().last().unwrap_or(&self.cwd).to_path_buf();
+            }
+        }
+        self.cwd.clone()
+    }
+
     fn open_read(&self, path: &Path) -> std::io::Result<File> {
         let anchored = self
             .write_guard
@@ -698,6 +722,27 @@ impl LocalToolFiles {
 
 #[async_trait::async_trait]
 impl FileBackend for LocalToolFiles {
+    fn supports_conditional_create(&self) -> bool {
+        cfg!(unix)
+    }
+
+    async fn is_absent_for_write(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> Result<bool, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled_before_start());
+        }
+        if let Some(guard) = &self.write_guard {
+            guard
+                .check(&path.logical_path)
+                .map_err(BackendError::denied)?;
+        }
+        crate::anchored::absent_nofollow(&self.create_root(&path.logical_path), &path.logical_path)
+            .map_err(map_local_io)
+    }
+
     fn authority(&self) -> String {
         "local".into()
     }
@@ -828,12 +873,25 @@ impl FileBackend for LocalToolFiles {
                 }
             }
         }
-        self.write_bytes(&path.logical_path, text.as_bytes())
-            .map_err(map_local_io)?;
+        let create_only = precondition == WritePrecondition::CreateIfAbsent;
+        if create_only {
+            crate::anchored::create_nofollow(
+                &self.create_root(&path.logical_path),
+                &path.logical_path,
+                text.as_bytes(),
+            )
+        } else {
+            self.write_bytes(&path.logical_path, text.as_bytes())
+        }
+        .map_err(map_local_io)?;
         Ok(WriteReceipt {
             operation_id: uuid::Uuid::now_v7().to_string(),
             after: self.snapshot(&path.logical_path).ok(),
-            guarantee: WriteGuarantee::BestEffort,
+            guarantee: if create_only {
+                WriteGuarantee::Atomic
+            } else {
+                WriteGuarantee::BestEffort
+            },
         })
     }
 }
@@ -851,12 +909,16 @@ fn map_local_io(err: std::io::Error) -> BackendError {
     match err.kind() {
         std::io::ErrorKind::NotFound => BackendError::not_found(err.to_string()),
         std::io::ErrorKind::PermissionDenied => BackendError::denied(err.to_string()),
+        std::io::ErrorKind::AlreadyExists => BackendError::conflict("file already exists"),
+        std::io::ErrorKind::Unsupported => BackendError::unsupported(err.to_string()),
         _ => BackendError::io(err.to_string()),
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRunResult {
+    /// Applied by the session only when it accepts this successful result.
+    pub file_read_evidence: Option<crate::FileReadEvidence>,
     pub ok: bool,
     pub prompt_text: String,
     pub summary: String,
@@ -889,6 +951,7 @@ impl ToolRunResult {
             prompt_text: prompt_text.into(),
             summary: summary.into(),
             display: None,
+            file_read_evidence: None,
             outcome: if ok {
                 InvocationOutcome::Succeeded
             } else {
@@ -898,6 +961,11 @@ impl ToolRunResult {
             images: Vec::new(),
             control: None,
         }
+    }
+
+    pub fn with_file_read_evidence(mut self, evidence: Option<crate::FileReadEvidence>) -> Self {
+        self.file_read_evidence = evidence;
+        self
     }
 
     pub fn with_control(mut self, control: ToolControl) -> Self {
@@ -923,6 +991,7 @@ impl ToolRunResult {
             prompt_text: prompt_text.into(),
             summary: summary.into(),
             display: None,
+            file_read_evidence: None,
             outcome,
             todo_list: None,
             images: Vec::new(),

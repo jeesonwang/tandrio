@@ -263,6 +263,28 @@ impl NativeFileBackend {
 
 #[async_trait]
 impl FileBackend for NativeFileBackend {
+    fn supports_conditional_create(&self) -> bool {
+        cfg!(unix)
+    }
+
+    async fn is_absent_for_write(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<bool> {
+        Self::ensure_active(op)?;
+        self.ensure_identity(path)?;
+        self.authorize(&path.logical_path, FileIntent::Write, op)?;
+        match self.pinned_root(&path.logical_path)? {
+            Some(root) => root.is_absent(&path.logical_path),
+            None => crate::anchored::absent_nofollow(
+                &self.anchor(&path.logical_path)?,
+                &path.logical_path,
+            ),
+        }
+        .map_err(map_write_error)
+    }
+
     fn disk_edit(&self) -> bool {
         self.disk_edit
     }
@@ -426,9 +448,12 @@ impl FileBackend for NativeFileBackend {
             }
         }
         let root = self.anchor(&path.logical_path)?;
+        let create_only = precondition == WritePrecondition::CreateIfAbsent;
         let written = match self.pinned_root(&path.logical_path)? {
-            Some(pinned) => pinned.write(&path.logical_path, text.as_bytes()),
-            None => write_nofollow_anchored(&root, &path.logical_path, text.as_bytes()),
+            Some(pinned) => pinned.write(&path.logical_path, text.as_bytes(), create_only),
+            None => {
+                write_nofollow_anchored(&root, &path.logical_path, text.as_bytes(), create_only)
+            }
         };
         match written {
             AnchoredWrite::Committed => {}
@@ -441,11 +466,19 @@ impl FileBackend for NativeFileBackend {
                 ));
             }
         }
-        let after = self.read_snapshot(&path.logical_path).ok();
+        let after = if self.read_guard.blocks_read(&path.logical_path, &op.phase) {
+            None
+        } else {
+            self.read_snapshot(&path.logical_path).ok()
+        };
         Ok(WriteReceipt {
             operation_id,
             after,
-            guarantee: WriteGuarantee::BestEffort,
+            guarantee: if create_only {
+                WriteGuarantee::Atomic
+            } else {
+                WriteGuarantee::BestEffort
+            },
         })
     }
 }
@@ -471,6 +504,7 @@ fn map_write_error(err: io::Error) -> BackendError {
     match err.kind() {
         io::ErrorKind::NotFound => BackendError::not_found(err.to_string()),
         io::ErrorKind::PermissionDenied => BackendError::denied(err.to_string()),
+        io::ErrorKind::AlreadyExists => BackendError::conflict("file already exists"),
         io::ErrorKind::Unsupported => BackendError::unsupported(err.to_string()),
         _ => BackendError::io(err.to_string()),
     }
@@ -510,6 +544,48 @@ mod tests {
         let workspace =
             WorkspaceIdentity::new("shared".into(), cwd.to_path_buf(), vec![extra]).unwrap();
         NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+    }
+
+    #[tokio::test]
+    async fn conditional_create_native_conflicts_on_file_or_symlink_at_publication() {
+        for symlink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = root.join("new");
+            let other = root.join("other");
+            fs::write(&other, "concurrent").unwrap();
+            let backend = backend(&root).with_pinned_roots().unwrap();
+            let op = operation();
+            let identity = backend
+                .resolve(&file, FileIntent::Write, &op)
+                .await
+                .unwrap();
+            assert!(backend.is_absent_for_write(&identity, &op).await.unwrap());
+            crate::anchored::fault::set_before_open_for(file.clone(), {
+                let file = file.clone();
+                let other = other.clone();
+                move || {
+                    if symlink {
+                        std::os::unix::fs::symlink(other, file).unwrap();
+                    } else {
+                        fs::write(file, "concurrent").unwrap();
+                    }
+                }
+            });
+            let error = backend
+                .write_text(&identity, "mine", WritePrecondition::CreateIfAbsent, &op)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), BackendErrorKind::Conflict);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "concurrent");
+            assert_eq!(fs::read_to_string(other).unwrap(), "concurrent");
+            assert_eq!(file.is_symlink(), symlink);
+            assert!(!fs::read_dir(root).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tandrio-tmp-")));
+        }
     }
 
     #[tokio::test]

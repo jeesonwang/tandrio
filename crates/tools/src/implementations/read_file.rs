@@ -2,7 +2,6 @@
 use std::fs::File;
 #[cfg(test)]
 use std::io::Read;
-use std::io::{BufRead, BufReader, Cursor};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -98,14 +97,16 @@ impl Tool for ReadFileTool {
         if image_magic(&bytes) {
             return image_read_result(ctx, &args.target_file, &bytes);
         }
-        let lines = match BufReader::new(Cursor::new(bytes))
-            .lines()
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(lines) => lines,
-            Err(err) => return failed_read(&path, err),
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                return failed_read(
+                    &path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+                )
+            }
         };
-        text_read_result(ctx, &args, &path, lines)
+        text_read_result(ctx, &args, &path, &text)
     }
 }
 
@@ -121,9 +122,9 @@ fn text_read_result(
     ctx: &ToolContext,
     args: &ReadFileArgs,
     path: &std::path::Path,
-    lines: Vec<String>,
+    text: &str,
 ) -> ToolRunResult {
-    let _ = path;
+    let lines: Vec<_> = text.lines().collect();
     let total = lines.len() as i64;
     let start = match args.offset {
         None | Some(0) | Some(1) => 0usize,
@@ -153,11 +154,23 @@ fn text_read_result(
     let start_line = if start < end { start + 1 } else { 0 };
     let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
 
+    let evidence = ctx
+        .file_read_key(path)
+        .filter(|_| text.is_empty() || start < end)
+        .map(|key| crate::FileReadEvidence::Read {
+            key,
+            digest: crate::file_read_digest(text),
+            total_lines: lines.len(),
+            covered_range: (start < end).then_some(start + 1..=end),
+            truncated_for_context: prompt_text.len() > MAX_DISPLAY_BYTES,
+        });
+
     ToolRunResult::new(
         true,
         prompt_text,
         format!("{display_path} ({range} of {total})"),
     )
+    .with_file_read_evidence(evidence)
     .with_display(ToolDisplayData::Read(ReadDisplay {
         path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
         start_line,
@@ -1084,7 +1097,11 @@ mod tests {
         std::fs::write(dir.path().join("pic.png"), TINY_PNG).unwrap();
         let result = ReadFileTool
             .run(
-                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+                    .with_file_reads(
+                        crate::FileReadPathMode::Native,
+                        crate::FileReadState::default(),
+                    ),
                 ReadFileArgs {
                     target_file: "pic.png".into(),
                     offset: None,
@@ -1094,6 +1111,7 @@ mod tests {
             .await;
         assert!(result.ok, "{}", result.prompt_text);
         assert!(result.images.is_empty());
+        assert!(result.file_read_evidence.is_none());
         assert_eq!(
             result.prompt_text,
             "image/png 1x1\npic.png\n[omitted image: image storage unavailable]"

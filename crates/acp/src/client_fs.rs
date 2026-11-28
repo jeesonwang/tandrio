@@ -525,6 +525,11 @@ impl FileBackend for ClientFileBackend {
         precondition: WritePrecondition,
         op: &BackendOperationContext,
     ) -> BackendResult<WriteReceipt> {
+        if precondition == WritePrecondition::CreateIfAbsent {
+            return Err(BackendError::unsupported(
+                "client cannot atomically create a file",
+            ));
+        }
         if self.caps.v2 || !self.caps.write {
             return Err(BackendError::unsupported("client write method is omitted"));
         }
@@ -1118,6 +1123,18 @@ impl FileBackend for StandaloneImageReader {
 
 #[async_trait]
 impl FileBackend for SplitReadBackend {
+    fn supports_conditional_create(&self) -> bool {
+        self.edit.supports_conditional_create()
+    }
+
+    async fn is_absent_for_write(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<bool> {
+        self.edit.is_absent_for_write(path, op).await
+    }
+
     fn authority(&self) -> tools::BackendAuthorityId {
         self.edit.authority()
     }

@@ -414,10 +414,10 @@ fn boundary_ctx(dir: &Path, observer: Option<Arc<dyn FileChangeObserver>>) -> To
     ctx
 }
 
-fn read_denied_ctx(dir: &Path) -> ToolContext {
+fn read_policy_ctx(dir: &Path, action: RuleAction) -> ToolContext {
     let session = SessionPolicy {
         policy: PermissionPolicy::compile(&[PermissionRule {
-            action: RuleAction::Deny,
+            action,
             tool: RuleTool::Read,
             pattern: Some("**/*".into()),
         }])
@@ -446,7 +446,7 @@ async fn protected_writes_keep_prior_existence_unknown() {
         }
         let result = WriteFileTool
             .run(
-                &read_denied_ctx(dir.path()),
+                &read_policy_ctx(dir.path(), RuleAction::Deny),
                 WriteFileArgs {
                     path: "note".into(),
                     content: "replacement".into(),
@@ -482,7 +482,11 @@ async fn edit_display_prior_existence_is_compatible_with_legacy_records() {
     for (context, kind, unknown) in [
         (&ctx, EditKind::Create, false),
         (&ctx, EditKind::Update, false),
-        (&read_denied_ctx(dir.path()), EditKind::Update, true),
+        (
+            &read_policy_ctx(dir.path(), RuleAction::Deny),
+            EditKind::Update,
+            true,
+        ),
     ] {
         let result = WriteFileTool
             .run(
@@ -674,7 +678,7 @@ async fn changes_observer_failure_preserves_tool_result() {
 
     let denied_read = WriteFileTool
         .run(
-            &read_denied_ctx(dir.path()),
+            &read_policy_ctx(dir.path(), RuleAction::Deny),
             WriteFileArgs {
                 path: "readable-guard.txt".into(),
                 content: "still written\n".into(),
@@ -778,4 +782,410 @@ fn mutation_intent_covers_create_and_modify() {
         &serde_json::json!({"target_directory": "."})
     )
     .is_none());
+}
+
+fn tracked(ctx: ToolContext) -> ToolContext {
+    ctx.with_file_reads(
+        tools::FileReadPathMode::default(),
+        tools::FileReadState::default(),
+    )
+}
+
+async fn overwrite(ctx: &ToolContext, path: &str, content: &str) -> ToolRunResult {
+    WriteFileTool
+        .run(
+            ctx,
+            WriteFileArgs {
+                path: path.into(),
+                content: content.into(),
+            },
+        )
+        .await
+}
+
+async fn replace_note(ctx: &ToolContext, old: &str, new: &str) -> ToolRunResult {
+    SearchReplaceTool
+        .run(
+            ctx,
+            SearchReplaceArgs {
+                file_path: "note".into(),
+                old_string: old.into(),
+                new_string: new.into(),
+                replace_all: false,
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn read_before_edit_rejects_same_size_rewrite_even_when_mtime_matches() {
+    for whole_file in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note");
+        fs::write(&target, "old").unwrap();
+        let ctx = tracked(ctx_at(&dir));
+        let file = fs::OpenOptions::new().write(true).open(&target).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        assert!(read_note(&ctx, None, None).await.ok);
+        fs::write(&target, "new").unwrap();
+        file.set_modified(mtime).unwrap();
+        let result = if whole_file {
+            overwrite(&ctx, "note", "mine").await
+        } else {
+            replace_note(&ctx, "new", "mine").await
+        };
+        assert!(
+            !result.ok && result.prompt_text.contains("changed since"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        fs::write(&target, "old").unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let result = if whole_file {
+            overwrite(&ctx, "note", "mine").await
+        } else {
+            replace_note(&ctx, "old", "mine").await
+        };
+        assert!(result.ok, "{result:?}");
+    }
+}
+
+struct ConcurrentCreator {
+    symlink: bool,
+}
+
+#[async_trait]
+impl FileChangeObserver for ConcurrentCreator {
+    async fn before_write(&self, _ctx: &ToolContext, path: &Path) -> Option<FileChangeToken> {
+        assert!(!path.exists());
+        if self.symlink {
+            std::os::unix::fs::symlink("other", path).unwrap();
+        } else {
+            fs::write(path, "concurrent").unwrap();
+        }
+        None
+    }
+
+    async fn after_write(&self, _ctx: &ToolContext, _token: FileChangeToken, _ok: bool) {}
+}
+
+#[tokio::test]
+async fn conditional_create_preserves_concurrently_created_file() {
+    for symlink in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        fs::write(&other, "concurrent").unwrap();
+        let ctx = tracked(ctx_at(&dir)).with_changes(Arc::new(ConcurrentCreator { symlink }));
+        let result = overwrite(&ctx, "note", "mine").await;
+        assert!(!result.ok, "{result:?}");
+        let target = dir.path().join("note");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "concurrent");
+        assert_eq!(fs::symlink_metadata(&target).unwrap().is_symlink(), symlink);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "concurrent");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let result = overwrite(&tracked(ctx_at(&dir)), "sub/dir/note", "mine").await;
+    assert!(result.ok, "{result:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/dir/note")).unwrap(),
+        "mine"
+    );
+}
+
+fn accept(ctx: &ToolContext, result: ToolRunResult) -> ToolRunResult {
+    if result.ok {
+        if let Some(evidence) = &result.file_read_evidence {
+            ctx.file_reads.as_ref().unwrap().apply(evidence);
+        }
+    }
+    result
+}
+
+async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>) -> ToolRunResult {
+    use tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
+    accept(
+        ctx,
+        ReadFileTool
+            .run(
+                ctx,
+                ReadFileArgs {
+                    target_file: "note".into(),
+                    offset,
+                    limit,
+                },
+            )
+            .await,
+    )
+}
+
+#[tokio::test]
+async fn read_before_edit_rejects_unread_and_preserves_chained_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note"), "old").unwrap();
+    let ctx = tracked(ctx_at(&dir));
+    for result in [
+        overwrite(&ctx, "note", "new").await,
+        replace_note(&ctx, "old", "new").await,
+    ] {
+        assert!(
+            !result.ok && result.prompt_text.contains("read_file"),
+            "{result:?}"
+        );
+    }
+    assert!(read_note(&ctx, None, None).await.ok);
+    assert!(accept(&ctx, replace_note(&ctx, "old", "next").await).ok);
+    assert!(accept(&ctx, overwrite(&ctx, "note", "changed").await).ok);
+    assert!(replace_note(&ctx, "changed", "again").await.ok);
+}
+
+#[tokio::test]
+async fn read_before_edit_coverage_uses_numbered_model_output_and_real_empty_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    let ctx = tracked(ctx_at(&dir));
+    fs::write(&path, "x".repeat(tools::MAX_DISPLAY_BYTES - 1)).unwrap();
+    let read = read_note(&ctx, None, None).await;
+    assert!(read.ok && read.prompt_text.len() > tools::MAX_DISPLAY_BYTES);
+    assert!(!overwrite(&ctx, "note", "new").await.ok);
+    fs::write(&path, "old").unwrap();
+    assert!(read_note(&ctx, Some(2), None)
+        .await
+        .file_read_evidence
+        .is_none());
+    fs::write(&path, "").unwrap();
+    assert!(read_note(&ctx, None, None).await.ok);
+    assert!(overwrite(&ctx, "note", "new").await.ok);
+}
+
+#[tokio::test]
+async fn read_before_edit_deleted_covered_lines_do_not_cover_shifted_lines() {
+    for delete in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("note"), "a\nb\nc\nd\ne\n").unwrap();
+        let ctx = tracked(ctx_at(&dir));
+        assert!(read_note(&ctx, Some(1), Some(2)).await.ok);
+        let edit = if delete {
+            replace_note(&ctx, "a\nb\n", "").await
+        } else {
+            replace_note(&ctx, "a", "A").await
+        };
+        assert!(accept(&ctx, edit).ok);
+        assert!(read_note(&ctx, Some(3), None).await.ok);
+        assert_eq!(overwrite(&ctx, "note", "new").await.ok, !delete);
+    }
+}
+
+#[tokio::test]
+async fn read_before_edit_read_ask_requires_proved_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = tracked(read_policy_ctx(dir.path(), RuleAction::Ask));
+    let first = accept(&ctx, overwrite(&ctx, "note", "created").await);
+    assert!(first.ok, "{first:?}");
+    let second = overwrite(&ctx, "note", "replacement").await;
+    assert!(!second.ok);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("note")).unwrap(),
+        "created"
+    );
+}
+
+#[derive(Default)]
+struct SnapshotFixture {
+    text: Mutex<String>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    fail_read: AtomicBool,
+    change_before_commit: AtomicBool,
+    diverge_after_commit: AtomicBool,
+}
+
+#[async_trait]
+impl tools::FileBackend for SnapshotFixture {
+    async fn resolve(
+        &self,
+        path: &Path,
+        _intent: tools::FileIntent,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::PathIdentity> {
+        Ok(tools::PathIdentity {
+            authority: self.authority(),
+            namespace: "native".into(),
+            logical_path: path.into(),
+            verified: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    async fn read_text(
+        &self,
+        _path: &tools::PathIdentity,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::TextSnapshot> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_read.swap(false, Ordering::SeqCst) {
+            return Err(tools::BackendError::io("transient"));
+        }
+        let text = self.text.lock().unwrap().clone();
+        Ok(tools::TextSnapshot::Present {
+            revision: tools::TextRevision {
+                token: text.clone(),
+            },
+            text,
+        })
+    }
+
+    async fn read_binary(
+        &self,
+        _path: &tools::PathIdentity,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<Vec<u8>> {
+        Ok(self.text.lock().unwrap().as_bytes().to_vec())
+    }
+
+    async fn list_dir(
+        &self,
+        _path: &tools::PathIdentity,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+        panic!("unexpected directory listing")
+    }
+
+    fn supports_conditional_create(&self) -> bool {
+        true
+    }
+
+    async fn is_absent_for_write(
+        &self,
+        _path: &tools::PathIdentity,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<bool> {
+        panic!("unexpected existence probe");
+    }
+
+    async fn write_text(
+        &self,
+        _path: &tools::PathIdentity,
+        submitted: &str,
+        precondition: tools::WritePrecondition,
+        _op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::WriteReceipt> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let mut text = self.text.lock().unwrap();
+        if self.change_before_commit.swap(false, Ordering::SeqCst) {
+            assert_eq!(
+                precondition,
+                tools::WritePrecondition::CheckRevision(tools::TextRevision {
+                    token: "old".into()
+                })
+            );
+            *text = "concurrent".into();
+        }
+        if let tools::WritePrecondition::CheckRevision(revision) = precondition {
+            if revision.token != *text {
+                return Err(tools::BackendError::conflict("concurrent write"));
+            }
+        }
+        *text = submitted.into();
+        if self.diverge_after_commit.load(Ordering::SeqCst) {
+            *text = "client buffer".into();
+        }
+        Ok(tools::WriteReceipt {
+            operation_id: "id".into(),
+            guarantee: tools::WriteGuarantee::BestEffort,
+            after: Some(tools::TextSnapshot::Present {
+                text: text.clone(),
+                revision: tools::TextRevision {
+                    token: text.clone(),
+                },
+            }),
+        })
+    }
+}
+
+async fn edit_fixture(ctx: &ToolContext, whole: bool) -> ToolRunResult {
+    if whole {
+        overwrite(ctx, "note", "mine").await
+    } else {
+        replace_note(ctx, "old", "mine").await
+    }
+}
+
+#[tokio::test]
+async fn read_before_edit_commits_only_the_verified_revision() {
+    for whole in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SnapshotFixture::default());
+        *backend.text.lock().unwrap() = "old".into();
+        let ctx = tracked(ctx_at(&dir).with_files(backend.clone()));
+        assert!(read_note(&ctx, None, None).await.ok);
+        backend.change_before_commit.store(true, Ordering::SeqCst);
+        let result = edit_fixture(&ctx, whole).await;
+        assert!(
+            !result.ok && result.prompt_text.contains("concurrent write"),
+            "{result:?}"
+        );
+        assert!(result.file_read_evidence.is_none());
+        assert_eq!(*backend.text.lock().unwrap(), "concurrent");
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn read_before_edit_snapshot_error_never_retries_into_write() {
+    for whole in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SnapshotFixture::default());
+        *backend.text.lock().unwrap() = "old".into();
+        let ctx = tracked(ctx_at(&dir).with_files(backend.clone()));
+        assert!(read_note(&ctx, None, None).await.ok);
+        backend.fail_read.store(true, Ordering::SeqCst);
+        let result = edit_fixture(&ctx, whole).await;
+        assert!(!result.ok && result.prompt_text.contains("transient"));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+        backend.diverge_after_commit.store(true, Ordering::SeqCst);
+        let next = edit_fixture(&ctx, whole).await;
+        assert!(next.ok && next.file_read_evidence.is_none(), "{next:?}");
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn read_before_edit_read_denied_preserves_prior_existence_unknown() {
+    for existing in ["", "previous"] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SnapshotFixture::default());
+        *backend.text.lock().unwrap() = existing.into();
+        let ctx =
+            tracked(read_policy_ctx(dir.path(), RuleAction::Deny).with_files(backend.clone()));
+        let result = overwrite(&ctx, "note", "mine").await;
+        assert!(result.ok);
+        assert!(
+            matches!(result.display, Some(ToolDisplayData::Edit(edit)) if edit.prior_existence_unknown)
+        );
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.writes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn read_before_edit_editor_buffer_must_match_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note"), "disk").unwrap();
+    let ctx = tracked(ctx_at(&dir));
+    let editor = Arc::new(SnapshotFixture::default());
+    *editor.text.lock().unwrap() = "unsaved".into();
+    assert!(
+        read_note(&ctx.clone().with_files(editor), None, None)
+            .await
+            .ok
+    );
+    let edit = overwrite(&ctx, "note", "replacement").await;
+    assert!(
+        !edit.ok && edit.prompt_text.contains("changed since"),
+        "{edit:?}"
+    );
+    assert_eq!(fs::read_to_string(dir.path().join("note")).unwrap(), "disk");
 }
