@@ -182,8 +182,12 @@ async fn permission_bypass_and_set() {
 async fn bash_registry_transfer_hands_over_process_output_and_private_state_file_without_cwd_pollute(
 ) {
     let bridge = ToolBridge::new();
+    let initial_dir = tempfile::tempdir().unwrap();
+    let initial_cwd = initial_dir.path().to_path_buf();
+    let target_dir = tempfile::tempdir().unwrap();
+    let target_cwd = target_dir.path().to_path_buf();
     let state = std::sync::Arc::new(std::sync::Mutex::new(tools::ShellState::new(
-        std::env::temp_dir(),
+        initial_cwd.clone(),
     )));
     let bash_tool = tools::implementations::bash::BashTool::new(
         std::sync::Arc::clone(&bridge.bash),
@@ -195,7 +199,7 @@ async fn bash_registry_transfer_hands_over_process_output_and_private_state_file
     bridge.bash.set_event_sink(sink);
 
     let cancel = CancellationToken::new();
-    let ctx = ToolContext::new(std::env::temp_dir(), cancel).with_call_id("call-trans-1");
+    let ctx = ToolContext::new(initial_cwd.clone(), cancel).with_call_id("call-trans-1");
 
     let temp_dir = std::env::temp_dir();
     let before_files: std::collections::HashSet<_> = std::fs::read_dir(&temp_dir)
@@ -209,12 +213,13 @@ async fn bash_registry_transfer_hands_over_process_output_and_private_state_file
         })
         .collect();
 
+    let command = format!("cd '{}' && echo step1 && sleep 60", target_cwd.display());
     let bash_handle = tokio::spawn(async move {
         bash_tool
             .run(
                 &ctx,
                 tools::implementations::bash::BashArgs {
-                    command: "cd /tmp && echo step1 && sleep 60".into(),
+                    command,
                     description: Some("slow foreground".into()),
                     timeout: None,
                     block_until_ms: None,
@@ -297,7 +302,8 @@ async fn bash_registry_transfer_hands_over_process_output_and_private_state_file
     );
 
     let current_cwd = state.lock().unwrap().cwd.clone();
-    assert_ne!(current_cwd, PathBuf::from("/tmp"));
+    assert_eq!(current_cwd, initial_cwd);
+    assert_ne!(current_cwd, target_cwd);
 
     let outcome = bridge.tasks.kill(&task_id).await;
     assert_eq!(outcome, tools::KillOutcome::Killed);
