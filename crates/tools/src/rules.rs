@@ -310,6 +310,15 @@ impl WritePathGuard {
             .map(Path::to_path_buf)
     }
 
+    pub(crate) fn create_target(&self, path: &Path, expected: &Path) -> Option<(PathBuf, PathBuf)> {
+        crate::anchored::create_target(
+            path,
+            expected,
+            std::iter::once(self.cwd.as_path())
+                .chain(self.writable_roots.iter().map(PathBuf::as_path)),
+        )
+    }
+
     pub fn enforces_boundary(&self) -> bool {
         self.enforce_workspace_boundary
     }

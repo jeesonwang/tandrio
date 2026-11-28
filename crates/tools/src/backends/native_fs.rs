@@ -198,20 +198,19 @@ impl NativeFileBackend {
             .ok_or_else(|| Box::new(BackendError::denied("path is outside workspace roots")))
     }
 
-    fn create_anchor(&self, logical: &Path) -> Result<PathBuf, Box<BackendError>> {
-        // The anchored walk accepts a lexical root or its canonical spelling. Never
-        // inspect the target to choose a root: the entry can already be a symlink.
-        self.boundary
-            .iter()
-            .find(|root| logical.starts_with(root))
-            .or_else(|| {
-                self.boundary.iter().find(|root| {
-                    root.canonicalize()
-                        .is_ok_and(|root| logical.starts_with(root))
-                })
-            })
-            .cloned()
-            .ok_or_else(|| Box::new(BackendError::denied("path is outside workspace roots")))
+    fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), Box<BackendError>> {
+        let (root, target) = self
+            .write_guard
+            .create_target(&path.logical_path, Path::new(&path.verified))
+            .ok_or_else(|| {
+                BackendError::denied(
+                    "path is outside workspace roots or its resolved entry changed",
+                )
+            })?;
+        self.write_guard
+            .check_create(&target)
+            .map_err(BackendError::denied)?;
+        Ok((root, target))
     }
 
     fn create_identity(&self, logical: &Path) -> Result<String, Box<BackendError>> {
@@ -326,10 +325,10 @@ impl FileBackend for NativeFileBackend {
             .map_err(BackendError::denied)?;
         match self.pinned_root(&path.logical_path)? {
             Some(root) => root.is_absent(&path.logical_path),
-            None => crate::anchored::absent_nofollow(
-                &self.create_anchor(&path.logical_path)?,
-                &path.logical_path,
-            ),
+            None => {
+                let (root, target) = self.create_target(path)?;
+                crate::anchored::absent_nofollow(&root, &target)
+            }
         }
         .map_err(map_write_error)
     }
@@ -478,7 +477,13 @@ impl FileBackend for NativeFileBackend {
         self.ensure_identity(path)?;
         let create_only = precondition == WritePrecondition::CreateIfAbsent;
         let lock_key = if create_only {
-            self.create_identity(&path.logical_path)?
+            let key = self.create_identity(&path.logical_path)?;
+            if key != path.verified {
+                return Err(BackendError::conflict(
+                    "resolved entry changed before creation",
+                ));
+            }
+            key
         } else {
             self.authorize(&path.logical_path, FileIntent::Write, op)?;
             self.verified_identity(&path.logical_path)?
@@ -503,14 +508,16 @@ impl FileBackend for NativeFileBackend {
         }
         let written = match self.pinned_root(&path.logical_path)? {
             Some(pinned) => pinned.write(&path.logical_path, text.as_bytes(), create_only),
-            None => {
-                let root = if create_only {
-                    self.create_anchor(&path.logical_path)?
-                } else {
-                    self.anchor(&path.logical_path)?
-                };
-                write_nofollow_anchored(&root, &path.logical_path, text.as_bytes(), create_only)
+            None if create_only => {
+                let (root, target) = self.create_target(path)?;
+                write_nofollow_anchored(&root, &target, text.as_bytes(), true)
             }
+            None => write_nofollow_anchored(
+                &self.anchor(&path.logical_path)?,
+                &path.logical_path,
+                text.as_bytes(),
+                false,
+            ),
         };
         match written {
             AnchoredWrite::Committed => {}
@@ -744,6 +751,115 @@ mod tests {
             assert!(
                 matches!(result.display, Some(crate::ToolDisplayData::Edit(edit)) if edit.prior_existence_unknown)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_create_accepts_configured_root_alias_and_preserves_descendant_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let cwd = parent.join("workspace");
+        let writable = parent.join("real/extra");
+        let alias = parent.join("alias");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir_all(&writable).unwrap();
+        std::os::unix::fs::symlink(writable.parent().unwrap(), &alias).unwrap();
+        let session = SessionPolicy {
+            writable_roots: vec![writable.clone()],
+            enforce_workspace_boundary: true,
+            ..SessionPolicy::default()
+        };
+        let workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+        let native = NativeFileBackend::new(workspace, session.clone(), FileOpLock::new());
+        let local = crate::ToolContext::new(cwd.clone(), CancellationToken::new()).with_guards(
+            None,
+            Some(WritePathGuard::from_policy(&session, cwd.clone())),
+        );
+        let native = crate::ToolContext::new(cwd, CancellationToken::new())
+            .with_files(std::sync::Arc::new(native));
+        for (name, ctx) in [("native", native), ("local", local)] {
+            let logical = alias.join("extra").join(name);
+            let file = logical.join("note");
+            assert!(ctx.is_absent_for_write(&file).await.unwrap());
+            ctx.commit_text(&file, "original", WritePrecondition::CreateIfAbsent)
+                .await
+                .unwrap();
+            assert!(!ctx.is_absent_for_write(&file).await.unwrap());
+            let error = ctx
+                .commit_text(&file, "replacement", WritePrecondition::CreateIfAbsent)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), BackendErrorKind::Conflict);
+            assert_eq!(
+                fs::read_to_string(writable.join(name).join("note")).unwrap(),
+                "original"
+            );
+
+            // A link back to the writable root still lies below the approved prefix.
+            std::os::unix::fs::symlink(&writable, logical.join("redirect")).unwrap();
+            let redirected = logical.join("redirect/unexpected");
+            assert!(ctx.is_absent_for_write(&redirected).await.is_err());
+            assert!(ctx
+                .commit_text(&redirected, "changed", WritePrecondition::CreateIfAbsent)
+                .await
+                .is_err());
+            assert!(!writable.join("unexpected").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_create_keeps_resolved_entry_when_root_alias_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let cwd = parent.join("workspace");
+        let first = parent.join("first");
+        let second = parent.join("second");
+        for root in [&cwd, &first, &second] {
+            fs::create_dir(root).unwrap();
+        }
+        let session = SessionPolicy {
+            writable_roots: vec![first.clone(), second.clone()],
+            enforce_workspace_boundary: true,
+            ..SessionPolicy::default()
+        };
+        let workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+        let lock = FileOpLock::new();
+        let native = NativeFileBackend::new(workspace, session.clone(), lock.clone());
+        let local = crate::ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_guards(None, Some(WritePathGuard::from_policy(&session, cwd)))
+            .file_backend();
+        let op = operation();
+        let alias = parent.join("alias");
+        let path = alias.join("note");
+        for (backend, queued) in [
+            (
+                std::sync::Arc::new(native) as std::sync::Arc<dyn FileBackend>,
+                true,
+            ),
+            (local, false),
+        ] {
+            std::os::unix::fs::symlink(&first, &alias).unwrap();
+            let resolved = backend.resolve_for_create(&path, &op).await.unwrap();
+            let mut write =
+                backend.write_text(&resolved, "new", WritePrecondition::CreateIfAbsent, &op);
+            let reservation = lock.reserve_write_path(&resolved.verified);
+            if queued {
+                tokio::select! {
+                    biased;
+                    result = &mut write => panic!("write finished before its lock was released: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+            }
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&second, &alias).unwrap();
+            drop(reservation);
+            let result = write.await;
+            assert!(
+                !second.join("note").exists(),
+                "creation moved to a different entry: {result:?}"
+            );
+            assert!(backend.is_absent_for_write(&resolved, &op).await.is_err());
+            fs::remove_file(&alias).unwrap();
         }
     }
 

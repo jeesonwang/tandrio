@@ -646,16 +646,30 @@ struct LocalToolFiles {
 
 impl LocalToolFiles {
     /// Conditional creation always walks from an authorized root without following links.
-    fn create_root(&self, path: &Path) -> PathBuf {
+    fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), BackendError> {
+        let logical = &path.logical_path;
+        let expected = Path::new(&path.verified);
+        let target = match &self.write_guard {
+            Some(guard) => guard.create_target(logical, expected).or_else(|| {
+                if guard.enforces_boundary() {
+                    return None;
+                }
+                let root = logical.ancestors().last().unwrap_or(&self.cwd);
+                crate::anchored::create_target(logical, expected, std::iter::once(root))
+            }),
+            None => crate::anchored::create_target(
+                logical,
+                expected,
+                std::iter::once(self.cwd.as_path()),
+            ),
+        };
+        let (root, target) = target.ok_or_else(|| {
+            BackendError::denied("path is outside workspace roots or its resolved entry changed")
+        })?;
         if let Some(guard) = &self.write_guard {
-            if let Some(root) = guard.lexical_write_root(path) {
-                return root;
-            }
-            if !guard.enforces_boundary() {
-                return path.ancestors().last().unwrap_or(&self.cwd).to_path_buf();
-            }
+            guard.check_create(&target).map_err(BackendError::denied)?;
         }
-        self.cwd.clone()
+        Ok((root, target))
     }
 
     fn open_read(&self, path: &Path) -> std::io::Result<File> {
@@ -783,8 +797,8 @@ impl FileBackend for LocalToolFiles {
                 .check_create(&path.logical_path)
                 .map_err(BackendError::denied)?;
         }
-        crate::anchored::absent_nofollow(&self.create_root(&path.logical_path), &path.logical_path)
-            .map_err(map_local_io)
+        let (root, target) = self.create_target(path)?;
+        crate::anchored::absent_nofollow(&root, &target).map_err(map_local_io)
     }
 
     fn authority(&self) -> String {
@@ -922,11 +936,8 @@ impl FileBackend for LocalToolFiles {
             }
         }
         if create_only {
-            crate::anchored::create_nofollow(
-                &self.create_root(&path.logical_path),
-                &path.logical_path,
-                text.as_bytes(),
-            )
+            let (root, target) = self.create_target(path)?;
+            crate::anchored::create_nofollow(&root, &target, text.as_bytes())
         } else {
             self.write_bytes(&path.logical_path, text.as_bytes())
         }

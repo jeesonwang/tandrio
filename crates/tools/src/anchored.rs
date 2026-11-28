@@ -824,6 +824,39 @@ pub fn is_lexical_under(root: &Path, path: &Path) -> bool {
     path.starts_with(&root)
 }
 
+/// Select the trusted root and the spelling to pass to the no-follow create walk.
+/// For an alias, resolve prefixes only until reaching an authorized directory.
+/// Carry all subsequent components, including the leaf, into the descriptor walk.
+pub(crate) fn create_target<'a>(
+    path: &Path,
+    expected: &Path,
+    roots: impl Iterator<Item = &'a Path> + Clone,
+) -> Option<(PathBuf, PathBuf)> {
+    let path = normalize_lexically(path);
+    let bind = |root: PathBuf, suffix: &Path| {
+        let target = root.join(suffix);
+        (target == expected).then_some((root, target))
+    };
+    for root in roots.clone() {
+        if let Ok(suffix) = path.strip_prefix(normalize_lexically(root)) {
+            return bind(root.canonicalize().ok()?, suffix);
+        }
+    }
+    let roots: Vec<_> = roots.filter_map(|root| root.canonicalize().ok()).collect();
+    let parents: Vec<_> = path.parent()?.ancestors().collect();
+    for prefix in parents.into_iter().rev() {
+        let directory = prefix.canonicalize().ok()?;
+        if roots.contains(&directory) {
+            return bind(directory, path.strip_prefix(prefix).ok()?);
+        }
+        // An alias directly into a subdirectory cannot establish the root.
+        if roots.iter().any(|root| directory.starts_with(root)) {
+            return None;
+        }
+    }
+    None
+}
+
 pub fn relative_to_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let path = if path.is_absolute() {
         normalize_lexically(path)
