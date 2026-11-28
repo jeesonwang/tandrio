@@ -1399,6 +1399,26 @@ impl ChatStateHandle {
         display_content: Option<protocol::ContentReservation>,
         tool_batch_request: Option<crate::ToolBatchRequest>,
     ) -> ChatResult<crate::CommittedSample> {
+        self.commit_sample_with_batch_policy(
+            anchor,
+            response_items,
+            usage,
+            extension_context,
+            display_content,
+            tool_batch_request.map(crate::SampleToolBatch::Required),
+        )
+        .await
+    }
+
+    pub async fn commit_sample_with_batch_policy(
+        &self,
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: &str,
+        display_content: Option<protocol::ContentReservation>,
+        tool_batch_request: Option<crate::SampleToolBatch>,
+    ) -> ChatResult<crate::CommittedSample> {
         if let Some(content) = &display_content {
             self.bind_native_budget(content.budget())?;
         }

@@ -247,7 +247,7 @@ pub(crate) enum ChatCommand {
         usage: TokenUsage,
         extension_context: String,
         display_content: Option<protocol::ContentReservation>,
-        tool_batch_request: Option<crate::ToolBatchRequest>,
+        tool_batch_request: Option<crate::SampleToolBatch>,
         reply: oneshot::Sender<ChatResult<crate::CommittedSample>>,
     },
     AppendClientUser {

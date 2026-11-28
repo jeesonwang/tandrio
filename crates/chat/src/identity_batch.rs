@@ -39,6 +39,13 @@ pub struct ToolBatchRequest {
     pub session_id: String,
 }
 
+/// Reliable delivery requires persistent identities. Native delivery can use
+/// the same bindings while retaining an existing V4 transcript's format.
+pub enum SampleToolBatch {
+    Required(ToolBatchRequest),
+    ExistingV4(ToolBatchRequest),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolBatchCallEntry {

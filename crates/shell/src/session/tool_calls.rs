@@ -511,6 +511,7 @@ struct Slot {
 }
 
 impl Slot {
+    #[cfg(test)]
     fn pending(call: &ToolCall, tools: &tools::ToolSnapshot, display_id: String) -> Self {
         Self::pending_with_binding(call, tools, display_id, None)
     }
@@ -555,13 +556,21 @@ enum TaskOutcome {
     Panic,
 }
 
+#[derive(Clone)]
+enum CompletionTarget {
+    // The speculative worker admits at most one call per provider ID.
+    Streamed(String),
+    // Finalized slots can have duplicate or empty provider IDs.
+    Final(usize),
+}
+
 struct Completion {
-    call_id: String,
+    target: CompletionTarget,
     result: TaskOutcome,
 }
 
 struct PanicNotify {
-    call_id: String,
+    target: CompletionTarget,
     done_tx: mpsc::UnboundedSender<Completion>,
     disarmed: bool,
 }
@@ -570,7 +579,7 @@ impl Drop for PanicNotify {
     fn drop(&mut self) {
         if !self.disarmed && std::thread::panicking() {
             let _ = self.done_tx.send(Completion {
-                call_id: self.call_id.clone(),
+                target: self.target.clone(),
                 result: TaskOutcome::Panic,
             });
         }
@@ -760,6 +769,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
             executed.display.as_ref(),
             None,
             ToolResultStatus {
+                exclude_file_proof: false,
                 ok: false,
                 outcome: InvocationOutcome::Failed,
             },
@@ -869,6 +879,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
             executed.display.as_ref(),
             None,
             ToolResultStatus {
+                exclude_file_proof: false,
                 ok: false,
                 outcome: InvocationOutcome::Failed,
             },
@@ -898,6 +909,13 @@ enum EarlyState {
     NotPreflighted,
 }
 
+fn streamed_call_matches(early: &ToolCall, final_call: &ToolCall) -> bool {
+    early.name == final_call.name
+        && (early.arguments == final_call.arguments
+            || parse_tool_arguments(&final_call.arguments)
+                .is_ok_and(|args| parse_tool_arguments(&early.arguments) == Ok(args)))
+}
+
 struct EarlyDispatched {
     call: ToolCall,
     state: EarlyState,
@@ -922,6 +940,7 @@ fn spawn_prepared_call(
     tools: &tools::ToolSnapshot,
     done_tx: &mpsc::UnboundedSender<Completion>,
     running_handles: &RunningHandles,
+    target: CompletionTarget,
     prepared: Box<PreparedCall>,
 ) -> (JoinHandle<()>, Option<FileOpLockReleaser>, bool) {
     let mutating = is_mutating_slot(&prepared.call.name, &prepared.lock_key);
@@ -934,10 +953,9 @@ fn spawn_prepared_call(
     let cancel_task = cancel.clone();
     let done_tx = done_tx.clone();
     let tools = tools.clone();
-    let call_id = prepared.call.id.clone();
     let handle = tokio::spawn(async move {
         let mut panic_notify = PanicNotify {
-            call_id: call_id.clone(),
+            target: target.clone(),
             done_tx: done_tx.clone(),
             disarmed: false,
         };
@@ -945,7 +963,7 @@ fn spawn_prepared_call(
             execute_prepared(ctx_task, *prepared, pending_lock, cancel_task, tools).await;
         panic_notify.disarmed = true;
         let _ = done_tx.send(Completion {
-            call_id,
+            target,
             result: TaskOutcome::Finished(Box::new(executed)),
         });
     });
@@ -1076,6 +1094,7 @@ impl StreamToolDispatcher {
                             &worker_tools,
                             &worker_done_tx,
                             &worker_handles,
+                            CompletionTarget::Streamed(call.id.clone()),
                             prepared,
                         );
                         dispatched.push(EarlyDispatched {
@@ -1162,7 +1181,28 @@ impl StreamToolDispatcher {
         self.prepared_call_ids()
     }
 
-    pub async fn finish_batch(mut self, final_calls: Vec<ToolCall>) -> ToolBatch {
+    pub async fn finish_batch(self, final_calls: Vec<ToolCall>) -> ToolBatch {
+        self.finish_native_batch(final_calls, None).await
+    }
+
+    pub(crate) async fn finish_native_batch(
+        mut self,
+        final_calls: Vec<ToolCall>,
+        batch: Option<&chat::ToolBatchRecord>,
+    ) -> ToolBatch {
+        if batch.is_some_and(|b| {
+            b.mode != chat::ToolBatchMode::Normal
+                || b.entries.len() != final_calls.len()
+                || b.entries.iter().zip(&final_calls).any(|(entry, call)| {
+                    entry.provider_call_id != call.id
+                        || (entry.selected && entry.display_id.is_none())
+                })
+        }) {
+            self.abort_discard().await;
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "tool batch metadata mismatch".into(),
+            });
+        }
         drop(self.early_tx.take());
         let early_slots = if let Some(handle) = self.worker_handle.take() {
             handle.await.unwrap_or_default()
@@ -1196,14 +1236,32 @@ impl StreamToolDispatcher {
             }
         }
 
+        // The provider can reuse an ID within a batch. Identical streamed and
+        // final arguments identify a slot only when one raw call matches them.
+        let mut matched_slots = std::collections::HashMap::new();
+        for (raw, call) in final_calls.iter().enumerate() {
+            if early_map
+                .get(&call.id)
+                .is_some_and(|early| streamed_call_matches(&early.call, call))
+            {
+                matched_slots
+                    .entry(call.id.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(raw));
+            }
+        }
         struct ReconciledItem {
+            raw: usize,
             selected_call_matches: bool,
             call: ToolCall,
             early_state: Option<EarlyState>,
         }
 
         let mut reconciled = Vec::with_capacity(final_calls.len());
-        for call in final_calls {
+        for (raw, call) in final_calls.into_iter().enumerate() {
+            if batch.is_some_and(|b| !b.entries[raw].selected) {
+                continue;
+            }
             if let Some(early) = early_map.remove(&call.id) {
                 let final_args = repaired_tool_arguments(&call.arguments)
                     .unwrap_or_else(|| call.arguments.clone());
@@ -1215,12 +1273,9 @@ impl StreamToolDispatcher {
                         ),
                     });
                 }
-                let selected_call_matches = early.call.name == call.name
-                    && (final_args == early.call.arguments
-                        || parse_tool_arguments(&final_args).is_ok_and(|args| {
-                            parse_tool_arguments(&early.call.arguments) == Ok(args)
-                        }));
+                let selected_call_matches = matched_slots.get(&call.id) == Some(&Some(raw));
                 reconciled.push(ReconciledItem {
+                    raw,
                     selected_call_matches,
                     call: early.call,
                     early_state: Some(early.state),
@@ -1229,6 +1284,7 @@ impl StreamToolDispatcher {
                 let repaired = repaired_tool_arguments(&call.arguments)
                     .unwrap_or_else(|| call.arguments.clone());
                 reconciled.push(ReconciledItem {
+                    raw,
                     selected_call_matches: true,
                     call: ToolCall {
                         id: call.id,
@@ -1254,7 +1310,25 @@ impl StreamToolDispatcher {
                         });
                     }
                 };
-            let mut slot = Slot::pending(&item.call, &self.tools, display_id);
+            let binding = batch.map(|batch| {
+                let entry = &batch.entries[item.raw];
+                chat::ToolResultBinding {
+                    version: chat::TOOL_RESULT_BINDING_VERSION,
+                    batch_id: batch.batch_id.clone(),
+                    assistant_offset: entry.assistant_offset,
+                    raw_index: entry.raw_index,
+                    display_id: entry.display_id.clone().expect("validated selected slot"),
+                    provider_call_id: entry.provider_call_id.clone(),
+                    // A real streamed result can close a final call that was
+                    // never executed as declared. It cannot attest that call.
+                    source: if item.selected_call_matches {
+                        chat::ToolResultSource::Observed
+                    } else {
+                        chat::ToolResultSource::Synthetic
+                    },
+                }
+            });
+            let mut slot = Slot::pending_with_binding(&item.call, &self.tools, display_id, binding);
             slot.selected_call_matches = item.selected_call_matches;
             slots.push(slot);
         }
@@ -1738,6 +1812,7 @@ impl Coordinator<'_> {
                         tools,
                         done_tx,
                         running_handles,
+                        CompletionTarget::Final(index),
                         prepared,
                     );
                     slot.mutating = mutating;
@@ -1854,8 +1929,14 @@ impl Coordinator<'_> {
     }
 
     async fn apply_completion(&mut self, completion: Completion) {
-        let Some(index) = self.slots.iter().position(|s| s.id == completion.call_id) else {
-            return;
+        let index = match completion.target {
+            CompletionTarget::Final(index) => index,
+            CompletionTarget::Streamed(id) => {
+                let Some(index) = self.slots.iter().position(|s| s.id == id) else {
+                    return;
+                };
+                index
+            }
         };
         match completion.result {
             TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
@@ -1966,7 +2047,7 @@ impl Coordinator<'_> {
             Err(error) => {
                 if error.is_panic() {
                     self.apply_completion(Completion {
-                        call_id: self.slots[index].id.clone(),
+                        target: CompletionTarget::Final(index),
                         result: TaskOutcome::Panic,
                     })
                     .await;
@@ -2595,7 +2676,13 @@ async fn persist_slots(
             images,
             display,
             executed.and_then(|outcome| outcome.evidence.as_ref()),
-            ToolResultStatus { ok, outcome },
+            ToolResultStatus {
+                ok,
+                outcome,
+                exclude_file_proof: !slot.selected_call_matches
+                    || (matches!(slot.name.as_str(), "write_file" | "search_replace")
+                        && executed.is_some_and(|r| r.ok && r.evidence.is_none())),
+            },
             control,
             slot.binding.clone(),
         )
@@ -2898,6 +2985,7 @@ fn discovery_targets(
 }
 
 struct ToolResultStatus {
+    exclude_file_proof: bool,
     ok: bool,
     outcome: InvocationOutcome,
 }
@@ -2914,10 +3002,19 @@ async fn push_tool_result(
     control: Option<WaitingUserControl>,
     binding: Option<chat::ToolResultBinding>,
 ) -> chat::ChatResult<bool> {
-    let ToolResultStatus { ok, outcome } = status;
+    let ToolResultStatus {
+        ok,
+        outcome,
+        exclude_file_proof,
+    } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let mut display = display.map(serde_json::to_value).transpose()?;
-    if let (Some(serde_json::Value::Object(object)), Some(proof)) = (&mut display, evidence) {
+    if exclude_file_proof {
+        // Explicitly ineligible modern rows must never use legacy argument inference.
+        display.get_or_insert_with(|| serde_json::json!({}))["file_read_evidence"] =
+            serde_json::Value::Null;
+    } else if let (Some(serde_json::Value::Object(object)), Some(proof)) = (&mut display, evidence)
+    {
         let mut metadata = serde_json::to_value(proof)?;
         metadata["version"] = 1.into();
         object.insert("file_read_evidence".into(), metadata);
@@ -3906,7 +4003,7 @@ pub(super) mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                call_id: "c1".into(),
+                target: super::CompletionTarget::Streamed("c1".into()),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -3970,7 +4067,7 @@ pub(super) mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                call_id: "c2".into(),
+                target: super::CompletionTarget::Streamed("c2".into()),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -4063,7 +4160,7 @@ pub(super) mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                call_id: "c-cancel".into(),
+                target: super::CompletionTarget::Streamed("c-cancel".into()),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,
@@ -4115,7 +4212,7 @@ pub(super) mod tests {
         let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
         done_tx
             .send(super::Completion {
-                call_id: "c-sync".into(),
+                target: super::CompletionTarget::Streamed("c-sync".into()),
                 result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
                     "bash",
                     protocol::InvocationOutcome::Succeeded,

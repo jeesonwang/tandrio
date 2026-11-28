@@ -13,9 +13,9 @@ pub use history_items::{
 };
 pub use identity_batch::{
     batch_assistant_indices, format_v4_tool_display_id, CommittedSample, ForkToolHistory,
-    IdentityWatermark, ReplayHistoryBundle, ToolBatchCallEntry, ToolBatchMode, ToolBatchRecord,
-    ToolBatchRequest, ToolResultBinding, ToolResultSource, IDENTITY_WATERMARK_VERSION,
-    TOOL_BATCH_IDENTITY_VERSION, TOOL_RESULT_BINDING_VERSION,
+    IdentityWatermark, ReplayHistoryBundle, SampleToolBatch, ToolBatchCallEntry, ToolBatchMode,
+    ToolBatchRecord, ToolBatchRequest, ToolResultBinding, ToolResultSource,
+    IDENTITY_WATERMARK_VERSION, TOOL_BATCH_IDENTITY_VERSION, TOOL_RESULT_BINDING_VERSION,
 };
 mod images;
 mod lease;

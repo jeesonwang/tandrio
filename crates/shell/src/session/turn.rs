@@ -135,16 +135,28 @@ async fn persist_sample_response(
         .iter()
         .any(|item| matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
     {
-        ctx.events
-            .tool_batch_request(batch_mode)
-            .map_err(ChatError::PersistenceFailed)?
+        if ctx.events.is_reliable() {
+            ctx.events
+                .tool_batch_request(batch_mode)
+                .map_err(ChatError::PersistenceFailed)?
+                .map(chat::SampleToolBatch::Required)
+        } else if batch_mode == chat::ToolBatchMode::Normal {
+            Some(chat::SampleToolBatch::ExistingV4(
+                ctx.events
+                    .sample_batch_identity(batch_mode)
+                    .map_err(ChatError::PersistenceFailed)?,
+            ))
+        } else {
+            // Native length-stop results are failures and carry no file proof.
+            None
+        }
     } else {
         None
     };
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
     let committed = ctx
         .chat
-        .commit_sample_with_batch(
+        .commit_sample_with_batch_policy(
             anchor,
             response.items,
             response.usage.unwrap_or_default(),
@@ -1435,7 +1447,7 @@ pub(crate) async fn process_conversation_turn(
             None
         };
 
-        let batch = if committed_batch.is_some() {
+        let batch = if committed_batch.is_some() && ctx.events.is_reliable() {
             if let Some(d) = stream_dispatcher.take() {
                 early_prepared_ids.extend(d.abort_discard().await);
             }
@@ -1475,7 +1487,9 @@ pub(crate) async fn process_conversation_turn(
             let dispatcher = stream_dispatcher.take().unwrap_or_else(|| {
                 StreamToolDispatcher::with_reads(&ctx, &cancel, &exec.tools, reads.clone())
             });
-            dispatcher.finish_batch(tool_calls).await
+            dispatcher
+                .finish_native_batch(tool_calls, committed_batch.as_ref())
+                .await
         };
         match batch {
             ToolBatch::Continue => {

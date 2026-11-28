@@ -3500,7 +3500,7 @@ async fn commit_sample(
     response_items: Vec<ConversationItem>,
     usage: TokenUsage,
     extension_context: &str,
-    tool_batch_request: Option<crate::ToolBatchRequest>,
+    tool_batch_request: Option<crate::SampleToolBatch>,
 ) -> ChatResult<crate::CommittedSample> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -3528,7 +3528,12 @@ async fn commit_sample(
         .filter(|item| matches!(item, ConversationItem::Assistant(_)))
         .count() as u64;
 
-    let (planned_batch, candidate_watermark) = match tool_batch_request {
+    let request = match tool_batch_request {
+        Some(crate::SampleToolBatch::Required(request)) => Some(request),
+        Some(crate::SampleToolBatch::ExistingV4(request)) if persistence.is_v4() => Some(request),
+        _ => None,
+    };
+    let (planned_batch, candidate_watermark) = match request {
         Some(request) if !response_items.is_empty() => {
             let existing_batches = items.tool_batches_vec();
             let existing_bindings = items.tool_result_bindings_vec();

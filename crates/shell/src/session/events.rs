@@ -1943,18 +1943,27 @@ impl SessionEventSender {
         if !self.is_reliable() {
             return Ok(None);
         }
+        self.sample_batch_identity(mode).map(Some)
+    }
+
+    pub(crate) fn sample_batch_identity(
+        &self,
+        mode: chat::ToolBatchMode,
+    ) -> Result<chat::ToolBatchRequest, String> {
         let identity = self
             .shared
             .identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.check_tool_identity_scope(&identity)?;
-        Ok(Some(chat::ToolBatchRequest {
+        if self.is_reliable() {
+            self.check_tool_identity_scope(&identity)?;
+        }
+        Ok(chat::ToolBatchRequest {
             mode,
             turn_id: identity.active_turn().to_owned(),
             executor_id: identity.executor_id().to_owned(),
             session_id: identity.session_id().to_owned(),
-        }))
+        })
     }
 
     pub fn finalize_reserved_tool_display_id(

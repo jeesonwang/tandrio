@@ -1900,7 +1900,14 @@ mod tests {
     async fn fork_all_excludes_request_only_file_mentions_and_uncommitted_calls() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
-        for name in ["read", "mentioned", "edited", "open", "speculative"] {
+        for name in [
+            "read",
+            "mentioned",
+            "edited",
+            "open",
+            "speculative",
+            "child-only",
+        ] {
             std::fs::write(cwd.join(name), "before").unwrap();
         }
         let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
@@ -2014,6 +2021,7 @@ mod tests {
             assert!(chat.working_replay_bundle(false).await.unwrap().0.is_v4);
             let (sampler, _) = scripted_handle(vec![
                 next(vec![
+                    read("native-child-read", "child-only"),
                     write("confirmed", "read"),
                     write("mention", "mentioned"),
                     replace("attachment-edit", "edited", "parent", "wrong"),
@@ -2098,10 +2106,29 @@ mod tests {
                     "{fork_turns:?} {path}"
                 );
             }
+            let child_path = child.snapshot_for_fork().await.unwrap().session_path;
             tokio::time::timeout(std::time::Duration::from_secs(6), child.shutdown())
                 .await
                 .expect("child.shutdown() timed out")
                 .unwrap();
+            child.shutdown_history().await.unwrap();
+            let reopened = chat::ChatStateHandle::load(child_path, "sys".into())
+                .await
+                .unwrap();
+            let bundle = reopened.working_replay_bundle(false).await.unwrap().0;
+            assert_eq!(bundle.is_v4, fork_turns == ForkTurns::All);
+            if bundle.is_v4 {
+                let (row, binding) = bundle
+                    .tool_result_bindings
+                    .iter()
+                    .find(|(_, b)| b.provider_call_id == "native-child-read")
+                    .expect("native child read persisted with its slot");
+                assert_eq!(binding.source, chat::ToolResultSource::Observed);
+                assert!(
+                    matches!(&bundle.items[*row],ConversationItem::ToolResult(r) if r.content=="1|before" && r.ok==Some(true))
+                );
+            }
+            reopened.shutdown_history().await.unwrap();
         }
         release.notify_one();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(6), pending.completion)

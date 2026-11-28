@@ -604,3 +604,248 @@ async fn refused_terminal_tools_execute_without_publishing_hidden_reads() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_v4_child_binds_new_observations_and_keeps_the_streamed_call_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    for name in [
+        "parent",
+        "fresh",
+        "wrong",
+        "streamed",
+        "duplicate",
+        "empty-a",
+        "empty-b",
+    ] {
+        std::fs::write(cwd.join(name), "old").unwrap();
+    }
+    let read = |id, path| call(id, "read_file", serde_json::json!({"target_file":path}));
+    let write = |id, path, body| {
+        call(
+            id,
+            "write_file",
+            serde_json::json!({"path":path,"content":body}),
+        )
+    };
+    let parent = ChatStateHandle::spawn(cwd.join("p.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        cwd,
+        parent.clone(),
+        vec![
+            response(vec![read("parent-read", "parent")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "p", "read parent").await;
+    let source = parent.working_replay_bundle(false).await.unwrap().0;
+    assert!(!source.is_v4);
+    let p=source.items.iter().position(|i| matches!(i,ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c|c.id=="parent-read"))).unwrap();
+    let r = source
+        .items
+        .iter()
+        .position(|i| matches!(i,ConversationItem::ToolResult(r) if r.tool_call_id=="parent-read"))
+        .unwrap();
+    let path = cwd.join("child.jsonl");
+    let child = ChatStateHandle::spawn_forked_with_identities(
+        path.clone(),
+        source.items.to_vec(),
+        chat::ForkToolHistory {
+            is_v4: true,
+            legacy_observed: vec![(p, 0, r)],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut terminal = ConversationResponse::assistant(
+        "",
+        vec![read("fresh-id", "fresh"), write("mismatch", "wrong", "old")],
+    );
+    std::fs::write(cwd.join("empty-a"), "left").unwrap();
+    std::fs::write(cwd.join("empty-b"), "right").unwrap();
+    terminal.items.push(ConversationItem::assistant(
+        "",
+        vec![
+            read("fresh-id", "duplicate"),
+            read("", "empty-a"),
+            read("", "empty-b"),
+        ],
+    ));
+    let h = scripted_session(
+        cwd,
+        child.clone(),
+        vec![
+            ScriptedResponse::Events(vec![
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: read("fresh-id", "fresh"),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 1,
+                    call: read("mismatch", "streamed"),
+                },
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: terminal,
+                },
+            ]),
+            response(vec![]),
+        ],
+    );
+    let mut events = h.subscribe().unwrap();
+    prompt(&h, "c", "stream tools").await;
+    let mut finished = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let shell::SessionEvent::ToolFinished { call_id, .. } = event {
+            finished.push(call_id);
+        }
+    }
+    let live = child.working_replay_bundle(false).await.unwrap().0;
+    assert!(
+        live.tool_result_bindings
+            .iter()
+            .any(|(_, b)| b.provider_call_id == "fresh-id"),
+        "missing native child read binding"
+    );
+    assert!(
+        finished.contains(&"fresh-id".to_string()) && finished.contains(&"mismatch".to_string())
+    );
+    assert!(finished.iter().all(|id| !id.starts_with("tool:v4:")));
+    child.shutdown_history().await.unwrap();
+    let child = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let saved = child.working_replay_bundle(false).await.unwrap().0;
+    assert_eq!(saved.tool_result_bindings, live.tool_result_bindings);
+    let batch = &saved.tool_batches.last().unwrap().1;
+    assert_eq!(
+        batch
+            .entries
+            .iter()
+            .map(|e| (e.assistant_offset, e.raw_index, e.selected))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 0, true),
+            (0, 1, true),
+            (1, 0, false),
+            (1, 1, true),
+            (1, 2, true)
+        ]
+    );
+    let (_, fresh) = saved
+        .tool_result_bindings
+        .iter()
+        .find(|(_, b)| b.provider_call_id == "fresh-id")
+        .unwrap();
+    assert_eq!(fresh.batch_id, batch.batch_id);
+    assert_eq!(fresh.assistant_offset, 0);
+    assert_eq!(fresh.raw_index, 0);
+    assert_eq!(
+        fresh.display_id,
+        batch.entries[0].display_id.clone().unwrap()
+    );
+    assert_eq!(fresh.source, chat::ToolResultSource::Observed);
+    let (mismatch_row, mismatch) = saved
+        .tool_result_bindings
+        .iter()
+        .find(|(_, b)| b.provider_call_id == "mismatch")
+        .unwrap();
+    assert_eq!(mismatch.source, chat::ToolResultSource::Synthetic);
+    assert!(
+        matches!(&saved.items[*mismatch_row],ConversationItem::ToolResult(r) if r.content=="1|old" && r.ok==Some(true) && r.display.as_ref().unwrap()["file_read_evidence"].is_null())
+    );
+    for (raw, text) in [(1, "1|left"), (2, "1|right")] {
+        let (row, b) = saved
+            .tool_result_bindings
+            .iter()
+            .find(|(_, b)| {
+                b.batch_id == batch.batch_id && b.assistant_offset == 1 && b.raw_index == raw
+            })
+            .unwrap();
+        assert!(b.provider_call_id.is_empty());
+        assert!(
+            matches!(&saved.items[*row],ConversationItem::ToolResult(r) if r.content==text && r.ok==Some(true))
+        );
+    }
+    let resumed = scripted_session(
+        cwd,
+        child,
+        vec![
+            response(vec![
+                write("ok", "fresh", "changed"),
+                write("wrong", "wrong", "bad"),
+                write("streamed", "streamed", "bad"),
+                write("dup", "duplicate", "bad"),
+            ]),
+            response(vec![]),
+        ],
+    );
+    prompt(&resumed, "resume", "edit candidates").await;
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("fresh")).unwrap(),
+        "changed"
+    );
+    for name in ["wrong", "streamed", "duplicate"] {
+        assert_eq!(
+            std::fs::read_to_string(cwd.join(name)).unwrap(),
+            "old",
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_stream_mismatch_cannot_replay_a_metadata_free_legacy_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    for path in ["actual", "claimed"] {
+        std::fs::write(cwd.join(path), "old").unwrap();
+    }
+    let path = cwd.join("s.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let claimed = |body| {
+        call(
+            "id",
+            "write_file",
+            serde_json::json!({"path":"claimed","content":body}),
+        )
+    };
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            ScriptedResponse::Events(vec![
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: call(
+                        "id",
+                        "read_file",
+                        serde_json::json!({"target_file":"actual"}),
+                    ),
+                },
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("", vec![claimed("old")]),
+                },
+            ]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "first", "inspect").await;
+    assert!(!chat.working_replay_bundle(false).await.unwrap().0.is_v4);
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let h = scripted_session(
+        cwd,
+        chat,
+        vec![response(vec![claimed("wrong")]), response(vec![])],
+    );
+    prompt(&h, "next", "edit").await;
+    assert_eq!(std::fs::read_to_string(cwd.join("claimed")).unwrap(), "old");
+}
