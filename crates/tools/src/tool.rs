@@ -648,7 +648,7 @@ impl LocalToolFiles {
     /// Conditional creation always walks from an authorized root without following links.
     fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), BackendError> {
         let logical = &path.logical_path;
-        let expected = Path::new(&path.verified);
+        let expected = path.verified.as_str();
         let target = match &self.write_guard {
             Some(guard) => guard.create_target(logical, expected).or_else(|| {
                 if guard.enforces_boundary() {
@@ -772,10 +772,9 @@ impl FileBackend for LocalToolFiles {
                 .check_create(&logical_path)
                 .map_err(BackendError::denied)?;
         }
-        let verified = crate::paths::canonical_directory_entry(&logical_path)
-            .map_err(map_local_io)?
-            .to_string_lossy()
-            .into_owned();
+        let verified = crate::paths::native_entry_identity(
+            &crate::paths::canonical_directory_entry(&logical_path).map_err(map_local_io)?,
+        );
         Ok(PathIdentity {
             authority: self.authority(),
             namespace: "local".into(),
@@ -924,7 +923,19 @@ impl FileBackend for LocalToolFiles {
                 "local file backend has no atomic compare-and-swap",
             ));
         }
-        let _guard = self.lock.wait_for_path(&path.verified).await;
+        let lock_key = if create_only {
+            let entry = crate::paths::canonical_directory_entry(&path.logical_path)
+                .map_err(map_local_io)?;
+            if crate::paths::native_entry_identity(&entry) != path.verified {
+                return Err(BackendError::conflict(
+                    "resolved entry changed before creation",
+                ));
+            }
+            entry.to_string_lossy().into_owned()
+        } else {
+            path.verified.clone()
+        };
+        let _guard = self.lock.wait_for_path(&lock_key).await;
         if let WritePrecondition::CheckRevision(expected) = &precondition {
             match self.snapshot(&path.logical_path)? {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}

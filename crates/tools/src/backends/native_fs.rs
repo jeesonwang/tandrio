@@ -201,7 +201,7 @@ impl NativeFileBackend {
     fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), Box<BackendError>> {
         let (root, target) = self
             .write_guard
-            .create_target(&path.logical_path, Path::new(&path.verified))
+            .create_target(&path.logical_path, &path.verified)
             .ok_or_else(|| {
                 BackendError::denied(
                     "path is outside workspace roots or its resolved entry changed",
@@ -220,10 +220,9 @@ impl NativeFileBackend {
         if let Some(root) = self.pinned_root(logical)? {
             Ok(root.entry_identity(logical).map_err(map_write_error)?)
         } else {
-            Ok(crate::paths::canonical_directory_entry(logical)
-                .map_err(map_write_error)?
-                .to_string_lossy()
-                .into_owned())
+            Ok(crate::paths::native_entry_identity(
+                &crate::paths::canonical_directory_entry(logical).map_err(map_write_error)?,
+            ))
         }
     }
 
@@ -483,7 +482,19 @@ impl FileBackend for NativeFileBackend {
                     "resolved entry changed before creation",
                 ));
             }
-            key
+            // Lock paths retain the same representation as existing-file operations.
+            if self.pinned_root(&path.logical_path)?.is_some() {
+                key
+            } else {
+                let entry = crate::paths::canonical_directory_entry(&path.logical_path)
+                    .map_err(map_write_error)?;
+                if crate::paths::native_entry_identity(&entry) != path.verified {
+                    return Err(BackendError::conflict(
+                        "resolved entry changed before creation",
+                    ));
+                }
+                entry.to_string_lossy().into_owned()
+            }
         } else {
             self.authorize(&path.logical_path, FileIntent::Write, op)?;
             self.verified_identity(&path.logical_path)?
@@ -804,6 +815,93 @@ mod tests {
                 .await
                 .is_err());
             assert!(!writable.join("unexpected").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_create_rejects_root_or_ancestor_replaced_before_open() {
+        for ancestor in [false, true] {
+            for local in [false, true] {
+                for probe in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let parent = dir.path().canonicalize().unwrap();
+                    let root = parent.join("approved/root");
+                    let outside = parent.join("outside");
+                    fs::create_dir_all(&root).unwrap();
+                    fs::create_dir_all(outside.join("root")).unwrap();
+                    let native = backend(&root);
+                    let backend: std::sync::Arc<dyn FileBackend> = if local {
+                        crate::ToolContext::new(root.clone(), CancellationToken::new())
+                            .file_backend()
+                    } else {
+                        std::sync::Arc::new(native)
+                    };
+                    let path = root.join("note");
+                    let op = operation();
+                    let identity = backend.resolve_for_create(&path, &op).await.unwrap();
+                    crate::anchored::fault::set_before_open_for(root.clone(), {
+                        let replaced = if ancestor {
+                            root.parent().unwrap().to_path_buf()
+                        } else {
+                            root.clone()
+                        };
+                        let outside = outside.clone();
+                        move || {
+                            fs::rename(&replaced, replaced.with_extension("saved")).unwrap();
+                            std::os::unix::fs::symlink(&outside, &replaced).unwrap();
+                        }
+                    });
+                    let result = if probe {
+                        backend
+                            .is_absent_for_write(&identity, &op)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        backend
+                            .write_text(&identity, "new", WritePrecondition::CreateIfAbsent, &op)
+                            .await
+                            .map(|_| ())
+                    };
+                    // Remove an unused hook on the pre-fix path before dropping the fixture.
+                    crate::anchored::fault::take_before_open(&root);
+                    assert!(
+                        result.is_err(),
+                        "ancestor={ancestor}, local={local}, probe={probe}: {result:?}"
+                    );
+                    assert!(!outside.join("note").exists());
+                    assert!(!outside.join("root/note").exists());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn conditional_create_supports_non_utf8_roots() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"root-\xff".to_vec()));
+        fs::create_dir(&root).unwrap();
+        let native = backend(&root);
+        let local = crate::ToolContext::new(root.clone(), CancellationToken::new()).file_backend();
+        for (name, backend) in [
+            (
+                "native",
+                std::sync::Arc::new(native) as std::sync::Arc<dyn FileBackend>,
+            ),
+            ("local", local),
+        ] {
+            let op = operation();
+            let path = root.join(name);
+            let identity = backend.resolve_for_create(&path, &op).await.unwrap();
+            assert!(backend.is_absent_for_write(&identity, &op).await.unwrap());
+            backend
+                .write_text(&identity, "new", WritePrecondition::CreateIfAbsent, &op)
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
         }
     }
 

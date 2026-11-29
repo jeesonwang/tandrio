@@ -536,12 +536,79 @@ async fn slow_a_fast_b_finishes_without_waiting_for_a() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_approval_keeps_target_when_root_alias_changes() {
+    for decision in [PermissionDecision::Allow, PermissionDecision::AllowSession] {
+        for native in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let cwd = root.join("workspace");
+            let first = root.join("first");
+            let second = root.join("second");
+            let alias = root.join("alias");
+            std::fs::create_dir(&first).unwrap();
+            std::fs::create_dir(&second).unwrap();
+            std::fs::create_dir(&cwd).unwrap();
+            std::os::unix::fs::symlink(&first, &alias).unwrap();
+            let release = Arc::new(Notify::new());
+            let mut permission = ScriptedPermission::hanging(release.clone());
+            *permission.decisions.get_mut().unwrap() = [decision].into_iter().collect();
+            let permission = Arc::new(permission);
+            let mut policy = empty_policy();
+            policy.writable_roots = vec![first.clone(), second.clone()];
+            let lock = tools::FileOpLock::new();
+            let files = native.then(|| {
+                let workspace =
+                    protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+                Arc::new(tools::NativeFileBackend::new(
+                    workspace,
+                    policy.clone(),
+                    lock.clone(),
+                )) as Arc<dyn tools::FileBackend>
+            });
+            let bridge =
+                ToolBridge::mvp_with(files, Arc::new(tools::NativeCommandBackend::new()), lock);
+            let (ctx, chat, _events) =
+                turn_ctx(cwd, permission.clone(), policy, Arc::new(bridge)).await;
+            let args = serde_json::json!({"path": alias.join("note"), "content":"new"}).to_string();
+            let job = tokio::spawn(async move {
+                run_tool_calls(
+                    vec![tool_call("create", "write_file", &args)],
+                    &ctx,
+                    &CancellationToken::new(),
+                )
+                .await
+            });
+            timeout(
+                Duration::from_secs(5),
+                permission.request_started.notified(),
+            )
+            .await
+            .unwrap();
+            std::fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(&second, &alias).unwrap();
+            release.notify_one();
+            timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
+            assert!(
+                !second.join("note").exists(),
+                "approval must not move to the second entry"
+            );
+            assert!(!first.join("note").exists());
+            let results = persisted_results(&chat).await;
+            assert_eq!(results[0].2, Some(InvocationOutcome::Denied), "{results:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fast_b_finishes_while_later_permission_still_pending() {
     let dir = tempfile::tempdir().unwrap();
+    // List a sibling of out.txt so edit preflight can reach permission while B runs.
+    std::fs::create_dir(dir.path().join("listing")).unwrap();
     let slow_gate = Arc::new(Notify::new());
     let perm_release = Arc::new(Notify::new());
     let slow = FixtureTool::gated("read_file", "slow-body", slow_gate.clone());
-    let fast = FixtureTool::succeeding("list_dir", "fast-body");
+    let fast_gate = Arc::new(Notify::new());
+    let fast = FixtureTool::gated("list_dir", "fast-body", fast_gate.clone());
     let write = FixtureTool::succeeding("write_file", "wrote");
     let permission = Arc::new(ScriptedPermission::hanging(perm_release.clone()));
     let perm_started = permission.request_started.notified();
@@ -556,18 +623,11 @@ async fn fast_b_finishes_while_later_permission_still_pending() {
     let cancel = CancellationToken::new();
     let calls = vec![
         tool_call("a", "read_file", r#"{"target_file":"slow"}"#),
-        tool_call("b", "list_dir", r#"{"target_directory":"."}"#),
+        tool_call("b", "list_dir", r#"{"target_directory":"listing"}"#),
         tool_call("c", "write_file", r#"{"path":"out.txt","content":"x"}"#),
     ];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
-    recv_until(&mut rx, &mut events, |event| {
-        matches!(
-            event,
-            SessionEvent::ToolFinished { call_id, .. } if call_id == "b"
-        )
-    })
-    .await;
     timeout(Duration::from_secs(2), perm_started)
         .await
         .expect("C permission should be pending");
@@ -583,6 +643,14 @@ async fn fast_b_finishes_while_later_permission_still_pending() {
     if !events.iter().any(awaiting_permission) {
         recv_until(&mut rx, &mut events, awaiting_permission).await;
     }
+    assert!(!fast.returned.load(Ordering::SeqCst));
+    fast_gate.notify_one();
+    recv_until(
+        &mut rx,
+        &mut events,
+        |event| matches!(event, SessionEvent::ToolFinished { call_id, .. } if call_id == "b"),
+    )
+    .await;
     assert_eq!(count_finished(&events, "c"), 0, "{events:?}");
     assert_eq!(write.calls.load(Ordering::SeqCst), 0);
     perm_release.notify_one();

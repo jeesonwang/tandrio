@@ -187,6 +187,7 @@ pub struct WritePathGuard {
     cwd: PathBuf,
     writable_roots: Vec<PathBuf>,
     enforce_workspace_boundary: bool,
+    approved_target: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -250,10 +251,33 @@ impl WritePathGuard {
             cwd,
             writable_roots: session.writable_roots.clone(),
             enforce_workspace_boundary: session.enforce_workspace_boundary,
+            approved_target: None,
         }
     }
 
+    /// Bind a call to the directory entry selected before permission was requested.
+    pub fn with_approved_target(mut self, target: PathBuf) -> Self {
+        self.approved_target = Some(target);
+        self
+    }
+
+    pub fn target_identity(&self, path: &Path) -> Result<PathBuf, String> {
+        crate::paths::canonical_directory_entry(path).map_err(|err| err.to_string())
+    }
+
+    fn check_approved_target(&self, path: &Path) -> Result<(), String> {
+        if let Some(expected) = &self.approved_target {
+            if self.target_identity(path)? != *expected {
+                return Err(
+                    "edit target changed after permission was requested; retry the edit".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(&self, path: &Path) -> Result<(), String> {
+        self.check_approved_target(path)?;
         if let Some(PolicyVerdict::Deny(reason)) = self
             .policy
             .evaluate(&ToolAccess::Edit(path.to_path_buf()), &self.cwd)
@@ -272,6 +296,7 @@ impl WritePathGuard {
 
     /// Authorize creating a directory entry, without following its leaf to a different target.
     pub(crate) fn check_create(&self, path: &Path) -> Result<(), String> {
+        self.check_approved_target(path)?;
         if self.policy.uses_remote_paths() {
             return self.check(path);
         }
@@ -310,7 +335,7 @@ impl WritePathGuard {
             .map(Path::to_path_buf)
     }
 
-    pub(crate) fn create_target(&self, path: &Path, expected: &Path) -> Option<(PathBuf, PathBuf)> {
+    pub(crate) fn create_target(&self, path: &Path, expected: &str) -> Option<(PathBuf, PathBuf)> {
         crate::anchored::create_target(
             path,
             expected,

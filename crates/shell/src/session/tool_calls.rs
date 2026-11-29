@@ -361,6 +361,7 @@ impl BatchFileReads {
 
 struct PreparedCall {
     automatic_only: bool,
+    approved_target: Option<std::path::PathBuf>,
     reads: BatchFileReads,
     display_id: String,
     call: ToolCall,
@@ -2117,6 +2118,7 @@ struct CallAdmission {
     grant: Option<tools::PermissionGrant>,
     remembered_allow: bool,
     effective_policy: SessionPolicy,
+    approved_target: Option<std::path::PathBuf>,
 }
 
 impl CallAdmission {
@@ -2182,7 +2184,38 @@ fn classify_call(
         ));
     }
 
-    let grant = grant_for_registered_mode(&ctx.cwd, &registered, &args, logical);
+    let approved_target = if registered.origin == ToolOrigin::Builtin
+        && is_edit_tool(registered.tool.id())
+        && !logical
+    {
+        accesses
+            .iter()
+            .find_map(|access| match access {
+                ToolAccess::Edit(path) => Some(path),
+                _ => None,
+            })
+            .map(|path| {
+                WritePathGuard::from_policy(&effective_policy, ctx.cwd.clone())
+                    .target_identity(path)
+            })
+            .transpose()
+            .map_err(|reason| {
+                Box::new(ExecutedCall::terminal(
+                    &call.name,
+                    InvocationOutcome::Denied,
+                    reason,
+                ))
+            })?
+    } else {
+        None
+    };
+    let grant = match &approved_target {
+        Some(path) => Some(tools::PermissionGrant::Path {
+            tool: registered.tool.id().to_owned(),
+            path: path.to_string_lossy().into_owned(),
+        }),
+        None => grant_for_registered_mode(&ctx.cwd, &registered, &args, logical),
+    };
     let remembered = grant.as_ref().map(|grant| {
         let scope = approval_scope(
             &ctx.executor_session_id,
@@ -2213,6 +2246,7 @@ fn classify_call(
         evaluated,
         grant,
         remembered_allow: matches!(remembered, Some(Some(PermissionDecision::Allow))),
+        approved_target,
     })
 }
 
@@ -2317,11 +2351,13 @@ async fn preflight_one(
         accesses,
         evaluated,
         grant,
+        approved_target,
         ..
     } = admission;
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
             automatic_only,
+            approved_target,
             reads: reads.clone(),
             display_id: display_id.to_string(),
             lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2339,6 +2375,7 @@ async fn preflight_one(
             }
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
+                approved_target,
                 reads: reads.clone(),
                 display_id: display_id.to_string(),
                 lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2514,7 +2551,7 @@ async fn execute_prepared(
     } else {
         None
     };
-    let tool_ctx = guarded_context(
+    let mut tool_ctx = guarded_context(
         &ctx,
         &effective_policy,
         &cancel,
@@ -2531,6 +2568,11 @@ async fn execute_prepared(
         turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
+    if let Some(target) = prepared.approved_target {
+        tool_ctx.write_guard = tool_ctx
+            .write_guard
+            .map(|guard| guard.with_approved_target(target));
+    }
     let tool_ctx = if ctx.events.is_reliable() && name == "bash" {
         // The command backend retains two stream callbacks until its actual
         // readers finish, including after a command enters the background.

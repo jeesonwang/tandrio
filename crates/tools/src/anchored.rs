@@ -92,10 +92,13 @@ pub fn write_nofollow_anchored(
 }
 
 pub(crate) fn create_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    fault::take_before_open(root);
     #[cfg(unix)]
     {
         let rel = lexical_rel_to_root(root, path)?;
-        let (parent, leaf) = walk_rel(root, &rel, Mkdir::Yes)?;
+        let pinned = PinnedRoot::open(root)?;
+        let (parent, leaf) = walk_rel_from(pinned.dir.try_clone()?, &rel, Mkdir::Yes)?;
         write_via_temp(&parent, &leaf, contents, None, true)
     }
     #[cfg(not(unix))]
@@ -106,10 +109,13 @@ pub(crate) fn create_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::
 }
 
 pub(crate) fn absent_nofollow(root: &Path, path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    fault::take_before_open(root);
     #[cfg(unix)]
     {
         let rel = lexical_rel_to_root(root, path)?;
-        absence_from_walk(walk_rel(root, &rel, Mkdir::No))
+        let pinned = PinnedRoot::open(root)?;
+        absence_from_walk(walk_rel_from(pinned.dir.try_clone()?, &rel, Mkdir::No))
     }
     #[cfg(not(unix))]
     {
@@ -829,13 +835,13 @@ pub fn is_lexical_under(root: &Path, path: &Path) -> bool {
 /// Carry all subsequent components, including the leaf, into the descriptor walk.
 pub(crate) fn create_target<'a>(
     path: &Path,
-    expected: &Path,
+    expected: &str,
     roots: impl Iterator<Item = &'a Path> + Clone,
 ) -> Option<(PathBuf, PathBuf)> {
     let path = normalize_lexically(path);
     let bind = |root: PathBuf, suffix: &Path| {
         let target = root.join(suffix);
-        (target == expected).then_some((root, target))
+        (crate::paths::native_entry_identity(&target) == expected).then_some((root, target))
     };
     for root in roots.clone() {
         if let Ok(suffix) = path.strip_prefix(normalize_lexically(root)) {

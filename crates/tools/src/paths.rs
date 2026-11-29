@@ -120,6 +120,40 @@ pub(crate) fn canonical_directory_entry(path: &Path) -> io::Result<PathBuf> {
     Ok(canonicalize_nearest_existing(parent)?.join(leaf))
 }
 
+/// Opaque, lossless identity for a native directory entry. UTF-8 paths keep
+/// their existing spelling; the fallback cannot collide with an absolute path.
+pub(crate) fn native_entry_identity(path: &Path) -> String {
+    match path.to_str() {
+        Some(path) => path.to_owned(),
+        None => {
+            use std::fmt::Write;
+            let mut identity = String::from("native-entry:");
+            for byte in path.as_os_str().as_encoded_bytes() {
+                write!(&mut identity, "{byte:02x}").expect("write to String");
+            }
+            identity
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn native_entry_identity_preserves_non_utf8_components() {
+    use std::os::unix::ffi::OsStringExt;
+    let first = PathBuf::from(std::ffi::OsString::from_vec(b"/root-\xff/note".to_vec()));
+    let second = PathBuf::from(std::ffi::OsString::from_vec(b"/root-\xfe/note".to_vec()));
+    assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+    assert_ne!(
+        native_entry_identity(&first),
+        native_entry_identity(&second)
+    );
+    assert_ne!(
+        native_entry_identity(&first),
+        native_entry_identity(Path::new(&*first.to_string_lossy()))
+    );
+    assert_eq!(native_entry_identity(Path::new("/root/note")), "/root/note");
+}
+
 pub fn path_to_unix(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
