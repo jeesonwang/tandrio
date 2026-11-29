@@ -3301,6 +3301,106 @@ async fn remote_file_operations_do_not_use_host_paths() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn logical_edit_ledger_is_stable_when_a_host_parent_becomes_a_symlink() {
+    use protocol::{ConversationResponse, ToolCall};
+    use sampler::{SamplingEvent, ScriptedResponse};
+    for namespace in ["remote", "native"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let host_parent = cwd.join("nested");
+        let logical_target = host_parent.join("file");
+        let host_target = outside.path().join("file");
+        std::fs::create_dir(&host_parent).unwrap();
+        std::fs::write(&host_target, "untouched on host").unwrap();
+        let editor =
+            MemFile::in_namespace("editor", namespace).insert(logical_target.clone(), "original");
+        let workspace = WorkspaceIdentity::new(namespace.into(), cwd.clone(), vec![]).unwrap();
+        let wiring = wiring().with_backends(
+            workspace,
+            ToolBackends {
+                files: editor.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: editor.clone(),
+            },
+        );
+        let sample = |calls| {
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("done", calls),
+            }])
+        };
+        let write = |id: &str, content| ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path":"nested/file","content":content}).to_string(),
+        };
+        let (sampler, _) = scripted_handle(vec![
+            sample(vec![
+                ToolCall {
+                    id: "initial-read".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"nested/file"}"#.into(),
+                },
+                write("first-edit", "first"),
+            ]),
+            sample(vec![]),
+            sample(vec![write("second-edit", "second")]),
+            sample(vec![]),
+        ]);
+        let chat = chat::ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            cwd,
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(tools::AtomicPermission::allow_all()),
+            wiring,
+        );
+        let ledger = handle.changes_ledger().expect("session changes ledger");
+        let prompt = |text: &str| {
+            let submitted = handle.submit_prompt(text.into()).unwrap();
+            async move {
+                submitted.accepted.await.unwrap().unwrap();
+                let outcome =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), submitted.completion)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(
+                    matches!(outcome, shell::TurnOutcome::Completed { .. }),
+                    "{outcome:?}"
+                );
+            }
+        };
+
+        prompt("perform the first edit").await;
+        assert_eq!(
+            ledger.file_text("nested/file"),
+            Some(("original".into(), "first".into()))
+        );
+        std::fs::remove_dir(&host_parent).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &host_parent).unwrap();
+
+        prompt("perform the second edit").await;
+        assert_eq!(editor.text(&logical_target).as_deref(), Some("second"));
+        assert_eq!(
+            std::fs::read_to_string(host_target).unwrap(),
+            "untouched on host"
+        );
+        assert_eq!(
+            ledger.file_text("nested/file"),
+            Some(("original".into(), "second".into())),
+            "{namespace}"
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn cancelled_read_history_restore_is_retryable() {
     let dir = tempfile::tempdir().unwrap();

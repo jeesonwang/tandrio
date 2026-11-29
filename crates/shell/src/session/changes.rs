@@ -831,7 +831,16 @@ impl FileChangeObserver for ChangesLedger {
         if self.is_unavailable() {
             return None;
         }
-        let rel = relative_path(&self.cwd_lex, &self.cwd_canon, path)?;
+        let rel = match tools::FileReadPathMode::for_operation(
+            ctx.workspace.as_ref(),
+            ctx.files.as_deref(),
+        ) {
+            tools::FileReadPathMode::Logical => {
+                let logical = tools::logical_workspace_path(&ctx.cwd, path);
+                parts_under(&logical, &self.cwd_lex)?.join("/")
+            }
+            tools::FileReadPathMode::Native => relative_path(&self.cwd_lex, &self.cwd_canon, path)?,
+        };
         let origin = ctx.change_call.as_ref().map(|call| OpKey {
             executor: call.executor_session_id.clone(),
             turn: call.turn_id.clone(),

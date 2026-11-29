@@ -362,6 +362,7 @@ impl BatchFileReads {
 struct PreparedCall {
     automatic_only: bool,
     approved_target: Option<std::path::PathBuf>,
+    create_only: bool,
     reads: BatchFileReads,
     display_id: String,
     call: ToolCall,
@@ -2309,6 +2310,13 @@ async fn preflight_one(
             EditOpKind::SearchReplace
         };
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
+            Ok(tools::EditPrecondition::Missing) if op == EditOpKind::SearchReplace => {
+                return Preflight::Ready(ExecutedCall::terminal(
+                    &call.name,
+                    InvocationOutcome::Failed,
+                    format!("failed to read {}: not found", path.display()),
+                ));
+            }
             Ok(checked) => Some(checked),
             Err(error) => {
                 return Preflight::Ready(ExecutedCall::from_result(
@@ -2322,6 +2330,7 @@ async fn preflight_one(
     } else {
         None
     };
+    let create_only = checked == Some(tools::EditPrecondition::Missing);
     let preview =
         permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
             .await;
@@ -2358,6 +2367,7 @@ async fn preflight_one(
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
             automatic_only,
             approved_target,
+            create_only,
             reads: reads.clone(),
             display_id: display_id.to_string(),
             lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2376,6 +2386,7 @@ async fn preflight_one(
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
                 approved_target,
+                create_only,
                 reads: reads.clone(),
                 display_id: display_id.to_string(),
                 lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
@@ -2568,11 +2579,15 @@ async fn execute_prepared(
         turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
-    if let Some(target) = prepared.approved_target {
-        tool_ctx.write_guard = tool_ctx
-            .write_guard
-            .map(|guard| guard.with_approved_target(target));
-    }
+    tool_ctx.write_guard = tool_ctx.write_guard.map(|mut guard| {
+        if let Some(target) = prepared.approved_target {
+            guard = guard.with_approved_target(target);
+        }
+        if prepared.create_only {
+            guard = guard.with_create_only();
+        }
+        guard
+    });
     let tool_ctx = if ctx.events.is_reliable() && name == "bash" {
         // The command backend retains two stream callbacks until its actual
         // readers finish, including after a command enters the background.
@@ -2853,13 +2868,10 @@ pub(crate) fn logical_operation(ctx: &TurnCtx, standalone: bool) -> bool {
             .then(|| files.standalone_source_reader())
             .flatten()
     });
-    ctx.workspace
-        .as_ref()
-        .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
-        || source
-            .as_ref()
-            .or(files.as_ref())
-            .is_some_and(|backend| !matches!(backend.authority().as_str(), "native" | "local"))
+    FileReadPathMode::for_operation(
+        ctx.workspace.as_ref(),
+        source.as_deref().or(files.as_deref()),
+    ) == FileReadPathMode::Logical
 }
 
 pub(crate) fn operation_policy(ctx: &TurnCtx, standalone: bool) -> SessionPolicy {

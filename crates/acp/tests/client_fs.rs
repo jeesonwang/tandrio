@@ -4515,7 +4515,7 @@ async fn acp_split_reader_requires_disk_digest_match() {
         .await,
         1
     );
-    assert_live_file_result(&rig, &session, "race-native", Failed, "before editing").await;
+    assert_live_file_result(&rig, &session, "race-native", Failed, "file already exists").await;
     assert_eq!(std::fs::read(&race).unwrap(), b"external creation");
     assert_eq!(editor.text(&same), "same bytes");
     assert_eq!(editor.text(&unsaved), "editor unsaved");

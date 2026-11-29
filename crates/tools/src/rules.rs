@@ -188,6 +188,7 @@ pub struct WritePathGuard {
     writable_roots: Vec<PathBuf>,
     enforce_workspace_boundary: bool,
     approved_target: Option<PathBuf>,
+    create_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,6 +253,7 @@ impl WritePathGuard {
             writable_roots: session.writable_roots.clone(),
             enforce_workspace_boundary: session.enforce_workspace_boundary,
             approved_target: None,
+            create_only: false,
         }
     }
 
@@ -259,6 +261,16 @@ impl WritePathGuard {
     pub fn with_approved_target(mut self, target: PathBuf) -> Self {
         self.approved_target = Some(target);
         self
+    }
+
+    /// Keep the approved creation conditional until the backend publishes it.
+    pub fn with_create_only(mut self) -> Self {
+        self.create_only = true;
+        self
+    }
+
+    pub(crate) fn create_only(&self) -> bool {
+        self.create_only
     }
 
     pub(crate) fn approved_target(&self) -> Option<&Path> {

@@ -354,6 +354,95 @@ async fn alternative_terminal_newline_candidates_share_one_eviction_limit() {
 }
 
 #[tokio::test]
+async fn compact_does_not_revive_full_read_across_truncated_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+        dir.path().into(),
+        std::sync::Arc::new(tools::AtomicPermission::allow_all()),
+        tools::SessionPolicy::default(),
+    )
+    .await;
+    let key = super::scope(&ctx).key("f").unwrap();
+    let version_one = "first\nsecond";
+    let oversized_line = "x".repeat(tools::MAX_DISPLAY_BYTES + 1);
+    let version_two = format!("{oversized_line}\nsecond");
+    std::fs::write(dir.path().join("f"), version_one).unwrap();
+
+    let events = [
+        (
+            version_one,
+            Some(1..=2),
+            false,
+            "first\nsecond",
+            "1|first\n2|second".into(),
+        ),
+        (
+            &version_two,
+            Some(1..=2),
+            true,
+            &version_two,
+            format!("1|{oversized_line}\n2|second"),
+        ),
+        (version_one, Some(1..=1), false, "first", "1|first".into()),
+    ];
+    for (i, (text, range, truncated, raw, numbered)) in events.into_iter().enumerate() {
+        let proof = FileReadEvidence::Read {
+            key: key.clone(),
+            digest: file_read_digest(text),
+            total_lines: 2,
+            covered_range: range.clone(),
+            truncated_for_context: truncated,
+        };
+        ctx.bridge.file_reads().apply(&proof);
+        let mut call = read_args(1, *range.unwrap().end());
+        call.id = format!("read-{i}");
+        let display = ToolDisplayData::Read(tools::ReadDisplay {
+            path: "f".into(),
+            start_line: 1,
+            total_lines: 2,
+            content: tools::clamp_display_text(raw, tools::MAX_DISPLAY_BYTES),
+            truncated,
+        });
+        let mut result = result(
+            &tools::truncate_head_tail(&numbered, tools::MAX_DISPLAY_BYTES),
+            Some(display),
+            Some(&proof),
+        );
+        result.tool_call_id = call.id.clone();
+        chat.push_item(ConversationItem::assistant("", vec![call]))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::ToolResult(result))
+            .await
+            .unwrap();
+    }
+    let before = ctx.bridge.file_reads().get(&key).unwrap();
+    assert!(!before.full_read);
+    assert_eq!(before.covered_lines, [1..=1]);
+
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    let tail = snapshot.items.to_vec();
+    let compacted = chat
+        .commit_compact(
+            snapshot,
+            tail,
+            chat::CompactCommitBudget {
+                context_window: 10000,
+                estimate: std::sync::Arc::new(|_| 1),
+            },
+        )
+        .await
+        .unwrap();
+    let mut ready = ctx.bridge.file_read_initialization().lock().await;
+    compact_file_reads(&ctx, &compacted, &mut ready, &CancellationToken::new())
+        .await
+        .unwrap();
+    let after = ctx.bridge.file_reads().get(&key).unwrap();
+    assert!(!after.full_read);
+    assert_eq!(after.covered_lines, [1..=1]);
+}
+
+#[tokio::test]
 async fn compaction_drops_evicted_proof_even_when_rewind_keeps_its_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(

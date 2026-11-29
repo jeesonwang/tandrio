@@ -407,14 +407,14 @@ fn read_display(
     result: &ToolResultItem,
     args: &ReadFileArgs,
     scope: &ReplayScope<'_>,
+    truncated_for_context: bool,
 ) -> Option<(tools::ReadDisplay, Option<std::ops::RangeInclusive<usize>>)> {
     let ToolDisplayData::Read(display) =
         ToolDisplayData::deserialize(result.display.as_ref()?).ok()?
     else {
         return None;
     };
-    if display.truncated
-        || !result.images.is_empty()
+    if !result.images.is_empty()
         || display.path != tools::workspace_display_path(scope.cwd, &args.target_file)
     {
         return None;
@@ -427,13 +427,28 @@ fn read_display(
     .min(total);
     let end = start.saturating_add(args.limit.unwrap_or(1000)).min(total);
     if start == end {
-        return (total == 0
+        return (!truncated_for_context
+            && !display.truncated
+            && total == 0
             && display.start_line == 0
             && display.content.is_empty()
             && result.content.is_empty())
         .then_some((display, None));
     }
-    if display.start_line != start + 1 || result.content.len() > tools::MAX_DISPLAY_BYTES {
+    if display.start_line != start + 1 || display.content.len() > tools::MAX_DISPLAY_BYTES {
+        return None;
+    }
+    let range = Some(start + 1..=end);
+    if truncated_for_context {
+        // The numbered output has a bounded head/tail marker after truncation.
+        // Neither its partial text nor the display prefix can prove any range.
+        let bytes = result.content.len();
+        return (bytes > tools::MAX_DISPLAY_BYTES
+            && bytes <= tools::MAX_DISPLAY_BYTES + 64
+            && result.content.starts_with(&format!("{}|", start + 1)))
+        .then_some((display, range));
+    }
+    if display.truncated || result.content.len() > tools::MAX_DISPLAY_BYTES {
         return None;
     }
     let mut lines = result.content.split('\n');
@@ -444,7 +459,7 @@ fn read_display(
             return None;
         }
     }
-    (lines.next().is_none() && raw.next().is_none()).then_some((display, Some(start + 1..=end)))
+    (lines.next().is_none() && raw.next().is_none()).then_some((display, range))
 }
 
 fn builtin_args<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, serde_json::Error> {
@@ -479,14 +494,24 @@ fn apply_call(
                 return None;
             };
             let key = scope.key(&args.target_file)?;
-            let Some((display, range)) = read_display(result, &args, scope) else {
+            let truncated_for_context = matches!(
+                proof,
+                Some(FileReadEvidence::Read {
+                    truncated_for_context: true,
+                    ..
+                })
+            );
+            let Some((display, range)) = read_display(result, &args, scope, truncated_for_context)
+            else {
                 return None;
             };
-            let full = display.total_lines == 0 || range == Some(1..=display.total_lines);
-            let mut terminated = display.content.clone();
-            if display.total_lines > 0 {
-                terminated.push('\n');
-            }
+            let full = !truncated_for_context
+                && (display.total_lines == 0 || range == Some(1..=display.total_lines));
+            let terminated = if full && display.total_lines > 0 {
+                format!("{}\n", display.content)
+            } else {
+                String::new()
+            };
             match proof {
                 Some(
                     ref p @ FileReadEvidence::Read {
@@ -494,9 +519,22 @@ fn apply_call(
                         digest,
                         total_lines,
                         covered_range: ref covered,
-                        truncated_for_context: false,
+                        truncated_for_context,
                     },
                 ) if *k == key && covered == &range && total_lines == display.total_lines => {
+                    if truncated_for_context {
+                        // Keep prior same-version coverage. A different version
+                        // replaces the old baseline without adding any coverage.
+                        for lane in lanes {
+                            if lane.state.get(&key).is_none_or(|entry| {
+                                entry.digest != digest || entry.total_lines != total_lines
+                            }) {
+                                lane.bodies.remove(&key);
+                            }
+                            lane.state.apply(p);
+                        }
+                        return Some(key);
+                    }
                     let full_body = full
                         .then(|| {
                             [&display.content, &terminated].into_iter().find(|body| {
@@ -510,7 +548,9 @@ fn apply_call(
                     }
                     for lane in lanes {
                         if !full && mode == FileReadReplayMode::Cold {
-                            if lane.state.get(&key).is_some_and(|e| e.digest != digest) {
+                            if lane.state.get(&key).is_some_and(|entry| {
+                                entry.digest != digest || entry.total_lines != total_lines
+                            }) {
                                 lane.remove(&key);
                             }
                         } else {

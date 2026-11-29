@@ -24,24 +24,31 @@ pub enum FileReadPathMode {
 }
 
 impl FileReadPathMode {
-    /// Use one mode for both the edit and standalone text authorities.
-    pub fn for_workspace(
+    /// Select the path interpretation for one file authority.
+    pub fn for_operation(
         workspace: Option<&WorkspaceIdentity>,
-        edit_backend: Option<&dyn FileBackend>,
+        backend: Option<&dyn FileBackend>,
     ) -> Self {
         let nonlocal = |name: &str| !matches!(name, "native" | "local");
         if workspace.is_some_and(|workspace| nonlocal(workspace.namespace()))
-            || edit_backend.is_some_and(|backend| {
-                nonlocal(&backend.authority())
-                    || backend
-                        .standalone_source_reader()
-                        .is_some_and(|reader| nonlocal(&reader.authority()))
-            })
+            || backend.is_some_and(|backend| nonlocal(&backend.authority()))
         {
             Self::Logical
         } else {
             Self::Native
         }
+    }
+
+    /// Use one mode for both the edit and standalone text authorities.
+    pub fn for_workspace(
+        workspace: Option<&WorkspaceIdentity>,
+        edit_backend: Option<&dyn FileBackend>,
+    ) -> Self {
+        if Self::for_operation(workspace, edit_backend) == Self::Logical {
+            return Self::Logical;
+        }
+        let reader = edit_backend.and_then(FileBackend::standalone_source_reader);
+        Self::for_operation(workspace, reader.as_deref())
     }
 }
 
@@ -443,8 +450,18 @@ pub async fn validate_edit_precondition(
     op: EditOpKind,
 ) -> Result<EditPrecondition, EditGuardError> {
     let policy_path = ctx.policy_path(path);
-    ctx.check_write_path(&policy_path)
+    let create_only = op == EditOpKind::WriteFile
+        && ctx
+            .write_guard
+            .as_ref()
+            .is_some_and(crate::WritePathGuard::create_only);
+    ctx.check_write_intent(&policy_path, create_only)
         .map_err(|error| EditGuardError::Backend(error.into()))?;
+    // Preflight authorized creation. Revalidate absence at atomic publication
+    // without letting a newly appeared file turn this call into an overwrite.
+    if create_only {
+        return Ok(EditPrecondition::Missing);
+    }
     let Some(reads) = &ctx.file_reads else {
         return Ok(EditPrecondition::Untracked);
     };

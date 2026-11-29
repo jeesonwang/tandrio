@@ -35,11 +35,11 @@ async fn prompt(handle: &SessionHandle, id: &str, text: &str) {
     });
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("prompt {id} timed out"))
         .unwrap();
     assert!(
         matches!(outcome, TurnOutcome::Completed { .. }),
-        "{outcome:?}"
+        "prompt {id}: {outcome:?}"
     );
 }
 
@@ -289,6 +289,105 @@ async fn rewind_rebuilds_only_committed_surviving_evidence() {
         std::fs::read_to_string(dir.path().join("future")).unwrap(),
         "original"
     );
+}
+
+#[tokio::test]
+async fn cold_resume_skips_a_read_target_replaced_by_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let changed = cwd.join("changed");
+    let retained = cwd.join("retained");
+    std::fs::write(&changed, "before").unwrap();
+    std::fs::write(&retained, "before").unwrap();
+    let path = cwd.join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![
+                read_file("old", "changed"),
+                read_file("keep", "retained"),
+            ]),
+            response(vec![]),
+        ],
+    );
+    prompt(&first, "before", "read both files").await;
+    first.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    std::fs::remove_file(&changed).unwrap();
+    std::fs::create_dir(&changed).unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let resumed = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![write_file("update", "retained", "updated")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&resumed, "after", "update the unchanged file").await;
+    assert_tool(&chat, "update", Succeeded, "wrote").await;
+    assert_eq!(std::fs::read_to_string(&retained).unwrap(), "updated");
+    assert!(changed.is_dir());
+}
+
+#[tokio::test]
+async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let target = cwd.join("target");
+    let session = cwd.join("session.jsonl");
+    let first_version = "first line\nsecond line\n";
+    // Line prefixes push the model text over budget even though the display fits.
+    let second_version = format!("{}\nx\n", "b".repeat(tools::MAX_DISPLAY_BYTES - 3));
+    let chat = ChatStateHandle::spawn(session.clone(), "sys".into())
+        .await
+        .unwrap();
+    let first = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![read_file("full", "target")]),
+            response(vec![]),
+            response(vec![read_file("truncated", "target")]),
+            response(vec![]),
+            response(vec![read_page("partial", "target", 1, 1)]),
+            response(vec![]),
+            response(vec![write_file("live-overwrite", "target", "wrong")]),
+            response(vec![]),
+        ],
+    );
+    std::fs::write(&target, first_version).unwrap();
+    prompt(&first, "v1", "read the full first version").await;
+    std::fs::write(&target, &second_version).unwrap();
+    prompt(&first, "v2", "read the second version").await;
+    let truncated = assert_tool(&chat, "truncated", Succeeded, "truncated").await;
+    let display = truncated.display.unwrap();
+    assert_eq!(display["file_read_evidence"]["truncated_for_context"], true);
+    assert_eq!(display["data"]["truncated"], false);
+    std::fs::write(&target, first_version).unwrap();
+    prompt(&first, "v1-again", "read just the first line").await;
+    prompt(&first, "live", "attempt to overwrite").await;
+    assert_tool(&chat, "live-overwrite", Failed, "read the entire file").await;
+    first.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+
+    let chat = ChatStateHandle::load(session, "sys".into()).await.unwrap();
+    let resumed = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![write_file("after-resume", "target", "wrong")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&resumed, "resume", "try overwriting after resuming").await;
+    assert_tool(&chat, "after-resume", Failed, "before editing").await;
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), first_version);
 }
 
 #[tokio::test]
@@ -1004,6 +1103,65 @@ async fn assert_tool(
 use agent::PermissionMode::{AcceptEdits, BypassPermissions, Default as DefaultMode};
 use protocol::InvocationOutcome::{Denied, Failed, Succeeded};
 use tools::{PermissionRule, RuleAction, RuleTool};
+
+#[tokio::test]
+async fn write_create_approval_never_overwrites_a_reappeared_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let path = cwd.join("target");
+    std::fs::write(&path, "previously read").unwrap();
+    let (handle, chat, permission, _) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![read_file("full", "target")]),
+            response(vec![]),
+            response(vec![write_file("create", "target", "wrong")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "read", "read the original file").await;
+    assert_tool(&chat, "full", Succeeded, "previously read").await;
+    std::fs::remove_file(&path).unwrap();
+    // The permission handler recreates the same version before returning approval.
+    *permission.before_approval.lock().unwrap() = Some((path.clone(), "previously read"));
+    prompt(&handle, "create", "create the now-missing file").await;
+    assert_eq!(permission.requested_tools(), ["write_file"]);
+    assert_tool(&chat, "create", Failed, "file already exists").await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previously read");
+}
+
+#[tokio::test]
+async fn known_missing_search_replace_fails_before_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let (handle, chat, permission, _) = permissioned_session(
+        cwd,
+        DefaultMode,
+        &[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("private".into()),
+        }],
+        vec![
+            response(vec![
+                replace_text("missing-edit", "missing", "original", "replacement"),
+                replace_text("private-edit", "private", "protected old", "protected new"),
+            ]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&handle, "edit", "try editing two missing files").await;
+    assert_tool(&chat, "missing-edit", Failed, "not found").await;
+    let denied = assert_tool(&chat, "private-edit", Denied, "permission denied").await;
+    assert!(!denied.content.contains("not found"));
+    assert!(!denied.content.contains("protected old"));
+    assert!(permission.requested_tools().is_empty());
+    assert!(!cwd.join("missing").exists());
+}
 
 #[tokio::test]
 async fn unread_stale_and_partial_overwrites_fail_before_permission() {

@@ -13,21 +13,44 @@ pub fn open_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     openat_file(&parent, &leaf, OpenMode::Read)
 }
 
-/// Opt-in bounded readers must not block opening a FIFO or device substituted
-/// after path validation. The same anchored walk is used, then the opened fd is
-/// checked as a regular file before any read. Default readers keep their API.
+/// Snapshot and bounded readers must not block opening a FIFO or device
+/// substituted after validation. Check the opened fd before reading.
 pub fn open_regular_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     #[cfg(test)]
     fault::take_before_open(path);
     let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
-    let file = openat_file(&parent, &leaf, OpenMode::ReadRegular)?;
+    require_regular_file(openat_file(&parent, &leaf, OpenMode::ReadRegular)?)
+}
+
+fn require_regular_file(file: File) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+            io::ErrorKind::Unsupported,
             "not a regular file",
         ));
     }
     Ok(file)
+}
+
+/// Open a regular file where the caller has no anchor for the parent path.
+pub(crate) fn open_regular_path(path: &Path, nofollow: bool) -> io::Result<File> {
+    #[cfg(test)]
+    fault::take_before_open(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+        options.custom_flags(if nofollow {
+            flags | libc::O_NOFOLLOW
+        } else {
+            flags
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    require_regular_file(options.open(path)?)
 }
 
 /// Open `path` without following a trailing symlink. Intermediate directory
@@ -575,6 +598,17 @@ fn require_rel_leaf(rel: &Path) -> io::Result<PathBuf> {
     Ok(rel.to_path_buf())
 }
 
+pub(crate) fn is_unsupported_file_read(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if is_nofollow_err(err) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory
+    )
+}
+
 #[cfg(unix)]
 fn is_nofollow_err(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ELOOP)
@@ -733,13 +767,11 @@ impl PinnedRoot {
                     OpenMode::Read
                 },
             )?;
-            if regular_only && !file.metadata()?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a regular file",
-                ));
+            if regular_only {
+                require_regular_file(file)
+            } else {
+                Ok(file)
             }
-            Ok(file)
         }
     }
     pub(crate) fn list(

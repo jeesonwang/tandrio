@@ -241,11 +241,12 @@ impl NativeFileBackend {
         Ok(verified.to_string_lossy().into_owned())
     }
 
-    fn read_bytes(&self, logical: &Path) -> Result<Vec<u8>, Box<BackendError>> {
+    fn read_bytes(&self, logical: &Path, regular_only: bool) -> Result<Vec<u8>, Box<BackendError>> {
         let root = self.anchor(logical)?;
+        let regular_only = regular_only || self.read_limits.is_some();
         let mut file = if let Some(root) = self.pinned_root(logical)? {
-            root.open_read(logical, self.read_limits.is_some())
-        } else if self.read_limits.is_some() {
+            root.open_read(logical, regular_only)
+        } else if regular_only {
             open_regular_nofollow(&root, logical)
         } else {
             open_nofollow(&root, logical)
@@ -272,7 +273,7 @@ impl NativeFileBackend {
     }
 
     fn read_snapshot(&self, logical: &Path) -> Result<TextSnapshot, Box<BackendError>> {
-        match self.read_bytes(logical) {
+        match self.read_bytes(logical, true) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|err| {
                     BackendError::unsupported(format!("file is not utf-8: {err}"))
@@ -392,7 +393,7 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
-        self.read_bytes(&path.logical_path)
+        self.read_bytes(&path.logical_path, false)
             .map_err(BackendError::from)
     }
 
@@ -592,6 +593,9 @@ fn map_read_error(err: io::Error) -> BackendError {
     match err.kind() {
         io::ErrorKind::NotFound => BackendError::not_found(err.to_string()),
         io::ErrorKind::PermissionDenied => BackendError::denied(err.to_string()),
+        _ if crate::anchored::is_unsupported_file_read(&err) => {
+            BackendError::unsupported(err.to_string())
+        }
         _ => BackendError::io(err.to_string()),
     }
 }
@@ -1185,6 +1189,34 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".tandrio-tmp-")));
         }
+    }
+
+    #[tokio::test]
+    async fn native_text_snapshot_rejects_unreadable_file_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let target = cwd.join("target");
+        let regular = cwd.join("regular");
+        fs::write(&regular, "file contents").unwrap();
+        let backend = backend(&cwd);
+        let op = operation();
+
+        fs::create_dir(&target).unwrap();
+        let identity = backend
+            .resolve(&target, FileIntent::Read, &op)
+            .await
+            .unwrap();
+        let directory = backend.read_text(&identity, &op).await.unwrap_err();
+        assert_eq!(directory.kind(), BackendErrorKind::Unsupported);
+
+        fs::remove_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&regular, &target).unwrap();
+        let identity = backend
+            .resolve(&target, FileIntent::Read, &op)
+            .await
+            .unwrap();
+        let symlink = backend.read_text(&identity, &op).await.unwrap_err();
+        assert_eq!(symlink.kind(), BackendErrorKind::Unsupported);
     }
 
     #[tokio::test]

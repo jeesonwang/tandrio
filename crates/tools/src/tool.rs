@@ -413,7 +413,11 @@ impl ToolContext {
         self.check_write_intent(path, false)
     }
 
-    fn check_write_intent(&self, path: &Path, create_only: bool) -> Result<(), Box<BackendError>> {
+    pub(crate) fn check_write_intent(
+        &self,
+        path: &Path,
+        create_only: bool,
+    ) -> Result<(), Box<BackendError>> {
         if self.cancel.is_cancelled() {
             return Err(Box::new(BackendError::cancelled_before_start()));
         }
@@ -683,7 +687,7 @@ impl LocalToolFiles {
         Ok((root, target))
     }
 
-    fn open_read(&self, path: &Path) -> std::io::Result<File> {
+    fn open_read(&self, path: &Path, regular_only: bool) -> std::io::Result<File> {
         let anchored = self
             .write_guard
             .as_ref()
@@ -695,9 +699,17 @@ impl LocalToolFiles {
                     None
                 }
             });
+        let guarded = self.read_guard.is_some() || self.write_guard.is_some();
+        if regular_only {
+            return match anchored {
+                #[cfg(unix)]
+                Some(root) => crate::anchored::open_regular_nofollow(&root, path),
+                _ => crate::anchored::open_regular_path(path, guarded),
+            };
+        }
         let result = if let Some(root) = anchored {
             crate::anchored::open_nofollow(&root, path)
-        } else if self.read_guard.is_some() || self.write_guard.is_some() {
+        } else if guarded {
             crate::anchored::open_leaf_nofollow(path)
         } else {
             #[cfg(test)]
@@ -710,7 +722,7 @@ impl LocalToolFiles {
         }
     }
 
-    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, Box<BackendError>> {
+    fn read_bytes(&self, path: &Path, regular_only: bool) -> Result<Vec<u8>, Box<BackendError>> {
         if self
             .read_guard
             .as_ref()
@@ -720,14 +732,21 @@ impl LocalToolFiles {
                 "read denied by permission policy",
             )));
         }
-        let mut file = self.open_read(path).map_err(map_local_io)?;
+        let map_error = |err| {
+            if regular_only && crate::anchored::is_unsupported_file_read(&err) {
+                BackendError::unsupported(err.to_string())
+            } else {
+                map_local_io(err)
+            }
+        };
+        let mut file = self.open_read(path, regular_only).map_err(map_error)?;
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut buf).map_err(map_local_io)?;
+        std::io::Read::read_to_end(&mut file, &mut buf).map_err(map_error)?;
         Ok(buf)
     }
 
     fn snapshot(&self, path: &Path) -> Result<TextSnapshot, Box<BackendError>> {
-        match self.read_bytes(path) {
+        match self.read_bytes(path, true) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|err| {
                     BackendError::unsupported(format!("file is not utf-8: {err}"))
@@ -879,7 +898,7 @@ impl FileBackend for LocalToolFiles {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
-        self.read_bytes(&path.logical_path)
+        self.read_bytes(&path.logical_path, false)
             .map_err(BackendError::from)
     }
 
