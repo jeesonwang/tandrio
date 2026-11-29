@@ -1127,6 +1127,10 @@ impl FileBackend for SplitReadBackend {
         self.edit.supports_conditional_create()
     }
 
+    fn matches_approved_create(&self, resolved: &PathIdentity, approved: &Path) -> bool {
+        self.edit.matches_approved_create(resolved, approved)
+    }
+
     async fn resolve_for_create(
         &self,
         path: &Path,

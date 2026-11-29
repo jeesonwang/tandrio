@@ -580,6 +580,17 @@ impl ToolContext {
             })?;
         self.check_resolved_path(path, &identity, &authority)?;
         self.check_write_intent(&identity.logical_path, create_only)?;
+        if create_only
+            && self
+                .write_guard
+                .as_ref()
+                .and_then(WritePathGuard::approved_target)
+                .is_some_and(|approved| !backend.matches_approved_create(&identity, approved))
+        {
+            return Err(BackendError::denied(
+                "resolved entry differs from the approved edit target; retry the edit",
+            ));
+        }
         let quarantine_path = identity.logical_path.clone();
         if workspace_mutations().is_quarantined(&authority, &quarantine_path) {
             return Err(BackendError::conflict(
@@ -756,6 +767,10 @@ impl LocalToolFiles {
 impl FileBackend for LocalToolFiles {
     fn supports_conditional_create(&self) -> bool {
         cfg!(unix)
+    }
+
+    fn matches_approved_create(&self, resolved: &PathIdentity, approved: &Path) -> bool {
+        resolved.verified == crate::paths::native_entry_identity(approved)
     }
 
     async fn resolve_for_create(

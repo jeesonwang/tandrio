@@ -296,6 +296,20 @@ impl FileBackend for NativeFileBackend {
         cfg!(unix)
     }
 
+    fn matches_approved_create(&self, resolved: &PathIdentity, approved: &Path) -> bool {
+        match self.pinned_root(approved) {
+            Ok(Some(root)) => {
+                // Pinned writes use the retained inode and the exact logical suffix.
+                resolved.logical_path == approved
+                    && root
+                        .entry_identity(approved)
+                        .is_ok_and(|key| key == resolved.verified)
+            }
+            Ok(None) => resolved.verified == crate::paths::native_entry_identity(approved),
+            Err(_) => false,
+        }
+    }
+
     async fn resolve_for_create(
         &self,
         path: &Path,
@@ -303,7 +317,11 @@ impl FileBackend for NativeFileBackend {
     ) -> BackendResult<PathIdentity> {
         Self::ensure_active(op)?;
         let logical_path = self.logical(path)?;
+        #[cfg(test)]
+        let _ = tests::CREATE_STAGE.try_with(|hook| hook(tests::CreateStage::Resolving));
         let verified = self.create_identity(&logical_path)?;
+        #[cfg(test)]
+        let _ = tests::CREATE_STAGE.try_with(|hook| hook(tests::CreateStage::Resolved));
         Ok(PathIdentity {
             authority: NATIVE_AUTHORITY.into(),
             namespace: self.workspace.namespace().into(),
@@ -476,6 +494,8 @@ impl FileBackend for NativeFileBackend {
         self.ensure_identity(path)?;
         let create_only = precondition == WritePrecondition::CreateIfAbsent;
         let lock_key = if create_only {
+            #[cfg(test)]
+            let _ = tests::CREATE_STAGE.try_with(|hook| hook(tests::CreateStage::Writing(path)));
             let key = self.create_identity(&path.logical_path)?;
             if key != path.verified {
                 return Err(BackendError::conflict(
@@ -815,6 +835,125 @@ mod tests {
                 .await
                 .is_err());
             assert!(!writable.join("unexpected").exists());
+        }
+    }
+
+    pub(super) enum CreateStage<'a> {
+        Resolving,
+        Resolved,
+        Writing(&'a PathIdentity),
+    }
+
+    tokio::task_local! {
+        pub(super) static CREATE_STAGE: Box<dyn Fn(CreateStage<'_>) + Send + Sync>;
+    }
+
+    #[tokio::test]
+    async fn conditional_create_rejects_transient_native_resolution_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let cwd = parent.join("workspace");
+        let first = parent.join("first");
+        let second = parent.join("second");
+        for root in [&cwd, &first, &second] {
+            fs::create_dir(root).unwrap();
+        }
+        let alias = parent.join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let logical = alias.join("note");
+        let policy = SessionPolicy {
+            writable_roots: vec![first.clone(), second.clone()],
+            enforce_workspace_boundary: true,
+            ..SessionPolicy::default()
+        };
+        let guard = WritePathGuard::from_policy(&policy, cwd.clone());
+        let approved = guard.target_identity(&logical).unwrap();
+        let workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+        let native = NativeFileBackend::new(workspace, policy, FileOpLock::new());
+        let ctx = crate::ToolContext::new(cwd, CancellationToken::new())
+            .with_files(std::sync::Arc::new(native))
+            .with_guards(None, Some(guard.with_approved_target(approved)));
+
+        let hook = move |stage: CreateStage<'_>| {
+            let target = match stage {
+                CreateStage::Resolving => parent.join("second"),
+                CreateStage::Resolved => parent.join("first"),
+                CreateStage::Writing(path) => {
+                    panic!(
+                        "unapproved entry reached native write_text: {}",
+                        path.verified
+                    )
+                }
+            };
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+        };
+        let result = CREATE_STAGE
+            .scope(
+                Box::new(hook),
+                ctx.commit_text(&logical, "new", WritePrecondition::CreateIfAbsent),
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind(), BackendErrorKind::Denied);
+        assert!(!first.join("note").exists());
+        assert!(!second.join("note").exists());
+    }
+
+    #[tokio::test]
+    async fn conditional_create_with_approval_uses_retained_pinned_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("workspace");
+        let retained = parent.join("retained");
+        fs::create_dir(&root).unwrap();
+        let native = backend(&root).with_pinned_roots().unwrap();
+        let path = root.join("note");
+        let guard = WritePathGuard::from_policy(&SessionPolicy::default(), root.clone());
+        let approved = guard.target_identity(&path).unwrap();
+        let ctx = crate::ToolContext::new(root.clone(), CancellationToken::new())
+            .with_files(std::sync::Arc::new(native))
+            .with_guards(None, Some(guard.with_approved_target(approved)));
+
+        fs::rename(&root, &retained).unwrap();
+        fs::create_dir(&root).unwrap();
+        ctx.commit_text(&path, "pinned", WritePrecondition::CreateIfAbsent)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(retained.join("note")).unwrap(), b"pinned");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn conditional_create_traverses_search_only_ancestor() {
+        struct RestorePermissions(PathBuf, fs::Permissions);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ancestor = dir.path().canonicalize().unwrap().join("search-only");
+        let root = ancestor.join("writable-root");
+        fs::create_dir_all(&root).unwrap();
+        let native = backend(&root);
+        let _restore = RestorePermissions(
+            ancestor.clone(),
+            fs::metadata(&ancestor).unwrap().permissions(),
+        );
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111)).unwrap();
+        let local = crate::ToolContext::new(root.clone(), CancellationToken::new());
+        let native = local.clone().with_files(std::sync::Arc::new(native));
+
+        for (name, ctx) in [("native", native), ("local", local)] {
+            let path = root.join(name);
+            assert!(ctx.is_absent_for_write(&path).await.unwrap());
+            ctx.commit_text(&path, "new", WritePrecondition::CreateIfAbsent)
+                .await
+                .unwrap();
+            assert!(!ctx.is_absent_for_write(&path).await.unwrap());
+            assert_eq!(fs::read(&path).unwrap(), b"new");
         }
     }
 

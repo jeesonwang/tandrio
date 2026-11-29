@@ -4383,6 +4383,35 @@ async fn client_editor_authority_ignores_host_symlinks() {
     rig.join_agent().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_split_native_create_compares_the_saved_approval_entry() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    let cwd = rig.cwd().canonicalize().unwrap();
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let caps = FsCaps::new(true, false).with_peer(rig.gateway().peer(), "sess-editor");
+    let split = select_file_backend(caps, &workspace, None).unwrap();
+    assert!(split.standalone_reader().is_some());
+    let approved = cwd.join("approved");
+    let selected = cwd.join("selected");
+    std::fs::create_dir(&approved).unwrap();
+    std::fs::create_dir(&selected).unwrap();
+    let guard = WritePathGuard::from_policy(&SessionPolicy::default(), cwd);
+    let saved = guard.target_identity(&approved.join("note")).unwrap();
+    let identity = split
+        .resolve_for_create(&selected.join("note"), &operation())
+        .await
+        .unwrap();
+
+    std::fs::remove_dir(&approved).unwrap();
+    std::os::unix::fs::symlink(&selected, &approved).unwrap();
+    assert!(split.matches_approved_create(&identity, &selected.join("note")));
+    assert!(!split.matches_approved_create(&identity, &saved));
+    assert!(!selected.join("note").exists());
+    rig.close_client().await;
+    rig.join_agent().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_split_reader_requires_disk_digest_match() {
     let flavor = ProtocolFlavor::V1;

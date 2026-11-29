@@ -608,15 +608,23 @@ impl PinnedRoot {
             }
             // Start at the filesystem root, then no-follow EVERY component of
             // the already canonical trusted path. Never open(path) at the end.
-            let mut dir = open_root_dir(Path::new("/"))?;
-            for component in path.components() {
+            let mut components = path.components().skip(1).peekable();
+            let open = |parent, name: &std::ffi::CStr, last| {
+                let access = if last {
+                    libc::O_RDONLY
+                } else {
+                    DIRECTORY_SEARCH
+                };
+                openat_dir_with_access(parent, name, access)
+            };
+            let mut dir = open(libc::AT_FDCWD, c"/", components.peek().is_none())?;
+            while let Some(component) = components.next() {
                 match component {
-                    Component::RootDir => {}
                     Component::Normal(name) => {
                         let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
                             io::Error::new(io::ErrorKind::InvalidInput, "invalid root component")
                         })?;
-                        dir = openat_dir(dir.as_raw_fd_unix(), &name)?;
+                        dir = open(dir.as_raw_fd_unix(), &name, components.peek().is_none())?;
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -1032,12 +1040,39 @@ fn open_root_dir(_root: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn openat_dir(dirfd: i32, name: &std::ffi::CStr) -> io::Result<File> {
+    openat_dir_with_access(dirfd, name, libc::O_RDONLY)
+}
+
+// Intermediate ancestors need search permission only. The final directory
+// keeps its ordinary read descriptor for operations that read directory data.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIRECTORY_SEARCH: libc::c_int = libc::O_PATH;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+const DIRECTORY_SEARCH: libc::c_int = libc::O_SEARCH;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))
+))]
+const DIRECTORY_SEARCH: libc::c_int = libc::O_RDONLY;
+
+#[cfg(unix)]
+fn openat_dir_with_access(
+    dirfd: i32,
+    name: &std::ffi::CStr,
+    access: libc::c_int,
+) -> io::Result<File> {
     use std::os::unix::io::{FromRawFd, OwnedFd};
     let fd = unsafe {
         libc::openat(
             dirfd,
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {

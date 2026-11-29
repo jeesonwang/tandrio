@@ -292,6 +292,13 @@ pub trait FileBackend: Send + Sync {
         self.resolve(path, FileIntent::Write, op).await
     }
 
+    /// Native writers compare the selected create entry with the path saved at approval,
+    /// without resolving that path again. Wrappers delegate to their edit authority.
+    /// Other authorities retain their logical-path checks and opaque verification tokens.
+    fn matches_approved_create(&self, _resolved: &PathIdentity, _approved: &Path) -> bool {
+        true
+    }
+
     /// Optional write-authorized absence check. It must neither follow the leaf nor read content.
     async fn is_absent_for_write(
         &self,

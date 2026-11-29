@@ -261,6 +261,10 @@ impl WritePathGuard {
         self
     }
 
+    pub(crate) fn approved_target(&self) -> Option<&Path> {
+        self.approved_target.as_deref()
+    }
+
     pub fn target_identity(&self, path: &Path) -> Result<PathBuf, String> {
         crate::paths::canonical_directory_entry(path).map_err(|err| err.to_string())
     }
