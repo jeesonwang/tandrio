@@ -214,6 +214,25 @@ impl ReadPathGuard {
         self.access(path, &ReadGuardPhase::Preview) == ReadPathAccess::Denied
     }
 
+    /// A prepared create is bound to a directory entry. A newly appeared
+    /// symlink must not hide a denial of that entry or its current target.
+    pub fn is_create_read_denied(&self, path: &Path, approved: Option<&Path>) -> bool {
+        let denies_entry = |path: &Path, cwd: &Path| {
+            matches!(
+                self.policy
+                    .evaluate_path_in_mode(path, cwd, RuleTool::Read, true)
+                    .verdict,
+                Some(PolicyVerdict::Deny(_))
+            )
+        };
+        denies_entry(path, &self.cwd)
+            || (!self.policy.uses_remote_paths()
+                && (approved.is_some_and(|entry| {
+                    canonicalize_nearest_existing(&self.cwd)
+                        .is_ok_and(|cwd| denies_entry(entry, &cwd))
+                }) || self.is_read_denied(path)))
+    }
+
     pub fn blocks_read(&self, path: &Path, phase: &ReadGuardPhase) -> bool {
         self.access(path, phase) != ReadPathAccess::Allowed
     }
@@ -582,7 +601,17 @@ impl PermissionPolicy {
     }
 
     fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
-        let canonical = if self.remote_paths {
+        self.evaluate_path_in_mode(path, cwd, tool, self.remote_paths)
+    }
+
+    fn evaluate_path_in_mode(
+        &self,
+        path: &Path,
+        cwd: &Path,
+        tool: RuleTool,
+        remote_paths: bool,
+    ) -> PolicyEvaluation {
+        let canonical = if remote_paths {
             None
         } else {
             canonicalize_nearest_existing(path).ok()
@@ -599,7 +628,7 @@ impl PermissionPolicy {
                 canonical.as_deref(),
                 &exact,
                 tool,
-                self.remote_paths,
+                remote_paths,
             )
         })
     }

@@ -450,11 +450,26 @@ pub async fn validate_edit_precondition(
     op: EditOpKind,
 ) -> Result<EditPrecondition, EditGuardError> {
     let policy_path = ctx.policy_path(path);
-    let create_only = op == EditOpKind::WriteFile
-        && ctx
-            .write_guard
-            .as_ref()
-            .is_some_and(crate::WritePathGuard::create_only);
+    let write_guard = ctx.write_guard.as_ref();
+    let create_only =
+        op == EditOpKind::WriteFile && write_guard.is_some_and(crate::WritePathGuard::create_only);
+    // A create prepared before Read was denied cannot reveal an existence
+    // conflict or switch to a confidential overwrite after approval.
+    if create_only
+        && ctx.read_guard.as_ref().is_some_and(|guard| {
+            guard.is_create_read_denied(
+                &policy_path,
+                write_guard.and_then(crate::WritePathGuard::approved_target),
+            )
+        })
+    {
+        if ctx.cancel.is_cancelled() {
+            return Err(EditGuardError::Backend(
+                BackendError::cancelled_before_start(),
+            ));
+        }
+        return Err(EditGuardError::BlockedRead);
+    }
     ctx.check_write_intent(&policy_path, create_only)
         .map_err(|error| EditGuardError::Backend(error.into()))?;
     // Preflight authorized creation. Revalidate absence at atomic publication

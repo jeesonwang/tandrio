@@ -50,7 +50,15 @@ pub(crate) fn open_regular_path(path: &Path, nofollow: bool) -> io::Result<File>
     }
     #[cfg(not(unix))]
     let _ = nofollow;
-    require_regular_file(options.open(path)?)
+    let opened = options.open(path);
+    #[cfg(unix)]
+    let opened = opened.map_err(|err| {
+        use std::os::unix::fs::FileTypeExt;
+        regular_open_error(err, || {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+        })
+    });
+    require_regular_file(opened?)
 }
 
 /// Open `path` without following a trailing symlink. Intermediate directory
@@ -539,18 +547,22 @@ fn dirent_kind(
 
 #[cfg(unix)]
 fn kind_from_stat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<AnchoredDirKind> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mode = st.st_mode & libc::S_IFMT;
-    Ok(match mode {
+    Ok(match file_type_from_stat(dirfd, name)? {
         libc::S_IFREG => AnchoredDirKind::File,
         libc::S_IFDIR => AnchoredDirKind::Directory,
         libc::S_IFLNK => AnchoredDirKind::Symlink,
         _ => AnchoredDirKind::Other,
     })
+}
+
+#[cfg(unix)]
+fn file_type_from_stat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<libc::mode_t> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.st_mode & libc::S_IFMT)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
@@ -607,6 +619,17 @@ pub(crate) fn is_unsupported_file_read(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory
     )
+}
+
+#[cfg(unix)]
+fn regular_open_error(err: io::Error, is_socket: impl FnOnce() -> bool) -> io::Error {
+    // Linux can reject a Unix socket before returning a descriptor. ENXIO
+    // can also signal a real I/O error, so classify only a confirmed socket.
+    if err.raw_os_error() == Some(libc::ENXIO) && is_socket() {
+        io::Error::new(io::ErrorKind::Unsupported, "not a regular file")
+    } else {
+        err
+    }
 }
 
 #[cfg(unix)]
@@ -1136,7 +1159,15 @@ fn openat_file(parent: &File, leaf: &std::ffi::CStr, mode: OpenMode) -> io::Resu
     };
     let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags, 0o600) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        return Err(if matches!(mode, OpenMode::ReadRegular) {
+            regular_open_error(err, || {
+                file_type_from_stat(parent.as_raw_fd(), leaf)
+                    .is_ok_and(|kind| kind == libc::S_IFSOCK)
+            })
+        } else {
+            err
+        });
     }
     Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
@@ -1406,6 +1437,24 @@ pub(crate) mod fault {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_open_distinguishes_socket_enxio_from_other_io_errors() {
+        let enxio = || io::Error::from_raw_os_error(libc::ENXIO);
+        assert!(is_unsupported_file_read(&regular_open_error(
+            enxio(),
+            || true
+        )));
+        let ordinary = regular_open_error(enxio(), || false);
+        assert_eq!(ordinary.raw_os_error(), Some(libc::ENXIO));
+        assert!(!is_unsupported_file_read(&ordinary));
+        let eio = regular_open_error(io::Error::from_raw_os_error(libc::EIO), || {
+            panic!("only a potential socket error should need an entry probe")
+        });
+        assert_eq!(eio.raw_os_error(), Some(libc::EIO));
+        assert!(!is_unsupported_file_read(&eio));
+    }
 
     #[test]
     fn write_after_parent_symlink_swap_does_not_escape() {

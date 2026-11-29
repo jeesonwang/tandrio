@@ -294,7 +294,25 @@ async fn rewind_rebuilds_only_committed_surviving_evidence() {
 #[tokio::test]
 async fn cold_resume_skips_a_read_target_replaced_by_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path();
+    cold_resume_skips_non_regular_target(dir.path(), |path| std::fs::create_dir(path).unwrap())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_resume_skips_a_read_target_replaced_by_unix_socket() {
+    // Keep the workspace short enough for the Unix socket address limit.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    cold_resume_skips_non_regular_target(dir.path(), |path| {
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    })
+    .await;
+}
+
+async fn cold_resume_skips_non_regular_target(
+    cwd: &std::path::Path,
+    replace_target: impl FnOnce(&std::path::Path),
+) {
     let changed = cwd.join("changed");
     let retained = cwd.join("retained");
     std::fs::write(&changed, "before").unwrap();
@@ -318,7 +336,8 @@ async fn cold_resume_skips_a_read_target_replaced_by_directory() {
     first.shutdown().await.unwrap();
     chat.shutdown_history().await.unwrap();
     std::fs::remove_file(&changed).unwrap();
-    std::fs::create_dir(&changed).unwrap();
+    replace_target(&changed);
+    let replacement_type = std::fs::symlink_metadata(&changed).unwrap().file_type();
 
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let resumed = scripted_session(
@@ -332,7 +351,10 @@ async fn cold_resume_skips_a_read_target_replaced_by_directory() {
     prompt(&resumed, "after", "update the unchanged file").await;
     assert_tool(&chat, "update", Succeeded, "wrote").await;
     assert_eq!(std::fs::read_to_string(&retained).unwrap(), "updated");
-    assert!(changed.is_dir());
+    assert_eq!(
+        std::fs::symlink_metadata(changed).unwrap().file_type(),
+        replacement_type
+    );
 }
 
 #[tokio::test]

@@ -1711,7 +1711,7 @@ impl Coordinator<'_> {
                 let Some((key, editor)) = current.edit_keys(self.ctx, tools, reads) else {
                     break;
                 };
-                let Ok(admission) = classify_call(&current.call, self.ctx, tools) else {
+                let Ok(admission) = classify_call(&current.call, self.ctx, tools, None) else {
                     break;
                 };
                 if !admission.automatic(self.ctx, &current.call.name) {
@@ -2143,6 +2143,7 @@ fn classify_call(
     call: &ToolCall,
     ctx: &TurnCtx,
     tools: &tools::ToolSnapshot,
+    execution_policy: Option<SessionPolicy>,
 ) -> Result<CallAdmission, Box<ExecutedCall>> {
     let args = parse_tool_arguments(&call.arguments).map_err(|message| {
         Box::new(ExecutedCall::terminal(
@@ -2174,7 +2175,8 @@ fn classify_call(
     let accesses = prepared.accesses;
     let standalone_read =
         call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
-    let effective_policy = operation_policy(ctx, standalone_read);
+    let effective_policy =
+        execution_policy.unwrap_or_else(|| operation_policy(ctx, standalone_read));
     let logical = effective_policy.policy.uses_remote_paths();
     let (evaluated, denied) =
         evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
@@ -2268,7 +2270,7 @@ async fn preflight_one(
     if !published {
         return Preflight::Cancelled;
     }
-    let admission = match classify_call(call, ctx, tools) {
+    let admission = match classify_call(call, ctx, tools, None) {
         Ok(admission) => admission,
         Err(result) => return Preflight::Ready(*result),
     };
@@ -2444,10 +2446,29 @@ async fn execute_prepared(
     }
 
     let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
+    let create_policy = prepared
+        .create_only
+        .then(|| operation_policy(&ctx, standalone));
+    if let Some(policy) = &create_policy {
+        let guard = ReadPathGuard::from_policy(policy, ctx.cwd.clone());
+        // Reject before edit admission can report a boundary error for a
+        // target that appeared while approval or the execution lock was pending.
+        if prepared.accesses.iter().any(|access| {
+            matches!(access, ToolAccess::Edit(path)
+                if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
+        }) {
+            return ExecutedCall::from_result(
+                &name,
+                tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
+                &prepared.origin,
+                &prepared.args,
+            );
+        }
+    }
     let (effective_policy, evaluated) = if prepared.automatic_only {
         // Async preview and lock acquisition can outlive an automatic grant.
         // Use one fresh classification for authorization and exact read scopes.
-        let admission = match classify_call(&prepared.call, &ctx, &tools) {
+        let admission = match classify_call(&prepared.call, &ctx, &tools, create_policy) {
             Ok(admission) => admission,
             Err(result) => return *result,
         };
@@ -2456,7 +2477,7 @@ async fn execute_prepared(
         }
         (admission.effective_policy, admission.evaluated)
     } else {
-        let effective_policy = operation_policy(&ctx, standalone);
+        let effective_policy = create_policy.unwrap_or_else(|| operation_policy(&ctx, standalone));
         let (_, denied) =
             evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
         if let Some(reason) = denied {
@@ -4395,6 +4416,7 @@ pub(super) mod tests {
         grants: Mutex<Vec<PermissionGrant>>,
         decisions: Mutex<VecDeque<PermissionDecision>>,
         seen: Mutex<Vec<(String, String)>>,
+        before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl ScriptedPermission {
@@ -4405,6 +4427,7 @@ pub(super) mod tests {
                 grants: Mutex::new(Vec::new()),
                 decisions: Mutex::new(decisions.into_iter().collect()),
                 seen: Mutex::new(Vec::new()),
+                before_reply: Mutex::new(None),
             }
         }
     }
@@ -4421,6 +4444,10 @@ pub(super) mod tests {
                 .lock()
                 .expect("scripted permission seen")
                 .push((name.to_string(), summary.to_string()));
+            let before_reply = self.before_reply.lock().unwrap().take();
+            if let Some(before_reply) = before_reply {
+                before_reply();
+            }
             self.decisions
                 .lock()
                 .expect("scripted permission decisions")
@@ -5328,6 +5355,89 @@ pub(super) mod tests {
                 "{name} {args}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_waiting_for_permission_stops_when_read_becomes_denied() {
+        let mut outcomes = Vec::new();
+        for (appears, symlink) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let target = cwd.join("target");
+            let outside = tempfile::tempdir().unwrap();
+            let external = outside.path().join("external");
+            std::fs::write(&external, "external").unwrap();
+            let live = Arc::new(std::sync::RwLock::new(empty_policy()));
+            let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
+            let (mut ctx, chat) = turn_ctx(cwd, permission.clone(), empty_policy()).await;
+            ctx.live_root_policy = Some(live.clone());
+            *permission.before_reply.lock().unwrap() = Some(Box::new({
+                let target = target.clone();
+                let external = external.clone();
+                move || {
+                    assert!(!target.exists());
+                    live.write().unwrap().policy = PermissionPolicy::compile(&[PermissionRule {
+                        action: RuleAction::Deny,
+                        tool: RuleTool::Read,
+                        pattern: Some("**/target".into()),
+                    }])
+                    .unwrap();
+                    if symlink {
+                        std::os::unix::fs::symlink(external, &target).unwrap();
+                    } else if appears {
+                        std::fs::write(&target, "external").unwrap();
+                    }
+                }
+            }));
+
+            run_tool_calls(
+                vec![tool_call(
+                    "create",
+                    "write_file",
+                    r#"{"path":"target","content":"agent"}"#,
+                )],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            let history = chat.items().await.unwrap();
+            let result = history
+                .iter()
+                .find_map(|item| match item {
+                    ConversationItem::ToolResult(result) if result.tool_call_id == "create" => {
+                        Some(result)
+                    }
+                    _ => None,
+                })
+                .expect("prepared create result");
+            outcomes.push((
+                result.outcome,
+                result.content.clone(),
+                result.display.clone(),
+            ));
+            let requested = permission.seen.lock().unwrap();
+            assert_eq!(requested.len(), 1);
+            assert_eq!(requested[0].0, "write_file");
+            if appears {
+                assert_eq!(std::fs::read(&target).unwrap(), b"external");
+                assert_eq!(target.is_symlink(), symlink);
+            } else {
+                assert!(!target.exists(), "{result:?}");
+            }
+            assert_eq!(std::fs::read(&external).unwrap(), b"external");
+        }
+        assert!(
+            outcomes.windows(2).all(|pair| pair[0] == pair[1]),
+            "{outcomes:?}"
+        );
+        let (outcome, content, display) = &outcomes[0];
+        assert_eq!(*outcome, Some(protocol::InvocationOutcome::Denied));
+        assert!(
+            content.contains("read denied by permission policy"),
+            "{content}"
+        );
+        assert!(display.is_none());
     }
 
     #[tokio::test]
