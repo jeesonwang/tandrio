@@ -4527,7 +4527,7 @@ async fn acp_split_reader_requires_disk_digest_match() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() {
+async fn client_and_mcp_missing_target_creates_when_absent_and_guards_existing() {
     for (flavor, namespace, configured_mcp) in [
         (ProtocolFlavor::V1, "native", false),
         (ProtocolFlavor::V2, "guarded-mcp-workspace", true),
@@ -4557,6 +4557,7 @@ async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() 
         }
         assert!(rig.initialize().await.get("result").is_some());
         let session = rig.open_session().await;
+        let raw_path = rig.cwd().join("missing.txt");
         let path = rig.cwd().canonicalize().unwrap().join("missing.txt");
         let editor = Editor::new();
         assert!(!path.exists());
@@ -4570,46 +4571,72 @@ async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() 
             || {},
         )
         .await;
+        assert_live_file_result(&rig, &session, "create", Succeeded, "wrote").await;
+        assert_eq!(asks, 1);
+        assert_eq!(fs_count(&rig, "session/request_permission"), 1);
         if native {
-            assert_live_file_result(&rig, &session, "create", Succeeded, "wrote").await;
             assert_eq!(std::fs::read(&path).unwrap(), b"new bytes");
-        } else {
-            assert_live_file_result(
-                &rig,
-                &session,
-                "create",
-                Failed,
-                "cannot atomically create a file",
-            )
-            .await;
+            assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
+            assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
+            assert!(editor.files.lock().unwrap().is_empty());
+        } else if configured_mcp {
+            assert_eq!(
+                mcp.text(&path).or_else(|| mcp.text(&raw_path)).as_deref(),
+                Some("new bytes")
+            );
             assert!(!path.exists());
-        }
-        assert_eq!(asks, usize::from(native));
-        assert_eq!(
-            fs_count(&rig, "session/request_permission"),
-            usize::from(native)
-        );
-        assert_eq!(
-            fs_count(&rig, "fs/read_text_file"),
-            usize::from(flavor == ProtocolFlavor::V1)
-        );
-        assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
-        assert!(editor.files.lock().unwrap().is_empty());
-        let methods = mcp.calls();
-        if configured_mcp {
+            let methods = mcp.calls();
             assert!(
                 methods.iter().any(|method| method == "workspace/read"),
                 "{methods:?}"
             );
+            assert!(
+                methods.iter().any(|method| method == "workspace/revision"),
+                "{methods:?}"
+            );
+            assert!(
+                methods.iter().any(|method| method == "workspace/write"),
+                "{methods:?}"
+            );
         } else {
-            assert!(methods.is_empty(), "{methods:?}");
+            assert_eq!(editor.text(&path), "new bytes");
+            assert!(!path.exists());
+            assert!(fs_count(&rig, "fs/read_text_file") >= 2);
+            assert_eq!(fs_count(&rig, "fs/write_text_file"), 1);
         }
-        assert!(
-            !methods.iter().any(|method| method == "workspace/write"),
-            "{methods:?}"
-        );
-        assert_eq!(mcp.text(&path), None);
         rig.close_client().await;
         rig.join_agent().await;
     }
+
+    // If a client file appears between preflight (missing) and write_text (CreateIfAbsent),
+    // the write must conflict instead of silently overwriting unread content.
+    let (mut rig, _) = live_file_rig(
+        ProtocolFlavor::V1,
+        "native",
+        true,
+        true,
+        vec![vec![live_write("create-raced", "raced.txt", "new bytes")]],
+    )
+    .await;
+    assert!(rig.initialize().await.get("result").is_some());
+    let session = rig.open_session().await;
+    let raced_path = rig.cwd().canonicalize().unwrap().join("raced.txt");
+    let editor = Editor::new();
+    let asks = live_file_prompt(
+        &mut rig,
+        &editor,
+        ProtocolFlavor::V1,
+        &session,
+        "create raced file",
+        || {
+            editor.insert(&raced_path, "appeared concurrently");
+        },
+    )
+    .await;
+    assert_eq!(asks, 1);
+    assert_live_file_result(&rig, &session, "create-raced", Failed, "already exists").await;
+    assert_eq!(editor.text(&raced_path), "appeared concurrently");
+    assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
+    rig.close_client().await;
+    rig.join_agent().await;
 }

@@ -377,6 +377,7 @@ struct PreparedCall {
 
 struct ExecutedCall {
     evidence: Option<FileReadEvidence>,
+    local_cache: Option<tools::LocalReadCache>,
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
@@ -398,6 +399,7 @@ impl ExecutedCall {
         let preview = preview.to_string();
         Self {
             evidence: None,
+            local_cache: None,
             ok: outcome == InvocationOutcome::Succeeded,
             outcome,
             summary: content.clone(),
@@ -459,8 +461,10 @@ impl ExecutedCall {
         .then_some(result.file_read_evidence)
         .flatten()
         .filter(FileReadEvidence::fits_display_metadata);
+        let local_cache = evidence.as_ref().and(result.local_cache);
         let mut executed = Self {
             evidence,
+            local_cache,
             ok: result.ok,
             outcome: result.outcome,
             content,
@@ -1670,6 +1674,18 @@ impl Coordinator<'_> {
                     .and_then(|result| result.evidence.as_ref())
                 {
                     reads.state.apply(proof);
+                    if let Some(cache) = slot
+                        .outcome
+                        .as_ref()
+                        .and_then(|result| result.local_cache.as_ref())
+                    {
+                        reads.state.set_local_cache(
+                            &cache.key,
+                            cache.digest,
+                            cache.local_stat,
+                            cache.revision.clone(),
+                        );
+                    }
                 }
                 slot.applied = true;
             }
@@ -1900,6 +1916,7 @@ impl Coordinator<'_> {
         self.slots[index].finished = true;
         if !self.slots[index].selected_call_matches {
             executed.evidence = None;
+            executed.local_cache = None;
         }
         debug_assert_eq!(
             executed.ok,
@@ -2309,6 +2326,13 @@ async fn preflight_one(
         let op = if registered.tool.id() == "write_file" {
             EditOpKind::WriteFile
         } else {
+            if args.get("old_string").and_then(serde_json::Value::as_str) == Some("") {
+                return Preflight::Ready(ExecutedCall::terminal(
+                    &call.name,
+                    InvocationOutcome::Failed,
+                    "old_string must not be empty; use write_file to replace the whole file",
+                ));
+            }
             EditOpKind::SearchReplace
         };
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
@@ -2792,11 +2816,27 @@ async fn persist_slots(
                     .is_some_and(|prior| prior.digest == *before_digest)
                 {
                     committed.apply(proof);
+                    if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
+                        committed.set_local_cache(
+                            &cache.key,
+                            cache.digest,
+                            cache.local_stat,
+                            cache.revision.clone(),
+                        );
+                    }
                 } else {
                     committed.remove(key);
                 }
             } else {
                 committed.apply(proof);
+                if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
+                    committed.set_local_cache(
+                        &cache.key,
+                        cache.digest,
+                        cache.local_stat,
+                        cache.revision.clone(),
+                    );
+                }
             }
         }
         drop(publication);

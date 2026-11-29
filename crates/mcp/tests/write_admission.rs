@@ -60,6 +60,9 @@ impl McpMessageTransport for Transport {
             "workspace/read" if matches!(self.behavior, Behavior::MissingTarget) => {
                 Ok(json!({"missing":true}))
             }
+            "workspace/revision" if matches!(self.behavior, Behavior::MissingTarget) => {
+                Ok(json!({"missing":true}))
+            }
             "workspace/revision" => {
                 if matches!(self.behavior, Behavior::BlockRevision) {
                     self.entered.notify_one();
@@ -907,44 +910,95 @@ async fn legacy_success_receipt_cannot_clear_another_concurrent_unknown() {
 }
 
 #[tokio::test]
-async fn client_and_mcp_missing_target_without_conditional_create_is_rejected() {
+async fn client_and_mcp_missing_target_supports_conditional_create_and_guards_existing() {
     use tools::{
-        validate_edit_precondition, EditGuardError, EditOpKind, FileReadPathMode, FileReadState,
+        validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition,
+        FileReadPathMode, FileReadState,
     };
 
-    let namespace = "missing-without-create";
+    let namespace = "missing-with-create";
     let path = "/workspace/new.txt";
-    let transport = Arc::new(Transport::new(
-        Behavior::MissingTarget,
-        "unexpected-receipt",
-    ));
-    let backend = backend(namespace, transport.clone());
+    let transport = Arc::new(Transport::new(Behavior::MissingTarget, "created-receipt"));
+    let backend_with_check = backend(namespace, transport.clone());
+    assert!(backend_with_check.supports_conditional_create());
     let ctx = ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
-        .with_files(backend.clone())
+        .with_files(backend_with_check.clone())
         .with_file_reads(FileReadPathMode::Logical, FileReadState::default());
-    let err =
+    let checked =
         validate_edit_precondition(&ctx, PathBuf::from(path).as_path(), EditOpKind::WriteFile)
             .await
-            .unwrap_err();
-    assert!(matches!(
-        &err,
-        EditGuardError::Backend(err) if err.kind() == BackendErrorKind::Unsupported
-    ));
-    assert!(
-        err.to_string().contains("cannot atomically create a file"),
-        "{err}"
-    );
-    assert_eq!(transport.writes.load(Ordering::SeqCst), 0);
-
-    let err = backend
+            .unwrap();
+    assert_eq!(checked, EditPrecondition::Missing);
+    let receipt = backend_with_check
         .write_text(
             &identity(namespace, path),
-            "unexpected bytes",
+            "created bytes",
             WritePrecondition::CreateIfAbsent,
             &operation("missing-target"),
         )
         .await
+        .unwrap();
+    assert_eq!(receipt.operation_id, "created-receipt");
+    assert_eq!(transport.writes.load(Ordering::SeqCst), 1);
+
+    // If the target already exists at write time, CreateIfAbsent fails with Conflict.
+    let existing_transport = Arc::new(Transport::new(Behavior::FailWrite, "unexpected"));
+    let existing_backend = backend("existing-target", existing_transport.clone());
+    let conflict = existing_backend
+        .write_text(
+            &identity("existing-target", path),
+            "overwrite",
+            WritePrecondition::CreateIfAbsent,
+            &operation("existing-target"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.kind(), BackendErrorKind::Conflict);
+    assert_eq!(existing_transport.writes.load(Ordering::SeqCst), 0);
+
+    // Without either revision_method or read_method, conditional create is unsupported.
+    let unguarded_binding = McpWorkspaceBinding::new(
+        "missing-without-create",
+        "",
+        "workspace/write",
+        "workspace/list",
+        "workspace/binary",
+        "workspace/metadata",
+        "",
+    );
+    let unguarded_transport = Arc::new(Transport::new(Behavior::MissingTarget, "unexpected"));
+    let unguarded_backend = Arc::new(McpWorkspaceBackend::new(
+        unguarded_binding,
+        unguarded_transport.clone(),
+        McpSource {
+            server: "workspace-test".into(),
+            session_id: "session-1".into(),
+        },
+    ));
+    assert!(!unguarded_backend.supports_conditional_create());
+    let unguarded_ctx = ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+        .with_files(unguarded_backend.clone())
+        .with_file_reads(FileReadPathMode::Logical, FileReadState::default());
+    let err = validate_edit_precondition(
+        &unguarded_ctx,
+        PathBuf::from(path).as_path(),
+        EditOpKind::WriteFile,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        &err,
+        EditGuardError::Backend(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    let err = unguarded_backend
+        .write_text(
+            &identity("missing-without-create", path),
+            "unexpected bytes",
+            WritePrecondition::CreateIfAbsent,
+            &operation("missing-without-create"),
+        )
+        .await
         .unwrap_err();
     assert_eq!(err.kind(), BackendErrorKind::Unsupported);
-    assert_eq!(transport.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(unguarded_transport.writes.load(Ordering::SeqCst), 0);
 }

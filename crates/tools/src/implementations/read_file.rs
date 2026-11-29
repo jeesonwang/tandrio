@@ -74,13 +74,15 @@ impl Tool for ReadFileTool {
         if let Some(observer) = ctx.snapshot.as_ref() {
             let _ = observer.capture_read(&ctx.cwd, &args.target_file);
         }
-        let bytes = match ctx.read_binary_snapshot(&path).await {
-            Ok(bytes) => bytes,
+        let (bytes, revision) = match ctx.read_binary_snapshot(&path).await {
+            Ok(bytes) => (bytes, None),
             // A client text file has no binary proof. Read the same backend's
             // text, which is the unsaved editor buffer when the client offers it.
             Err(err) if err.kind() == crate::BackendErrorKind::Unsupported => {
                 match ctx.read_text_snapshot(&path).await {
-                    Ok(crate::TextSnapshot::Present { text, .. }) => text.into_bytes(),
+                    Ok(crate::TextSnapshot::Present { text, revision }) => {
+                        (text.into_bytes(), Some(revision))
+                    }
                     Ok(crate::TextSnapshot::Missing) => {
                         return failed_read(
                             &path,
@@ -97,6 +99,7 @@ impl Tool for ReadFileTool {
         if image_magic(&bytes) {
             return image_read_result(ctx, &args.target_file, &bytes);
         }
+        let raw_bytes_len = bytes.len() as u64;
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(err) => {
@@ -106,7 +109,7 @@ impl Tool for ReadFileTool {
                 )
             }
         };
-        text_read_result(ctx, &args, &path, &text)
+        text_read_result(ctx, &args, &path, &text, raw_bytes_len, revision)
     }
 }
 
@@ -123,6 +126,8 @@ fn text_read_result(
     args: &ReadFileArgs,
     path: &std::path::Path,
     text: &str,
+    raw_bytes_len: u64,
+    revision: Option<crate::TextRevision>,
 ) -> ToolRunResult {
     let lines: Vec<_> = text.lines().collect();
     let total = lines.len() as i64;
@@ -164,6 +169,17 @@ fn text_read_result(
             covered_range: (start < end).then_some(start + 1..=end),
             truncated_for_context: prompt_text.len() > MAX_DISPLAY_BYTES,
         });
+    let local_cache = evidence.as_ref().and_then(|ev| {
+        ctx.is_local_native_file_io().then(|| crate::LocalReadCache {
+            key: ev.key().clone(),
+            digest: match ev {
+                crate::FileReadEvidence::Read { digest, .. } => *digest,
+                _ => unreachable!("read evidence must be Read"),
+            },
+            local_stat: crate::local_stat_if_matching_len(path, raw_bytes_len),
+            revision,
+        })
+    });
 
     ToolRunResult::new(
         true,
@@ -171,6 +187,7 @@ fn text_read_result(
         format!("{display_path} ({range} of {total})"),
     )
     .with_file_read_evidence(evidence)
+    .with_local_read_cache(local_cache)
     .with_display(ToolDisplayData::Read(ReadDisplay {
         path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
         start_line,

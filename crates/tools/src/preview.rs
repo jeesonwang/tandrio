@@ -302,7 +302,8 @@ async fn search_replace_edit(
         Some(EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite) => {
             return Err(format!("{file_path}: permission denied"))
         }
-        Some(EditPrecondition::Untracked) | None => match ctx.read_text_snapshot(&path).await {
+        Some(EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. }) | None => {
+            match ctx.read_text_snapshot(&path).await {
             Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
             Ok(TextSnapshot::Missing) => {
                 return Err(format!("{file_path}: failed to read: not found"))
@@ -316,7 +317,8 @@ async fn search_replace_edit(
                     err.user_message()
                 ))
             }
-        },
+        }
+        }
     };
     let count = src.matches(&old_string).count();
     if count == 0 {

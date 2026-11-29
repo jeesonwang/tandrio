@@ -58,7 +58,9 @@ pub enum TextSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WritePrecondition {
     None,
-    /// Publish a new file only when its directory entry is still absent.
+    /// Publish a new file only when it is still absent. Native backends enforce
+    /// this atomically (`WriteGuarantee::Atomic`); client/remote backends enforce
+    /// it via locked pre-write absence recheck (`WriteGuarantee::BestEffort`).
     CreateIfAbsent,
     /// Same-origin recheck before a best-effort write. Not compare-and-swap.
     CheckRevision(TextRevision),
@@ -278,7 +280,8 @@ pub trait FileBackend: Send + Sync {
         "native".into()
     }
 
-    /// Whether this authority can publish a file without replacing a concurrent creator.
+    /// Whether this authority supports [`WritePrecondition::CreateIfAbsent`] (atomic on native
+    /// filesystems; locked pre-write absence recheck on client/remote backends).
     fn supports_conditional_create(&self) -> bool {
         false
     }

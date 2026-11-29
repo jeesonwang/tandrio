@@ -44,10 +44,58 @@ impl Tool for WriteFileTool {
             Err(error) => return error.tool_result("write_file failed"),
         };
         let (kind, precondition) = match checked {
-            EditPrecondition::Verified { revision, .. } => (
+            EditPrecondition::Verified { revision, .. }
+            | EditPrecondition::VerifiedUnchanged {
+                revision: Some(revision),
+            } => (
                 Some(EditKind::Update),
                 WritePrecondition::CheckRevision(revision),
             ),
+            EditPrecondition::VerifiedUnchanged { revision: None } => {
+                match ctx.read_text_snapshot(&path).await {
+                    Ok(TextSnapshot::Present { text, revision }) => {
+                        if let Some(reads) = &ctx.file_reads {
+                            let Some(key) = ctx.file_read_key(&path) else {
+                                return EditGuardError::Backend(crate::BackendError::denied(
+                                    "use a path without '..' for a tracked edit with the local file backend",
+                                ))
+                                .tool_result("write_file failed");
+                            };
+                            if reads
+                                .get(&key)
+                                .is_none_or(|base| base.digest != crate::file_read_digest(&text))
+                            {
+                                return EditGuardError::Stale.tool_result("write_file failed");
+                            }
+                        }
+                        (
+                            Some(EditKind::Update),
+                            WritePrecondition::CheckRevision(revision),
+                        )
+                    }
+                    Ok(TextSnapshot::Missing) => {
+                        (Some(EditKind::Create), WritePrecondition::CreateIfAbsent)
+                    }
+                    Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                        return ToolRunResult::from_outcome(
+                            protocol::InvocationOutcome::Cancelled,
+                            "cancelled",
+                            "write_file failed",
+                        );
+                    }
+                    Err(err) => {
+                        return ToolRunResult::new(
+                            false,
+                            format!(
+                                "failed to read {}: {}",
+                                path.display(),
+                                err.user_message()
+                            ),
+                            "write_file failed",
+                        )
+                    }
+                }
+            }
             EditPrecondition::Missing => {
                 (Some(EditKind::Create), WritePrecondition::CreateIfAbsent)
             }
@@ -72,7 +120,11 @@ impl Tool for WriteFileTool {
                             (Some(EditKind::Create), WritePrecondition::None)
                         }
                         Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                            return ToolRunResult::new(false, "cancelled", "write_file failed");
+                            return ToolRunResult::from_outcome(
+                                protocol::InvocationOutcome::Cancelled,
+                                "cancelled",
+                                "write_file failed",
+                            );
                         }
                         Err(err) => {
                             return ToolRunResult::new(
@@ -98,6 +150,7 @@ impl Tool for WriteFileTool {
         let key = ctx.file_read_key(&path);
         let token = ctx.observe_change_before(&path).await;
         let mut evidence = None;
+        let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let mut write_result = match commit_ctx
             .commit_text(&path, &args.content, precondition)
@@ -114,10 +167,31 @@ impl Tool for WriteFileTool {
                             total_lines: args.content.lines().count(),
                         })
                 });
+                if let Some(FileReadEvidence::Write { key, digest, .. }) = &evidence {
+                    if ctx.is_local_native_file_io() && !receipt.after_invalid {
+                        let revision = match &receipt.after {
+                            Some(TextSnapshot::Present { revision, .. }) => Some(revision.clone()),
+                            _ => None,
+                        };
+                        local_cache = Some(crate::LocalReadCache {
+                            key: key.clone(),
+                            digest: *digest,
+                            local_stat: crate::local_stat_if_matching_len(
+                                &path,
+                                args.content.len() as u64,
+                            ),
+                            revision,
+                        });
+                    }
+                }
                 Ok(())
             }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                return ToolRunResult::new(false, "cancelled", "write_file failed");
+                return ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    "cancelled",
+                    "write_file failed",
+                );
             }
             Err(err) => {
                 if err.kind() == BackendErrorKind::Denied {
@@ -146,6 +220,7 @@ impl Tool for WriteFileTool {
             format!("{} ({n} lines)", args.path),
         )
         .with_file_read_evidence(evidence)
+        .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.path, MAX_DISPLAY_BYTES),
             kind: kind.unwrap_or(EditKind::Update),

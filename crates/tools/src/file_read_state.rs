@@ -72,6 +72,91 @@ impl FileReadKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFileStat {
+    pub mtime: std::time::SystemTime,
+    pub len: u64,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReadCache {
+    pub key: FileReadKey,
+    pub digest: [u8; 32],
+    pub local_stat: Option<LocalFileStat>,
+    pub revision: Option<TextRevision>,
+}
+
+pub fn local_stat_if_matching_len(path: &Path, expected_len: u64) -> Option<LocalFileStat> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_len {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(LocalFileStat {
+            mtime: meta.modified().ok()?,
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        });
+    }
+    #[cfg(not(unix))]
+    Some(LocalFileStat {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+fn has_ambiguous_local_parent_traversal(cwd: &Path, path: &Path) -> bool {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    if !joined
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    if joined.file_name().is_none() {
+        return true;
+    }
+    let Some(parent) = joined.parent() else {
+        return true;
+    };
+    let mut cur = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            std::path::Component::RootDir => cur.push(std::path::Component::RootDir.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => cur.push(part),
+            std::path::Component::ParentDir => {
+                // Reject if the directory being popped is a symlink, missing, or root.
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return true;
+                };
+                if !meta.is_dir() || !cur.pop() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn admissible_track_key(
     cwd: &Path,
     workspace: Option<&WorkspaceIdentity>,
@@ -79,12 +164,7 @@ pub fn admissible_track_key(
     path: &Path,
     native_fallback: bool,
 ) -> Option<FileReadKey> {
-    if native_fallback
-        && cwd
-            .join(path)
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
+    if native_fallback && has_ambiguous_local_parent_traversal(cwd, path) {
         return None;
     }
     Some(track_key(cwd, workspace, mode, path))
@@ -207,6 +287,8 @@ pub struct FileReadEntry {
     pub total_lines: usize,
     pub covered_lines: Vec<RangeInclusive<usize>>,
     pub full_read: bool,
+    pub local_stat: Option<LocalFileStat>,
+    pub revision: Option<TextRevision>,
     lru_stamp: u64,
 }
 
@@ -217,6 +299,8 @@ impl FileReadEntry {
             total_lines,
             covered_lines: Vec::new(),
             full_read: false,
+            local_stat: None,
+            revision: None,
             lru_stamp: 0,
         }
     }
@@ -329,6 +413,24 @@ impl FileReadState {
         *self.inner.lock().expect("file read state") = FileReadStateInner { entries, stamp };
     }
 
+    pub fn set_local_cache(
+        &self,
+        key: &FileReadKey,
+        digest: [u8; 32],
+        local_stat: Option<LocalFileStat>,
+        revision: Option<TextRevision>,
+    ) {
+        let mut inner = self.inner.lock().expect("file read state");
+        if let Some(entry) = inner.entries.get_mut(key) {
+            if entry.digest == digest {
+                entry.local_stat = local_stat;
+                if revision.is_some() {
+                    entry.revision = revision;
+                }
+            }
+        }
+    }
+
     pub fn apply(&self, evidence: &FileReadEvidence) {
         let mut inner = self.inner.lock().expect("file read state");
         let key = evidence.key();
@@ -403,6 +505,9 @@ pub enum EditPrecondition {
     ConfidentialWrite,
     DeferredReadApproval,
     Missing,
+    VerifiedUnchanged {
+        revision: Option<TextRevision>,
+    },
     Verified {
         text: String,
         revision: TextRevision,
@@ -419,6 +524,10 @@ pub enum EditGuardError {
     IncompleteCoverage,
     #[error("read denied by permission policy")]
     BlockedRead,
+    #[error(
+        "read denied by Read Ask policy: write_file cannot re-verify this file without read approval; use search_replace instead"
+    )]
+    WriteRequiresReadApproval,
     #[error("{}", .0.user_message())]
     Backend(#[source] BackendError),
 }
@@ -426,7 +535,9 @@ pub enum EditGuardError {
 impl EditGuardError {
     pub fn tool_result(&self, summary: &str) -> crate::ToolRunResult {
         let outcome = match self {
-            Self::BlockedRead => protocol::InvocationOutcome::Denied,
+            Self::BlockedRead | Self::WriteRequiresReadApproval => {
+                protocol::InvocationOutcome::Denied
+            }
             Self::Backend(error) if error.kind() == crate::BackendErrorKind::Denied => {
                 protocol::InvocationOutcome::Denied
             }
@@ -522,8 +633,26 @@ pub async fn validate_edit_precondition(
                 Ok(EditPrecondition::DeferredReadApproval)
             }
             EditOpKind::WriteFile if !baseline.full_read => Err(EditGuardError::IncompleteCoverage),
-            _ => Err(EditGuardError::BlockedRead),
+            EditOpKind::WriteFile => Err(EditGuardError::WriteRequiresReadApproval),
+            EditOpKind::SearchReplace => Err(EditGuardError::BlockedRead),
         };
+    }
+
+    if op == EditOpKind::WriteFile && ctx.is_local_native_file_io() {
+        if let Some(ref baseline) = baseline {
+            if let Some(expected_stat) = baseline.local_stat {
+                if local_stat_if_matching_len(&policy_path, expected_stat.len)
+                    == Some(expected_stat)
+                {
+                    if !baseline.full_read {
+                        return Err(EditGuardError::IncompleteCoverage);
+                    }
+                    return Ok(EditPrecondition::VerifiedUnchanged {
+                        revision: baseline.revision.clone(),
+                    });
+                }
+            }
+        }
     }
 
     let snapshot = ctx
@@ -541,6 +670,10 @@ pub async fn validate_edit_precondition(
     let baseline = baseline.ok_or(EditGuardError::Unread)?;
     if file_read_digest(&text) != baseline.digest {
         return Err(EditGuardError::Stale);
+    }
+    if ctx.is_local_native_file_io() {
+        let local_stat = local_stat_if_matching_len(&policy_path, text.len() as u64);
+        reads.set_local_cache(&key, baseline.digest, local_stat, Some(revision.clone()));
     }
     if op == EditOpKind::WriteFile && !baseline.full_read {
         return Err(EditGuardError::IncompleteCoverage);
@@ -920,8 +1053,12 @@ mod tests {
         record_read(&reads, "old\nother\n", 2..=2);
         assert!(matches!(
             validate_edit_precondition(&preview, path, EditOpKind::WriteFile).await,
-            Err(EditGuardError::BlockedRead)
+            Err(EditGuardError::WriteRequiresReadApproval)
         ));
+        let err = validate_edit_precondition(&preview, path, EditOpKind::WriteFile)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("search_replace"), "{err}");
         assert!(matches!(
             validate_edit_precondition(&preview, path, EditOpKind::SearchReplace).await,
             Ok(EditPrecondition::DeferredReadApproval)
@@ -948,7 +1085,7 @@ mod tests {
         let execution = preview.with_read_phase(ReadGuardPhase::Execute(approved));
         assert!(matches!(
             validate_edit_precondition(&execution, path, EditOpKind::WriteFile).await,
-            Err(EditGuardError::BlockedRead)
+            Err(EditGuardError::WriteRequiresReadApproval)
         ));
         assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1190,5 +1327,83 @@ mod tests {
             Err(EditGuardError::Stale)
         ));
         assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_fallback_allows_unambiguous_parent_traversal_but_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let src = ws.join("src");
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(src.join("lib.rs"), "fn lib() {}\n").unwrap();
+        std::fs::write(sibling.join("shared.rs"), "fn shared() {}\n").unwrap();
+        std::os::unix::fs::symlink(&sibling, ws.join("sym")).unwrap();
+
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(ws.clone(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        let ok_inner = ctx.file_read_key(Path::new("src/../src/lib.rs"));
+        assert!(ok_inner.is_some());
+        assert_eq!(ok_inner, ctx.file_read_key(Path::new("src/lib.rs")));
+        assert!(ctx.file_read_key(Path::new("../sibling/shared.rs")).is_some());
+        assert!(ctx.file_read_key(Path::new("sym/../sibling/shared.rs")).is_none());
+        assert!(ctx.file_read_key(Path::new("missing/../src/lib.rs")).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_stat_fast_path_skips_read_for_unchanged_write_and_refreshes_on_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let path = cwd.join("note.txt");
+        let body = "hello fast path\n";
+        std::fs::write(&path, body).unwrap();
+
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        let key = ctx.file_read_key(&path).unwrap();
+        let digest = file_read_digest(body);
+        reads.apply(&FileReadEvidence::Write {
+            key: key.clone(),
+            digest,
+            total_lines: 1,
+        });
+        let initial_stat = local_stat_if_matching_len(&path, body.len() as u64).unwrap();
+        reads.set_local_cache(
+            &key,
+            digest,
+            Some(initial_stat),
+            Some(TextRevision {
+                token: "rev-1".into(),
+            }),
+        );
+
+        let checked = validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile)
+            .await
+            .unwrap();
+        assert_eq!(
+            checked,
+            EditPrecondition::VerifiedUnchanged {
+                revision: Some(TextRevision {
+                    token: "rev-1".into()
+                })
+            }
+        );
+
+        // Simulate mtime change with identical bytes (touch): slow path verifies digest
+        // and refreshes cached local_stat + revision.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, body).unwrap();
+        let after_touch = local_stat_if_matching_len(&path, body.len() as u64).unwrap();
+        assert_ne!(after_touch.mtime, initial_stat.mtime);
+
+        let rechecked = validate_edit_precondition(&ctx, &path, EditOpKind::WriteFile)
+            .await
+            .unwrap();
+        assert!(matches!(rechecked, EditPrecondition::Verified { .. }));
+        assert_eq!(reads.get(&key).unwrap().local_stat, Some(after_touch));
     }
 }

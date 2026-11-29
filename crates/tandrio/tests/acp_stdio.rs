@@ -1388,6 +1388,7 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
     std::fs::write(root.join("remote-marker.txt"), "remote source").unwrap();
     let written_path = root.join("written.txt");
     std::fs::write(&written_path, "remote original").unwrap();
+    let created_path = root.join("created.txt");
     std::fs::write(root.join("AGENTS.md"), "REMOTE_AGENTS_SENTINEL\n").unwrap();
     let skill = root.join(".agents/skills/remote-demo-skill");
     std::fs::create_dir_all(&skill).unwrap();
@@ -1406,6 +1407,8 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
         read_script(&written_path),
         write_script(&written_path, "remote write"),
         Script::Text("wrote".into()),
+        write_script(&created_path, "remote create"),
+        Script::Text("created".into()),
         bash,
         Script::Text("done".into()),
     ])
@@ -1481,6 +1484,17 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
     assert_eq!(
         std::fs::read_to_string(root.join("written.txt")).unwrap(),
         "remote write"
+    );
+    let created = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"create remote"}]}),
+        )
+        .await;
+    assert_eq!(created["result"]["stopReason"], "end_turn", "{created}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("created.txt")).unwrap(),
+        "remote create"
     );
     let attempted = agent
         .call(

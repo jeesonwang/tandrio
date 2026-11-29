@@ -103,16 +103,18 @@ impl Tool for SearchReplaceTool {
                 TextSnapshot::Present { text, revision }
             }
             EditPrecondition::Missing => TextSnapshot::Missing,
-            EditPrecondition::Untracked => match ctx.read_text_snapshot(&path).await {
-                Ok(snapshot) => snapshot,
-                Err(err) => {
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to read {}: {}", path.display(), err.user_message()),
-                        String::new(),
-                    )
+            EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. } => {
+                match ctx.read_text_snapshot(&path).await {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        return ToolRunResult::new(
+                            false,
+                            format!("failed to read {}: {}", path.display(), err.user_message()),
+                            String::new(),
+                        )
+                    }
                 }
-            },
+            }
             EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite => {
                 return EditGuardError::BlockedRead.tool_result("")
             }
@@ -136,6 +138,7 @@ impl Tool for SearchReplaceTool {
 
         let key = ctx.file_read_key(&path);
         let mut evidence = None;
+        let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let token = ctx.observe_change_before(&path).await;
         let mut write_result = match ctx
@@ -171,10 +174,31 @@ impl Tool for SearchReplaceTool {
                         retain_partial_ranges,
                     })
                 });
+                if let Some(FileReadEvidence::Replace {
+                    key, after_digest, ..
+                }) = &evidence
+                {
+                    if ctx.is_local_native_file_io() && !receipt.after_invalid {
+                        let revision = match &receipt.after {
+                            Some(TextSnapshot::Present { revision, .. }) => Some(revision.clone()),
+                            _ => None,
+                        };
+                        local_cache = Some(crate::LocalReadCache {
+                            key: key.clone(),
+                            digest: *after_digest,
+                            local_stat: crate::local_stat_if_matching_len(&path, new.len() as u64),
+                            revision,
+                        });
+                    }
+                }
                 Ok(())
             }
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                return ToolRunResult::new(false, "cancelled", String::new());
+                return ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    "cancelled",
+                    String::new(),
+                );
             }
             Err(err) => {
                 if err.kind() == BackendErrorKind::Denied {
@@ -205,6 +229,7 @@ impl Tool for SearchReplaceTool {
             format!("{}\n{diff}", args.file_path),
         )
         .with_file_read_evidence(evidence)
+        .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.file_path, MAX_DISPLAY_BYTES),
             kind: EditKind::Update,

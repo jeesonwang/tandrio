@@ -409,6 +409,10 @@ impl FileBackend for ClientFileBackend {
         CLIENT_AUTHORITY.to_string()
     }
 
+    fn supports_conditional_create(&self) -> bool {
+        !self.caps.v2 && self.caps.read && self.caps.write
+    }
+
     async fn resolve(
         &self,
         path: &Path,
@@ -525,15 +529,14 @@ impl FileBackend for ClientFileBackend {
         precondition: WritePrecondition,
         op: &BackendOperationContext,
     ) -> BackendResult<WriteReceipt> {
-        if precondition == WritePrecondition::CreateIfAbsent {
-            return Err(BackendError::unsupported(
-                "client cannot atomically create a file",
-            ));
-        }
         if self.caps.v2 || !self.caps.write {
             return Err(BackendError::unsupported("client write method is omitted"));
         }
-        if matches!(precondition, WritePrecondition::CheckRevision(_)) && !self.caps.read {
+        if matches!(
+            precondition,
+            WritePrecondition::CreateIfAbsent | WritePrecondition::CheckRevision(_)
+        ) && !self.caps.read
+        {
             return Err(BackendError::unsupported("client read method is omitted"));
         }
         self.ensure_identity(path)?;
@@ -622,25 +625,49 @@ impl FileBackend for ClientFileBackend {
                     })?,
             );
         }
-        if let WritePrecondition::CheckRevision(expected) = &precondition {
-            let current = match self.read_text(path, op).await {
-                Ok(snapshot) => snapshot,
-                Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+        match &precondition {
+            WritePrecondition::CreateIfAbsent => {
+                let current = match self.read_text(path, op).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+                        return Err(BackendError::cancelled_before_start());
+                    }
+                    Err(error) => return Err(error),
+                };
+                match current {
+                    TextSnapshot::Missing => {}
+                    TextSnapshot::Present { .. } => {
+                        return Err(BackendError::conflict(
+                            "file already exists; read it before overwriting",
+                        ));
+                    }
+                }
+                if op.cancel.is_cancelled() {
                     return Err(BackendError::cancelled_before_start());
                 }
-                Err(error) => return Err(error),
-            };
-            match current {
-                TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
-                _ => {
-                    return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
-                    ));
+            }
+            WritePrecondition::CheckRevision(expected) => {
+                let current = match self.read_text(path, op).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+                        return Err(BackendError::cancelled_before_start());
+                    }
+                    Err(error) => return Err(error),
+                };
+                match current {
+                    TextSnapshot::Present { revision, .. } if revision.token == expected.token => {
+                    }
+                    _ => {
+                        return Err(BackendError::conflict(
+                            "revision changed; preview and authorize again before writing",
+                        ));
+                    }
+                }
+                if op.cancel.is_cancelled() {
+                    return Err(BackendError::cancelled_before_start());
                 }
             }
-            if op.cancel.is_cancelled() {
-                return Err(BackendError::cancelled_before_start());
-            }
+            WritePrecondition::AtomicRevision(_) | WritePrecondition::None => {}
         }
         self.verify_remote(path, FileIntent::Write, op).await?;
         if let Some(expected) = &physical_identity {

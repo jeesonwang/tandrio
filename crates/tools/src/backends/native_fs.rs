@@ -294,7 +294,7 @@ impl NativeFileBackend {
 #[async_trait]
 impl FileBackend for NativeFileBackend {
     fn supports_conditional_create(&self) -> bool {
-        cfg!(unix)
+        true
     }
 
     fn matches_approved_create(&self, resolved: &PathIdentity, approved: &Path) -> bool {

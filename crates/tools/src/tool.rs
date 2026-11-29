@@ -128,6 +128,8 @@ impl std::fmt::Debug for ToolContext {
         f.debug_struct("ToolContext")
             .field("cwd", &self.cwd)
             .field("read_phase", &format_args!("{:?}", self.read_phase))
+            .field("file_read_path_mode", &format_args!("{:?}", self.file_read_path_mode))
+            .field("has_file_reads", &self.file_reads.is_some())
             .field("has_read_guard", &self.read_guard.is_some())
             .field("has_write_guard", &self.write_guard.is_some())
             .field("has_snapshot", &self.snapshot.is_some())
@@ -264,6 +266,18 @@ impl ToolContext {
             path,
             self.files.is_none(),
         )
+    }
+
+    pub fn is_local_native_file_io(&self) -> bool {
+        self.file_read_path_mode == FileReadPathMode::Native
+            && self
+                .workspace
+                .as_ref()
+                .is_none_or(|w| matches!(w.namespace(), "native" | "local"))
+            && self
+                .files
+                .as_ref()
+                .is_none_or(|b| matches!(b.authority().as_str(), "native" | "local"))
     }
 
     pub fn with_guards(
@@ -785,7 +799,7 @@ impl LocalToolFiles {
 #[async_trait::async_trait]
 impl FileBackend for LocalToolFiles {
     fn supports_conditional_create(&self) -> bool {
-        cfg!(unix)
+        true
     }
 
     fn matches_approved_create(&self, resolved: &PathIdentity, approved: &Path) -> bool {
@@ -1027,6 +1041,8 @@ fn map_local_io(err: std::io::Error) -> BackendError {
 pub struct ToolRunResult {
     /// Applied by the session only when it accepts this successful result.
     pub file_read_evidence: Option<crate::FileReadEvidence>,
+    /// Process-local stat/revision hint populated alongside `file_read_evidence`.
+    pub local_cache: Option<crate::LocalReadCache>,
     pub ok: bool,
     pub prompt_text: String,
     pub summary: String,
@@ -1060,6 +1076,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            local_cache: None,
             outcome: if ok {
                 InvocationOutcome::Succeeded
             } else {
@@ -1073,6 +1090,11 @@ impl ToolRunResult {
 
     pub fn with_file_read_evidence(mut self, evidence: Option<crate::FileReadEvidence>) -> Self {
         self.file_read_evidence = evidence;
+        self
+    }
+
+    pub fn with_local_read_cache(mut self, cache: Option<crate::LocalReadCache>) -> Self {
+        self.local_cache = cache;
         self
     }
 
@@ -1100,6 +1122,7 @@ impl ToolRunResult {
             summary: summary.into(),
             display: None,
             file_read_evidence: None,
+            local_cache: None,
             outcome,
             todo_list: None,
             images: Vec::new(),

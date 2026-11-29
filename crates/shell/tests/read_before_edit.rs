@@ -1640,3 +1640,39 @@ async fn successful_compact_reconciles_file_evidence() {
         assert_eq!(std::fs::read(cwd.join(name)).unwrap(), text.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn search_replace_empty_old_string_fails_without_asking_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::write(cwd.join("note.txt"), "hello\n").unwrap();
+    let scripts = vec![
+        response(vec![read_file("read-note", "note.txt")]),
+        response(vec![]),
+        response(vec![ToolCall {
+            id: "empty-old".into(),
+            name: "search_replace".into(),
+            arguments: serde_json::json!({
+                "file_path": "note.txt",
+                "old_string": "",
+                "new_string": "world"
+            })
+            .to_string(),
+        }]),
+        response(vec![]),
+    ];
+
+    let (handle, chat, permission, _probe) =
+        permissioned_session(cwd, DefaultMode, &[], scripts).await;
+    prompt(&handle, "read-first", "read note.txt").await;
+    prompt(&handle, "bad-replace", "replace empty string").await;
+    assert_tool(
+        &chat,
+        "empty-old",
+        Failed,
+        "old_string must not be empty",
+    )
+    .await;
+    assert!(permission.requested_tools().is_empty());
+    assert_eq!(std::fs::read(cwd.join("note.txt")).unwrap(), b"hello\n");
+}

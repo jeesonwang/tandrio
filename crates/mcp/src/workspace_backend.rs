@@ -203,6 +203,11 @@ impl FileBackend for McpWorkspaceBackend {
         self.disk_edit
     }
 
+    fn supports_conditional_create(&self) -> bool {
+        !self.binding.write_method.is_empty()
+            && (!self.binding.revision_method.is_empty() || !self.binding.read_method.is_empty())
+    }
+
     async fn resolve(
         &self,
         path: &Path,
@@ -275,9 +280,11 @@ impl FileBackend for McpWorkspaceBackend {
             ));
         }
         match &precondition {
-            WritePrecondition::CreateIfAbsent => {
+            WritePrecondition::CreateIfAbsent
+                if self.binding.revision_method.is_empty() && self.binding.read_method.is_empty() =>
+            {
                 return Err(BackendError::unsupported(
-                    "workspace cannot atomically create a file",
+                    "workspace revision and read methods are omitted",
                 ));
             }
             WritePrecondition::AtomicRevision(_) => {
@@ -300,45 +307,95 @@ impl FileBackend for McpWorkspaceBackend {
             .ok_or_else(|| {
                 BackendError::conflict("workspace path has an active or unconfirmed write")
             })?;
-        if let WritePrecondition::CheckRevision(expected) = &precondition {
-            let current = self
-                .call(
-                    &self.binding.revision_method,
-                    json!({"path": path_string(&path.logical_path)}),
-                    op,
-                )
-                .await
-                .map_err(|error| {
-                    if error.kind() == tools::BackendErrorKind::Cancelled {
-                        BackendError::cancelled_before_start()
-                    } else {
-                        error
+        match &precondition {
+            WritePrecondition::CreateIfAbsent => {
+                if !self.binding.revision_method.is_empty() {
+                    let current = self
+                        .call(
+                            &self.binding.revision_method,
+                            json!({"path": path_string(&path.logical_path)}),
+                            op,
+                        )
+                        .await
+                        .map_err(|error| {
+                            if error.kind() == tools::BackendErrorKind::Cancelled {
+                                BackendError::cancelled_before_start()
+                            } else {
+                                error
+                            }
+                        })?;
+                    match current.get("missing") {
+                        Some(Value::Bool(true)) => {}
+                        None | Some(Value::Bool(false)) => {
+                            return Err(BackendError::conflict(
+                                "file already exists; read it before overwriting",
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(BackendError::io(
+                                "workspace revision missing flag is not boolean",
+                            ))
+                        }
                     }
-                })?;
-            match current.get("missing") {
-                None | Some(Value::Bool(false)) => {}
-                Some(Value::Bool(true)) => {
-                    return Err(BackendError::io(
-                        "workspace revision response reports a missing file",
+                } else {
+                    let current = self.read_text(path, op).await.map_err(|error| {
+                        if error.kind() == tools::BackendErrorKind::Cancelled {
+                            BackendError::cancelled_before_start()
+                        } else {
+                            error
+                        }
+                    })?;
+                    match current {
+                        TextSnapshot::Missing => {}
+                        TextSnapshot::Present { .. } => {
+                            return Err(BackendError::conflict(
+                                "file already exists; read it before overwriting",
+                            ));
+                        }
+                    }
+                }
+            }
+            WritePrecondition::CheckRevision(expected) => {
+                let current = self
+                    .call(
+                        &self.binding.revision_method,
+                        json!({"path": path_string(&path.logical_path)}),
+                        op,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.kind() == tools::BackendErrorKind::Cancelled {
+                            BackendError::cancelled_before_start()
+                        } else {
+                            error
+                        }
+                    })?;
+                match current.get("missing") {
+                    None | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        return Err(BackendError::io(
+                            "workspace revision response reports a missing file",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(BackendError::io(
+                            "workspace revision missing flag is not boolean",
+                        ))
+                    }
+                }
+                let token = current
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        BackendError::io("workspace revision response is missing revision")
+                    })?;
+                if token != expected.token {
+                    return Err(BackendError::conflict(
+                        "revision changed; preview and authorize again before writing",
                     ));
                 }
-                Some(_) => {
-                    return Err(BackendError::io(
-                        "workspace revision missing flag is not boolean",
-                    ))
-                }
             }
-            let token = current
-                .get("revision")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    BackendError::io("workspace revision response is missing revision")
-                })?;
-            if token != expected.token {
-                return Err(BackendError::conflict(
-                    "revision changed; preview and authorize again before writing",
-                ));
-            }
+            WritePrecondition::AtomicRevision(_) | WritePrecondition::None => {}
         }
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());

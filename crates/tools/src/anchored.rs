@@ -134,8 +134,18 @@ pub(crate) fn create_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, path, contents);
-        Err(unsupported())
+        let rel = lexical_rel_to_root(root, path)?;
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        file.write_all(contents)?;
+        file.flush()?;
+        file.sync_all()
     }
 }
 
@@ -150,8 +160,12 @@ pub(crate) fn absent_nofollow(root: &Path, path: &Path) -> io::Result<bool> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, path);
-        Err(unsupported())
+        let rel = lexical_rel_to_root(root, path)?;
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1178,6 +1192,14 @@ fn openat_file(_parent: &File, _leaf: &std::ffi::CStr, _mode: OpenMode) -> io::R
 }
 
 #[cfg(unix)]
+fn is_hardlink_unsupported_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EXDEV)
+    )
+}
+
+#[cfg(unix)]
 fn write_via_temp(
     parent: &File,
     leaf: &std::ffi::CStr,
@@ -1201,7 +1223,19 @@ fn write_via_temp(
             let dirfd = parent.as_raw_fd();
             // Same-directory linkat publishes the staged inode only if the leaf is absent.
             if unsafe { libc::linkat(dirfd, tmp_c.as_ptr(), dirfd, leaf.as_ptr(), 0) } != 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if !is_hardlink_unsupported_error(&err) {
+                    return Err(err);
+                }
+                // Fallback for filesystems without hardlinks (e.g. FAT/exFAT/some FUSE mounts):
+                // atomic exclusive open without following a leaf symlink.
+                let mut created = openat_file(parent, leaf, OpenMode::CreateExclusive)?;
+                created.write_all(contents)?;
+                created.flush()?;
+                created.sync_all()?;
+                if let Some(mode) = unix_mode {
+                    fchmod(&created, mode)?;
+                }
             }
         } else {
             renameat(parent, &tmp_c, leaf)?;
@@ -1454,6 +1488,17 @@ mod tests {
         });
         assert_eq!(eio.raw_os_error(), Some(libc::EIO));
         assert!(!is_unsupported_file_read(&eio));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_unsupported_error_classification() {
+        for code in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS, libc::EXDEV] {
+            assert!(is_hardlink_unsupported_error(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EEXIST, libc::EACCES, libc::ENOENT] {
+            assert!(!is_hardlink_unsupported_error(&io::Error::from_raw_os_error(code)));
+        }
     }
 
     #[test]
