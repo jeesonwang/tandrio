@@ -1927,7 +1927,7 @@ mod tests {
         let replace = |id: &str, path: &str, old: &str, new: &str| {
             call(
                 id,
-                "search_replace",
+                "edit_file",
                 serde_json::json!({"file_path":path,"old_string":old,"new_string":new}),
             )
         };

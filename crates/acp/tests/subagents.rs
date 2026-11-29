@@ -611,7 +611,7 @@ async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
                 )
             } else {
                 (
-                    "search_replace",
+                    "edit_file",
                     json!({"file_path":relative,"old_string":"line-10","new_string":"replaced-child"}),
                 )
             };

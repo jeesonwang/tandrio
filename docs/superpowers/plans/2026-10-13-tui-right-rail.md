@@ -4,7 +4,7 @@
 
 **Goal（目标）：**宽窗口在有内容时，于页脚上方分出 30 列右栏。栏内从上到下是活着的 subagent、Todo、整个聊天会话累计的文件改动、还在跑的后台命令。Changes 显示总文件数、总增删行数和逐文件明细，关闭后恢复继续累计。页脚仍占完整内宽。窄窗口和空内容时栏消失，Todo 回到输入框上方。
 
-**Architecture（架构）：**`allocate_screen` 只负责矩形。是否开栏由候选分配与最终排版决定：先按左栈宽度估算高度，再用纯函数做高度让步，放不下就整栏取消并按全内宽重算。右栏文字在新的 `rail.rs`。后台命令来自任务登记的轻量快照。Changes 以稳定的 `parent_session_id` 管理运行时记录及私有附属账本，观察 `write_file` 和 `search_replace` 的确认写入，并把同一修订的文件统计交给视图。恢复加载原基线，切换只清展示；它不进入 rewind checkpoint、会话正文或模型上下文。
+**Architecture（架构）：**`allocate_screen` 只负责矩形。是否开栏由候选分配与最终排版决定：先按左栈宽度估算高度，再用纯函数做高度让步，放不下就整栏取消并按全内宽重算。右栏文字在新的 `rail.rs`。后台命令来自任务登记的轻量快照。Changes 以稳定的 `parent_session_id` 管理运行时记录及私有附属账本，观察 `write_file` 和 `edit_file` 的确认写入，并把同一修订的文件统计交给视图。恢复加载原基线，切换只清展示；它不进入 rewind checkpoint、会话正文或模型上下文。
 
 **Tech Stack（技术栈）：**Rust、Tokio、ratatui、现有 `similar` 文本 diff。不新增依赖。
 
@@ -166,7 +166,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 ## 7. 整会话改动账本与写入观察
 
-**文件：**新建 `crates/shell/src/session/changes.rs`，在 `session/mod.rs` 接上；扩展第 2 节的 `crates/tools/src/changes.rs`，并修改 `crates/tools/src/tool.rs`、`implementations/write_file.rs` 和 `implementations/search_replace.rs`。工具回归放在 `crates/tools/tests/edit_tools.rs`，运行时测试紧邻 `changes.rs`。
+**文件：**新建 `crates/shell/src/session/changes.rs`，在 `session/mod.rs` 接上；扩展第 2 节的 `crates/tools/src/changes.rs`，并修改 `crates/tools/src/tool.rs`、`implementations/write_file.rs` 和 `implementations/edit_file.rs`。工具回归放在 `crates/tools/tests/edit_tools.rs`，运行时测试紧邻 `changes.rs`。
 
 **接口：**消费第 2 节的显示类型。产出 `ChangesLedger::new(parent_session_id: String, cwd: PathBuf) -> Arc<ChangesLedger>`、`snapshot(&self) -> SessionChangesSnapshot`、`encode(&self) -> Result<Vec<u8>, ChangesError>`、`restore(parent_session_id: &str, cwd: &Path, bytes: &[u8]) -> Result<Arc<ChangesLedger>, ChangesError>`。编码包含基线、最新版本、待完成操作、连续性和修订，restore 校验 schema、身份、路径和预算。文件存取在第 8 节接入，本节以无磁盘的记录和编码回放测试完成独立验证。
 

@@ -481,7 +481,7 @@ async fn auto_compact_uses_a_fresh_id() {
         acp::ServerLimits::default(),
         limited_factory(
             &root,
-            4_000,
+            4_500,
             vec![
                 completed(summary_text("SAFE_SUMMARY_AUTO")),
                 completed("after auto"),

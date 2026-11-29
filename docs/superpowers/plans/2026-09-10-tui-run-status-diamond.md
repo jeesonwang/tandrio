@@ -54,7 +54,7 @@
 #[test]
 fn tool_label_bash_is_run() {
     assert_eq!(tool_label("bash"), "Run");
-    assert_eq!(tool_label("search_replace"), "Edit");
+    assert_eq!(tool_label("edit_file"), "Edit");
     assert_eq!(tool_label("read_file"), "Read");
 }
 ```
@@ -78,7 +78,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "list_dir" => "List",
         "grep" => "Search",
         "write_file" => "Write",
-        "search_replace" => "Edit",
+        "edit_file" => "Edit",
         "bash" => "Run",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
@@ -220,7 +220,7 @@ fn edit_headers_keep_running_and_failed_suffixes() {
     let mut running = TuiView::headless_for_test(80, 24);
     running.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "progress.md".into(),
         display: None,
     });
@@ -235,13 +235,13 @@ fn edit_headers_keep_running_and_failed_suffixes() {
     let mut failed = TuiView::headless_for_test(80, 24);
     failed.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "secret.rs".into(),
         display: None,
     });
     failed.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: false,
         outcome: InvocationOutcome::Failed,
         summary: "secret.rs".into(),
@@ -706,13 +706,13 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
     let mut edit = TuiView::headless_for_test(80, 24);
     edit.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "card.rs".into(),
         display: None,
     });
     edit.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: true,
         outcome: InvocationOutcome::Succeeded,
         summary: "card.rs".into(),

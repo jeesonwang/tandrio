@@ -10,7 +10,7 @@ Tandrio 是一组小 crate 组成的 Cargo workspace。会话界面和无头模�
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
-- 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）。仅当目录里至少有一条模型可调用 Skill 时才加入 `load_skill`
+- 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`edit_file`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）。仅当目录里至少有一条模型可调用 Skill 时才加入 `load_skill`
 - 从个人 `~/.tandrio/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcps` 打开居中浮窗列出状态，可搜索、按组折叠；`/mcps reconnect <server>` 在空闲时重连；`/mcp` 是隐藏别名）
 - 本地 Skill：`.tandrio/skills`、`.agents/skills`、`~/.tandrio/skills`、`~/.agents/skills`（`/skills` 打开居中浮窗，可搜索、按组折叠；`/skills reload` 空闲时重扫，`/skills <name> [args]` 或 `/<name>` 调用；Space 写入 `[skills].disabled`）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
@@ -131,7 +131,7 @@ max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
 
 # theme = "oscura"                 # 或 "terminal"
-# run_edit_cards = "expanded"      # 或 "collapsed"；只作用于 bash 和 search_replace
+# run_edit_cards = "expanded"      # 或 "collapsed"；只作用于 bash 和 edit_file
 # show_timestamps = "on"           # 或 "off"；只打在每条用户消息上
 
 # 可选的 provider 兼容字段
@@ -513,7 +513,7 @@ src/
 
 ### `crates/tools`
 
-权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`/rewind` 不会恢复工作区文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
+权限预检（解析、预览、deny、提问）仍按批次原始顺序逐个进行；预检通过后，同一批次里的自动放行只读工具（`read_file`、`list_dir`、`grep`）会重叠执行。同一路径的写/替换会串行；`bash` 不与其他变更工具并行。相对路径相对 cwd。默认 bash 可用（确认 / `--bypass`）；工具层路径 deny **不约束** shell。没有 OS sandbox：`bash` 仍可读被 deny 的路径（包括 `.env`）、写出 workspace。设置 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash（包括 `--bypass`）。`write_file` / `edit_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过写边界。`/rewind` 不会恢复工作区文件。默认敏感 Deny 只作用于 read/edit 工具（`**/.env`、`**/*.pem`、`**/.ssh/**` 等）。规则判定顺序 `deny > ask > allow`；缺省 `action = deny`，只写 `tool = "read"` 且缺 pattern = 拒绝全部 read。Ask 的 preview 与枚举不读文件内容；批准或 `--bypass` 只放行本次 call 的 canonical 精确路径（只有缺 `pattern` 的 Ask 才是 call-wide）。
 
 ```text
 src/
@@ -523,7 +523,7 @@ src/
 ├── shell_state.rs / tasks.rs
 └── implementations/
     ├── read_file.rs / list_dir.rs / grep.rs
-    ├── write_file.rs / search_replace.rs / bash.rs / task_output.rs / kill_task.rs
+    ├── write_file.rs / edit_file.rs / bash.rs / task_output.rs / kill_task.rs
     └── mod.rs
 ```
 

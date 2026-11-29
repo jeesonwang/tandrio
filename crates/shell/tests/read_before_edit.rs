@@ -51,7 +51,7 @@ async fn file_mentions_only_authorize_requests_that_include_the_attachment() {
     let replace = |id, old, new| {
         call(
             id,
-            "search_replace",
+            "edit_file",
             serde_json::json!({"file_path":"a","old_string":old,"new_string":new}),
         )
     };
@@ -1098,7 +1098,7 @@ fn write_file(id: &str, path: &str, content: &str) -> ToolCall {
 fn replace_text(id: &str, path: &str, old: &str, new: &str) -> ToolCall {
     call(
         id,
-        "search_replace",
+        "edit_file",
         serde_json::json!({"file_path":path,"old_string":old,"new_string":new}),
     )
 }
@@ -1156,7 +1156,7 @@ async fn write_create_approval_never_overwrites_a_reappeared_version() {
 }
 
 #[tokio::test]
-async fn known_missing_search_replace_fails_before_permission() {
+async fn known_missing_edit_file_fails_before_permission() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     let (handle, chat, permission, _) = permissioned_session(
@@ -1313,7 +1313,7 @@ async fn read_denial_keeps_confidential_write_without_prior_existence() {
 }
 
 #[tokio::test]
-async fn read_ask_only_authorizes_scoped_search_replace() {
+async fn read_ask_only_authorizes_scoped_edit_file() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     let path = cwd.join("approval.txt");
@@ -1367,7 +1367,7 @@ async fn read_ask_only_authorizes_scoped_search_replace() {
     assert_eq!(std::fs::read(&path).unwrap(), b"external");
     assert_eq!(
         permission.requested_tools(),
-        ["read_file", "search_replace", "search_replace"]
+        ["read_file", "edit_file", "edit_file"]
     );
     let expected_path = path.canonicalize().unwrap().to_str().unwrap().to_owned();
     let requests = permission.requests.lock().unwrap();
@@ -1429,7 +1429,7 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
     assert_eq!(std::fs::read(&path).unwrap(), b"three");
     assert_eq!(
         permission.requested_tools(),
-        ["write_file", "search_replace", "write_file"]
+        ["write_file", "edit_file", "write_file"]
     );
 
     prompt(&handle, "read", "read the current file").await;
@@ -1466,7 +1466,7 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
         permission.requested_tools(),
         [
             "write_file",
-            "search_replace",
+            "edit_file",
             "write_file",
             "write_file",
             "bash",
@@ -1642,7 +1642,7 @@ async fn successful_compact_reconciles_file_evidence() {
 }
 
 #[tokio::test]
-async fn search_replace_empty_old_string_fails_without_asking_permission() {
+async fn edit_file_empty_old_string_fails_without_asking_permission() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     std::fs::write(cwd.join("note.txt"), "hello\n").unwrap();
@@ -1651,7 +1651,7 @@ async fn search_replace_empty_old_string_fails_without_asking_permission() {
         response(vec![]),
         response(vec![ToolCall {
             id: "empty-old".into(),
-            name: "search_replace".into(),
+            name: "edit_file".into(),
             arguments: serde_json::json!({
                 "file_path": "note.txt",
                 "old_string": "",

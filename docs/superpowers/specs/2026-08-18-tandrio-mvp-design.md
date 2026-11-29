@@ -41,7 +41,7 @@
 | 模型接入 | `base_url` + `api_key` + `model` + `api` | 一个端点配置；协议形状三选一 |
 | 内部表示 | `ConversationItem` 与协议无关 | 与 grok 相同：session 不分支，转换关在 sampler |
 | 会话 UI | 轻量全屏 TUI（ratatui）；`-p` 仍无头 | 原「原生滚动 + reedline」已被 `2026-08-23-session-tui-design.md` 取代。不复用 `xai-grok-pager-minimal` |
-| 写文件 | 独立 `write_file`；`search_replace` 空 `old_string` 非法 | grok 用空串当整文件写，日常易误伤 |
+| 写文件 | 独立 `write_file`；`edit_file` 空 `old_string` 非法 | grok 用空串当整文件写，日常易误伤 |
 | 同轮 tool call | **有意串行** | 降低文件竞态，更好测。grok 权限通过后并行 dispatch，这里不学 |
 | 回 `n` vs Ctrl-C | `n` 只拒当前这次并继续 loop；Ctrl-C 结束整个 turn 并丢队列 | §11-3 要求模型看到 deny 的 tool result |
 | 往返上限 | 默认不限次数；连续相同 tool call 8 次 nudge、16 次停；纯 `true` no-op 4 次停；可选 `--max-turns` | 对齐 grok-build。无头 Default 对需确认的工具回 Cancelled 结束 turn，不再 Deny 再采样 |
@@ -148,7 +148,7 @@ tandrio/
       permission.rs
       shell_state.rs
       tasks.rs
-      implementations/{read_file,write_file,search_replace,bash,await_bash,list_dir,grep}.rs
+      implementations/{read_file,write_file,edit_file,bash,await_bash,list_dir,grep}.rs
     tandrio-agent/src/
       config.rs
       builder.rs
@@ -338,7 +338,7 @@ pub trait PermissionHandle: Send + Sync {
 ```
 
 - `bypass() == true`（`--bypass` 或 `/always-approve`）时，`SessionActor` 不调用 `request`，直接执行。
-- `accept_edits() == true` 时，`write_file` / `search_replace` 自动过，`bash` 仍 `request`。
+- `accept_edits() == true` 时，`write_file` / `edit_file` 自动过，`bash` 仍 `request`。
 - `read_file` / `list_dir` / `grep` / `await_bash` 永远不调用 `request`。
 - 已 `is_granted` 的同一 grant 不再提问。
 - 会话界面的 `request`：锁住发送，收 `y` / `a` / `n`；`y` → 一次 `Allow`，`a` → 先 `grant` 再 `Allow`，`n` → `Deny`，Ctrl-C 或 waiter 被取消 → `Cancelled`。
@@ -423,7 +423,7 @@ pub struct ToolBridge {
 | `list_dir` | `target_directory` | 自动放行 |
 | `grep` | `pattern`, `path`（可选）, `glob`（可选） | 自动放行 |
 | `write_file` | `path`, `content` | 确认（`AcceptEdits` 下自动过） |
-| `search_replace` | `file_path`, `old_string`, `new_string`, `replace_all` | 确认（`AcceptEdits` 下自动过） |
+| `edit_file` | `file_path`, `old_string`, `new_string`, `replace_all` | 确认（`AcceptEdits` 下自动过） |
 | `bash` | `command`, `timeout`（毫秒）, `description`, `background`, `block_until_ms` | 确认 |
 | `await_bash` | `task_id`, `timeout`（毫秒，默认 0 = 只快照） | 自动放行 |
 
@@ -431,7 +431,7 @@ pub struct ToolBridge {
 
 `read_file` 对齐 grok：`offset` 从 1 起算；负数从末尾倒数；省略时最多读 1000 行。
 
-`search_replace`：`old_string` 为空（或未匹配）都返回错误文本，**不改文件**。整文件写只走 `write_file`。
+`edit_file`：`old_string` 为空（或未匹配）都返回错误文本，**不改文件**。整文件写只走 `write_file`。
 
 `list_dir`：
 
@@ -564,7 +564,7 @@ pub enum AuthScheme {
 确认摘要（`request` 的 `summary`，会话界面同时打到滚动区）：
 
 - `write_file`：路径 + 行数
-- `search_replace`：路径 + unified diff
+- `edit_file`：路径 + unified diff
 - `bash`：`command` + `description`
 
 `PermissionHandle` 由前端注入 `SessionActor`：
@@ -589,7 +589,7 @@ Deny 不执行工具。只读三工具与 `await_bash` 在两种入口、各权�
 | `--max-turns` 用尽 | | `MaxTurnsReached` |
 | 未知工具 / 参数非法 | parse 失败 | `ToolResult` 带错误，loop 继续 |
 | 工具 I/O / 命令非零 | 业务失败 | 写进 `prompt_text`，不当成采样失败 |
-| `search_replace` 未匹配或空 `old_string` | | 返回错误文本，不改文件 |
+| `edit_file` 未匹配或空 `old_string` | | 返回错误文本，不改文件 |
 | 会话创建 / JSONL load / 初始 flush | I/O 或解析失败 | `HostError`；CLI 启动失败并退出码 2，不创建半初始化 session |
 | turn 中 JSONL write / flush | 持久化失败 | `SessionEvent::Error` + `TurnOutcome::Error`；不能继续使用只更新了内存的 history |
 | actor 挂了 | channel 关闭 | CLI 报错退出 |
@@ -629,7 +629,7 @@ tandrio --resume -p "..."    → 无头，在最近 JSONL 上再跑一轮
 第一版：
 
 - 多轮对话，流式助手文本（`SessionEvent::TextDelta`）
-- 工具一行摘要；`search_replace` 确认前打 unified diff
+- 工具一行摘要；`edit_file` 确认前打 unified diff
 - 权限提问由 `PermissionHandle::request` 打到滚动区并收 `y` / `a` / `n`；提问期间输入区只收这些键
 - 多行：行尾 `\` 换行并继续编辑；不专项 `Shift+Enter`
 - `Enter` 发送；**turn 进行中再提交则入队**（footer `queued N`，不再为 `PromptQueued` 打一行），不 interject 当前采样。Ctrl-C 取消当前 turn 并丢队列
@@ -683,7 +683,7 @@ CLI：`--api`、`--base-url`、`--model`、`--accept-edits`、`--bypass`（别�
 | --- | --- |
 | `tandrio-types` | 三种 backend fixture JSON ↔ `ConversationItem`；system / tool_call / tool_result 各至少一条往返；Messages 的 `tool_use`/`tool_result` 成对；非法 JSON及合法非对象 arguments 都编码成 `{}` |
 | `tandrio-sampler` | SSE → 带 `request_id` 的 `SamplingEvent`；tool delta 按 index 累积；旧/迟到 request 事件可过滤；401/403 不重试；429 / 5xx / 断连在首个输出前重试；任意 delta 后断连不重试；每次 retry 清空 accumulator；Cancel abort HTTP、立即 Cancel 不漏 submit、retry/backoff 中 Cancel 及时。假 server 覆盖三条路径，各回一段 tool-call 流和一段纯文本流 |
-| `tandrio-tools` | typed `Tool` 经 `ToolAdapter` 擦除并与 definitions 共用 registry；未知工具/坏参数返回错误；`read_file` offset/limit/负数 offset；`list_dir` BFS 截断且跳过 gitignore；`grep` 默认 cwd、命中上限 100、不 spawn bash；`write_file` 建文件；`search_replace` 命中/未命中/`replace_all`/空 `old_string` 不改文件；`bash` 超时、非零退出、进程组可杀、同时大量 stdout/stderr 不死锁；cwd/export 跨调用保留；`background` / `block_until_ms` / `await_bash`；流式 `ToolOutputDelta` |
+| `tandrio-tools` | typed `Tool` 经 `ToolAdapter` 擦除并与 definitions 共用 registry；未知工具/坏参数返回错误；`read_file` offset/limit/负数 offset；`list_dir` BFS 截断且跳过 gitignore；`grep` 默认 cwd、命中上限 100、不 spawn bash；`write_file` 建文件；`edit_file` 命中/未命中/`replace_all`/空 `old_string` 不改文件；`bash` 超时、非零退出、进程组可杀、同时大量 stdout/stderr 不死锁；cwd/export 跨调用保留；`background` / `block_until_ms` / `await_bash`；流式 `ToolOutputDelta` |
 | `tandrio-agent` | 短 prompt 渲染（七工具描述合计约 1k）；`AGENTS.md` 只从 cwd→git 根注入 system |
 | `tandrio-chat` | `build_request` 顺序；assistant+tool_calls 与 tool_result 成对；追加 JSONL；半行丢弃；缺 ToolResult 时补并持久化 `interrupted`；加载后替换第一条 System；同一秒连续建会话和 `/clear` 生成不同 UUIDv7 文件且不覆盖旧文件；注入 write/flush 失败会返回 `ChatError` 且不只更新内存；`split_for_compact` 留下 System + 末尾 2 个 user turn；`SystemReminder` 保留 |
 | `tandrio-shell` | 纯文本结束并返回完整 `final_text`；一轮 tool 再结束；非法 JSON 不崩；回 `n` 不执行仍写回 ToolResult 且 loop 继续；权限 Ctrl-C 返回 `Cancelled` 而非 `Deny`；actor 在 HTTP/重试、权限、bash 等待期间仍能处理 Cancel；Cancel 后未跑的 call 有 `cancelled`，flush 后才 ack，并丢队列；只读工具与 `await_bash` 不走 `request`；连续相同 tool call 8 次 `SystemReminder` nudge、16 次 hard stop，纯 `true` no-op 4 次停；可选 `--max-turns`；超限 compact 一次再采样；turn 中 Prompt 入队；旧 request 的迟到事件被忽略；唯一 sampler Receiver 跨 turn 复用；Shutdown 中 worker 不脱离；Host/Chat 错误向上传播 |
@@ -696,7 +696,7 @@ CLI：`--api`、`--base-url`、`--model`、`--accept-edits`、`--bypass`（别�
 在一个真实 git 仓库里，不加 `--bypass`：
 
 1. `tandrio -p "这个仓库是干什么的？"` 用 `read_file` / `list_dir` / `grep` 只读探索后打印完整最终结论；stdout 与 `Completed.final_text` 完全一致（不该去调 `bash`；即便模型调了也会 Deny，结论仍应主要来自只读工具）
-2. 会话界面里改一个小 bug：`search_replace` 弹出 diff，回 `y` 后文件正确变更（`a` 则本会话同一路径不再问）
+2. 会话界面里改一个小 bug：`edit_file` 弹出 diff，回 `y` 后文件正确变更（`a` 则本会话同一路径不再问）
 3. 回 `n` 时文件不变，模型能看到 deny 的 tool result 并再说话
 4. `--bypass` 下同样修改不再提问
 5. `--api chat_completions|responses|messages` 各完成「文本 + 一轮 tool call」（假 server 或真实 key）

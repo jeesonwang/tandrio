@@ -755,7 +755,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     });
     let ctx_preview = ctx.clone();
     let preview_task = tokio::spawn(async move {
-        tools::permission_preview(&ctx_preview, "edit-1", "search_replace", &args).await
+        tools::permission_preview(&ctx_preview, "edit-1", "edit_file", &args).await
     });
     let permission = drive(&mut rig, &editor, Drive::All, preview_task).await;
     let permission_before = deleted_line(&permission);
@@ -779,7 +779,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     let disk_preview = tools::permission_preview(
         &ToolContext::new(cwd.clone(), CancellationToken::new()).with_files(write_only),
         "disk-1",
-        "search_replace",
+        "edit_file",
         &serde_json::json!({
             "file_path": "note.txt",
             "old_string": DISK_ORIGINAL,
@@ -801,10 +801,10 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     });
     let ctx_tool = ctx.clone();
     let tool_task = tokio::spawn(async move {
-        tools::implementations::search_replace::SearchReplaceTool
+        tools::implementations::edit_file::EditFileTool
             .run(
                 &ctx_tool,
-                tools::implementations::search_replace::SearchReplaceArgs {
+                tools::implementations::edit_file::EditFileArgs {
                     file_path: "note.txt".into(),
                     old_string: EDITOR_BEFORE.into(),
                     new_string: EDITOR_AFTER.into(),
@@ -999,7 +999,7 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
     const CANARY: &str = "CLIENT_FILE_READ_SECRET_CANARY_5391";
     let mut client = RunningClient::start(Duration::from_secs(5)).await;
     let mut leaks = Vec::new();
-    for action in ["read_file", "write_file", "search_replace", "preview"] {
+    for action in ["read_file", "write_file", "edit_file", "preview"] {
         let path = client.touch(&format!("redact-{action}.txt"));
         let (ctx, logical) = client.context_for(&path, CancellationToken::new());
         let name = logical.to_string_lossy().into_owned();
@@ -1032,11 +1032,11 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
                             .await
                             .prompt_text
                     }
-                    "search_replace" => {
-                        tools::implementations::search_replace::SearchReplaceTool
+                    "edit_file" => {
+                        tools::implementations::edit_file::EditFileTool
                             .run(
                                 &ctx,
-                                tools::implementations::search_replace::SearchReplaceArgs {
+                                tools::implementations::edit_file::EditFileArgs {
                                     file_path: name,
                                     old_string: "before".into(),
                                     new_string: "after".into(),
@@ -1047,7 +1047,7 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
                             .prompt_text
                     }
                     "preview" => {
-                        format!("{:?}", tools::permission_preview(&ctx, "redact", "search_replace",
+                        format!("{:?}", tools::permission_preview(&ctx, "redact", "edit_file",
                     &json!({"file_path":name,"old_string":"before","new_string":"after"})).await)
                     }
                     _ => unreachable!(),
@@ -1077,7 +1077,7 @@ async fn client_file_commit_errors_hide_secrets_and_keep_quarantine() {
     const CANARY: &str = "CLIENT_FILE_WRITE_SECRET_CANARY_9128";
     let mut client = RunningClient::start(Duration::from_secs(5)).await;
     let mut leaks = Vec::new();
-    for action in ["write_file", "search_replace"] {
+    for action in ["write_file", "edit_file"] {
         let path = client.touch(&format!("commit-redact-{action}.txt"));
         let context = ToolContext::new(client.cwd.clone(), CancellationToken::new())
             .with_files(client.files.clone())
@@ -1103,11 +1103,11 @@ async fn client_file_commit_errors_hide_secrets_and_keep_quarantine() {
                         .await
                         .prompt_text
                 }
-                "search_replace" => {
-                    tools::implementations::search_replace::SearchReplaceTool
+                "edit_file" => {
+                    tools::implementations::edit_file::EditFileTool
                         .run(
                             &context,
-                            tools::implementations::search_replace::SearchReplaceArgs {
+                            tools::implementations::edit_file::EditFileArgs {
                                 file_path: name,
                                 old_string: "before".into(),
                                 new_string: "after".into(),
@@ -3829,7 +3829,7 @@ async fn write_only_ignores_read_only_mcp_for_local_and_remote() {
     let local_preview = tools::permission_preview(
         &local_ctx,
         "wo-local-1",
-        "search_replace",
+        "edit_file",
         &json!({
             "file_path": "write-only-local.txt",
             "old_string": DISK_ORIGINAL,
@@ -3842,10 +3842,10 @@ async fn write_only_ignores_read_only_mcp_for_local_and_remote() {
         "local fallback must declare disk edit: {}",
         local_preview.summary
     );
-    let local_out = tools::implementations::search_replace::SearchReplaceTool
+    let local_out = tools::implementations::edit_file::EditFileTool
         .run(
             &local_ctx,
-            tools::implementations::search_replace::SearchReplaceArgs {
+            tools::implementations::edit_file::EditFileArgs {
                 file_path: "write-only-local.txt".into(),
                 old_string: DISK_ORIGINAL.into(),
                 new_string: "disk updated".into(),
@@ -3944,7 +3944,7 @@ async fn write_only_with_same_namespace_rw_mcp_marks_disk_edit_on_single_source(
     let preview = tools::permission_preview(
         &ctx,
         "mcp-preview-1",
-        "search_replace",
+        "edit_file",
         &json!({
             "file_path": "mcp-single-source.txt",
             "old_string": "mcp-original",
@@ -3959,10 +3959,10 @@ async fn write_only_with_same_namespace_rw_mcp_marks_disk_edit_on_single_source(
     );
     assert_eq!(deleted_line(&preview), "mcp-original");
 
-    let edited = tools::implementations::search_replace::SearchReplaceTool
+    let edited = tools::implementations::edit_file::EditFileTool
         .run(
             &ctx,
-            tools::implementations::search_replace::SearchReplaceArgs {
+            tools::implementations::edit_file::EditFileArgs {
                 file_path: "mcp-single-source.txt".into(),
                 old_string: "mcp-original".into(),
                 new_string: "mcp-edited".into(),
@@ -4267,7 +4267,7 @@ async fn client_editor_authority_ignores_host_symlinks() {
             vec![live_read("read-alias", "alias.txt")],
             vec![
                 live_write("stale-main", "main.txt", "wrong"),
-                live_file_call("edit-alias", "search_replace", json!({
+                live_file_call("edit-alias", "edit_file", json!({
                     "file_path":"alias.txt","old_string":"editor alias","new_string":"edited alias",
                 })),
             ],

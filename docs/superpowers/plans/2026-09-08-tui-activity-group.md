@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 不改工具给模型的 `prompt_text`，不改 session 事件协议。
-- 不把 `bash`、`write_file`、`search_replace`、`get_task_output`、`kill_task`、未知工具收进活动组。
+- 不把 `bash`、`write_file`、`edit_file`、`get_task_output`、`kill_task`、未知工具收进活动组。
 - 成组门槛：工具成员数 ≥ 2；Thought 不计入门槛。
 - 组开合不得改写任何成员的 `collapsed`。
 - 不给活动组或组内 Read 画 `ToolFrame` 左轨；不在行号 gutter 里画 `│`。
@@ -72,7 +72,7 @@
 #[test]
 fn activity_defaults_cover_live_tools() {
     for (name, expected) in [
-        ("bash", false), ("write_file", false), ("search_replace", false),
+        ("bash", false), ("write_file", false), ("edit_file", false),
         ("read_file", true), ("list_dir", true), ("grep", true),
     ] {
         let mut model = TranscriptModel::default();
@@ -88,7 +88,7 @@ fn activity_defaults_cover_live_tools() {
 #[test]
 fn activity_denied_edit_keeps_expansion() {
     let mut model = TranscriptModel::default();
-    model.set_permission_preview("search_replace", &permission_edit_preview());
+    model.set_permission_preview("edit_file", &permission_edit_preview());
     let id = model.entries()[0].id();
     model.set_collapsed(id, false);
     model.permission_resolved(false);

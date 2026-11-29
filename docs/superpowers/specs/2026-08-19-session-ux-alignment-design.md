@@ -21,7 +21,7 @@
 ### 非目标
 
 - grok 完整 shell dump（函数、alias、shopt、额外 fd 3/4）
-- 同轮 tool 并行、`search_replace` 空串当整文件写、工具改名 `run_terminal_cmd`
+- 同轮 tool 并行、`edit_file` 空串当整文件写、工具改名 `run_terminal_cmd`
 - doom-loop / laziness / todo-gate / stop-hooks / `--deny` / PolicyDeny
 - ACP、MCP、子 Agent、workflow、skills、沙箱、worktree、OIDC
 - token 计数驱动的预压缩、thinking 签名往返、web_fetch、CLAUDE.md
@@ -32,7 +32,7 @@
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | bash 状态 | 每次仍是新 `/bin/sh -lc`；命令前预创建权限 `0600`、RAII 删除的私有临时文件，命令后 dump `pwd` + `export -p`，下次先 `cd` 再 `eval` 导出 | 借用 grok 私有 pipe 的保密原则，但不复制完整 fd 3/4 shell dump；覆盖 `cd` / `export` 这两个日常痛点 |
-| 文件工具 cwd | `read_file` / `write_file` / `search_replace` / `list_dir` / `grep` 仍相对**会话 cwd** | 与 grok 一致：shell cwd ≠ workspace cwd |
+| 文件工具 cwd | `read_file` / `write_file` / `edit_file` / `list_dir` / `grep` 仍相对**会话 cwd** | 与 grok 一致：shell cwd ≠ workspace cwd |
 | 后台模型 | `bash` 增加 `background`、`block_until_ms`；新工具 `await_bash` | 一个工具两种模式会把 schema 搞糊；等待/快照必须只读自动放行 |
 | FG 超时 | 无 `background` / `block_until_ms` 时行为不变：等到 `timeout`（默认 120s，上限 300s）后杀进程组 | 不默认超时转后台，避免用户没看见的长任务残留 |
 | `block_until_ms` | 先等这么久；仍在跑则转入后台并返回 `task_id`，但保留已经解析出的 `timeout` deadline | 对齐 grok：转后台不应偷偷取消调用方明确给出的超时 |
@@ -117,7 +117,7 @@ pub enum PermissionGrant {
 
 - `is_auto_allow(name)`（现有三工具 + `await_bash`）
 - `bypass()`
-- `accept_edits()` 且 name 是 `write_file` 或 `search_replace`
+- `accept_edits()` 且 name 是 `write_file` 或 `edit_file`
 - `is_granted(grant_for(name, args))`
 
 否则 `request`。交互界面：

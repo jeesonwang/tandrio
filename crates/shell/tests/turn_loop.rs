@@ -507,7 +507,7 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
             request_id: String::new(),
             tool_index: 0,
             id: Some("call-1".into()),
-            name: Some("search_replace".into()),
+            name: Some("edit_file".into()),
             arguments_delta: Some("{}".into()),
         },
         SamplingEvent::Retrying {
@@ -532,7 +532,7 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
         SessionEvent::ToolCallWriting {
             tool_index: 0,
             name: Some(name),
-        } if name == "search_replace"
+        } if name == "edit_file"
     )));
     assert!(events
         .iter()

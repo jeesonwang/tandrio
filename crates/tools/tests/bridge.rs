@@ -129,7 +129,7 @@ fn auto_allow_names() {
     assert!(is_auto_allow("kill_task"));
     assert!(!is_auto_allow("bash"));
     assert!(!is_auto_allow("write_file"));
-    assert!(!is_auto_allow("search_replace"));
+    assert!(!is_auto_allow("edit_file"));
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn resolve_path_absolute_and_relative() {
 #[test]
 fn is_edit_tool_write_and_replace_only() {
     assert!(is_edit_tool("write_file"));
-    assert!(is_edit_tool("search_replace"));
+    assert!(is_edit_tool("edit_file"));
     assert!(!is_edit_tool("delete_file"));
     assert!(!is_edit_tool("bash"));
     assert!(!is_edit_tool("read_file"));

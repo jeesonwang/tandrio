@@ -1223,7 +1223,7 @@ pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<Too
             .and_then(|v| v.as_str())
             .map(|p| vec![ToolAccess::Edit(resolve_path(cwd, p))])
             .unwrap_or_default(),
-        "search_replace" => args
+        "edit_file" => args
             .get("file_path")
             .and_then(|v| v.as_str())
             .map(|p| {
@@ -1554,11 +1554,11 @@ mod tests {
     }
 
     #[test]
-    fn search_replace_accesses_include_read_and_edit() {
+    fn edit_file_accesses_include_read_and_edit() {
         let cwd = std::env::temp_dir();
         let accesses = accesses_for(
             &cwd,
-            "search_replace",
+            "edit_file",
             &serde_json::json!({"file_path": "note.txt"}),
         );
         assert_eq!(accesses.len(), 2);
@@ -1818,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn search_replace_allow_edit_allows_while_read_deny_ask_and_read_only_allow_still_hold() {
+    fn edit_file_allow_edit_allows_while_read_deny_ask_and_read_only_allow_still_hold() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         let target = cwd.join("src/lib.rs");
@@ -1840,7 +1840,7 @@ mod tests {
                 )
                 .verdict,
             Some(PolicyVerdict::Allow),
-            "Allow(Edit) must auto-allow search_replace when Read has no explicit rule"
+            "Allow(Edit) must auto-allow edit_file when Read has no explicit rule"
         );
         assert_eq!(
             allow_edit.evaluate(&ToolAccess::Read(Some(target.clone())), cwd),

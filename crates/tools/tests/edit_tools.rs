@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use tools::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
+use tools::implementations::edit_file::{EditFileArgs, EditFileTool};
 use tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
 use tools::{
     inject_write_fault, mutation_intent_for, preview_summary, BashEnforcement, DiffLineKind,
@@ -20,13 +20,86 @@ fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
     ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
 }
 
-async fn run_search_replace(file: &str, old: &str, new: &str) -> ToolRunResult {
+#[tokio::test]
+async fn edit_file_registry_preserves_exact_replacement_contract() {
+    let bridge = ToolBridge::mvp();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.txt");
+    for (source, old, new, replace_all, expected, error) in [
+        (
+            "hello world\n",
+            "world",
+            "rust",
+            false,
+            "hello rust\n",
+            None,
+        ),
+        ("a a a", "a", "b", true, "b b b", None),
+        ("a a a", "a", "b", false, "a a a", Some("matched 3 times")),
+        (
+            "  hello\n",
+            " hello ",
+            "new",
+            false,
+            "  hello\n",
+            Some("not found"),
+        ),
+        (
+            "original\n",
+            "missing",
+            "new",
+            false,
+            "original\n",
+            Some("not found"),
+        ),
+        (
+            "original\n",
+            "",
+            "new",
+            false,
+            "original\n",
+            Some("must not be empty"),
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let out = bridge
+            .call(
+                ctx_at(&dir),
+                "edit_file",
+                serde_json::json!({
+                    "file_path": "note.txt",
+                    "old_string": old,
+                    "new_string": new,
+                    "replace_all": replace_all,
+                }),
+                "edit-contract",
+            )
+            .await;
+        assert_eq!(out.ok, error.is_none(), "{}", out.prompt_text);
+        if let Some(error) = error {
+            assert!(out.prompt_text.contains(error), "{}", out.prompt_text);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+    let legacy = bridge
+        .call(
+            ctx_at(&dir),
+            "search_replace",
+            serde_json::json!({}),
+            "legacy",
+        )
+        .await;
+    assert!(!legacy.ok);
+    assert!(legacy.prompt_text.contains("unknown tool"));
+}
+
+async fn run_edit_file(file: &str, old: &str, new: &str) -> ToolRunResult {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(file), format!("{old}\n")).unwrap();
-    SearchReplaceTool
+    EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: file.into(),
                 old_string: old.into(),
                 new_string: new.into(),
@@ -50,8 +123,8 @@ async fn run_write_file(path: &str, content: &str) -> ToolRunResult {
 }
 
 #[tokio::test]
-async fn search_replace_display_has_update_hunks() {
-    let result = run_search_replace("file.rs", "old", "new").await;
+async fn edit_file_display_has_update_hunks() {
+    let result = run_edit_file("file.rs", "old", "new").await;
     let ToolDisplayData::Edit(display) = result.display.expect("edit display") else {
         panic!("expected edit display");
     };
@@ -110,15 +183,15 @@ async fn write_file_creates_nested_path() {
 }
 
 #[tokio::test]
-async fn search_replace_hits_once() {
+async fn edit_file_hits_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
     fs::write(&path, "hello world\n").unwrap();
 
-    let out = SearchReplaceTool
+    let out = EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "note.txt".into(),
                 old_string: "hello world".into(),
                 new_string: "hello rust".into(),
@@ -131,15 +204,15 @@ async fn search_replace_hits_once() {
 }
 
 #[tokio::test]
-async fn search_replace_replace_all() {
+async fn edit_file_replace_all() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rep.txt");
     fs::write(&path, "a a a").unwrap();
 
-    let out = SearchReplaceTool
+    let out = EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "rep.txt".into(),
                 old_string: "a".into(),
                 new_string: "b".into(),
@@ -158,10 +231,10 @@ async fn empty_old_string_does_not_change_file() {
     fs::write(&path, "original\n").unwrap();
     let before = fs::read_to_string(&path).unwrap();
 
-    let out = SearchReplaceTool
+    let out = EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "keep.txt".into(),
                 old_string: "".into(),
                 new_string: "nope".into(),
@@ -180,10 +253,10 @@ async fn missing_old_string_does_not_change_file() {
     fs::write(&path, "original\n").unwrap();
     let before = fs::read_to_string(&path).unwrap();
 
-    let out = SearchReplaceTool
+    let out = EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "keep.txt".into(),
                 old_string: "zzz".into(),
                 new_string: "nope".into(),
@@ -196,8 +269,8 @@ async fn missing_old_string_does_not_change_file() {
 }
 
 #[test]
-fn search_replace_args_accept_string_replace_all() {
-    let args: SearchReplaceArgs = serde_json::from_value(serde_json::json!({
+fn edit_file_args_accept_string_replace_all() {
+    let args: EditFileArgs = serde_json::from_value(serde_json::json!({
         "file_path": "a.rs",
         "old_string": "a",
         "new_string": "b",
@@ -219,14 +292,14 @@ async fn preview_and_execution_share_lenient_replace_all_parsing() {
         "replace_all": "true"
     });
 
-    let summary = preview_summary(&ctx_at(&dir), "search_replace", &args).await;
+    let summary = preview_summary(&ctx_at(&dir), "edit_file", &args).await;
     assert!(
         summary.contains("-a a a") && summary.contains("+b b b"),
         "preview must show the same replace-all operation that will execute: {summary}"
     );
 
     let result = ToolBridge::mvp()
-        .call(ctx_at(&dir), "search_replace", args, "c1")
+        .call(ctx_at(&dir), "edit_file", args, "c1")
         .await;
     assert!(result.ok, "{}", result.prompt_text);
     assert_eq!(fs::read_to_string(path).unwrap(), "b b b");
@@ -238,7 +311,7 @@ async fn preview_empty_old_string_does_not_invent_a_diff() {
     fs::write(dir.path().join("keep.txt"), "original\n").unwrap();
     let summary = preview_summary(
         &ctx_at(&dir),
-        "search_replace",
+        "edit_file",
         &serde_json::json!({
             "file_path": "keep.txt",
             "old_string": "",
@@ -258,7 +331,7 @@ async fn preview_multiple_matches_without_replace_all_does_not_invent_a_diff() {
     fs::write(dir.path().join("rep.txt"), "a a a").unwrap();
     let summary = preview_summary(
         &ctx_at(&dir),
-        "search_replace",
+        "edit_file",
         &serde_json::json!({
             "file_path": "rep.txt",
             "old_string": "a",
@@ -279,10 +352,10 @@ async fn summary_contains_unified_diff() {
     let path = dir.path().join("diff.txt");
     fs::write(&path, "hello world\n").unwrap();
 
-    let out = SearchReplaceTool
+    let out = EditFileTool
         .run(
             &ctx_at(&dir),
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "diff.txt".into(),
                 old_string: "hello world".into(),
                 new_string: "hello rust".into(),
@@ -538,10 +611,10 @@ async fn changes_observer_records_only_confirmed_writes() {
     assert_eq!(records[0].bytes, b"created\n");
 
     fs::write(dir.path().join("note.txt"), "hello world\n").unwrap();
-    let replaced = SearchReplaceTool
+    let replaced = EditFileTool
         .run(
             &ctx,
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "note.txt".into(),
                 old_string: "hello world".into(),
                 new_string: "hello rust".into(),
@@ -570,10 +643,10 @@ async fn changes_observer_records_only_confirmed_writes() {
     );
     assert!(observer.calls.load(Ordering::SeqCst) >= 3);
 
-    let missing = SearchReplaceTool
+    let missing = EditFileTool
         .run(
             &ctx,
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "note.txt".into(),
                 old_string: "absent".into(),
                 new_string: "nope".into(),
@@ -761,7 +834,7 @@ fn mutation_intent_covers_create_and_modify() {
     assert!(matches!(
         mutation_intent_for(
             cwd,
-            "search_replace",
+            "edit_file",
             &serde_json::json!({"file_path": "b.txt"})
         ),
         Some(MutationIntent::Write { raw_path }) if raw_path == "b.txt"
@@ -804,10 +877,10 @@ async fn overwrite(ctx: &ToolContext, path: &str, content: &str) -> ToolRunResul
 }
 
 async fn replace_note(ctx: &ToolContext, old: &str, new: &str) -> ToolRunResult {
-    SearchReplaceTool
+    EditFileTool
         .run(
             ctx,
-            SearchReplaceArgs {
+            EditFileArgs {
                 file_path: "note".into(),
                 old_string: old.into(),
                 new_string: new.into(),

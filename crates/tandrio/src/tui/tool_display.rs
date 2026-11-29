@@ -23,7 +23,8 @@ impl ToolProfile {
     pub fn for_name(name: &str) -> Self {
         match name {
             "bash" => Self::Execute,
-            "search_replace" | "write_file" => Self::Edit,
+            // The old name occurs in persisted sessions, not the live tool registry.
+            "edit_file" | "search_replace" | "write_file" => Self::Edit,
             "read_file" => Self::Read,
             "grep" => Self::Search,
             "list_dir" => Self::List,
@@ -102,7 +103,7 @@ mod tests {
     fn current_tool_names_have_explicit_profiles() {
         let cases = [
             ("bash", ToolProfile::Execute),
-            ("search_replace", ToolProfile::Edit),
+            ("edit_file", ToolProfile::Edit),
             ("write_file", ToolProfile::Edit),
             ("read_file", ToolProfile::Read),
             ("grep", ToolProfile::Search),

@@ -419,7 +419,7 @@ fn writing_and_running_tools_have_specific_status_labels_and_colors() {
     v.begin_turn();
     v.apply_event(&SessionEvent::ToolCallWriting {
         tool_index: 0,
-        name: Some("search_replace".into()),
+        name: Some("edit_file".into()),
     });
     v.apply_event(&SessionEvent::ToolCallWriting {
         tool_index: 0,

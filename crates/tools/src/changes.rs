@@ -67,7 +67,7 @@ impl FileChangeToken {
     }
 }
 
-/// Optional hook around a confirmed `write_file` or `search_replace`.
+/// Optional hook around a confirmed `write_file` or `edit_file`.
 ///
 /// `before_write` and `after_write` run while the caller already holds the
 /// per-path file operation lock. Implementations must not take that lock again.

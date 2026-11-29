@@ -4,7 +4,7 @@ use crate::EditPrecondition;
 use serde_json::Value;
 
 use crate::backends::{BackendErrorKind, TextSnapshot};
-use crate::implementations::search_replace::{cap_hunks, structured_edit, SearchReplaceArgs};
+use crate::implementations::edit_file::{cap_hunks, structured_edit, EditFileArgs};
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::registry::RegisteredTool;
 use crate::tool::ToolContext;
@@ -30,7 +30,7 @@ async fn permission_preview_checked(
     checked: Option<&EditPrecondition>,
 ) -> PermissionPreview {
     let (summary, display) = match name {
-        "search_replace" => search_replace_preview(ctx, args, checked).await,
+        "edit_file" => edit_file_preview(ctx, args, checked).await,
         "bash" => (
             args.get("description")
                 .and_then(Value::as_str)
@@ -98,7 +98,7 @@ pub async fn permission_preview_for_checked(
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
-        "search_replace" => search_replace_summary(ctx, args).await,
+        "edit_file" => edit_file_summary(ctx, args).await,
         _ => history_summary(&ctx.cwd, name, args).unwrap_or_default(),
     }
 }
@@ -109,7 +109,8 @@ pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Optio
     }
     match name {
         "write_file" => Some(write_file_summary(args)),
-        "search_replace" => Some(path_argument_summary(cwd, args, "file_path")),
+        // Keep summaries readable for sessions saved before the tool rename.
+        "edit_file" | "search_replace" => Some(path_argument_summary(cwd, args, "file_path")),
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
         "todo_write" => Some("todos".to_string()),
@@ -201,8 +202,8 @@ fn bash_summary(args: &Value) -> String {
     }
 }
 
-async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
-    let (summary, display) = search_replace_preview(ctx, args, None).await;
+async fn edit_file_summary(ctx: &ToolContext, args: &Value) -> String {
+    let (summary, display) = edit_file_preview(ctx, args, None).await;
     plain_text_preview(&PermissionPreview {
         call_id: String::new(),
         summary,
@@ -245,12 +246,12 @@ pub fn plain_text_preview(preview: &PermissionPreview) -> String {
     diff
 }
 
-async fn search_replace_preview(
+async fn edit_file_preview(
     ctx: &ToolContext,
     args: &Value,
     checked: Option<&EditPrecondition>,
 ) -> (String, Option<ToolDisplayData>) {
-    match search_replace_edit(ctx, args, checked).await {
+    match edit_file_edit(ctx, args, checked).await {
         Ok(edit) => (
             mark_disk_edit(ctx, edit.path.clone()),
             Some(ToolDisplayData::Edit(edit)),
@@ -267,12 +268,12 @@ fn mark_disk_edit(ctx: &ToolContext, summary: String) -> String {
     }
 }
 
-async fn search_replace_edit(
+async fn edit_file_edit(
     ctx: &ToolContext,
     args: &Value,
     checked: Option<&EditPrecondition>,
 ) -> Result<EditDisplay, String> {
-    let SearchReplaceArgs {
+    let EditFileArgs {
         file_path,
         old_string,
         new_string,
@@ -413,7 +414,7 @@ mod permission_preview_tests {
         let preview = permission_preview(
             &context(dir.path()),
             "edit-1",
-            "search_replace",
+            "edit_file",
             &serde_json::json!({"file_path":"a.txt","old_string":"old","new_string":"new"}),
         )
         .await;
@@ -439,13 +440,12 @@ mod permission_preview_tests {
         };
         let args =
             serde_json::json!({"file_path":"not-on-disk","old_string":"old","new_string":"new"});
-        let (_, display) = search_replace_preview(&ctx, &args, Some(&checked)).await;
+        let (_, display) = edit_file_preview(&ctx, &args, Some(&checked)).await;
         assert!(
             matches!(display, Some(ToolDisplayData::Edit(edit)) if edit.additions == 1 && edit.deletions == 1)
         );
         let (_, deferred) =
-            search_replace_preview(&ctx, &args, Some(&EditPrecondition::DeferredReadApproval))
-                .await;
+            edit_file_preview(&ctx, &args, Some(&EditPrecondition::DeferredReadApproval)).await;
         assert!(deferred.is_none());
     }
 
@@ -455,7 +455,7 @@ mod permission_preview_tests {
         let preview = permission_preview(
             &context(dir.path()),
             "edit-1",
-            "search_replace",
+            "edit_file",
             &serde_json::json!({"file_path":"missing.txt","old_string":"old","new_string":"new"}),
         )
         .await;

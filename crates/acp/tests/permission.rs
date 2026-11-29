@@ -966,7 +966,7 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
     let edit = ScriptedResponse::Events(vec![SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse::assistant("", vec![ToolCall {
-            id: "edit-preview".into(), name: "search_replace".into(),
+            id: "edit-preview".into(), name: "edit_file".into(),
             arguments: json!({"file_path": "preview.txt", "old_string": "before approval", "new_string": "after approval"}).to_string(),
         }]),
     }]);

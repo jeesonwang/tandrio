@@ -32,7 +32,7 @@ pub fn is_auto_allow(name: &str) -> bool {
 }
 
 pub fn is_edit_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "search_replace")
+    matches!(name, "write_file" | "edit_file")
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -125,10 +125,10 @@ fn grant_for_mode(
             .get("path")
             .and_then(|value| value.as_str())
             .map(|raw| path_grant(cwd, name, raw, remote)),
-        "search_replace" => args
+        "edit_file" => args
             .get("file_path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, "search_replace", raw, remote)),
+            .map(|raw| path_grant(cwd, "edit_file", raw, remote)),
         "bash" => args
             .get("command")
             .and_then(|value| value.as_str())
@@ -557,9 +557,7 @@ mod preview_compatibility_tests {
                 }],
             })),
         };
-        legacy
-            .request_preview("search_replace", &preview, None)
-            .await;
+        legacy.request_preview("edit_file", &preview, None).await;
         assert_eq!(
             *legacy.0.lock().unwrap(),
             "a.txt\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"

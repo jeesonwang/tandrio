@@ -217,7 +217,7 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
     let has_list = registered_tools.contains("list_dir");
     let has_grep = registered_tools.contains("grep");
     let has_write = registered_tools.contains("write_file");
-    let has_replace = registered_tools.contains("search_replace");
+    let has_edit = registered_tools.contains("edit_file");
     let has_bash = registered_tools.contains("bash");
 
     let mut explore = Vec::new();
@@ -241,16 +241,16 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
         }
     }
 
-    match (has_write, has_replace) {
+    match (has_write, has_edit) {
         (true, true) => {
             if has_read {
                 bullets.push(
-                    "- Create or overwrite with `write_file`. Edit with `search_replace`; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
+                    "- Create or overwrite with `write_file`. Use `edit_file` for exact string matching and replacement; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
                         .to_string(),
                 );
             } else {
                 bullets.push(
-                    "- Create or overwrite with `write_file`. Edit with `search_replace`; never pass an empty `old_string`."
+                    "- Create or overwrite with `write_file`. Use `edit_file` for exact string matching and replacement; never pass an empty `old_string`."
                         .to_string(),
                 );
             }
@@ -261,19 +261,23 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
         (false, true) => {
             if has_read {
                 bullets.push(
-                    "- Edit with `search_replace`; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
+                    "- Use `edit_file` for exact string matching and replacement; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
                         .to_string(),
                 );
             } else {
                 bullets.push(
-                    "- Edit with `search_replace`; never pass an empty `old_string`.".to_string(),
+                    "- Use `edit_file` for exact string matching and replacement; never pass an empty `old_string`.".to_string(),
                 );
             }
         }
         (false, false) => {}
     }
 
-    if has_read && (has_write || has_replace) {
+    if has_edit {
+        bullets.push("- `edit_file` errors without changing the file if `old_string` has no exact match or matches multiple places without `replace_all = true`.".to_string());
+    }
+
+    if has_read && (has_write || has_edit) {
         bullets.push("- Read existing files with `read_file` before editing. Read them again after an external change. Read the entire file before overwriting it.".to_string());
     }
 
@@ -641,9 +645,9 @@ mod edit_prompt_tests {
     fn prompt_requires_read_before_edit_only_with_matching_tools() {
         for (names, expected) in [
             (vec!["read_file"], false),
-            (vec!["write_file", "search_replace"], false),
+            (vec!["write_file", "edit_file"], false),
             (vec!["read_file", "write_file"], true),
-            (vec!["read_file", "search_replace"], true),
+            (vec!["read_file", "edit_file"], true),
         ] {
             let registered = names.into_iter().map(String::from).collect();
             let section = render_tools_section(&registered, false);

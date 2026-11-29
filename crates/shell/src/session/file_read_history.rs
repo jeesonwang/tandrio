@@ -1,4 +1,5 @@
 //! Rebuild file-read evidence from retained, observed tool invocations.
+//! Historical `search_replace` calls retain their meaning after the `edit_file` rename.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -7,7 +8,7 @@ use protocol::{ConversationItem, InvocationOutcome, ToolCall, ToolResultItem};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tools::implementations::{
-    read_file::ReadFileArgs, search_replace::SearchReplaceArgs, write_file::WriteFileArgs,
+    edit_file::EditFileArgs, read_file::ReadFileArgs, write_file::WriteFileArgs,
 };
 use tools::{
     admissible_track_key, file_read_digest, FileReadEvidence, FileReadKey, FileReadPathMode,
@@ -289,7 +290,7 @@ fn replay_file_reads(
     let observed = observed_calls(bundle);
     let needs_bodies = observed.iter().any(|&(row,slot,result_row)| {
         retained[row] && retained[result_row]
-            && matches!(&bundle.items[row], ConversationItem::Assistant(a) if a.tool_calls[slot].name == "search_replace")
+            && matches!(&bundle.items[row], ConversationItem::Assistant(a) if matches!(a.tool_calls[slot].name.as_str(), "edit_file" | "search_replace"))
             && matches!(&bundle.items[result_row], ConversationItem::ToolResult(r) if r.display.as_ref().and_then(|d| d.get("file_read_evidence")).is_none())
     });
     let mut lanes = std::array::from_fn(|_| ReplayLane {
@@ -597,8 +598,8 @@ fn apply_call(
             }
             Some(key)
         }
-        "search_replace" => {
-            let Ok(args) = builtin_args::<SearchReplaceArgs>(call) else {
+        "edit_file" | "search_replace" => {
+            let Ok(args) = builtin_args::<EditFileArgs>(call) else {
                 return None;
             };
             if args.old_string.is_empty() {
@@ -1008,7 +1009,7 @@ pub(crate) fn restrict_copied_file_reads(
         .filter(|c| {
             matches!(
                 c.name.as_str(),
-                "read_file" | "write_file" | "search_replace"
+                "read_file" | "write_file" | "edit_file" | "search_replace"
             )
         })
         .map(|c| c.id.clone())
@@ -1055,7 +1056,7 @@ fn call_key(scope: &ReplayScope<'_>, call: &ToolCall) -> Option<FileReadKey> {
     let path = match call.name.as_str() {
         "read_file" => builtin_args::<ReadFileArgs>(call).ok()?.target_file,
         "write_file" => builtin_args::<WriteFileArgs>(call).ok()?.path,
-        "search_replace" => builtin_args::<SearchReplaceArgs>(call).ok()?.file_path,
+        "edit_file" | "search_replace" => builtin_args::<EditFileArgs>(call).ok()?.file_path,
         _ => return None,
     };
     scope.key(&path)
@@ -1079,9 +1080,9 @@ fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<
                         continue;
                     }
                     let path = match call.name.as_str() {
-                        "search_replace" => builtin_args::<SearchReplaceArgs>(call)
-                            .ok()
-                            .map(|a| a.file_path),
+                        "edit_file" | "search_replace" => {
+                            builtin_args::<EditFileArgs>(call).ok().map(|a| a.file_path)
+                        }
                         "write_file" => builtin_args::<WriteFileArgs>(call).ok().map(|a| a.path),
                         _ => None,
                     };

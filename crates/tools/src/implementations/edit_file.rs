@@ -15,12 +15,14 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct SearchReplaceArgs {
+pub struct EditFileArgs {
     #[schemars(
         description = "The path to the file to modify. You can use either a relative path in the workspace or an absolute path."
     )]
     pub file_path: String,
-    #[schemars(description = "The text to replace")]
+    #[schemars(
+        description = "The non-empty text to match exactly, including whitespace and indentation. Must be unique unless replace_all is true; no match is an error."
+    )]
     pub old_string: String,
     #[schemars(description = "The text to replace it with (must be different from old_string)")]
     pub new_string: String,
@@ -32,7 +34,7 @@ pub struct SearchReplaceArgs {
     pub replace_all: bool,
 }
 
-impl SearchReplaceArgs {
+impl EditFileArgs {
     /// Apply the builtin's exact, unique-or-replace-all matching contract.
     pub fn apply_exact(&self, src: &str) -> Result<String, String> {
         if self.old_string.is_empty() {
@@ -55,22 +57,23 @@ impl SearchReplaceArgs {
     }
 }
 
-pub struct SearchReplaceTool;
+pub struct EditFileTool;
 
 #[async_trait]
-impl Tool for SearchReplaceTool {
-    type Args = SearchReplaceArgs;
+impl Tool for EditFileTool {
+    type Args = EditFileArgs;
     type Output = ToolRunResult;
 
     fn id(&self) -> &'static str {
-        "search_replace"
+        "edit_file"
     }
 
     fn description(&self) -> &'static str {
-        "Replace an exact string in a file.\n\n\
+        "Edit a file by exact string matching and replacement.\n\n\
          - Read the current file with read_file before editing. Read it again if another writer changes it.\n\
          - `read_file` prefixes each line with \"LINE_NUMBER|\". That prefix is not part of the file: match only what comes after the |, with its exact indentation.\n\
          - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
+         - If `old_string` is not found, returns an error without changing the file. No fuzzy matching or free-form editing.\n\
          - Empty old_string is illegal; use write_file to replace the whole file."
     }
 
@@ -93,8 +96,7 @@ impl Tool for SearchReplaceTool {
                 String::new(),
             );
         }
-        let checked = match validate_edit_precondition(ctx, &path, EditOpKind::SearchReplace).await
-        {
+        let checked = match validate_edit_precondition(ctx, &path, EditOpKind::EditFile).await {
             Ok(checked) => checked,
             Err(error) => return error.tool_result(""),
         };
@@ -433,7 +435,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
-    async fn search_replace_run_does_not_read_denied_env() {
+    async fn edit_file_run_does_not_read_denied_env() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "SECRET=1").unwrap();
         let policy = PermissionPolicy::compile(&[PermissionRule {
@@ -484,10 +486,10 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
         };
-        let result = SearchReplaceTool
+        let result = EditFileTool
             .run(
                 &ctx,
-                SearchReplaceArgs {
+                EditFileArgs {
                     file_path: ".env".into(),
                     old_string: "SECRET=1".into(),
                     new_string: "SECRET=2".into(),
@@ -505,7 +507,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn search_replace_extra_root_does_not_follow_leaf_swapped_after_permission_check() {
+    async fn edit_file_extra_root_does_not_follow_leaf_swapped_after_permission_check() {
         let cwd = tempfile::tempdir().unwrap();
         let extra = tempfile::tempdir().unwrap();
         let target = extra.path().join("public.txt");
@@ -566,10 +568,10 @@ mod tests {
             std::fs::remove_file(&swap_target).unwrap();
             std::os::unix::fs::symlink(&swap_sentinel, &swap_target).unwrap();
         });
-        let result = SearchReplaceTool
+        let result = EditFileTool
             .run(
                 &ctx,
-                SearchReplaceArgs {
+                EditFileArgs {
                     file_path: target.to_string_lossy().into_owned(),
                     old_string: "safe".into(),
                     new_string: "pwned".into(),
@@ -579,7 +581,7 @@ mod tests {
             .await;
         assert!(
             !result.ok,
-            "extra-root search_replace must not edit after a leaf swap: {}",
+            "extra-root edit_file must not edit after a leaf swap: {}",
             result.prompt_text
         );
         assert!(

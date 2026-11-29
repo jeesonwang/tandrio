@@ -3718,7 +3718,7 @@ fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or
 
     // Minor #8: edit_preview permission card in subagent view must not start parent scrollback drag above card.
     v.set_permission_preview(
-        "search_replace",
+        "edit_file",
         &PermissionPreview {
             call_id: "c-edit".into(),
             summary: "src/main.rs".into(),

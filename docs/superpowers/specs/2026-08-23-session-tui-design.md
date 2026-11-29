@@ -277,7 +277,7 @@ workspace `Cargo.toml` 增加 `ratatui`（0.29 线）、`crossterm`（与 ratatu
 
 ### 权限叠层
 
-权限提问发生在 `ToolStarted` **之前**（见 `execute_tool_calls`）。`search_replace` 的 `summary` 是 unified diff，可能很长，不能只塞在底栏。
+权限提问发生在 `ToolStarted` **之前**（见 `execute_tool_calls`）。`edit_file` 的 `summary` 是 unified diff，可能很长，不能只塞在底栏。
 
 `set_permission_ask(Some(name, summary))` 时：
 

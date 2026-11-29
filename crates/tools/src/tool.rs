@@ -80,7 +80,7 @@ pub fn mutation_intent_for(
             .map(|raw_path| MutationIntent::Write {
                 raw_path: raw_path.to_string(),
             }),
-        "search_replace" => args
+        "edit_file" => args
             .get("file_path")
             .and_then(serde_json::Value::as_str)
             .map(|raw_path| MutationIntent::Write {

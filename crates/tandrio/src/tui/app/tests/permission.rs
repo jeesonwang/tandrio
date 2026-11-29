@@ -563,7 +563,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
             }],
         })),
     };
-    v.set_permission_preview("search_replace", &preview);
+    v.set_permission_preview("edit_file", &preview);
     v.draw().unwrap();
     let layout = v.geometry.card_layout.as_ref().unwrap();
     let preview_y = find_row(&v, "new_value").expect("pending diff visible");
@@ -584,7 +584,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
         }));
     }
     let mut v = TuiView::headless_for_test(100, 30);
-    v.set_permission_preview("search_replace", &preview);
+    v.set_permission_preview("edit_file", &preview);
     v.draw().unwrap();
     assert!(!buffer_has(&v, "old_value"));
     for _ in 0..10 {
@@ -620,13 +620,13 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
     );
 
     let mut plain = TuiView::headless_for_test(100, 30);
-    plain.set_permission_ask(Some(("search_replace", "src/main.rs")));
+    plain.set_permission_ask(Some(("edit_file", "src/main.rs")));
     plain.draw().unwrap();
     let plain_card = plain.geometry.card_layout.as_ref().unwrap().outer;
     assert!(
         plain_card.y >= plain.geometry.transcript_area.y
             && plain_card.bottom() <= plain.geometry.transcript_area.bottom(),
-        "search_replace without edit_preview must overlay, not shrink the transcript\n{}",
+        "edit_file without edit_preview must overlay, not shrink the transcript\n{}",
         plain.test_backend()
     );
 
@@ -657,7 +657,7 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
         })),
     };
     let mut edit = TuiView::headless_for_test(100, 30);
-    edit.set_permission_preview("search_replace", &preview);
+    edit.set_permission_preview("edit_file", &preview);
     edit.draw().unwrap();
     let card = edit.geometry.card_layout.as_ref().unwrap().outer;
     assert_eq!(
@@ -752,7 +752,7 @@ fn permission_edit_preview_jk_scroll_transcript_not_options() {
         }));
     }
     let mut v = TuiView::headless_for_test(100, 30);
-    v.set_permission_preview("search_replace", &preview);
+    v.set_permission_preview("edit_file", &preview);
     v.draw().unwrap();
     for _ in 0..10 {
         v.handle_crossterm(key_code(KeyCode::PageUp));
@@ -800,7 +800,7 @@ fn page_up_scrolls_during_permission_overlay() {
         .map(|i| format!("perm-body-{i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    v.set_permission_ask(Some(("search_replace", &summary)));
+    v.set_permission_ask(Some(("edit_file", &summary)));
     let _ = v.draw();
     assert_eq!(
         v.permission.as_ref().map(|state| state.body_scroll),
@@ -987,7 +987,7 @@ fn set_permission_preview_closes_copy_overlay() {
         items: vec!["hello from assistant".into()],
     }));
     assert!(v.overlays.copy.is_some());
-    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
     assert!(
         v.overlays.copy.is_none(),
         "edit-permission preview must close the copy overlay"
@@ -1001,7 +1001,7 @@ fn set_permission_preview_closes_status_overlay() {
         lines: sample_status_lines(),
     }));
     assert!(v.overlays.status.is_some());
-    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
     assert!(
         v.overlays.status.is_none(),
         "edit-permission preview must close the status overlay"
@@ -1030,7 +1030,7 @@ fn set_permission_preview_closes_model_overlay() {
         entries: sample_model_overlay().entries,
     }));
     assert!(v.overlays.model.is_some());
-    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
     assert!(
         v.overlays.model.is_none(),
         "edit-permission preview must close the model overlay"
@@ -1059,7 +1059,7 @@ fn set_permission_preview_closes_rename_overlay() {
         initial: "hello".into(),
     }));
     assert!(v.overlays.rename.is_some());
-    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
     assert!(
         v.overlays.rename.is_none(),
         "edit-permission preview must close the rename overlay"

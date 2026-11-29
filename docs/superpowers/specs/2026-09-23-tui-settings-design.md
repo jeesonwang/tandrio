@@ -39,7 +39,7 @@
 | Follow-up | `queue` / `steer`，写 `follow_up_behavior`，并更新本进程内存 | 与 `/queue`、`/steer` 已有写盘一致 |
 | Startup model | 只写顶层 `model` | `/model` 继续只改当前会话 |
 | 阈值 | 五档循环，写 `auto_compact_threshold_percent`，本会话下一次判定用新值 | 顶栏变色和自动压缩共用这一个百分比 |
-| Run / Edit | `expanded` / `collapsed`，写 `run_edit_cards`；只作用于之后新建和恢复出来的 `bash`、`search_replace` | 开合状态不进会话文件，已有卡片分不出默认值和手动操作 |
+| Run / Edit | `expanded` / `collapsed`，写 `run_edit_cards`；只作用于之后新建和恢复出来的 `bash`、`edit_file` | 开合状态不进会话文件，已有卡片分不出默认值和手动操作 |
 | 运行中的 Run | 选 `collapsed` 时创建即为折叠，结束后不自动打开 | 完成时再折叠会改视口，也盖过「手动开合保持」 |
 | 主题 | `oscura` / `terminal`，写 `theme`，下一帧重绘 | 今天只有一套界面色；第二项只把底色和正文交给终端 |
 | 加载优先级 | 启动时仍是 CLI > `TANDRIO_*` > 文件 > 内建默认 | 浮窗写入文件，并把本进程里该项的生效值改成刚选的值。下次启动时命令行仍优先于文件 |
@@ -122,7 +122,7 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 循环 `expanded → collapsed → expanded`。写入 `run_edit_cards`。
 
-| 值 | 新建 `bash`、`search_replace` | 恢复历史时没有开合记录的这两类 |
+| 值 | 新建 `bash`、`edit_file` | 恢复历史时没有开合记录的这两类 |
 | --- | --- | --- |
 | `expanded` | 展开 | 展开 |
 | `collapsed` | 折叠 | 折叠 |
@@ -194,7 +194,7 @@ README 的斜杠列表加入 `/settings`。配置示例加入 `theme` 和 `run_e
 6. `settings_follow_up_persists_and_updates_live_route`：写成 `steer` 后，回合运行中且输入框有正文的下一句 Enter 走注入；写失败时内存仍是 `queue`。
 7. `settings_startup_model_writes_file_and_leaves_session_model`：顶层 `model` 改变，当前会话模型不变。
 8. `settings_threshold_updates_header_and_next_check`：`85` 到 `90` 后顶栏阈值变 90；进行中的压缩不重跑。生效值 `73` 时显示 `73%`，Enter 后变成 `80` 并写盘。
-9. `settings_run_edit_collapsed_applies_to_new_and_replay_only`：新的和重放的 `bash`、`search_replace` 折叠；已经展开的条目不变；`write_file` 与 `read_file` 仍折叠。
+9. `settings_run_edit_collapsed_applies_to_new_and_replay_only`：新的和重放的 `bash`、`edit_file` 折叠；已经展开的条目不变；`write_file` 与 `read_file` 仍折叠。
 10. `settings_terminal_theme_resets_bg_and_body_fg`：清屏底和助手正文是 Reset；用户条文字仍是 `#E6E6E6`；底栏 `always-approve` 仍是 `FAILED`。
 11. `settings_unknown_theme_and_run_edit_fall_back`：非法字符串加载成功，主题为 `oscura`，开合为 `expanded`。
 12. `settings_null_view_does_not_write`：NullView 不改文件。

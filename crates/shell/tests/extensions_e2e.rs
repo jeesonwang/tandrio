@@ -34,12 +34,12 @@ const SKILL_BODY: &str =
 const BUILTIN_TOOLS: [&str; 10] = [
     "ask_user",
     "bash",
+    "edit_file",
     "get_task_output",
     "grep",
     "kill_task",
     "list_dir",
     "read_file",
-    "search_replace",
     "todo_write",
     "write_file",
 ];

@@ -5,7 +5,7 @@
 
 范围：Tandrio TUI 中连续只读工具调用（Read / List / Search）的分组、折叠组头、两级展开与选择。\
 参考：Grok Build `xai-grok-pager` 的 `verb_group.rs`、`VerbGroupKind`、展开组截图（组头 `⌄` + muted 成员一行）。  
-扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态左轨，标题保持亮，折叠才变暗。2026-09-23：这条左轨是 `FRAME` `#343048`（Grok Oscura `selection_border`）。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。展开标题里的范围、条目数、匹配数仍是 `DIM`。左轨是 `FRAME` `#343048`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`search_replace` 与 `bash` 的内建默认仍是展开。该默认可在 `/settings` 改为折叠，见 `2026-09-23-tui-settings-design.md`。
+扩展：`2026-09-03-terminal-output-rendering-design.md` 的工具卡片层；单文件 Read 的 3a 规则（无组 chrome、行号 gutter 为数字 + 两空格）保持不变。2026-09-22：展开的工具卡使用静态左轨，标题保持亮，折叠才变暗。2026-09-23：这条左轨是 `FRAME` `#343048`（Grok Oscura `selection_border`）。单卡和活动组里展开的 Read / List / Search 同一套：动词 `FG`，路径 `TOOL_PATH`，Search pattern `WRITING`，范围和计数 `DIM`。组头、折叠成员和 Thought 无左轨。Search 命中在行号后空两格。2026-09-23：折叠且未选中的工具标题和活动组头使用 `MUTED` `#81868F`（Grok Oscura `gray`）。展开标题里的范围、条目数、匹配数仍是 `DIM`。左轨是 `FRAME` `#343048`。Thought 标题保持 `DIM`。`write_file` 默认折叠，只显示标题；`edit_file` 与 `bash` 的内建默认仍是展开。该默认可在 `/settings` 改为折叠，见 `2026-09-23-tui-settings-design.md`。
 取代：`scrollback.rs` 里「仅连续同名 `read_file` / `list_dir` 且 `ToolStatus::Ok` 才合成 `*_group`」的分组规则。  
 修订：`todo_write` 不产生滚动区条目，因此既不加入活动组，也不把两侧的 Read / List / Search 拆开。见 `2026-09-23-todo-write-design.md`。
 
@@ -26,7 +26,7 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 ## 非目标
 
-- 不把 `bash`、`write_file`、`search_replace`、`get_task_output`、`kill_task`、未知工具收进活动组。
+- 不把 `bash`、`write_file`、`edit_file`、`get_task_output`、`kill_task`、未知工具收进活动组。
 - 不把单条 Read 折成 `Read 1 file`。
 - 不给活动组头、折叠成员和 Thought 画 `ToolFrame` 左轨；不在行号 gutter 里画 `│`。组内展开的工具与单卡共用同一条左轨。
 - 不实现 Grok 的 Hook 后缀（`[hooks: N]`）、Web/MCP/Memory/Subagent 桶、truncation “N more”、`group_tool_verbs` 开关。
@@ -59,7 +59,7 @@ Grok Build 把一段连续的非破坏性调用收成 verb-run：折叠一行汇
 
 | 类型 | 工具名 / 对象 | 默认状态 |
 | --- | --- | --- |
-| Edit | `search_replace` | 展开（`collapsed = false`），直接展示已有 diff |
+| Edit | `edit_file` | 展开（`collapsed = false`），直接展示已有 diff |
 | Write | `write_file` | 折叠（`collapsed = true`），仅显示标题 |
 | Bash | `bash` | 展开（`collapsed = false`），展示命令和已有输出 |
 | Read / List / Search | `read_file` / `list_dir` / `grep` | 折叠（`collapsed = true`），仅显示标题 |
@@ -156,7 +156,7 @@ Bash / Edit / User / Assistant / Worked / System / 运行中的 Thought 打断 r
 
 **Thought 成员（吸入、不计门槛、不进组头）：** `TranscriptEntry::Thought` 且 `live == false`。`collapsed` 只控制组展开后是否画出思考正文，不决定它是否属于这段 run。
 
-**打断：** User、Assistant、Worked、System、`bash` / `write_file` / `search_replace` / `get_task_output` / `kill_task` / 未知工具、`live == true` 的 Thought。展开某个 Thought 成员时它仍留在组里，只是多画正文，不拆组。
+**打断：** User、Assistant、Worked、System、`bash` / `write_file` / `edit_file` / `get_task_output` / `kill_task` / 未知工具、`live == true` 的 Thought。展开某个 Thought 成员时它仍留在组里，只是多画正文，不拆组。
 
 仅当该 run 的**工具成员数 ≥ 2** 时才合成活动组。否则每条工具 / Thought 仍是独立 DisplayEntry。
 

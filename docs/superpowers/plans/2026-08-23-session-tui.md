@@ -628,11 +628,11 @@ fn completed_adds_worked_cancelled_does_not() {
 #[test]
 fn permission_preview_then_deny_marks_failed_without_tool_started() {
     let mut t = TranscriptModel::default();
-    t.set_permission_ask("search_replace", "--- a\n+++ b\n");
+    t.set_permission_ask("edit_file", "--- a\n+++ b\n");
     t.permission_resolved(false);
     match t.entries() {
         [TranscriptEntry::Tool { name, summary, status: ToolStatus::Failed }] => {
-            assert_eq!(name, "search_replace");
+            assert_eq!(name, "edit_file");
             assert!(summary.contains("+++ b"));
         }
         other => panic!("{other:?}"),

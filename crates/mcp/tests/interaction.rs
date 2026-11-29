@@ -582,11 +582,11 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
         ("workspace/metadata", "read_file"),
         ("workspace/metadata", "preview"),
         ("workspace/binary", "read_file"),
-        ("workspace/read", "search_replace"),
+        ("workspace/read", "edit_file"),
         ("workspace/list", "list_dir"),
         ("workspace/list", "grep"),
         ("workspace/write", "write_file"),
-        ("workspace/write", "search_replace"),
+        ("workspace/write", "edit_file"),
     ] {
         let transport = Arc::new(ResultTransport::new(move |method, params| {
             if method == failed_method {
@@ -641,11 +641,11 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                 assert!(!result.ok);
                 result.prompt_text
             }
-            "search_replace" => {
-                let result = tools::implementations::search_replace::SearchReplaceTool
+            "edit_file" => {
+                let result = tools::implementations::edit_file::EditFileTool
                     .run(
                         &context,
-                        tools::implementations::search_replace::SearchReplaceArgs {
+                        tools::implementations::edit_file::EditFileArgs {
                             file_path: path.clone(),
                             old_string: "before".into(),
                             new_string: "after".into(),
@@ -661,7 +661,7 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                 tools::permission_preview(
                     &context,
                     "redact",
-                    "search_replace",
+                    "edit_file",
                     &json!({"file_path":path,"old_string":"before","new_string":"after"})
                 )
                 .await

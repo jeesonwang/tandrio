@@ -4,7 +4,7 @@
 
 **Goal:** Add a `/settings` modal with six preferences: session permission mode, follow-up behavior, startup model, auto-compact threshold, Run/Edit default fold, and theme.
 
-**Architecture:** Persisted enums live in `config.rs` and load with the existing CLI > env > file > default order. A pure `settings_menu` module owns row order and cycling. The session runtime applies a cycle, writes the file when that row is persisted, and refreshes an open Help-style modal. `TranscriptModel` reads `run_edit_cards` only when a `bash` or `search_replace` card is created or replayed. `terminal` theme changes the frame clear, assistant body foreground, and three `#030304` blends; every other color stays on the Oscura constants.
+**Architecture:** Persisted enums live in `config.rs` and load with the existing CLI > env > file > default order. A pure `settings_menu` module owns row order and cycling. The session runtime applies a cycle, writes the file when that row is persisted, and refreshes an open Help-style modal. `TranscriptModel` reads `run_edit_cards` only when a `bash` or `edit_file` card is created or replayed. `terminal` theme changes the frame clear, assistant body foreground, and three `#030304` blends; every other color stays on the Oscura constants.
 
 **Tech Stack:** Rust, `toml_edit`, ratatui `Color` / `Style`, existing `ModalListState` and `ModalWindowState`. No new crates.
 
@@ -20,7 +20,7 @@
 - Follow-up writes `follow_up_behavior` (`queue` / `steer`) and updates the in-memory route. Queued rows stay on their current channel.
 - Startup model writes top-level `model` only. Do not call `SamplerHandle::update_model` or `view.set_model`.
 - Threshold steps are `70, 80, 85, 90, 95`. Built-in default stays `85`. A value outside that list displays as-is; Enter picks the smallest step strictly greater than it, or `70` when none exists.
-- `run_edit_cards` is `expanded` (default) or `collapsed`. It applies only to new and replayed `bash` and `search_replace`, including running, failed, and cancelled cards. Do not walk existing entries.
+- `run_edit_cards` is `expanded` (default) or `collapsed`. It applies only to new and replayed `bash` and `edit_file`, including running, failed, and cancelled cards. Do not walk existing entries.
 - `theme` is `oscura` (default) or `terminal`. Unknown strings load as the default and do not fail config load.
 - Write failure toast is Danger: `config.toml: {error}`. The in-memory value stays put. Permission and follow-up keep their existing success toasts. The other four rows have no success toast.
 - Startup load order stays CLI > `TANDRIO_*` > file > built-in default. A cycle updates the file and this process. The next process still lets the CLI win.
@@ -998,7 +998,7 @@ git commit -m "feat(tui): open /settings in the help-style modal"
 
 **Interfaces:**
 - Consumes: `RunEditCards`
-- Produces: `TranscriptModel::set_run_edit_cards(&mut self, cards: RunEditCards)`. The setter assigns the field and does not iterate `entries`. `default_collapsed(name, display, cards)` returns `true` for `bash` and `search_replace` when `cards == Collapsed`. Every other name keeps today's result.
+- Produces: `TranscriptModel::set_run_edit_cards(&mut self, cards: RunEditCards)`. The setter assigns the field and does not iterate `entries`. `default_collapsed(name, display, cards)` returns `true` for `bash` and `edit_file` when `cards == Collapsed`. Every other name keeps today's result.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1013,7 +1013,7 @@ fn settings_run_edit_collapsed_applies_to_new_and_replay_only() {
         TranscriptEntry::Tool { name, collapsed: false, .. } if name == "bash"
     ));
     start_named_tool(&mut live, "bash-new", "bash");
-    start_named_tool(&mut live, "edit-new", "search_replace");
+    start_named_tool(&mut live, "edit-new", "edit_file");
     start_named_tool(&mut live, "write-new", "write_file");
     start_named_tool(&mut live, "read-new", "read_file");
     assert!(tool_collapsed(&live, "bash-new"));
@@ -1171,7 +1171,7 @@ In the config sample, add:
 
 ```toml
 # theme = "oscura"                 # or "terminal"
-# run_edit_cards = "expanded"      # or "collapsed"; bash and search_replace only
+# run_edit_cards = "expanded"      # or "collapsed"; bash and edit_file only
 ```
 
 Under the priority paragraph, add: `/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, and `run_edit_cards`. CLI flags and `TANDRIO_*` still win on the next launch.

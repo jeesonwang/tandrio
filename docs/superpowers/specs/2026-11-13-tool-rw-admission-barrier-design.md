@@ -38,7 +38,7 @@
 ## 2. 非目标与已知限制（Non-Goals & Known Limitations）
 
 ### 非目标
-- 不修改流式阶段的提前派发范围：`StreamToolDispatcher::push()` 仍仅对批次头部连续的 `read_file` / `grep` / `list_dir` 做 stream-time early dispatch；`write_file`、`search_replace`、`bash`、MCP 等仍由 `finish_batch` 统一派发。
+- 不修改流式阶段的提前派发范围：`StreamToolDispatcher::push()` 仍仅对批次头部连续的 `read_file` / `grep` / `list_dir` 做 stream-time early dispatch；`write_file`、`edit_file`、`bash`、MCP 等仍由 `finish_batch` 统一派发。
 - 不为 `bash` 解析命令行路径来降级为单文件路径锁：`bash`、`kill_task` 与所有 MCP 工具继续保持 `Exclusive` 独占屏障语义。
 - 不将子代理管理、任务读取与会话内状态工具纳入 `FileOpLock`：详见 4.3 节。
 
@@ -260,7 +260,7 @@ impl MutationLockKey {
 | `list_dir` | `target_directory` | `SharedPath(p)` | `None` | `false` | 与 `ListDirArgs::target_directory` 一致；缺参时校验必报错 |
 | `grep` | `path` (`Option`) | `SharedPath(p)` | `SharedPath(norm_cwd)` | `false` | 与 [grep.rs](file:///Users/wjs/work/ossp/tandrio/.worktrees/parallel-tool-calls/crates/tools/src/implementations/grep.rs#L150-L153) 一致，省略或空字符串默认扫描 `cwd` |
 | `write_file` | `path` | `WritePath(p)` | `Exclusive` | `true` | 与 `write_file`、`rules::accesses_for` 一致 |
-| `search_replace` | `file_path`, `path` | `WritePath(p)` | `Exclusive` | `true` | 保留既有 `lock_path_key` 兼容 `"file_path"` / `"path"` |
+| `edit_file` | `file_path`, `path` | `WritePath(p)` | `Exclusive` | `true` | 保留既有 `lock_path_key` 兼容 `"file_path"` / `"path"` |
 | `todo_write` | - | `None` | - | 特殊(`ordered_todo`) | 由 `finish_batch` 逐个 `wait_for_slot` 串行执行并保证 `generation` 单调 |
 | `load_skill` | - | `None` | - | `false` | 内存技能目录只读 |
 | `get_task_output` | - | `None` | - | `false` | 内存后台任务输出缓冲只读 |
@@ -270,7 +270,7 @@ impl MutationLockKey {
 
 说明：
 - 所有路径均经由 `normalize_path(resolve_path(cwd, raw)).to_string_lossy().into_owned()` 转换，与当前 `lock_path_key` 逻辑一致；对于空字符串路径（如 `target_file: ""`），在提取时视作缺失。
-- 与 [rules.rs:779-786](file:///Users/wjs/work/ossp/tandrio/.worktrees/parallel-tool-calls/crates/tools/src/rules.rs#L779-L786) 的 `accesses_for` 差异说明：`accesses_for` 对 `search_replace` 仅检查 `"file_path"`；锁提取保留检查 `&["file_path", "path"]` 属于比策略检查更保守的兼容性处理（二者不冲突）。
+- 与 [rules.rs:779-786](file:///Users/wjs/work/ossp/tandrio/.worktrees/parallel-tool-calls/crates/tools/src/rules.rs#L779-L786) 的 `accesses_for` 差异说明：`accesses_for` 对 `edit_file` 仅检查 `"file_path"`；锁提取保留检查 `&["file_path", "path"]` 属于比策略检查更保守的兼容性处理（二者不冲突）。
 
 ---
 
@@ -410,8 +410,8 @@ let mutating = is_mutating_slot(&prepared.call.name, &prepared.lock_key);
 
 新增并验证以下测试：
 1. `mutation_lock_key_maps_all_tools_accurately`：
-   - 覆盖 `read_file`（有/缺参数）、`list_dir`（有/缺参数）、`grep`（带 `path` / 省略 `path` / 空 `path`）、`write_file`、`search_replace`（`file_path` 与 `path`）、`bash`、`kill_task`、MCP、`todo_write`、`load_skill`、`get_task_output`、5 个 subagent 工具及未登记内置工具兜底 `Exclusive`。
-   - 遍历 `ToolBridge::mvp().tool_definitions()`（仅含 9 个核心工具：`read_file`、`list_dir`、`grep`、`write_file`、`search_replace`、`bash`、`get_task_output`、`kill_task`、`todo_write`），并补充一份显式名单覆盖不在 `mvp()` 中、由其他路径注册的工具（`register_subagents` 注册的 5 个子代理工具、技能目录注册的 `load_skill`），断言它们都命中表中显式分类而非落入 `_ => Exclusive` 兜底。
+   - 覆盖 `read_file`（有/缺参数）、`list_dir`（有/缺参数）、`grep`（带 `path` / 省略 `path` / 空 `path`）、`write_file`、`edit_file`（`file_path` 与 `path`）、`bash`、`kill_task`、MCP、`todo_write`、`load_skill`、`get_task_output`、5 个 subagent 工具及未登记内置工具兜底 `Exclusive`。
+   - 遍历 `ToolBridge::mvp().tool_definitions()`（仅含 9 个核心工具：`read_file`、`list_dir`、`grep`、`write_file`、`edit_file`、`bash`、`get_task_output`、`kill_task`、`todo_write`），并补充一份显式名单覆盖不在 `mvp()` 中、由其他路径注册的工具（`register_subagents` 注册的 5 个子代理工具、技能目录注册的 `load_skill`），断言它们都命中表中显式分类而非落入 `_ => Exclusive` 兜底。
    - 该测试的定位：未登记工具默认 `Exclusive` 在**安全**上已经闭环；此测试防的是**性能回退**——即本应 `None` / `SharedPath` 的工具被误判为独占屏障而丢掉并发。
    - 断言纯函数 `is_mutating_slot` 对所有分类的返回值。
 2. 批次并发与栅栏集成测试：

@@ -94,7 +94,7 @@ async fn mvp_bridge_auto_allow_and_child_file_op_lock_share_parent() {
     }
     assert!(!is_auto_allow("bash"));
     assert!(!is_auto_allow("write_file"));
-    assert!(!is_auto_allow("search_replace"));
+    assert!(!is_auto_allow("edit_file"));
 
     let bare = ToolBridge::mvp();
     let bare_names: Vec<String> = bare

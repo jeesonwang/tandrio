@@ -2483,7 +2483,7 @@ fn readonly_tool(name: &str) -> bool {
 }
 
 fn default_collapsed(name: &str, display: &Option<ToolDisplayData>, cards: RunEditCards) -> bool {
-    (cards == RunEditCards::Collapsed && matches!(name, "bash" | "search_replace"))
+    (cards == RunEditCards::Collapsed && matches!(name, "bash" | "edit_file" | "search_replace"))
         || readonly_tool(name)
         || name == "write_file"
         || matches!(
@@ -3517,7 +3517,7 @@ mod tests {
     #[test]
     fn permission_preview_then_deny_marks_failed_without_tool_started() {
         let mut t = TranscriptModel::default();
-        t.set_permission_ask("search_replace", "--- a\n+++ b\n");
+        t.set_permission_ask("edit_file", "--- a\n+++ b\n");
         t.permission_resolved(false);
         match t.entries() {
             [TranscriptEntry::Tool {
@@ -3528,7 +3528,7 @@ mod tests {
                 output,
                 ..
             }] => {
-                assert_eq!(name, "search_replace");
+                assert_eq!(name, "edit_file");
                 assert_eq!(summary, "--- a");
                 assert_eq!(output, "cancelled");
             }
@@ -3539,7 +3539,7 @@ mod tests {
     #[test]
     fn permission_edit_preview_cancel_keeps_expansion_without_dropping_hunks() {
         let mut t = TranscriptModel::default();
-        t.set_permission_preview("search_replace", &permission_edit_preview());
+        t.set_permission_preview("edit_file", &permission_edit_preview());
         t.permission_resolved(false);
         match &t.entries()[0] {
             TranscriptEntry::Tool {
@@ -3551,7 +3551,7 @@ mod tests {
                 display: Some(ToolDisplayData::Edit(edit)),
                 ..
             } => {
-                assert_eq!(name, "search_replace");
+                assert_eq!(name, "edit_file");
                 assert_eq!(summary, "docs/CHANGELOG.md");
                 assert_eq!(output, "cancelled");
                 assert!(!edit.hunks.is_empty());
@@ -3585,7 +3585,7 @@ mod tests {
                 preview: None,
             })),
         };
-        t.set_permission_preview("search_replace", &preview);
+        t.set_permission_preview("edit_file", &preview);
         assert!(matches!(
             &t.entries()[0],
             TranscriptEntry::Tool {
@@ -3594,7 +3594,7 @@ mod tests {
             }
         ));
         t.permission_resolved(true);
-        t.tool_started("edit-1", "search_replace", "src/main.rs", tools::started_display("search_replace", &serde_json::json!({"file_path":"src/main.rs","old_string":"old","new_string":"new"})));
+        t.tool_started("edit-1", "edit_file", "src/main.rs", tools::started_display("edit_file", &serde_json::json!({"file_path":"src/main.rs","old_string":"old","new_string":"new"})));
         assert_eq!(t.entries().len(), 1);
         assert!(
             matches!(&t.entries()[0], TranscriptEntry::Tool {display:Some(ToolDisplayData::Edit(edit)),..} if !edit.hunks.is_empty())
@@ -3613,7 +3613,7 @@ mod tests {
     fn finish_running_keeps_permission_edit_hunks_when_result_has_no_display() {
         let mut t = TranscriptModel::default();
         t.set_permission_preview(
-            "search_replace",
+            "edit_file",
             &tools::PermissionPreview {
                 source_agent_id: None,
                 execution_owner: None,
@@ -3639,10 +3639,10 @@ mod tests {
         t.permission_resolved(true);
         t.tool_started(
             "edit-1",
-            "search_replace",
+            "edit_file",
             "src/main.rs",
             tools::started_display(
-                "search_replace",
+                "edit_file",
                 &serde_json::json!({
                     "file_path": "src/main.rs",
                     "old_string": "old",
@@ -3653,7 +3653,7 @@ mod tests {
         t.apply_event(
             &SessionEvent::ToolFinished {
                 call_id: "edit-1".into(),
-                name: "search_replace".into(),
+                name: "edit_file".into(),
                 ok: false,
                 outcome: InvocationOutcome::Failed,
                 summary: "old_string not found in src/main.rs".into(),
@@ -3674,7 +3674,7 @@ mod tests {
             } => {
                 assert!(
                     !edit.hunks.is_empty(),
-                    "failed search_replace must keep the reviewed hunks"
+                    "failed edit_file must keep the reviewed hunks"
                 );
                 assert_eq!(output, "old_string not found in src/main.rs");
             }
@@ -3686,7 +3686,7 @@ mod tests {
     fn tool_started_prefers_exact_call_id_over_later_nameless_running() {
         let mut t = TranscriptModel::default();
         t.set_permission_preview(
-            "search_replace",
+            "edit_file",
             &tools::PermissionPreview {
                 source_agent_id: None,
                 execution_owner: None,
@@ -3709,13 +3709,13 @@ mod tests {
                 })),
             },
         );
-        t.set_permission_ask("search_replace", "other.rs");
+        t.set_permission_ask("edit_file", "other.rs");
         t.tool_started(
             "edit-1",
-            "search_replace",
+            "edit_file",
             "src/main.rs",
             tools::started_display(
-                "search_replace",
+                "edit_file",
                 &serde_json::json!({
                     "file_path": "src/main.rs",
                     "old_string": "old",
@@ -3747,7 +3747,7 @@ mod tests {
     #[test]
     fn denying_permission_does_not_fail_another_running_call() {
         let mut t = TranscriptModel::default();
-        t.set_permission_ask("search_replace", "src/main.rs");
+        t.set_permission_ask("edit_file", "src/main.rs");
         t.tool_started("other", "bash", "echo", None);
         t.permission_resolved(false);
         assert!(matches!(
@@ -4209,9 +4209,9 @@ mod tests {
     #[test]
     fn reject_updates_original_prepared_entry() {
         let mut t = TranscriptModel::default();
-        apply_prepared(&mut t, "edit-1", "search_replace", "src/main.rs");
+        apply_prepared(&mut t, "edit-1", "edit_file", "src/main.rs");
         let id = only_tool(&t).id();
-        t.set_permission_preview("search_replace", &permission_edit_preview());
+        t.set_permission_preview("edit_file", &permission_edit_preview());
         t.permission_resolved(false);
         match only_tool(&t) {
             TranscriptEntry::Tool {
@@ -4758,7 +4758,7 @@ mod tests {
             TranscriptEntry::Tool { name, collapsed: false, .. } if name == "bash"
         ));
         start_named_tool(&mut live, "bash-new", "bash");
-        start_named_tool(&mut live, "edit-new", "search_replace");
+        start_named_tool(&mut live, "edit-new", "edit_file");
         start_named_tool(&mut live, "write-new", "write_file");
         start_named_tool(&mut live, "read-new", "read_file");
         assert!(tool_collapsed(&live, "bash-new"));
@@ -4883,7 +4883,7 @@ mod tests {
         for (name, expected) in [
             ("bash", false),
             ("write_file", true),
-            ("search_replace", false),
+            ("edit_file", false),
             ("read_file", true),
             ("list_dir", true),
             ("grep", true),
@@ -4911,7 +4911,7 @@ mod tests {
         for (name, expected) in [
             ("bash", false),
             ("write_file", true),
-            ("search_replace", false),
+            ("edit_file", false),
             ("read_file", true),
             ("list_dir", true),
             ("grep", true),
@@ -4941,7 +4941,7 @@ mod tests {
     #[test]
     fn activity_denied_edit_keeps_expansion() {
         let mut model = TranscriptModel::default();
-        model.set_permission_preview("search_replace", &permission_edit_preview());
+        model.set_permission_preview("edit_file", &permission_edit_preview());
         let id = model.entries()[0].id();
         model.set_collapsed(id, false);
         model.permission_resolved(false);
@@ -4961,7 +4961,7 @@ mod tests {
             for name in [
                 "bash",
                 "write_file",
-                "search_replace",
+                "edit_file",
                 "read_file",
                 "list_dir",
                 "grep",
@@ -5543,76 +5543,85 @@ mod tests {
 
     #[test]
     fn tool_display_replace_items_restores_persisted_snapshot() {
-        let mut t = TranscriptModel::default();
-        let result: ConversationItem = serde_json::from_value(serde_json::json!({
-            "type": "tool_result",
-            "tool_call_id": "c1",
-            "content": "Updated /workspace/docs/progress.md",
-            "display": {
-                "type": "edit",
-                "data": {
-                    "path": "/workspace/docs/progress.md",
-                    "kind": "update",
-                    "hunks": [{
-                        "header": "@@ -1 +1 @@",
-                        "lines": [
-                            { "old_line": 1, "new_line": null, "kind": "delete", "text": "old" },
-                            { "old_line": null, "new_line": 1, "kind": "insert", "text": "new" }
-                        ]
-                    }],
-                    "additions": 1,
-                    "deletions": 1,
-                    "line_count": null,
-                    "preview": null
+        for name in ["edit_file", "search_replace"] {
+            let mut t = TranscriptModel::default();
+            let result: ConversationItem = serde_json::from_value(serde_json::json!({
+                "type": "tool_result",
+                "tool_call_id": "c1",
+                "content": "Updated /workspace/docs/progress.md",
+                "display": {
+                    "type": "edit",
+                    "data": {
+                        "path": "/workspace/docs/progress.md",
+                        "kind": "update",
+                        "hunks": [{
+                            "header": "@@ -1 +1 @@",
+                            "lines": [
+                                { "old_line": 1, "new_line": null, "kind": "delete", "text": "old" },
+                                { "old_line": null, "new_line": 1, "kind": "insert", "text": "new" }
+                            ]
+                        }],
+                        "additions": 1,
+                        "deletions": 1,
+                        "line_count": null,
+                        "preview": null
+                    }
                 }
+            }))
+            .unwrap();
+            t.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c1".into(),
+                        name: name.into(),
+                        arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                    }],
+                ),
+                result,
+            ]);
+            match &t.entries()[0] {
+                TranscriptEntry::Tool {
+                    display: Some(ToolDisplayData::Edit(display)),
+                    ..
+                } => {
+                    assert_eq!(display.path, "/workspace/docs/progress.md");
+                    assert_eq!(display.additions, 1);
+                    assert_eq!(display.deletions, 1);
+                    assert_eq!(display.hunks.len(), 1);
+                }
+                other => panic!("{other:?}"),
             }
-        }))
-        .unwrap();
-        t.replace_items(&[
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "c1".into(),
-                    name: "search_replace".into(),
-                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
-                }],
-            ),
-            result,
-        ]);
-        match &t.entries()[0] {
-            TranscriptEntry::Tool {
-                display: Some(ToolDisplayData::Edit(display)),
-                ..
-            } => {
-                assert_eq!(display.path, "/workspace/docs/progress.md");
-                assert_eq!(display.additions, 1);
-                assert_eq!(display.deletions, 1);
-                assert_eq!(display.hunks.len(), 1);
-            }
-            other => panic!("{other:?}"),
+            let text = crate::tui::render::render_entry(&t.entries()[0], 80).join("\n");
+            assert!(
+                text.contains("old") && text.contains("new"),
+                "{name}: {text}"
+            );
         }
     }
 
     #[test]
     fn replayed_legacy_edit_uses_path_instead_of_argument_json() {
-        let mut t = TranscriptModel::default();
-        t.replace_items(&[
-            ConversationItem::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "c1".into(),
-                    name: "search_replace".into(),
-                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
-                }],
-            ),
-            ConversationItem::tool_result("c1", "Updated /workspace/docs/progress.md"),
-        ]);
+        for name in ["edit_file", "search_replace"] {
+            let mut t = TranscriptModel::default();
+            t.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c1".into(),
+                        name: name.into(),
+                        arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                    }],
+                ),
+                ConversationItem::tool_result("c1", "Updated /workspace/docs/progress.md"),
+            ]);
 
-        match &t.entries()[0] {
-            TranscriptEntry::Tool { summary, .. } => {
-                assert_eq!(summary, "/workspace/docs/progress.md")
+            match &t.entries()[0] {
+                TranscriptEntry::Tool { summary, .. } => {
+                    assert_eq!(summary, "/workspace/docs/progress.md")
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
     }
 
@@ -5667,7 +5676,7 @@ mod tests {
                     "",
                     vec![protocol::ToolCall {
                         id: "c1".into(),
-                        name: "search_replace".into(),
+                        name: "edit_file".into(),
                         arguments: r#"{"file_path":"a.rs"}"#.into(),
                     }],
                 ),

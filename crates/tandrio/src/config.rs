@@ -3058,6 +3058,11 @@ fn parse_subagents_config(
                     "role '{key}' contains an empty tool name in allowed_tools"
                 )));
             }
+            if tools.iter().any(|tool| tool.trim() == "search_replace") {
+                return Err(ConfigError::BadSubagentConfig(format!(
+                    "role '{key}' references renamed tool 'search_replace' in allowed_tools; use 'edit_file' instead"
+                )));
+            }
         }
         let default_reasoning_effort = match role_cfg.default_reasoning_effort {
             Some(raw_level) => {

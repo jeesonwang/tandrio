@@ -496,7 +496,7 @@ impl FileReadState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditOpKind {
     WriteFile,
-    SearchReplace,
+    EditFile,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -525,7 +525,7 @@ pub enum EditGuardError {
     #[error("read denied by permission policy")]
     BlockedRead,
     #[error(
-        "read denied by Read Ask policy: write_file cannot re-verify this file without read approval; use search_replace instead"
+        "read denied by Read Ask policy: write_file cannot re-verify this file without read approval; use edit_file instead"
     )]
     WriteRequiresReadApproval,
     #[error("{}", .0.user_message())]
@@ -593,10 +593,10 @@ pub async fn validate_edit_precondition(
     };
 
     // write_file requests only Edit access. An approval of Read belongs to
-    // search_replace and cannot authorize a write_file snapshot.
+    // edit_file and cannot authorize a write_file snapshot.
     let phase = match op {
         EditOpKind::WriteFile => &ReadGuardPhase::Preview,
-        EditOpKind::SearchReplace => &ctx.read_phase,
+        EditOpKind::EditFile => &ctx.read_phase,
     };
     let access = ctx
         .read_guard
@@ -607,7 +607,7 @@ pub async fn validate_edit_precondition(
     if access == ReadPathAccess::Denied {
         return match op {
             EditOpKind::WriteFile => Ok(EditPrecondition::ConfidentialWrite),
-            EditOpKind::SearchReplace => Err(EditGuardError::BlockedRead),
+            EditOpKind::EditFile => Err(EditGuardError::BlockedRead),
         };
     }
 
@@ -629,12 +629,12 @@ pub async fn validate_edit_precondition(
         }
         let baseline = baseline.ok_or(EditGuardError::Unread)?;
         return match op {
-            EditOpKind::SearchReplace if matches!(phase, ReadGuardPhase::Preview) => {
+            EditOpKind::EditFile if matches!(phase, ReadGuardPhase::Preview) => {
                 Ok(EditPrecondition::DeferredReadApproval)
             }
             EditOpKind::WriteFile if !baseline.full_read => Err(EditGuardError::IncompleteCoverage),
             EditOpKind::WriteFile => Err(EditGuardError::WriteRequiresReadApproval),
-            EditOpKind::SearchReplace => Err(EditGuardError::BlockedRead),
+            EditOpKind::EditFile => Err(EditGuardError::BlockedRead),
         };
     }
 
@@ -1058,16 +1058,16 @@ mod tests {
         let err = validate_edit_precondition(&preview, path, EditOpKind::WriteFile)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("search_replace"), "{err}");
+        assert!(err.to_string().contains("edit_file"), "{err}");
         assert!(matches!(
-            validate_edit_precondition(&preview, path, EditOpKind::SearchReplace).await,
+            validate_edit_precondition(&preview, path, EditOpKind::EditFile).await,
             Ok(EditPrecondition::DeferredReadApproval)
         ));
         let execution = preview
             .clone()
             .with_read_phase(ReadGuardPhase::Execute(ApprovedAccessSet::default()));
         assert!(matches!(
-            validate_edit_precondition(&execution, path, EditOpKind::SearchReplace).await,
+            validate_edit_precondition(&execution, path, EditOpKind::EditFile).await,
             Err(EditGuardError::BlockedRead)
         ));
         assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
@@ -1081,7 +1081,7 @@ mod tests {
             ],
             Path::new(WORKSPACE),
         );
-        let approved = ApprovedAccessSet::for_call("call", "search_replace", &ask.ask_matches);
+        let approved = ApprovedAccessSet::for_call("call", "edit_file", &ask.ask_matches);
         let execution = preview.with_read_phase(ReadGuardPhase::Execute(approved));
         assert!(matches!(
             validate_edit_precondition(&execution, path, EditOpKind::WriteFile).await,
@@ -1089,7 +1089,7 @@ mod tests {
         ));
         assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
         assert_eq!(
-            validate_edit_precondition(&execution, path, EditOpKind::SearchReplace)
+            validate_edit_precondition(&execution, path, EditOpKind::EditFile)
                 .await
                 .unwrap(),
             EditPrecondition::Verified {
@@ -1115,7 +1115,7 @@ mod tests {
             Ok(EditPrecondition::ConfidentialWrite)
         ));
         assert!(matches!(
-            validate_edit_precondition(&ctx, path, EditOpKind::SearchReplace).await,
+            validate_edit_precondition(&ctx, path, EditOpKind::EditFile).await,
             Err(EditGuardError::BlockedRead)
         ));
 
@@ -1150,7 +1150,7 @@ mod tests {
         for enforce_workspace_boundary in [false, true] {
             for (action, op) in [
                 (RuleAction::Deny, EditOpKind::WriteFile),
-                (RuleAction::Ask, EditOpKind::SearchReplace),
+                (RuleAction::Ask, EditOpKind::EditFile),
                 (RuleAction::Allow, EditOpKind::WriteFile),
             ] {
                 let session = SessionPolicy {
@@ -1323,7 +1323,7 @@ mod tests {
             &reads,
         );
         assert!(matches!(
-            validate_edit_precondition(&ctx, Path::new(TARGET), EditOpKind::SearchReplace).await,
+            validate_edit_precondition(&ctx, Path::new(TARGET), EditOpKind::EditFile).await,
             Err(EditGuardError::Stale)
         ));
         assert_eq!(backend.reads.load(Ordering::SeqCst), 1);

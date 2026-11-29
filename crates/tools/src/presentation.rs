@@ -392,7 +392,7 @@ pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDispl
         "list_dir" => list_started(args),
         "grep" => search_started(args),
         "write_file" => write_started(args),
-        "search_replace" => replace_started(args),
+        "edit_file" => edit_file_started(args),
         "get_task_output" | "kill_task" => task_started(name, args),
         "load_skill" => skill_started(args),
         _ => None,
@@ -475,7 +475,7 @@ fn write_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
     }))
 }
 
-fn replace_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
+fn edit_file_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
     Some(ToolDisplayData::Edit(EditDisplay {
         path: clamp_display_text(args.get("file_path")?.as_str()?, MAX_DISPLAY_BYTES),
         kind: EditKind::Update,

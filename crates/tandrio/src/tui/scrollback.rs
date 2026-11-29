@@ -2553,7 +2553,7 @@ mod tests {
         model.set_collapsed(model.entries()[0].id(), false);
         model.system("unique-e2e-error: boom", crate::tui::SystemKind::Error);
         model.set_permission_preview(
-            "search_replace",
+            "edit_file",
             &tools::PermissionPreview {
                 source_agent_id: None,
                 execution_owner: None,
@@ -2654,7 +2654,7 @@ mod tests {
     fn cancelled_edit_cache_hides_and_restores_structured_body() {
         let mut model = TranscriptModel::default();
         model.set_permission_preview(
-            "search_replace",
+            "edit_file",
             &tools::PermissionPreview {
                 source_agent_id: None,
                 execution_owner: None,
@@ -3708,7 +3708,7 @@ mod tests {
         };
         let cases = [
             (
-                "search_replace",
+                "edit_file",
                 ToolDisplayData::Edit(EditDisplay {
                     path: "a.rs".into(),
                     kind: EditKind::Update,

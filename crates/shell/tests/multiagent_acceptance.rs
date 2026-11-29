@@ -1714,6 +1714,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     let perm = QueuedAskPermission::new(false);
+    let sibling_read_release = Arc::new(Notify::new());
     // Parent first runs a single-op write_file (Allow) and a background bash, compacts history,
     // then in a parallel batch emits [write_file(unclosed), spawn_agent(all), spawn_agent(none)].
     // Note: child_all and child_none each attempt write_file (proving single-op Allow is NOT inherited)
@@ -1832,11 +1833,15 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
             (
                 "fork:none",
                 vec![vec![
-                    calls_response(vec![tool_call(
-                        "cn-read",
-                        "read_file",
-                        json!({"target_file": "parent-seeded.txt"}),
-                    )]),
+                    gated_calls(
+                        Arc::new(Notify::new()),
+                        Arc::clone(&sibling_read_release),
+                        vec![tool_call(
+                            "cn-read",
+                            "read_file",
+                            json!({"target_file": "parent-seeded.txt"}),
+                        )],
+                    ),
                     calls_response(vec![tool_call(
                         "cn-write",
                         "write_file",
@@ -1912,6 +1917,8 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
 
     let ctrl = f.control();
     let all_snap = wait_for_status(ctrl.as_ref(), "/root/child_all", AgentStatus::Completed).await;
+    // Both children edit the same file; read after the inherited edit to avoid a stale baseline.
+    sibling_read_release.notify_one();
     let none_snap =
         wait_for_status(ctrl.as_ref(), "/root/child_none", AgentStatus::Completed).await;
 

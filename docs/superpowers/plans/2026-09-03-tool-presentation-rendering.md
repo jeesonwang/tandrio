@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 覆盖 `bash`、`read_file`、`list_dir`、`grep`、`write_file`、`search_replace`、`get_task_output`、`kill_task`；未知工具必须回退 Generic。
+- 覆盖 `bash`、`read_file`、`list_dir`、`grep`、`write_file`、`edit_file`、`get_task_output`、`kill_task`；未知工具必须回退 Generic。
 - 不实现 Tandrio 尚不存在的 Web、Memory、Hook 工具。
 - 不改变工具给模型返回的 `prompt_text`，展示数据只供 session/TUI 使用。
 - 普通 Bash `git diff` 不由 TUI 二次着色；只有命令自身输出 ANSI 时才显示颜色。
@@ -86,7 +86,7 @@ Expected: both commands exit 0. If either fails, stop and report the exact failu
 - Modify: `crates/tandrio-tools/src/tool.rs`
 - Modify: `crates/tandrio-tools/src/dispatch.rs`
 - Modify: `crates/tandrio-tools/src/bridge.rs`
-- Modify: `crates/tandrio-tools/src/implementations/{bash,read_file,list_dir,grep,write_file,search_replace,task_output,kill_task}.rs`
+- Modify: `crates/tandrio-tools/src/implementations/{bash,read_file,list_dir,grep,write_file,edit_file,task_output,kill_task}.rs`
 - Modify: `crates/tandrio-tools/tests/bash.rs`
 - Modify: `crates/tandrio-tools/tests/bridge.rs`
 - Test: inline unit tests in `crates/tandrio-tools/src/presentation.rs`
@@ -95,7 +95,7 @@ Expected: both commands exit 0. If either fails, stop and report the exact failu
 - Consumes: existing `ToolRunResult { ok, prompt_text, summary }` and JSON tool arguments.
 - Produces: `ToolDisplayData`, `ToolDisplayStatus`, `ListRow`, `clamp_display_text`, `ToolRunResult::new`, `ToolRunResult::with_display`, `started_display(name, args)`, and bash success/background `ExecuteDisplay`.
 
-本任务不给 read/list/grep/write/search_replace/task 挂 finished display。那些文件只把 `ToolRunResult { .. }` 换成 `ToolRunResult::new`，以便增加字段后能编译。
+本任务不给 read/list/grep/write/edit_file/task 挂 finished display。那些文件只把 `ToolRunResult { .. }` 换成 `ToolRunResult::new`，以便增加字段后能编译。
 
 - [ ] **Step 1: Reconfirm the TUI baseline is untouched**
 
@@ -352,14 +352,14 @@ pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDispl
         "list_dir" => list_started(args),
         "grep" => search_started(args),
         "write_file" => write_started(args),
-        "search_replace" => replace_started(args),
+        "edit_file" => replace_started(args),
         "get_task_output" | "kill_task" => task_started(name, args),
         _ => None,
     }
 }
 ```
 
-Exact JSON keys, never summary text: Bash `command`; Read `target_file`/`offset`/`limit`; List `target_directory`; Grep `pattern`/`path`/`glob`/`-B`/`-A`/`-C`/`-i`/`type`/`head_limit`/`multiline`; Write `path`/`content`; SearchReplace `file_path`/`old_string`/`new_string`/`replace_all`; TaskOutput `task_ids` with `task_id` alias and `timeout` with `timeout_ms` alias; KillTask `task_id`. Clamp text fields with `clamp_display_text`. Return `None` for malformed data rather than panic.
+Exact JSON keys, never summary text: Bash `command`; Read `target_file`/`offset`/`limit`; List `target_directory`; Grep `pattern`/`path`/`glob`/`-B`/`-A`/`-C`/`-i`/`type`/`head_limit`/`multiline`; Write `path`/`content`; EditFile `file_path`/`old_string`/`new_string`/`replace_all`; TaskOutput `task_ids` with `task_id` alias and `timeout` with `timeout_ms` alias; KillTask `task_id`. Clamp text fields with `clamp_display_text`. Return `None` for malformed data rather than panic.
 
 On bash success paths only, attach finished display. In `register_background` and the immediate-background success return, after the registry issues `id`:
 
@@ -544,7 +544,7 @@ git commit -m "feat(tui): carry structured tool display data"
 fn current_tool_names_have_explicit_profiles() {
     let cases = [
         ("bash", ToolProfile::Execute),
-        ("search_replace", ToolProfile::Edit),
+        ("edit_file", ToolProfile::Edit),
         ("write_file", ToolProfile::Edit),
         ("read_file", ToolProfile::Read),
         ("read_file_group", ToolProfile::Read),
@@ -1052,7 +1052,7 @@ git commit -m "feat(tui): add execute tool renderer"
 ### Task 7: Edit Renderer and Edit Tool Data
 
 **Files:**
-- Modify: `crates/tandrio-tools/src/implementations/search_replace.rs`
+- Modify: `crates/tandrio-tools/src/implementations/edit_file.rs`
 - Modify: `crates/tandrio-tools/src/implementations/write_file.rs`
 - Create: `crates/tandrio/src/tui/tool_renderers/edit.rs`
 - Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
@@ -1063,14 +1063,14 @@ git commit -m "feat(tui): add execute tool renderer"
 - Consumes: `EditDisplay` containing typed hunks, counts, and optional preview.
 - Produces: Edit header details and rows with old/new gutters, syntax foreground and insert/delete background.
 
-`search_replace` 当前用 `TextDiff::from_lines(...).unified_diff().to_string()`，**没有** hunk 迭代。本任务必须改成 `grouped_ops` + `iter_changes` 同时生成 summary 用的 unified 文本（若 summary 仍需要）和 typed `DiffLine`。不要假设现成 iteration 可复用。
+`edit_file` 当前用 `TextDiff::from_lines(...).unified_diff().to_string()`，**没有** hunk 迭代。本任务必须改成 `grouped_ops` + `iter_changes` 同时生成 summary 用的 unified 文本（若 summary 仍需要）和 typed `DiffLine`。不要假设现成 iteration 可复用。
 
 - [ ] **Step 1: Write failing tool-data tests**
 
 ```rust
 #[tokio::test]
-async fn search_replace_display_has_update_hunks() {
-    let result = run_search_replace("file.rs", "old", "new").await;
+async fn edit_file_display_has_update_hunks() {
+    let result = run_edit_file("file.rs", "old", "new").await;
     let ToolDisplayData::Edit(display) = result.display.expect("edit display") else {
         panic!("expected edit display");
     };
@@ -1224,7 +1224,7 @@ Expected: PASS; write_file without before data shows summary/preview only and ne
 - [ ] **Step 7: Commit Edit rendering**
 
 ```bash
-git add crates/tandrio-tools/src/implementations/search_replace.rs crates/tandrio-tools/src/implementations/write_file.rs crates/tandrio-tools/tests/edit_tools.rs crates/tandrio/src/tui/tool_renderers/edit.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/theme.rs
+git add crates/tandrio-tools/src/implementations/edit_file.rs crates/tandrio-tools/src/implementations/write_file.rs crates/tandrio-tools/tests/edit_tools.rs crates/tandrio/src/tui/tool_renderers/edit.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/theme.rs
 git diff --cached --check
 git commit -m "feat(tui): add structured edit renderer"
 ```

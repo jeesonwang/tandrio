@@ -33,7 +33,7 @@ impl Tool for WriteFileTool {
 
     fn description(&self) -> &'static str {
         "Create or overwrite a file.\n\n\
-         - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use search_replace.\n\
+         - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use edit_file.\n\
          - Parent directories are created for you."
     }
 

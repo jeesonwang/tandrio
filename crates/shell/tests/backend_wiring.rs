@@ -585,7 +585,7 @@ async fn preview_commit_and_ledger_share_authority() {
         "old_string": EDITOR_TEXT,
         "new_string": COMMITTED_TEXT,
     });
-    let permission = tools::permission_preview(&ctx, "edit-1", "search_replace", &args).await;
+    let permission = tools::permission_preview(&ctx, "edit-1", "edit_file", &args).await;
     let preview = PreviewText {
         before: deleted_line(&permission),
     };
@@ -594,10 +594,10 @@ async fn preview_commit_and_ledger_share_authority() {
     editor.bump(&file);
     assert_ne!(editor.token(&file), stale);
 
-    tools::implementations::search_replace::SearchReplaceTool
+    tools::implementations::edit_file::EditFileTool
         .run(
             &ctx,
-            tools::implementations::search_replace::SearchReplaceArgs {
+            tools::implementations::edit_file::EditFileArgs {
                 file_path: "note.txt".into(),
                 old_string: EDITOR_TEXT.into(),
                 new_string: COMMITTED_TEXT.into(),
@@ -994,7 +994,7 @@ async fn preview_read_selects_cancel() {
         "old_string": EDITOR_TEXT,
         "new_string": COMMITTED_TEXT,
     });
-    let pending = tools::permission_preview(&ctx, "edit-1", "search_replace", &args);
+    let pending = tools::permission_preview(&ctx, "edit-1", "edit_file", &args);
     cancel.cancel();
     let preview = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
         .await
@@ -1620,17 +1620,17 @@ async fn disk_edit_preview_commit_and_ledger_share_the_native_file() {
         "old_string": "disk original",
         "new_string": "disk changed",
     });
-    let permission = tools::permission_preview(&ctx, "edit-1", "search_replace", &args).await;
+    let permission = tools::permission_preview(&ctx, "edit-1", "edit_file", &args).await;
     assert!(
         permission.summary.contains("disk edit"),
         "native fallback must be marked as a disk edit: {}",
         permission.summary
     );
     let permission_before = deleted_line(&permission);
-    let edited = tools::implementations::search_replace::SearchReplaceTool
+    let edited = tools::implementations::edit_file::EditFileTool
         .run(
             &ctx,
-            tools::implementations::search_replace::SearchReplaceArgs {
+            tools::implementations::edit_file::EditFileArgs {
                 file_path: "note.txt".into(),
                 old_string: "disk original".into(),
                 new_string: "disk changed".into(),

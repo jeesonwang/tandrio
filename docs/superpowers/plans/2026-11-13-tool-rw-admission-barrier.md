@@ -175,11 +175,11 @@ Add a `turn_ctx_with_events` test helper returning `(TurnCtx, ChatStateHandle, S
      - `read_file` (`{"target_file":"src/a.rs"}`) -> `SharedPath(norm/ws/src/a.rs)`, `is_mutating_slot == false`; missing/empty `target_file` -> `None`, `is_mutating_slot == false`
      - `list_dir` (`{"target_directory":"src"}`) -> `SharedPath(norm/ws/src)`, `is_mutating_slot == false`; missing/empty `target_directory` -> `None`, `is_mutating_slot == false`
      - `grep` (`{"pattern":"x","path":"src"}`) -> `SharedPath(norm/ws/src)`, `is_mutating_slot == false`; omitted `path` or `""` -> `SharedPath(norm/ws)`
-     - `write_file` (`path`) and `search_replace` (`file_path` / `path`) -> `WritePath(...)`, `is_mutating_slot == true`; missing path -> `Exclusive`
+     - `write_file` (`path`) and `edit_file` (`file_path` / `path`) -> `WritePath(...)`, `is_mutating_slot == true`; missing path -> `Exclusive`
      - `bash`, `kill_task`, MCP tool, and a synthetic unknown builtin tool -> `Exclusive`, `is_mutating_slot == true`
      - `todo_write` -> `None`, `is_mutating_slot == true`
      - `load_skill`, `get_task_output`, `spawn_subagent`, `send_subagent_message`, `wait_subagent`, `interrupt_subagent`, `list_subagents` -> `None`, `is_mutating_slot == false`
-   - Iterate `ToolBridge::mvp().tool_definitions()` (its 9 core tools: `read_file`, `list_dir`, `grep`, `write_file`, `search_replace`, `bash`, `get_task_output`, `kill_task`, `todo_write`) PLUS an explicit companion list covering tools registered outside `mvp()` (the 5 subagent tools registered via `register_subagents` and `load_skill` registered by the skill catalog), asserting all hit explicit expected classifications rather than `_ => Exclusive`. *(Note: unknown builtins safely default to `Exclusive`, so this test guards against performance regressions where a read-only/`None` builtin accidentally falls into `Exclusive`.)*
+   - Iterate `ToolBridge::mvp().tool_definitions()` (its 9 core tools: `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, `bash`, `get_task_output`, `kill_task`, `todo_write`) PLUS an explicit companion list covering tools registered outside `mvp()` (the 5 subagent tools registered via `register_subagents` and `load_skill` registered by the skill catalog), asserting all hit explicit expected classifications rather than `_ => Exclusive`. *(Note: unknown builtins safely default to `Exclusive`, so this test guards against performance regressions where a read-only/`None` builtin accidentally falls into `Exclusive`.)*
 2. `same_path_write_then_read_serializes_in_slot_order`:
    Write initial `"OLD"` to `a.txt`; call `execute_tool_calls` with `[write_file("a.txt", "NEW"), read_file("a.txt")]` across 5 iterations to stress Tokio task scheduling; assert `read_file` ALWAYS observes `"NEW"`.
 3. `read_write_read_same_path_observes_sequential_versions`:
@@ -231,7 +231,7 @@ Expected: FAIL with compile errors (`SharedPath`, `WritePath`, `is_mutating_slot
    - `"list_dir"` -> `lock_shared_path_key(cwd, args, &["target_directory"])` (missing or empty -> `MutationLockKey::None`)
    - `"grep"` -> extract optional `"path"` string: if `Some(raw)` non-empty -> `normalize_path(resolve_path(cwd, raw))`, else `normalize_path(cwd.to_path_buf())` -> `MutationLockKey::SharedPath(...)`
    - `"write_file"` -> `lock_write_path_key(cwd, args, &["path"])` (missing or empty -> `Exclusive`)
-   - `"search_replace"` -> `lock_write_path_key(cwd, args, &["file_path", "path"])` (missing or empty -> `Exclusive`)
+   - `"edit_file"` -> `lock_write_path_key(cwd, args, &["file_path", "path"])` (missing or empty -> `Exclusive`)
    - `"todo_write" | "load_skill" | "get_task_output" | "spawn_subagent" | "send_subagent_message" | "wait_subagent" | "interrupt_subagent" | "list_subagents"` -> `MutationLockKey::None`
    - `"bash" | "kill_task" | _` and `ToolOrigin::Mcp { .. }` -> `MutationLockKey::Exclusive`.
 4. Add `reserve_mutation_lock(lock: &tools::FileOpLock, key: &MutationLockKey) -> Option<PendingFileOpLock>`.

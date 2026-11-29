@@ -46,7 +46,7 @@ Grok Build 的目标体验由两类颜色组成：命令行由 TUI 做 Bash 语�
 | `printf '\r10%%'; printf '\r20%%\n'` | 最终只显示 `20%` |
 | 带 ANSI 的普通日志 | 保留前景色、背景色、粗体、暗色、斜体、下划线和反显 |
 | 未知或不完整转义序列 | 安全忽略控制效果，不能 panic，也不能把原始 ESC 复制到剪贴板 |
-| `search_replace` | 显示文件、`+N/-M`、hunk、双侧行号、代码语法色以及新增/删除背景 |
+| `edit_file` | 显示文件、`+N/-M`、hunk、双侧行号、代码语法色以及新增/删除背景 |
 | `write_file` | 显示新建或覆盖状态、路径和行数；没有 before 内容时不伪造 diff |
 | `read_file` | 显示文件、读取范围、绝对行号和按扩展名选择的代码语法色 |
 | `grep` | 按文件分组，区分路径、行号、命中片段、上下文及截断提示 |
@@ -132,7 +132,7 @@ enum ToolDisplayData {
 | Tandrio 工具 | renderer | 展开内容 |
 |---|---|---|
 | `bash` | Execute | Bash 命令高亮、终端输出、退出状态、后台任务 ID |
-| `search_replace` | Edit | 文件、变更统计、hunk、双侧行号、语法色、增删背景 |
+| `edit_file` | Edit | 文件、变更统计、hunk、双侧行号、语法色、增删背景 |
 | `write_file` | Edit | 新建/覆盖、路径、行数；只有工具提供 before/after 时才显示 diff |
 | `read_file` / `read_file_group` | Read | 路径、读取范围、绝对行号、代码高亮 |
 | `grep` | Search | 查询、范围、按文件分组的命中行及上下文 |
@@ -141,7 +141,7 @@ enum ToolDisplayData {
 | `kill_task` | Task | 被终止任务及最终结果的紧凑状态行 |
 | 未知工具 | Generic | summary 与安全纯文本输出 |
 
-普通 Bash `git diff` 属于 Execute 输出，保持命令自身的颜色行为；`search_replace` 属于结构化 Edit 数据，因此应由 Edit renderer 主动使用 diff 语义色。两者不是同一条着色规则。
+普通 Bash `git diff` 属于 Execute 输出，保持命令自身的颜色行为；`edit_file` 属于结构化 Edit 数据，因此应由 Edit renderer 主动使用 diff 语义色。两者不是同一条着色规则。
 
 ### 4. Edit renderer
 

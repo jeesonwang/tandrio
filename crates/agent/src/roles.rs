@@ -104,7 +104,7 @@ impl RoleCatalog {
                     "list_dir".to_string(),
                     "grep".to_string(),
                     "write_file".to_string(),
-                    "search_replace".to_string(),
+                    "edit_file".to_string(),
                     "bash".to_string(),
                     "get_task_output".to_string(),
                     "kill_task".to_string(),
@@ -216,7 +216,7 @@ mod tests {
         assert!(worker.can_background_bash);
         let worker_scope = worker.tool_scope();
         assert!(worker_scope.allows("write_file"));
-        assert!(worker_scope.allows("search_replace"));
+        assert!(worker_scope.allows("edit_file"));
         assert!(worker_scope.allows("bash"));
         assert!(worker_scope.allows("todo_write"));
         assert!(worker_scope.allows("load_skill"));

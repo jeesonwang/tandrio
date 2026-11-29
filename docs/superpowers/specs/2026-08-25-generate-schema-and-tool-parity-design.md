@@ -13,7 +13,7 @@
 - 打包 ripgrep 二进制
 - subagent / monitor
 - `grep` `output_mode`（schema 省略，固定 content）
-- `read_file` PDF/PPTX/图片、`search_replace` 空 `old_string` 建文件
+- `read_file` PDF/PPTX/图片、`edit_file` 空 `old_string` 建文件
 - 改 `docs/superpowers` 历史文档
 
 ## Schema
@@ -27,7 +27,7 @@
 
 ## Description 规则
 
-抄 grok-build 结构与语气。模板占位符换成 Tandrio 真名（`timeout`、`background`、`task_ids`、`read_file` 等）。不写 Tandrio 没有的能力（PDF、subagent、Windows Job Object、截断 logfile、`LINE_NUMBER→`）。`read_file` 行号格式写 `LINE_NUMBER|LINE_CONTENT`。`search_replace` 空 `old_string` 仍非法。
+抄 grok-build 结构与语气。模板占位符换成 Tandrio 真名（`timeout`、`background`、`task_ids`、`read_file` 等）。不写 Tandrio 没有的能力（PDF、subagent、Windows Job Object、截断 logfile、`LINE_NUMBER→`）。`read_file` 行号格式写 `LINE_NUMBER|LINE_CONTENT`。`edit_file` 空 `old_string` 仍非法。
 
 ## grep
 

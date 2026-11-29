@@ -4449,6 +4449,9 @@ impl SessionActor {
             Some(seed) => seed.clone(),
             None => self.ephemeral_reload_spec(&route),
         };
+        reload_spec.effective_tool_scope = reload_spec
+            .effective_tool_scope
+            .normalize_legacy_tool_names();
         let role = reload_spec.to_role();
         let effective_tool_scope = reload_spec.effective_tool_scope.clone();
         let can_background_bash = reload_spec.can_background_bash;

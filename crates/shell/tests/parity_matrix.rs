@@ -389,7 +389,7 @@ async fn empty_chat_completions_is_turn_empty() {
 }
 
 #[tokio::test]
-async fn search_replace_preview_does_not_read_denied_env() {
+async fn edit_file_preview_does_not_read_denied_env() {
     let dir = tempfile::tempdir().unwrap();
     let env_path = dir.path().join(".env");
     let marker = "preview-must-not-see-this-body";
@@ -419,7 +419,7 @@ async fn search_replace_preview_does_not_read_denied_env() {
         "new_string": "replacement",
         "replace_all": false
     });
-    let summary = preview_summary(&ctx, "search_replace", &args).await;
+    let summary = preview_summary(&ctx, "edit_file", &args).await;
     assert!(
         summary.contains("permission denied"),
         "denied preview must not read: {summary}"

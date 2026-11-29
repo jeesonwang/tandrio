@@ -12,7 +12,7 @@ pub struct Cli {
     /// Skip write / replace / bash confirmation.
     #[arg(long, visible_aliases = ["yolo", "always-approve"])]
     pub bypass: bool,
-    /// Auto-approve write_file and search_replace; bash still asks.
+    /// Auto-approve write_file and edit_file; bash still asks.
     #[arg(long = "accept-edits")]
     pub accept_edits: bool,
     /// Maximum tool-follow-up model samples in one Prompt. Default: unlimited.

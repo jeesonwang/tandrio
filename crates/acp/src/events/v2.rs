@@ -1160,7 +1160,7 @@ fn kind_for_name(name: &str) -> v2::ToolKind {
     match name {
         "read_file" | "list_dir" => v2::ToolKind::Read,
         "grep" => v2::ToolKind::Search,
-        "write_file" | "search_replace" => v2::ToolKind::Edit,
+        "write_file" | "edit_file" | "search_replace" => v2::ToolKind::Edit,
         "bash" | "get_task_output" | "kill_task" => v2::ToolKind::Execute,
         "todo_write" => v2::ToolKind::Think,
         _ => v2::ToolKind::Other,
@@ -1257,7 +1257,7 @@ mod tests {
         let updates = events
             .translate(&SessionEvent::ToolCallPrepared {
                 call_id: "edit-1".into(),
-                name: "search_replace".into(),
+                name: "edit_file".into(),
                 summary: "edit f".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "f".into(),

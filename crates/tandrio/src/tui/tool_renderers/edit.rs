@@ -338,7 +338,7 @@ mod tests {
     fn render_edit_with_output(display: &EditDisplay, output: &str) -> Vec<ToolLogicalLine> {
         let data = ToolDisplayData::Edit(display.clone());
         render(RenderToolContext {
-            name: "search_replace",
+            name: "edit_file",
             display: Some(&data),
             output,
             output_base_offset: 0,

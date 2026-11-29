@@ -1,11 +1,11 @@
 pub mod ask_user;
 pub mod bash;
+pub mod edit_file;
 pub mod grep;
 pub mod kill_task;
 pub mod list_dir;
 pub mod load_skill;
 pub mod read_file;
-pub mod search_replace;
 pub mod task_output;
 pub mod todo;
 pub mod write_file;

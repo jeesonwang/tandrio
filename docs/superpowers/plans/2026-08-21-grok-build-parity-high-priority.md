@@ -23,11 +23,11 @@
 - provider raw state 不允许静默截断：单 item 序列化上限 1 MiB、单 response raw state 总量上限 8 MiB；超限返回明确 sampling/persistence error，整轮不持久化部分 provider state。日志只记录 scope、item type/id 和 byte size，绝不打印 raw/encrypted 内容。
 - 规则引擎不是 OS sandbox；bash 无法静态完全约束。默认与 Pi 一样：**打开 bash**，工具层 hard deny / workspace 边界只约束 read/edit/write 工具，不自动禁用 bash。README 必须写明 bash 可以读 `.env`、写出 workspace；不得声称静态 shell 解析提供了文件边界。
 - 用户显式 `bash_requires_sandbox = true` 且没有可用 sandbox 时，任意 bash 才 fail closed 为 Deny（含 `--bypass`）。显式 `tool = "bash"` / `any` 的 Deny 规则在 `--bypass` 下仍然生效。
-- **生产默认（配置测试锁死）：** 空用户配置启用默认敏感 read/edit deny，且 `enforce_boundary = true`（作用于 write_file/search_replace，以及 Task 7 交付后的 delete_file），`bash_enforcement = Unrestricted`。`echo hi` / `git status` / `cargo test` 走现有确认或 `--bypass`，不被 `bash_verdict` 拒绝。`WorkspaceFileConfig` **手写 `Default`**（`enforce_boundary: true`），禁止 `#[derive(Default)]` 把 bool 默认成 false。装配函数是 `tandrio::session_policy_from_app_config(&AppConfig, &cwd) -> Result<SessionPolicy, ConfigError>`（因 orphan rule 不能给 tools 的 `SessionPolicy` 写 inherent impl）。`SessionPolicy::default()` 仍是测试无规则行为。锁测试必须经 `AgentHost::new_session_with_max_turns`（及 `/clear` 重建）断言，不能只测装配函数。
+- **生产默认（配置测试锁死）：** 空用户配置启用默认敏感 read/edit deny，且 `enforce_boundary = true`（作用于 write_file/edit_file，以及 Task 7 交付后的 delete_file），`bash_enforcement = Unrestricted`。`echo hi` / `git status` / `cargo test` 走现有确认或 `--bypass`，不被 `bash_verdict` 拒绝。`WorkspaceFileConfig` **手写 `Default`**（`enforce_boundary: true`），禁止 `#[derive(Default)]` 把 bool 默认成 false。装配函数是 `tandrio::session_policy_from_app_config(&AppConfig, &cwd) -> Result<SessionPolicy, ConfigError>`（因 orphan rule 不能给 tools 的 `SessionPolicy` 写 inherent impl）。`SessionPolicy::default()` 仍是测试无规则行为。锁测试必须经 `AgentHost::new_session_with_max_turns`（及 `/clear` 重建）断言，不能只测装配函数。
 - 路径 glob 必须使用 gitignore 语义（workspace 增加 `globset = "0.4"`，不要加 `glob = "1"`）。匹配 forms 对齐 Grok `path_match_forms`：**规范化绝对路径、cwd 相对、`./` 相对**；**不要**匹配「仅文件名」，否则无 `/` 的 pattern（`id_rsa`、`*`）会命中任意目录同名文件。`**/.env` 必须匹配 cwd `.env`、`./.env`、`src/.env` 与更深路径。若 globset 对 `**/.env`×相对 `.env` 不匹配，compile 时额外加入去掉 `**/` 前缀的 matcher，并有测试锁死。
-- read/list/grep 的 deny 必须作用于每个实际读取或展示的路径，落点是 `implementations/{read_file,grep,list_dir}.rs` 的 `run()` / `search_file` / `push_entry`，不是只改 `rules.rs`。省略 grep path 不能绕过敏感文件规则。Ask 规则在 preview/同步枚举中不得读内容（跳过该条目）；用户批准或 bypass 后，执行 guard 只批准本次 tool call 中预检实际命中的 Ask rule：带 pattern 的 path rule 绑定 canonical exact path，缺 pattern 的 call-wide Ask 绑定 rule index + 当前 call。Deny 永远不能被 approval token 放行，枚举中新命中的未批准 child-specific Ask 仍跳过。hard deny / workspace boundary 必须在 `preview_summary` 之前判定；Deny 的路径不得被 preview 或 `search_replace::run` 读取。write/delete 的 use-time guard 必须在 `create_dir_all` **之前**以及安全 open/rename/unlink 之前重验 canonical + deny + boundary，并使用 anchored/no-follow 文件操作消除 check/use 竞态。
+- read/list/grep 的 deny 必须作用于每个实际读取或展示的路径，落点是 `implementations/{read_file,grep,list_dir}.rs` 的 `run()` / `search_file` / `push_entry`，不是只改 `rules.rs`。省略 grep path 不能绕过敏感文件规则。Ask 规则在 preview/同步枚举中不得读内容（跳过该条目）；用户批准或 bypass 后，执行 guard 只批准本次 tool call 中预检实际命中的 Ask rule：带 pattern 的 path rule 绑定 canonical exact path，缺 pattern 的 call-wide Ask 绑定 rule index + 当前 call。Deny 永远不能被 approval token 放行，枚举中新命中的未批准 child-specific Ask 仍跳过。hard deny / workspace boundary 必须在 `preview_summary` 之前判定；Deny 的路径不得被 preview 或 `edit_file::run` 读取。write/delete 的 use-time guard 必须在 `create_dir_all` **之前**以及安全 open/rename/unlink 之前重验 canonical + deny + boundary，并使用 anchored/no-follow 文件操作消除 check/use 竞态。
 - 空 Chat Completions（无 reasoning、无 text、无 tools）仍返回 `TurnOutcome::Empty` 且不持久化空 Assistant。仅有 Reasoning/BackendToolCall 才是 `Completed`。
-- 快照范围仅限 `read_file` 全文读取与 edit mutation（write_file/search_replace/delete_file）。grep/list_dir 不建内容快照，避免一次仓库 grep 把 checkpoint 标 taint。非 UTF-8 与 >1 MiB 文件记录诊断并标记 checkpoint taint；不能只 `tracing::warn` 后继续生成可 rewind 的 checkpoint。
+- 快照范围仅限 `read_file` 全文读取与 edit mutation（write_file/edit_file/delete_file）。grep/list_dir 不建内容快照，避免一次仓库 grep 把 checkpoint 标 taint。非 UTF-8 与 >1 MiB 文件记录诊断并标记 checkpoint taint；不能只 `tracing::warn` 后继续生成可 rewind 的 checkpoint。
 - 单 prompt 快照增加文件数/总字节上限（建议 256 个、16 MiB）；超过上限标记 taint 并拒绝该范围的文件 rewind，不能静默丢快照。
 - 被跳过、无法读取、bash/后台任务可能改写的文件状态必须把 checkpoint 标记为 tainted；tainted checkpoint 不允许执行文件 rewind。
 - 每个 prompt 都必须持久化 checkpoint 和稳定 index；compact 不能通过“当前 User 序号”重新解释全局 index。
@@ -35,7 +35,7 @@
 - file、conversation、usage 与 rewind-point 的恢复通过事务日志提交；失败或崩溃后必须可回滚/恢复，不能留下部分 rewind。
 - JSONL header 与 `SessionMeta.schema_version` 共用单一 `persist::SCHEMA_VERSION: u32 = 2`。损坏 JSONL / 超限行的 tracing 只记 line number、byte size、error kind，不得把 raw line 打进日志。
 - 仅有 Reasoning/BackendToolCall、没有可见 assistant text 的响应视为 Completed 并持久化 items，不得 `push_item` 后再返回 `TurnOutcome::Empty`。`items` 为空才是 Empty；禁止为了「总有一个 Assistant」而 push `Assistant("")`。
-- 本计划不交付 `/fork`、OS sandbox 或 rename 工具。rewind 验收覆盖 `write_file` 新建、write/search_replace 修改与 `delete_file` 删除；agent 经 bash 删除的文件仍因 taint 拒绝文件 rewind。
+- 本计划不交付 `/fork`、OS sandbox 或 rename 工具。rewind 验收覆盖 `write_file` 新建、write/edit_file 修改与 `delete_file` 删除；agent 经 bash 删除的文件仍因 taint 拒绝文件 rewind。
 - 提交信息遵循现有风格：`feat:` / `fix:` / `test:` 前缀（见 `git log`）。
 - 每次提交前先检查 `git status --short` 与 staged diff，只 stage 当前 Task 的明确文件；命令中的目录级 path 仅在确认目录内没有用户既有/无关更改时使用，绝不能顺带提交未跟踪报告或其他工作树内容。提交前对 **index** 运行 `cargo check --workspace`（或 `git stash --keep-index` 后 check）：工作树全绿但漏 stage 的文件会导致该 commit 无法构建。
 - `SessionWiring` 必须 `pub use` 自 `tandrio-shell`（现码 `lib.rs` 只导出 `AgentHost`）。后续 Task 只给该结构加字段并扩展 `new()` 默认值，保留 `with_policy` / `with_rewind`；禁止用整段 `impl` 覆盖掉已有方法。
@@ -63,7 +63,7 @@
 | `crates/tandrio-shell/src/host.rs`、`lib.rs` | `SessionWiring`（pub use）；`new_session*` 接收 caller wiring，覆盖 scope，不丢 policy/rewind | 修改 |
 | `crates/tandrio-tools/src/rules.rs` | fail-closed 规则引擎、SessionPolicy、ReadPathGuard/WritePathGuard、write boundary、bash enforceability gate | 新建 |
 | `crates/tandrio-tools/src/{bridge,paths,permission,preview,lib,tool.rs}` | 注册 delete_file、normalize_path 提为 pub、preview/execute 分阶段 read guard、ToolContext 注入 guards、re-export | 修改 |
-| `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace,delete_file}.rs` | `run()` 在 anchored open/create/write/unlink 前调用 guard；delete_file 新建 | 修改/新建 |
+| `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,edit_file,delete_file}.rs` | `run()` 在 anchored open/create/write/unlink 前调用 guard；delete_file 新建 | 修改/新建 |
 | `crates/tandrio-tools/Cargo.toml` | `globset.workspace = true` | 修改 |
 | `crates/tandrio-agent/src/config.rs`、`crates/tandrio-agent/tests/prompt.rs` | builtin tool 列表加入 `delete_file`，同步工具名/描述测试 | 修改 |
 | `crates/tandrio/src/{config,lib,input,session_ui}.rs` | `session_policy_from_app_config`、生产 wiring 传入 host 与 `/clear`、`/rewind` oneshot（`session_busy` 含 rewind_rx） | 修改 |
@@ -1790,7 +1790,7 @@ git commit -m "feat: calibrate token accounting with provider-reported usage"
 **Files:**
 - Create: `crates/tandrio-tools/src/rules.rs`
 - Modify: `crates/tandrio-tools/src/{paths,permission,preview,lib,tool}.rs`、`Cargo.toml`
-- Modify: `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,search_replace}.rs`（`run()` 调用 guard；不改这些文件则默认 deny/边界对真实 I/O 无效）
+- Modify: `crates/tandrio-tools/src/implementations/{read_file,grep,list_dir,write_file,edit_file}.rs`（`run()` 调用 guard；不改这些文件则默认 deny/边界对真实 I/O 无效）
 - Note: `delete_file` 的 access/mutation 名称可在本 Task 的通用 helper 中预留，但实现与注册延后到 Task 7，与 snapshot observer 同一提交，禁止出现“已可删除但尚不可 rewind”的中间 commit
 - Modify: 根 `Cargo.toml`（workspace deps 增加 `globset = "0.4"`，**不要**加 `glob`）
 - Modify: `crates/tandrio-shell/src/session/{mod,tool_calls}.rs`、`crates/tandrio-shell/src/host.rs`
@@ -1813,7 +1813,7 @@ git commit -m "feat: calibrate token accounting with provider-reported usage"
   - `BashEnforcement { Unrestricted, RequireSandbox }`。**默认 Unrestricted。** 仅当用户显式 `bash_requires_sandbox = true` 时为 RequireSandbox；不得因为存在 path deny 或 workspace boundary 就自动切换
   - `SessionPolicy { policy: PermissionPolicy, writable_roots: Vec<PathBuf>, enforce_workspace_boundary: bool, bash_enforcement: BashEnforcement, sandbox_available: bool }`。`Default` / `SessionWiring::new` 与生产空配置在 **bash** 这一点上相同（Unrestricted）。生产默认敏感 deny 与 write boundary 只存在于 `session_policy_from_app_config`
   - `tandrio::session_policy_from_app_config(cfg: &AppConfig, cwd: &Path) -> Result<SessionPolicy, ConfigError>`：自由函数，放在 `crates/tandrio/src/config.rs`。**不是** `SessionPolicy` 的 inherent 方法
-  - `accesses_for` / `within_write_boundary` 同前；`search_replace` 同时产生 Read + Edit access，确保自定义 Read Ask 不会只在执行 guard 才出现且永远得不到批准；`delete_file` 产生 Edit access
+  - `accesses_for` / `within_write_boundary` 同前；`edit_file` 同时产生 Read + Edit access，确保自定义 Read Ask 不会只在执行 guard 才出现且永远得不到批准；`delete_file` 产生 Edit access
   - `ReadPathGuard` / `WritePathGuard` 与 `ReadGuardPhase` 注入 `ToolContext`（`tool.rs`）。preview context 固定 `Preview`；实际执行 context 使用本次 call 的 `Execute(ApprovedAccessSet)`；测试 default None = 无 policy
   - `paths::normalize_path` 改为 `pub`（从 `permission.rs:75` 移入）
 
@@ -1950,7 +1950,7 @@ fn explicit_bash_requires_sandbox_denies_all_bash_without_sandbox() {
     assert!(matches!(session.bash_verdict(), Some(PolicyVerdict::Deny(_))));
 }
 
-// 以下三条放在 `implementations/{grep,list_dir,write_file,search_replace}.rs` 的 tests
+// 以下三条放在 `implementations/{grep,list_dir,write_file,edit_file}.rs` 的 tests
 // 或 `crates/tandrio-tools/tests/policy_guards.rs`，不要留在 rules.rs。
 #[tokio::test]
 async fn grep_without_path_and_list_dir_do_not_leak_denied_entries() {
@@ -1991,8 +1991,8 @@ async fn grep_without_path_and_list_dir_do_not_leak_denied_entries() {
 }
 
 #[tokio::test]
-async fn read_file_and_search_replace_run_honor_read_guard() {
-    // .env Deny：read_file / search_replace::run 的 File::open / read_to_string 次数为 0，返回 permission denied。
+async fn read_file_and_edit_file_run_honor_read_guard() {
+    // .env Deny：read_file / edit_file::run 的 File::open / read_to_string 次数为 0，返回 permission denied。
 }
 
 #[tokio::test]
@@ -2139,7 +2139,7 @@ impl PermissionPolicy {
         }
     }
     pub fn evaluate_all(&self, accesses: &[ToolAccess], cwd: &Path) -> PolicyEvaluation {
-        // 跨所有 access 统一做 Deny > Ask > Allow；search_replace 的 Read/Edit 不能各自覆盖。
+        // 跨所有 access 统一做 Deny > Ask > Allow；edit_file 的 Read/Edit 不能各自覆盖。
         // 返回的 ask_matches 只供当前 call 在最终 Allow/bypass 后生成 rule-bound approval token。
     }
     // evaluate_path：同时取得请求路径与 canonicalize_nearest_existing 后的实际目标；
@@ -2178,7 +2178,7 @@ pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<Too
     match tool {
         "write_file" | "delete_file" => args.get("path").and_then(|v| v.as_str())
             .map(|p| vec![ToolAccess::Edit(resolve_path(cwd, p))]).unwrap_or_default(),
-        "search_replace" => args.get("file_path").and_then(|v| v.as_str()).map(|p| {
+        "edit_file" => args.get("file_path").and_then(|v| v.as_str()).map(|p| {
             let path = resolve_path(cwd, p);
             vec![ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)]
         }).unwrap_or_default(),
@@ -2227,7 +2227,7 @@ pub struct ToolContext {
 }
 ```
 
-所有测试/调用点默认 `None` + `ReadGuardPhase::Preview` 以保持无 policy 行为。preview 的 `ReadPathGuard::blocks_read` 对 Deny 和 Ask 都挡读；`read_file`/`search_replace` 的显式路径 Ask 由 tool_calls 预检提示，批准后实际执行 context 才换成 rule-bound `Execute(ApprovedAccessSet)`。list/grep 的同步 child 枚举不弹逐文件 prompt：pattern=None Ask 可在整次 call 获批，带 pattern 且未在预检中精确批准的 Ask child 始终跳过。
+所有测试/调用点默认 `None` + `ReadGuardPhase::Preview` 以保持无 policy 行为。preview 的 `ReadPathGuard::blocks_read` 对 Deny 和 Ask 都挡读；`read_file`/`edit_file` 的显式路径 Ask 由 tool_calls 预检提示，批准后实际执行 context 才换成 rule-bound `Execute(ApprovedAccessSet)`。list/grep 的同步 child 枚举不弹逐文件 prompt：pattern=None Ask 可在整次 call 获批，带 pattern 且未在预检中精确批准的 Ask child 始终跳过。
 
 **必须改的 I/O 落点（现码行号）：**
 
@@ -2235,10 +2235,10 @@ pub struct ToolContext {
 - `grep.rs` `search_file`（`:151` `File::open`）第一行：同样以 `ctx.read_phase` 检查 `path`；WalkBuilder 循环里调用 `search_file` 前也可短路。省略 path 时 root=cwd，`.env` 仍必须 0 次 open；approved root 不自动批准匹配 Ask 的 child
 - `list_dir.rs` `push_entry` 前：对 child 的请求路径与 canonical target 都以 phase 调 `blocks_read`；命中则跳过，不写名字、不计数被过滤数量；批准 list root 不自动批准 child
 - `write_file.rs:42`：`create_dir_all(parent)` **之前** `write_guard.check(&path)?`；最终写入通过 approved root 的 anchored/no-follow parent handle 创建相邻 temp、flush 后 rename，不能裸 `fs::write(path)`
-- `search_replace.rs:60` 读取前走 phase-aware `read_guard`；最终写入通过相同 anchored/no-follow helper 创建 temp + rename，不能裸 `fs::write(path)`
+- `edit_file.rs:60` 读取前走 phase-aware `read_guard`；最终写入通过相同 anchored/no-follow helper 创建 temp + rename，不能裸 `fs::write(path)`
 - Task 7 的 `delete_file.rs` 必须复用本 Task 交付的 guard/anchored helper：参数 `{ path }`，只允许删除 regular file；`write_guard.check` 与 snapshot capture 成功后，通过 anchored parent handle 对 leaf 执行 no-follow unlink。目录、symlink/reparse-point、cwd/root 本身一律拒绝；删除默认需要现有 permission prompt，`accept_edits` 可放行 Ask 但不能越过 Deny/boundary
 
-`preview.rs` 的 `search_replace_summary` 在读取前同样走 Preview read guard。`WritePathGuard::check` 内部：nearest-existing canonical + hard deny +（若 `enforce_workspace_boundary`）`within_write_boundary`；失败返回 Err 且不得创建父目录。Task 7 注册 delete_file 时再增加 `delete_file_summary`（只展示规范化相对路径和“will delete regular file”，不读取内容），并同步 `ToolBridge::mvp`、`implementations/mod.rs`、`AgentDefinition::builtin`、`is_edit_tool` 与既有工具名测试。
+`preview.rs` 的 `edit_file_summary` 在读取前同样走 Preview read guard。`WritePathGuard::check` 内部：nearest-existing canonical + hard deny +（若 `enforce_workspace_boundary`）`within_write_boundary`；失败返回 Err 且不得创建父目录。Task 7 注册 delete_file 时再增加 `delete_file_summary`（只展示规范化相对路径和“will delete regular file”，不读取内容），并同步 `ToolBridge::mvp`、`implementations/mod.rs`、`AgentDefinition::builtin`、`is_edit_tool` 与既有工具名测试。
 
 TOCTOU 集成测试（shell）：`write_file` 不是 auto-allow。自定义 `PermissionHandle::request` 在返回 Allow **之前**把预检时指向 workspace 内的 symlink parent 改成 `/tmp/outside`；随后 `write_file::run` 的 use-time guard 必须 Deny，边界外文件不存在。不需要新的 fault-hook API。
 
@@ -2261,7 +2261,7 @@ async fn policy_deny_wins_over_bypass() {
 }
 ```
 
-实现 `session/mod.rs`：`TurnCtx` 增加 `pub policy: SessionPolicy`（从 `SessionWiring` 来）。**policy 必须在 preview 之前**。现码 `tool_calls.rs:48` 先 `preview_summary`，而 `preview.rs:48-51` 对 `search_replace` 会 `read_to_string` 整个文件。
+实现 `session/mod.rs`：`TurnCtx` 增加 `pub policy: SessionPolicy`（从 `SessionWiring` 来）。**policy 必须在 preview 之前**。现码 `tool_calls.rs:48` 先 `preview_summary`，而 `preview.rs:48-51` 对 `edit_file` 会 `read_to_string` 整个文件。
 
 Deny / boundary **只判定一次**，continue 后不要再 match Deny（避免两套实现打架）：
 
@@ -2423,7 +2423,7 @@ pub fn session_policy_from_app_config(
 
 - [ ] **Step 7: 补齐验收测试矩阵并全量运行**
 
-追加测试：deny 顺序无关；`..`/existing symlink/nonexistent symlink-parent 路径 Edit 被 enforced boundary hard Deny；guard 后交换 symlink parent/leaf，anchored helper 仍阻止 root 外 read/write（delete 在 Task 7 复用同一 helper 再测）；accept_edits/bypass/grant 均不能放行 cwd 外 **write_file/search_replace**（bash 默认仍可执行）；invalid glob 阻止启动；无 path grep 与 list_dir 不读取/显示 deny 文件（**在 `implementations/grep.rs` / `list_dir.rs` 测试，不要只写 rules.rs 注释**）；Ask read_file/search_replace preview 不读，用户 Allow 或 bypass 后 exact path 可执行，token 对 sibling/下一 call/枚举 child 无效，Deny 仍拒绝；空配置经 `new_session_with_max_turns` 后 `echo hi` 不被 `bash_verdict` 拒绝，cwd 外 edit Deny，`--bypass` 可放行 bash；Ask + bypass 不弹窗；显式 `tool=bash` Deny 在 bypass 下仍拒绝；不可拆分 bash + Deny 规则在 bypass 下仍 Deny；`bash_requires_sandbox=true` 且无 sandbox 时任意 bash 在 bypass 下 Deny。
+追加测试：deny 顺序无关；`..`/existing symlink/nonexistent symlink-parent 路径 Edit 被 enforced boundary hard Deny；guard 后交换 symlink parent/leaf，anchored helper 仍阻止 root 外 read/write（delete 在 Task 7 复用同一 helper 再测）；accept_edits/bypass/grant 均不能放行 cwd 外 **write_file/edit_file**（bash 默认仍可执行）；invalid glob 阻止启动；无 path grep 与 list_dir 不读取/显示 deny 文件（**在 `implementations/grep.rs` / `list_dir.rs` 测试，不要只写 rules.rs 注释**）；Ask read_file/edit_file preview 不读，用户 Allow 或 bypass 后 exact path 可执行，token 对 sibling/下一 call/枚举 child 无效，Deny 仍拒绝；空配置经 `new_session_with_max_turns` 后 `echo hi` 不被 `bash_verdict` 拒绝，cwd 外 edit Deny，`--bypass` 可放行 bash；Ask + bypass 不弹窗；显式 `tool=bash` Deny 在 bypass 下仍拒绝；不可拆分 bash + Deny 规则在 bypass 下仍 Deny；`bash_requires_sandbox=true` 且无 sandbox 时任意 bash 在 bypass 下 Deny。
 
 Run: `cargo test --workspace`
 Expected: PASS。
@@ -2432,7 +2432,7 @@ Expected: PASS。
 
 README.md 与 README.zh-CN.md：
 
-1. **改掉** tools 节「绝对路径原样使用。没有沙箱。」（约第 230 行）为：`write_file` / `search_replace` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过；bash 仍无 OS sandbox，可读被 deny 的路径、写出 workspace。Task 9 再随 delete_file 正式交付补充 delete 文案。
+1. **改掉** tools 节「绝对路径原样使用。没有沙箱。」（约第 230 行）为：`write_file` / `edit_file` 受 cwd 与 `writable_roots` 约束，workspace 外路径 hard deny，`--bypass` 不能越过；bash 仍无 OS sandbox，可读被 deny 的路径、写出 workspace。Task 9 再随 delete_file 正式交付补充 delete 文案。
 2. 同步增加：默认 bash 可用（与 Pi 一样无 sandbox）；默认敏感 deny 只作用于 read/edit 工具；可选 `[workspace] bash_requires_sandbox = true` 才会在无 sandbox 时拒绝全部 bash。permission 规则配置示例（TOML）、判定顺序（`deny > ask > allow`；**Deny** 在 `--bypass` 下生效，**Ask 不压过 bypass**）、Ask exact approval token、缺省 `action = deny` 且缺 pattern = 匹配该 tool 全部调用、逐路径 read 过滤、写边界语义。
 
 ```bash
@@ -2443,7 +2443,7 @@ git diff --cached --check
 git commit -m "feat: add hard-deny permission rules and workspace write boundary"
 ```
 
-staged 必须包含 `implementations/{read_file,grep,list_dir,write_file,search_replace}.rs`、`tool.rs`、`session_ui.rs`、`cli_config.rs`；delete_file/agent builtin 注册明确留到 Task 7 同一 commit。
+staged 必须包含 `implementations/{read_file,grep,list_dir,write_file,edit_file}.rs`、`tool.rs`、`session_ui.rs`、`cli_config.rs`；delete_file/agent builtin 注册明确留到 Task 7 同一 commit。
 
 ---
 
@@ -2605,7 +2605,7 @@ git commit -m "feat: add JSONL schema version header to session files"
   - `RewindState { session_path: PathBuf, current: Mutex<Option<RewindPoint>> }`（Arc 共享）；next index 由 chat actor/meta 单一持有
   - `RewindState::begin_prompt(index: u64)`、`capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus`、`mark_taint(...)`、`async finalize(&self) -> Result<(), RewindPersistError>`、`points_path(&self) -> PathBuf`；`CaptureStatus { Captured { existed: bool }, AlreadyCaptured { existed: bool }, Tainted }`
   - `ChatStateHandle::reserve_prompt_index()` 原子更新 meta；`push_indexed_user_message(text, index)` 把稳定 index 写入 UserItem
-  - `MutationIntent { Write { raw_path }, Delete { raw_path } }` 与 `SnapshotObserver` 注入 ToolContext：仅 `read_file` 全文读取与 edit mutation（write_file/search_replace/delete_file）在执行前 `capture_before`。**grep/list_dir 不建内容快照**。每 prompt first snapshot wins
+  - `MutationIntent { Write { raw_path }, Delete { raw_path } }` 与 `SnapshotObserver` 注入 ToolContext：仅 `read_file` 全文读取与 edit mutation（write_file/edit_file/delete_file）在执行前 `capture_before`。**grep/list_dir 不建内容快照**。每 prompt first snapshot wins
   - 本阶段提供 `delete_file`、不提供 rename；delete_file 删除前必须得到 `Captured/AlreadyCaptured { existed: true }`，否则本次 delete fail closed、不改文件；finalize 后 after 为 `None`，rewind 恢复内容与 unix mode。bash 删除因 taint 拒绝文件 rewind
 
 - [ ] **Step 1: 写 rewind.rs 失败测试**
@@ -2937,7 +2937,7 @@ impl RewindState {
 
 `session/mod.rs`：`TurnCtx` 增加 `pub rewind: Arc<RewindState>`。
 `session/turn.rs`：`process_conversation_turn` 开头先显式 `match ctx.chat.reserve_prompt_index().await`；失败走现有 `persistence_outcome`，不能在返回 `TurnOutcome` 的函数里直接使用 `?`。成功持久化 meta 后调用 `ctx.rewind.begin_prompt(prompt_index)`，再用 `push_indexed_user_message(user_text, prompt_index)` 持久化 UserItem。push 失败时 finalize 一个带 `IncompleteCheckpoint("indexed user persistence failed")` 的 checkpoint 并把会话降级；已经 reserve 的 index 永不回收或复用。
-`session/tool_calls.rs`：Allow 分支 `bridge.call` 之前（:87 前）通过统一 mutation helper 处理 write/search_replace/delete：
+`session/tool_calls.rs`：Allow 分支 `bridge.call` 之前（:87 前）通过统一 mutation helper 处理 write/edit_file/delete：
 
 ```rust
 if let Some(intent) = tandrio_tools::mutation_intent_for(&ctx.cwd, &call.name, &args) {
@@ -2955,7 +2955,7 @@ if let Some(intent) = tandrio_tools::mutation_intent_for(&ctx.cwd, &call.name, &
 
 （capture_before 内部使用 anchored canonical target。）bash 获准执行时立即 `mark_taint(BashExecuted)`；返回 background task ID 时再标 `BackgroundTask`。taint 是安全状态，不因命令看起来只读而省略。`delete_file` 必须返回 `MutationIntent::Delete` 并在 bridge.call 前 capture；未来 rename/edit 工具也必须实现统一钩子，不能靠工具名散落判断。
 
-把 `RewindState` 作为 `SnapshotObserver` 注入 ToolContext：仅 `read_file`（即将全文读取的 regular file）与 write/search_replace/delete mutation 在 bridge.call 前 `capture_before`。**grep/list_dir 不 capture**，避免一次仓库扫描把 checkpoint 标 taint 并拒绝整轮文件 rewind。observer 维护每 prompt 256 files/16 MiB 上限，超限追加 `IncompleteCheckpoint("snapshot budget exceeded")` taint。policy deny 的路径不能触发 snapshot I/O；Ask 必须在最终 Allow/bypass 后、真实 mutation 前捕获。
+把 `RewindState` 作为 `SnapshotObserver` 注入 ToolContext：仅 `read_file`（即将全文读取的 regular file）与 write/edit_file/delete mutation 在 bridge.call 前 `capture_before`。**grep/list_dir 不 capture**，避免一次仓库扫描把 checkpoint 标 taint 并拒绝整轮文件 rewind。observer 维护每 prompt 256 files/16 MiB 上限，超限追加 `IncompleteCheckpoint("snapshot budget exceeded")` taint。policy deny 的路径不能触发 snapshot I/O；Ask 必须在最终 Allow/bypass 后、真实 mutation 前捕获。
 
 `SessionWiring` 增加 `rewind: Arc<RewindState>`。**在现有 impl 上加字段和默认 rewind，保留 `with_policy`**，不要贴会覆盖旧方法的完整 impl：
 
@@ -3340,7 +3340,7 @@ async fn reasoning_only_turn_is_completed_not_empty() { /* TurnOutcome::Complete
 async fn empty_chat_completions_is_turn_empty() { /* items=[] → Empty，JSONL 无空 Assistant */ }
 
 #[tokio::test]
-async fn search_replace_preview_does_not_read_denied_env() { /* deny 后 preview 打开次数 0 */ }
+async fn edit_file_preview_does_not_read_denied_env() { /* deny 后 preview 打开次数 0 */ }
 
 #[tokio::test]
 async fn globstar_env_matches_cwd_and_nested() { /* **/.env 匹配 .env 与 src/.env */ }
@@ -3412,7 +3412,7 @@ git commit -m "test: add cross-module parity validation for provider state, usag
 
 1. **NB-PARITY-001**：Tasks 1–3 覆盖 provider/model scope、`ProviderRawItem` 原始 JSON 片段 byte-stable、cross-provider 拒绝、Responses `RawValue` terminal fallback、JSONL/load/encoder 临时 wire 清洗；reasoning-only 为 Completed；空 Chat Completions `items=[]` 仍为 Empty，不持久化 `Assistant("")`。`fill_missing_tool_results` 跨过新 item。无 `x-grok-*`、无未使用的 `ContentPart`。
 2. **NB-PARITY-002**：Complete-only 权威基线；Partial/Missing/全 0 回退估算；Messages cache 桶加进 `input_tokens`（Anthropic 的 `input_tokens` 是未缓存部分），Responses/CC 的原生 input 已是全量、只填 `cached_input_tokens`。三条 SSE 数字 fixture 锁死。`reseeded_for_items` 与 `reseed_after_compaction` 不得共用。
-3. **NB-PARITY-003**：globset + Grok `path_match_forms`（绝对/相对/`./`，无 basename）。guard 落在 `implementations/{read_file,grep,list_dir,write_file,search_replace,delete_file}.rs` 与 `tool.rs`。Ask preview/枚举不读，最终批准/bypass 通过 call/rule-bound approval token 执行：pattern path 为 exact，pattern=None 才可 CallWide；Deny 永远不进 token。write/delete/snapshot 使用 anchored/no-follow I/O 消除 guard 后路径交换。生产 policy 经 `session_policy_from_app_config` 传入 `new_session_with_max_turns`（含 `/clear`），host 不在内部 `SessionWiring::new` 丢掉字段。`WorkspaceFileConfig` 手写 Default（`enforce_boundary: true`）。Deny 压过 bypass；Ask 不压过 bypass。空配置经 host 锁：bash 开、`.env` Deny read、cwd 外 edit Deny。README 改掉「绝对路径原样使用」。
+3. **NB-PARITY-003**：globset + Grok `path_match_forms`（绝对/相对/`./`，无 basename）。guard 落在 `implementations/{read_file,grep,list_dir,write_file,edit_file,delete_file}.rs` 与 `tool.rs`。Ask preview/枚举不读，最终批准/bypass 通过 call/rule-bound approval token 执行：pattern path 为 exact，pattern=None 才可 CallWide；Deny 永远不进 token。write/delete/snapshot 使用 anchored/no-follow I/O 消除 guard 后路径交换。生产 policy 经 `session_policy_from_app_config` 传入 `new_session_with_max_turns`（含 `/clear`），host 不在内部 `SessionWiring::new` 丢掉字段。`WorkspaceFileConfig` 手写 Default（`enforce_boundary: true`）。Deny 压过 bypass；Ask 不压过 bypass。空配置经 host 锁：bash 开、`.env` Deny read、cwd 外 edit Deny。README 改掉「绝对路径原样使用」。
 4. **NB-PARITY-004**：稳定 prompt index（从 1 起）、每 prompt checkpoint、sidecar 非 `.jsonl`、grep 不建快照、单 handle bounded snapshot、taint 拒绝文件 rewind、原生 delete_file 的 before Some/after None 与恢复、事务 journal。`session_busy` 含 `rewind_rx`。`append_point` 走 Task 6 私有 0600 helper。legacy v1 load/append 不改写，第一次 repair/replace/compact/rewind 才原子升级；JSONL header 现有 persist/session_id 测试一并改。`/fork`、rename、OS sandbox 不交付。
 5. **兼容与提交**：UserItem `content + images`；JSONL/meta 共用 `SCHEMA_VERSION = 2`；`tandrio-chat` 加 `serde`；`ApiBackend` 加 `Hash`；`SessionWiring` pub use。Tasks 1–3 首次提交含完整 `crates/tandrio-chat`（actor/commands/tests）。提交前对 index 做 `cargo check`。
 6. **计划修订**：globset；preview 后置；reasoning-only Completed；默认打开 bash；host 真正吃进 policy、I/O 落点进 Files、空 CC Empty、serde Default vs 写边界、Ask/bypass、path forms 无 basename、cache 算术 fixture、0600 helper、persist/UUID 测试、`session_busy`+rewind、`with_policy` 不被 Task 7 覆盖。第三次审核补上：Ask exact approval token、Responses raw lexical bytes、legacy v1 延迟原子升级、single-handle bounded/no-follow snapshot 与原生 delete_file rewind。

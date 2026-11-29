@@ -457,7 +457,7 @@ impl ExecutedCall {
         };
         let evidence = (result.ok
             && matches!(origin, ToolOrigin::Builtin)
-            && matches!(name, "read_file" | "write_file" | "search_replace"))
+            && matches!(name, "read_file" | "write_file" | "edit_file"))
         .then_some(result.file_read_evidence)
         .flatten()
         .filter(FileReadEvidence::fits_display_metadata);
@@ -647,7 +647,7 @@ fn mutation_lock_key(
                 MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned())
             }
             "write_file" => lock_write_path_key(cwd, args, &["path"], remote),
-            "search_replace" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
+            "edit_file" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
             "todo_write" | "load_skill" | "get_task_output" | "kill_task" | "ask_user"
             | "spawn_agent" | "send_agent_message" | "wait_agent" | "interrupt_agent"
             | "list_agents" => MutationLockKey::None,
@@ -2333,10 +2333,10 @@ async fn preflight_one(
                     "old_string must not be empty; use write_file to replace the whole file",
                 ));
             }
-            EditOpKind::SearchReplace
+            EditOpKind::EditFile
         };
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
-            Ok(tools::EditPrecondition::Missing) if op == EditOpKind::SearchReplace => {
+            Ok(tools::EditPrecondition::Missing) if op == EditOpKind::EditFile => {
                 return Preflight::Ready(ExecutedCall::terminal(
                     &call.name,
                     InvocationOutcome::Failed,
@@ -2782,7 +2782,7 @@ async fn persist_slots(
                 ok,
                 outcome,
                 exclude_file_proof: !slot.selected_call_matches
-                    || (matches!(slot.name.as_str(), "write_file" | "search_replace")
+                    || (matches!(slot.name.as_str(), "write_file" | "edit_file")
                         && executed.is_some_and(|r| r.ok && r.evidence.is_none())),
             },
             control,
@@ -5064,12 +5064,12 @@ pub(super) mod tests {
                 tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
                 tool_call(
                     "c1",
-                    "search_replace",
+                    "edit_file",
                     r#"{"file_path":"file.txt","old_string":"A","new_string":"X"}"#,
                 ),
                 tool_call(
                     "c2",
-                    "search_replace",
+                    "edit_file",
                     r#"{"file_path":"file.txt","old_string":"B","new_string":"Y"}"#,
                 ),
             ],
@@ -5133,12 +5133,12 @@ pub(super) mod tests {
                 tool_call("baseline", "read_file", r#"{"target_file":"file.txt"}"#),
                 tool_call(
                     "c1",
-                    "search_replace",
+                    "edit_file",
                     r#"{"file_path":"file.txt","old_string":"A","new_string":"X"}"#,
                 ),
                 tool_call(
                     "c2",
-                    "search_replace",
+                    "edit_file",
                     r#"{"file_path":"./file.txt","old_string":"B","new_string":"Y"}"#,
                 ),
             ],
@@ -5379,7 +5379,7 @@ pub(super) mod tests {
             let parsed = super::parse_tool_arguments(args).unwrap();
             super::mutation_lock_key(&snapshot.get(name).unwrap(), root, &parsed, true)
         };
-        let edit = lock("search_replace", r#"{"file_path":"src/a"}"#);
+        let edit = lock("edit_file", r#"{"file_path":"src/a"}"#);
         for (name, args, overlaps) in [
             ("read_file", r#"{"target_file":"src/a"}"#, true),
             ("list_dir", r#"{"target_directory":"src"}"#, true),
@@ -5521,7 +5521,7 @@ pub(super) mod tests {
             } else {
                 tool_call(
                     "edit",
-                    "search_replace",
+                    "edit_file",
                     r#"{"file_path":"target","old_string":"old","new_string":"new"}"#,
                 )
             };
@@ -5854,7 +5854,7 @@ pub(super) mod tests {
         let list_dir = snapshot.get("list_dir").unwrap();
         let grep = snapshot.get("grep").unwrap();
         let write_file = snapshot.get("write_file").unwrap();
-        let search_replace = snapshot.get("search_replace").unwrap();
+        let edit_file = snapshot.get("edit_file").unwrap();
         let bash = snapshot.get("bash").unwrap();
         let kill_task = snapshot.get("kill_task").unwrap();
         let get_task_output = snapshot.get("get_task_output").unwrap();
@@ -5929,7 +5929,7 @@ pub(super) mod tests {
         assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
         assert!(!super::is_mutating_slot("grep", &key));
 
-        // 4. write_file & search_replace
+        // 4. write_file & edit_file
         let key = super::mutation_lock_key(
             &write_file,
             cwd,
@@ -5944,26 +5944,22 @@ pub(super) mod tests {
         assert!(super::is_mutating_slot("write_file", &key));
 
         let key = super::mutation_lock_key(
-            &search_replace,
+            &edit_file,
             cwd,
             &serde_json::json!({"file_path":"b.txt"}),
             false,
         );
         assert_eq!(key, super::MutationLockKey::WritePath(norm("b.txt")));
-        assert!(super::is_mutating_slot("search_replace", &key));
+        assert!(super::is_mutating_slot("edit_file", &key));
 
-        let key = super::mutation_lock_key(
-            &search_replace,
-            cwd,
-            &serde_json::json!({"path":"c.txt"}),
-            false,
-        );
+        let key =
+            super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({"path":"c.txt"}), false);
         assert_eq!(key, super::MutationLockKey::WritePath(norm("c.txt")));
-        assert!(super::is_mutating_slot("search_replace", &key));
+        assert!(super::is_mutating_slot("edit_file", &key));
 
-        let key = super::mutation_lock_key(&search_replace, cwd, &serde_json::json!({}), false);
+        let key = super::mutation_lock_key(&edit_file, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("search_replace", &key));
+        assert!(super::is_mutating_slot("edit_file", &key));
 
         // 5. bash, kill_task, MCP, unknown builtin
         let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({"command":"ls"}), false);
@@ -6047,7 +6043,7 @@ pub(super) mod tests {
                 "grep" => {
                     assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
                 }
-                "write_file" | "search_replace" | "bash" => {
+                "write_file" | "edit_file" | "bash" => {
                     assert_eq!(key, super::MutationLockKey::Exclusive);
                 }
                 other => panic!("unexpected mvp tool: {other}"),

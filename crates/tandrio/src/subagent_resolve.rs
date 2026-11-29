@@ -7,8 +7,8 @@ use protocol::AuthScheme;
 use sampler::EndpointUpdate;
 use shell::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef,
-    CredentialRef, PersistedChildConfig, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
-    RouteSnapshot, SubagentOrigins, AGENT_RECORD_VERSION,
+    CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedSessionPolicy,
+    ProviderOrigin, ReloadConfigError, RouteSnapshot, SubagentOrigins, AGENT_RECORD_VERSION,
 };
 use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 use tools::SessionPolicy;
@@ -231,6 +231,10 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         } else {
             routes.push(route.clone());
         }
+        let effective_tool_scope = saved.effective_tool_scope.normalize_legacy_tool_names();
+        let mut reload_spec = saved.clone();
+        reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
+        reload_spec.effective_tool_scope = effective_tool_scope.clone();
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
@@ -243,11 +247,11 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             discovery_roots: saved.discovery_roots.clone(),
             auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
             max_turns: saved.max_turns,
-            role: saved.to_role(),
-            effective_tool_scope: saved.effective_tool_scope.clone(),
+            role: reload_spec.to_role(),
+            effective_tool_scope,
             can_background_bash: saved.can_background_bash,
             initial_items: None,
-            reload_spec: saved.clone(),
+            reload_spec,
         })
     }
 

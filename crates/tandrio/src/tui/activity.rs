@@ -358,7 +358,7 @@ mod tests {
         for name in [
             "bash",
             "write_file",
-            "search_replace",
+            "edit_file",
             "get_task_output",
             "kill_task",
             "unknown_tool",

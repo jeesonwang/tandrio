@@ -656,13 +656,13 @@ fn activity_copy_omits_gutter_and_keeps_error_reasons() {
     let display = Some(view_edit_display("docs/CHANGELOG.md", "unused-preview"));
     v.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "docs/CHANGELOG.md".into(),
         display: display.clone(),
     });
     v.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: false,
         outcome: InvocationOutcome::Failed,
         summary: "docs/CHANGELOG.md".into(),
@@ -734,7 +734,7 @@ fn interleaved_tool_call_deltas_restore_each_index_name() {
     v.begin_turn();
     v.apply_event(&SessionEvent::ToolCallWriting {
         tool_index: 0,
-        name: Some("search_replace".into()),
+        name: Some("edit_file".into()),
     });
     v.apply_event(&SessionEvent::ToolCallWriting {
         tool_index: 1,
@@ -761,7 +761,7 @@ fn text_between_tool_deltas_preserves_the_tool_name() {
     v.begin_turn();
     v.apply_event(&SessionEvent::ToolCallWriting {
         tool_index: 0,
-        name: Some("search_replace".into()),
+        name: Some("edit_file".into()),
     });
     v.apply_event(&SessionEvent::TextDelta {
         text: "before tool".into(),
@@ -1380,13 +1380,13 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
     let mut edit = TuiView::headless_for_test(80, 24);
     edit.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "card.rs".into(),
         display: None,
     });
     edit.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: true,
         outcome: InvocationOutcome::Succeeded,
         summary: "card.rs".into(),

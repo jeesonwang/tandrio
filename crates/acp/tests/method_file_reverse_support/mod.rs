@@ -702,7 +702,7 @@ fn read(id: &str) -> ScriptedResponse {
 fn replace(id: &str, before: &str, after: &str) -> ScriptedResponse {
     call(
         id,
-        "search_replace",
+        "edit_file",
         json!({"file_path":FILE,"old_string":before,"new_string":after}),
     )
 }
@@ -1352,7 +1352,7 @@ pub async fn rooted_path_mapping() {
             ),
             call(
                 "mapped-edit",
-                "search_replace",
+                "edit_file",
                 json!({"file_path":"./note.txt","old_string":EDITOR,"new_string":EDITED}),
             ),
             done(),

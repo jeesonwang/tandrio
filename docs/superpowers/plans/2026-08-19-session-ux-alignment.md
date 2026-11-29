@@ -15,7 +15,7 @@
 - 独立仓库，不依赖 grok crate；符号用 MVP 名
 - 只做 macOS / Linux
 - 同轮 tool call **仍然串行**
-- `search_replace` 空 `old_string` 仍然非法
+- `edit_file` 空 `old_string` 仍然非法
 - 工具名保持 `bash` / `write_file`；新增第七工具 `await_bash`（自动放行）
 - 文件类工具路径仍相对**会话 cwd**；只有 bash 用 `ShellState.cwd`
 - `bash` timeout 仍是毫秒，上限 `300000`。纯前台和 `block_until_ms>0` 省略/0 时默认 `120000`；立即后台省略/0 时无 deadline；任何显式正数 timeout 在转后台后仍生效
@@ -588,7 +588,7 @@ EOF
       Command { command: String },
   }
   pub fn is_edit_tool(name: &str) -> bool {
-      matches!(name, "write_file" | "search_replace")
+      matches!(name, "write_file" | "edit_file")
   }
   pub fn grant_for(cwd: &Path, name: &str, args: &serde_json::Value) -> Option<PermissionGrant>;
   pub trait PermissionHandle {
@@ -697,7 +697,7 @@ let auto = is_auto_allow(&call.name)
 `grant_for`：
 
 - `write_file` → `args["path"]`
-- `search_replace` → `args["file_path"]`
+- `edit_file` → `args["file_path"]`
 - `bash` → `args["command"]` 字符串
 - 路径用 `resolve_path(cwd, raw)` 再 `canonicalize`，失败则用 unresolved
 

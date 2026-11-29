@@ -13,7 +13,7 @@
 - 独立仓库，不加入 grok-build workspace，不依赖 grok crate
 - 符号是 MVP 名（`AgentHost`、`TextDelta`），不是 grok 源码逐字拷贝
 - 只做 macOS / Linux；Windows 专项不做
-- 六工具：`read_file` / `list_dir` / `grep`（自动放行）；`write_file` / `search_replace` / `bash`（确认）
+- 六工具：`read_file` / `list_dir` / `grep`（自动放行）；`write_file` / `edit_file` / `bash`（确认）
 - 权限只有 `Default` 与 `BypassPermissions`；主旗标是 `--bypass`，并提供 `--always-approve` / `--yolo` 别名
 - `PermissionHandle::request` → `Allow` / `Deny` / `Cancelled`；不设 `SessionEvent::PermissionRequest`
 - `/always-approve` 只调用 `PermissionHandle::set_bypass(true)`，不改 `AgentDefinition`
@@ -22,7 +22,7 @@
 - `bash` timeout 单位**毫秒**，默认 `120000`，上限 `300000`；输出截断约 **32KB** 保留头尾
 - `list_dir` / `grep` 进程内实现，默认遵守 `.gitignore`，不 spawn `bash`/`rg`
 - `list_dir` BFS 输出预算约 **10KB**；`grep` 最多约 **100** 条
-- `search_replace` 空 `old_string` 非法，不改文件
+- `edit_file` 空 `old_string` 非法，不改文件
 - 相对路径相对会话 cwd；绝对路径原样；不拦 cwd 外
 - 重试：不重试 401/403/其它 4xx/上下文超限 400；429 与 5xx/断连只在尚未出现模型输出时退避 2～3 次
 - `StreamStarted` 不算模型输出；任意 `TextDelta` / `ReasoningDelta` / `ToolCallDelta` 之后不再自动重试
@@ -95,7 +95,7 @@ tandrio/
       permission.rs
       paths.rs
       implementations/mod.rs
-      implementations/{read_file,write_file,search_replace,bash,list_dir,grep}.rs
+      implementations/{read_file,write_file,edit_file,bash,list_dir,grep}.rs
     tandrio-agent/src/
       lib.rs
       config.rs
@@ -2407,7 +2407,7 @@ fn auto_allow_names() {
     assert!(is_auto_allow("grep"));
     assert!(!is_auto_allow("bash"));
     assert!(!is_auto_allow("write_file"));
-    assert!(!is_auto_allow("search_replace"));
+    assert!(!is_auto_allow("edit_file"));
 }
 
 #[test]
@@ -2598,10 +2598,10 @@ EOF
 
 ---
 
-### Task 9: `write_file` / `search_replace`
+### Task 9: `write_file` / `edit_file`
 
 **Files:**
-- Create: `crates/tandrio-tools/src/implementations/{write_file,search_replace}.rs`
+- Create: `crates/tandrio-tools/src/implementations/{write_file,edit_file}.rs`
 - Modify: `crates/tandrio-tools/src/implementations/mod.rs`
 - Modify: `crates/tandrio-tools/Cargo.toml`（`similar`）
 - Create: `crates/tandrio-tools/tests/edit_tools.rs`
@@ -2613,7 +2613,7 @@ pub struct WriteFileArgs { pub path: String, pub content: String }
 // 创建父目录；ok 时 prompt_text 简短确认。
 // summary 供权限：`"{path} ({n} lines)"`
 
-pub struct SearchReplaceArgs {
+pub struct EditFileArgs {
     pub file_path: String,
     pub old_string: String,
     pub new_string: String,
@@ -2633,19 +2633,19 @@ pub struct SearchReplaceArgs {
 async fn write_file_creates_nested_path() { /* tmp/a/b.txt */ }
 
 #[tokio::test]
-async fn search_replace_hits_once() {
+async fn edit_file_hits_once() {
     // "hello world" -> "hello rust"
 }
 
 #[tokio::test]
-async fn search_replace_replace_all() {
+async fn edit_file_replace_all() {
     // "a a a" old=a new=b → "b b b"
 }
 
 #[tokio::test]
 async fn empty_old_string_does_not_change_file() {
     let before = std::fs::read_to_string(&path).unwrap();
-    let out = tool.run(..., SearchReplaceArgs { old_string: "".into(), ... }).await;
+    let out = tool.run(..., EditFileArgs { old_string: "".into(), ... }).await;
     assert!(!out.ok);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
@@ -2670,7 +2670,7 @@ Expected: FAIL。
 
 - [ ] **Step 3: 实现**
 
-`search_replace`：
+`edit_file`：
 
 ```rust
 if args.old_string.is_empty() {
@@ -2704,7 +2704,7 @@ Expected: PASS。
 ```bash
 git add crates/tandrio-tools
 git commit -m "$(cat <<'EOF'
-feat: add write_file and search_replace with empty-old_string guard
+feat: add write_file and edit_file with empty-old_string guard
 
 EOF
 )"
@@ -3156,7 +3156,7 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: chron
 ```text
 You are tandrio, a CLI coding assistant in a git checkout.
 Use read_file, list_dir, and grep to explore. Use write_file to create or overwrite a file.
-Use search_replace for surgical edits; never pass an empty old_string.
+Use edit_file for surgical edits; never pass an empty old_string.
 Use bash only when a real shell is required (timeout is milliseconds).
 Prefer small, correct changes. Be concise.
 ```
@@ -3180,7 +3180,7 @@ Date: {YYYY-MM-DD}
 fn builtin_tools_are_the_six_mvp_names() {
     assert_eq!(
         AgentDefinition::builtin().tools,
-        vec!["read_file","list_dir","grep","write_file","search_replace","bash"]
+        vec!["read_file","list_dir","grep","write_file","edit_file","bash"]
     );
 }
 
@@ -3274,7 +3274,7 @@ impl ToolBridge {
         b.register(crate::implementations::list_dir::ListDirTool);
         b.register(crate::implementations::grep::GrepTool);
         b.register(crate::implementations::write_file::WriteFileTool);
-        b.register(crate::implementations::search_replace::SearchReplaceTool);
+        b.register(crate::implementations::edit_file::EditFileTool);
         let bash = Arc::new(crate::implementations::bash::BashRegistry::new());
         b.bash = Some(bash.clone());
         b.register(crate::implementations::bash::BashTool { registry: bash });
@@ -3283,7 +3283,7 @@ impl ToolBridge {
 }
 ```
 
-六个工具的 `id()` 必须正好是 `read_file` / `list_dir` / `grep` / `write_file` / `search_replace` / `bash`。
+六个工具的 `id()` 必须正好是 `read_file` / `list_dir` / `grep` / `write_file` / `edit_file` / `bash`。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -3978,7 +3978,7 @@ loop {
 
 `CurrentRequestGuard` 在 submit 前写入共享 id，并在每次 sample 的所有退出路径清空；写入后先检查一次已取消 token。`persistence_outcome` 同时发送 `SessionEvent::Error` 并返回 `TurnOutcome::Error`。`execute_tool_calls` 中每个 `push_tool_result` 同样使用 `?` 风格显式转成 `ToolBatch::Stop(Error)`，不能丢弃 flush 失败。
 
-权限 `summary`：在 `request` 前由工具预计算——对 `write_file`/`search_replace`/`bash` 用 args 生成（行数 / unified diff / command）。只读工具不生成。可在 `tandrio-tools` 加 `pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String`：`search_replace` 必须使用 `ctx.cwd` 解析目标路径后读取原文件生成 diff，不能依赖进程 cwd。
+权限 `summary`：在 `request` 前由工具预计算——对 `write_file`/`edit_file`/`bash` 用 args 生成（行数 / unified diff / command）。只读工具不生成。可在 `tandrio-tools` 加 `pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String`：`edit_file` 必须使用 `ctx.cwd` 解析目标路径后读取原文件生成 diff，不能依赖进程 cwd。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -4981,7 +4981,7 @@ EOF
 §11 完成标准如何验收（实现结束后手动 / 已有测试）：
 
 1. `-p` 只读探索：Task 17 Default Deny bash + Task 8 只读工具；真模型可 `ignored`，假 server 脚本覆盖
-2. 会话里 `search_replace` 回 `y`：Task 9 + 18
+2. 会话里 `edit_file` 回 `y`：Task 9 + 18
 3. 回 `N` 文件不变且模型再说话：Task 14 `deny_does_not_execute_but_loop_continues`
 4. `--bypass` 不再提问：Task 16/17 Bypass
 5. 三种 `--api` 文本+tool：Task 5–6 假 server

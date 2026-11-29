@@ -1631,7 +1631,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "list_dir" => "List",
         "grep" => "Search",
         "write_file" => "Write",
-        "search_replace" => "Edit",
+        "edit_file" | "search_replace" => "Edit",
         "bash" => "Run",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
@@ -1645,7 +1645,9 @@ fn edit_header_display<'a>(
     display: Option<&'a ToolDisplayData>,
 ) -> Option<&'a EditDisplay> {
     match display {
-        Some(ToolDisplayData::Edit(edit)) if name == "search_replace" || !edit.hunks.is_empty() => {
+        Some(ToolDisplayData::Edit(edit))
+            if matches!(name, "edit_file" | "search_replace") || !edit.hunks.is_empty() =>
+        {
             Some(edit)
         }
         _ => None,
@@ -2187,7 +2189,10 @@ fn paint_tool_output(
     } else {
         ToolFrame::rail(status, 0)
     };
-    if matches!(name, "read_file" | "grep" | "search_replace" | "write_file") {
+    if matches!(
+        name,
+        "read_file" | "grep" | "edit_file" | "search_replace" | "write_file"
+    ) {
         lines.push(tool_output_spacer(spacer_frame));
     }
     if command.is_some() && !owns_command && !prelude_has_blank && content_count > 0 {
@@ -2796,9 +2801,9 @@ mod tests {
         });
         let mut model = TranscriptModel::default();
         for event in [
-            SessionEvent::ToolStarted { call_id: "edit".into(), name: "search_replace".into(),
+            SessionEvent::ToolStarted { call_id: "edit".into(), name: "edit_file".into(),
                 summary: "/workspace/progress.md\n--- progress.md\n+++ progress.md\n@@ legacy @@\n+legacy-preview".into(), display: None },
-            SessionEvent::ToolFinished { call_id: "edit".into(), name: "search_replace".into(), ok: true, outcome: InvocationOutcome::Succeeded,
+            SessionEvent::ToolFinished { call_id: "edit".into(), name: "edit_file".into(), ok: true, outcome: InvocationOutcome::Succeeded,
                 summary: "updated progress.md".into(), preview: "updated progress.md".into(),
                 preview_truncated: false, display: Some(data) },
         ] {
@@ -6028,7 +6033,7 @@ diff --git a/script.sql b/script.sql
     fn failed_tools_render_final_error_instead_of_started_display() {
         for (name, args, error) in [
             (
-                "search_replace",
+                "edit_file",
                 serde_json::json!({"file_path":"a.rs"}),
                 "old_string not found in a.rs",
             ),
@@ -6278,7 +6283,7 @@ diff --git a/script.sql b/script.sql
     #[test]
     fn tool_label_bash_is_run() {
         assert_eq!(tool_label("bash"), "Run");
-        assert_eq!(tool_label("search_replace"), "Edit");
+        assert_eq!(tool_label("edit_file"), "Edit");
         assert_eq!(tool_label("read_file"), "Read");
     }
 

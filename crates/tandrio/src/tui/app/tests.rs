@@ -293,13 +293,13 @@ fn assert_default_cards_and_two_level(width: u16, height: u16) {
     let display = Some(view_edit_display("src/edit.rs", "unique-edit-body"));
     edit.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "src/edit.rs".into(),
         display: display.clone(),
     });
     edit.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: true,
         outcome: InvocationOutcome::Succeeded,
         summary: "src/edit.rs".into(),

@@ -47,7 +47,7 @@ fn edit_header_preserves_count_colors_in_terminal_paint() {
     let entry = TranscriptEntry::Tool {
         id: model.entries()[0].id(),
         call_id: Some("edit".into()),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "/workspace/progress.md\n--- old\n+++ new".into(),
         output: String::new(),
         output_base_offset: 0,
@@ -91,10 +91,7 @@ fn edit_header_preserves_count_colors_in_terminal_paint() {
 fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
     let mut v = TuiView::headless_for_test(100, 24);
     v.set_header(None, Path::new("/workspace"));
-    v.set_permission_preview(
-        "search_replace",
-        &edit_permission_preview("docs/CHANGELOG.md"),
-    );
+    v.set_permission_preview("edit_file", &edit_permission_preview("docs/CHANGELOG.md"));
     v.draw().unwrap();
     assert!(
         buffer_has(&v, "new_value"),
@@ -1273,7 +1270,7 @@ fn edit_headers_keep_running_and_failed_suffixes() {
     let mut running = TuiView::headless_for_test(80, 24);
     running.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "progress.md".into(),
         display: None,
     });
@@ -1288,13 +1285,13 @@ fn edit_headers_keep_running_and_failed_suffixes() {
     let mut failed = TuiView::headless_for_test(80, 24);
     failed.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "secret.rs".into(),
         display: None,
     });
     failed.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: false,
         outcome: InvocationOutcome::Failed,
         summary: "secret.rs".into(),
@@ -1316,13 +1313,13 @@ fn expanded_edit_header_stays_bright_until_collapsed() {
     let mut edit = TuiView::headless_for_test(100, 24);
     edit.apply_event(&SessionEvent::ToolStarted {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         summary: "crates/tandrio/src/tui/transcript.rs".into(),
         display: None,
     });
     edit.apply_event(&SessionEvent::ToolFinished {
         call_id: "e1".into(),
-        name: "search_replace".into(),
+        name: "edit_file".into(),
         ok: true,
         outcome: InvocationOutcome::Succeeded,
         summary: "crates/tandrio/src/tui/transcript.rs".into(),
