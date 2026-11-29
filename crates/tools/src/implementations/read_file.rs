@@ -170,15 +170,16 @@ fn text_read_result(
             truncated_for_context: prompt_text.len() > MAX_DISPLAY_BYTES,
         });
     let local_cache = evidence.as_ref().and_then(|ev| {
-        ctx.is_local_native_file_io().then(|| crate::LocalReadCache {
-            key: ev.key().clone(),
-            digest: match ev {
-                crate::FileReadEvidence::Read { digest, .. } => *digest,
-                _ => unreachable!("read evidence must be Read"),
-            },
-            local_stat: crate::local_stat_if_matching_len(path, raw_bytes_len),
-            revision,
-        })
+        ctx.is_local_native_file_io()
+            .then(|| crate::LocalReadCache {
+                key: ev.key().clone(),
+                digest: match ev {
+                    crate::FileReadEvidence::Read { digest, .. } => *digest,
+                    _ => unreachable!("read evidence must be Read"),
+                },
+                local_stat: crate::local_stat_if_matching_len(path, raw_bytes_len),
+                revision,
+            })
     });
 
     ToolRunResult::new(

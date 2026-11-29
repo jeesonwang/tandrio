@@ -281,7 +281,8 @@ impl FileBackend for McpWorkspaceBackend {
         }
         match &precondition {
             WritePrecondition::CreateIfAbsent
-                if self.binding.revision_method.is_empty() && self.binding.read_method.is_empty() =>
+                if self.binding.revision_method.is_empty()
+                    && self.binding.read_method.is_empty() =>
             {
                 return Err(BackendError::unsupported(
                     "workspace revision and read methods are omitted",

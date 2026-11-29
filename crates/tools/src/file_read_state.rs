@@ -1348,9 +1348,15 @@ mod tests {
         let ok_inner = ctx.file_read_key(Path::new("src/../src/lib.rs"));
         assert!(ok_inner.is_some());
         assert_eq!(ok_inner, ctx.file_read_key(Path::new("src/lib.rs")));
-        assert!(ctx.file_read_key(Path::new("../sibling/shared.rs")).is_some());
-        assert!(ctx.file_read_key(Path::new("sym/../sibling/shared.rs")).is_none());
-        assert!(ctx.file_read_key(Path::new("missing/../src/lib.rs")).is_none());
+        assert!(ctx
+            .file_read_key(Path::new("../sibling/shared.rs"))
+            .is_some());
+        assert!(ctx
+            .file_read_key(Path::new("sym/../sibling/shared.rs"))
+            .is_none());
+        assert!(ctx
+            .file_read_key(Path::new("missing/../src/lib.rs"))
+            .is_none());
     }
 
     #[tokio::test]

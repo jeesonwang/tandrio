@@ -655,8 +655,7 @@ impl FileBackend for ClientFileBackend {
                     Err(error) => return Err(error),
                 };
                 match current {
-                    TextSnapshot::Present { revision, .. } if revision.token == expected.token => {
-                    }
+                    TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
                     _ => {
                         return Err(BackendError::conflict(
                             "revision changed; preview and authorize again before writing",

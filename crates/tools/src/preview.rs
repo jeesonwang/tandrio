@@ -304,20 +304,20 @@ async fn search_replace_edit(
         }
         Some(EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. }) | None => {
             match ctx.read_text_snapshot(&path).await {
-            Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
-            Ok(TextSnapshot::Missing) => {
-                return Err(format!("{file_path}: failed to read: not found"))
+                Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
+                Ok(TextSnapshot::Missing) => {
+                    return Err(format!("{file_path}: failed to read: not found"))
+                }
+                Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                    return Err(format!("{file_path}: cancelled"))
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "{file_path}: failed to read: {}",
+                        err.user_message()
+                    ))
+                }
             }
-            Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                return Err(format!("{file_path}: cancelled"))
-            }
-            Err(err) => {
-                return Err(format!(
-                    "{file_path}: failed to read: {}",
-                    err.user_message()
-                ))
-            }
-        }
         }
     };
     let count = src.matches(&old_string).count();

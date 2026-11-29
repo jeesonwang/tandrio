@@ -912,8 +912,8 @@ async fn legacy_success_receipt_cannot_clear_another_concurrent_unknown() {
 #[tokio::test]
 async fn client_and_mcp_missing_target_supports_conditional_create_and_guards_existing() {
     use tools::{
-        validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition,
-        FileReadPathMode, FileReadState,
+        validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition, FileReadPathMode,
+        FileReadState,
     };
 
     let namespace = "missing-with-create";

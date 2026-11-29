@@ -86,11 +86,7 @@ impl Tool for WriteFileTool {
                     Err(err) => {
                         return ToolRunResult::new(
                             false,
-                            format!(
-                                "failed to read {}: {}",
-                                path.display(),
-                                err.user_message()
-                            ),
+                            format!("failed to read {}: {}", path.display(), err.user_message()),
                             "write_file failed",
                         )
                     }

@@ -1494,10 +1494,14 @@ mod tests {
     #[test]
     fn hardlink_unsupported_error_classification() {
         for code in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS, libc::EXDEV] {
-            assert!(is_hardlink_unsupported_error(&io::Error::from_raw_os_error(code)));
+            assert!(is_hardlink_unsupported_error(
+                &io::Error::from_raw_os_error(code)
+            ));
         }
         for code in [libc::EEXIST, libc::EACCES, libc::ENOENT] {
-            assert!(!is_hardlink_unsupported_error(&io::Error::from_raw_os_error(code)));
+            assert!(!is_hardlink_unsupported_error(
+                &io::Error::from_raw_os_error(code)
+            ));
         }
     }
 

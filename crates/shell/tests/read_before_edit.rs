@@ -1666,13 +1666,7 @@ async fn search_replace_empty_old_string_fails_without_asking_permission() {
         permissioned_session(cwd, DefaultMode, &[], scripts).await;
     prompt(&handle, "read-first", "read note.txt").await;
     prompt(&handle, "bad-replace", "replace empty string").await;
-    assert_tool(
-        &chat,
-        "empty-old",
-        Failed,
-        "old_string must not be empty",
-    )
-    .await;
+    assert_tool(&chat, "empty-old", Failed, "old_string must not be empty").await;
     assert!(permission.requested_tools().is_empty());
     assert_eq!(std::fs::read(cwd.join("note.txt")).unwrap(), b"hello\n");
 }

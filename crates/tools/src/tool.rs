@@ -128,7 +128,10 @@ impl std::fmt::Debug for ToolContext {
         f.debug_struct("ToolContext")
             .field("cwd", &self.cwd)
             .field("read_phase", &format_args!("{:?}", self.read_phase))
-            .field("file_read_path_mode", &format_args!("{:?}", self.file_read_path_mode))
+            .field(
+                "file_read_path_mode",
+                &format_args!("{:?}", self.file_read_path_mode),
+            )
             .field("has_file_reads", &self.file_reads.is_some())
             .field("has_read_guard", &self.read_guard.is_some())
             .field("has_write_guard", &self.write_guard.is_some())
