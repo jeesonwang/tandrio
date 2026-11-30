@@ -8125,24 +8125,30 @@ pub(super) mod tests {
 
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, _chat) = turn_ctx(cwd, permission, empty_policy()).await;
-        ctx.bridge.shell_state().lock().unwrap().exports =
-            "export GIT_EXTERNAL_DIFF='/tmp/helper'\n".to_string();
 
         let tools = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);
         let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
         let cancel = CancellationToken::new();
 
-        for (id, cmd) in [("c1", "git diff"), ("c2", "ls")] {
+        async fn bash_lock_key(
+            id: &str,
+            cmd: &str,
+            ctx: &TurnCtx,
+            cancel: &CancellationToken,
+            tools: &tools::ToolSnapshot,
+            reads: &super::BatchFileReads,
+            reviewed: &tools::ReviewedDeclarations,
+        ) -> super::MutationLockKey {
             let args = serde_json::json!({ "command": cmd }).to_string();
             let super::Preflight::Run(prepared) = super::preflight_one(
                 &tool_call(id, "bash", &args),
                 id,
-                &ctx,
-                &cancel,
-                &tools,
-                &reads,
-                &reviewed,
+                ctx,
+                cancel,
+                tools,
+                reads,
+                reviewed,
                 false,
                 false,
             )
@@ -8150,12 +8156,50 @@ pub(super) mod tests {
             else {
                 panic!("expected Preflight::Run for {cmd}");
             };
+            prepared.lock_key
+        }
+
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export GIT_EXTERNAL_DIFF='/tmp/helper'\n".to_string();
+        for (id, cmd) in [("c1", "git diff"), ("c2", "ls")] {
             assert_eq!(
-                prepared.lock_key,
+                bash_lock_key(id, cmd, &ctx, &cancel, &tools, &reads, &reviewed).await,
                 super::MutationLockKey::Exclusive,
                 "unsafe persisted exports must downgrade {cmd} to Exclusive"
             );
         }
+
+        // Malformed non-empty exports must fail closed to Exclusive.
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export BROKEN='unterminated".to_string();
+        assert_eq!(
+            bash_lock_key("c3", "ls", &ctx, &cancel, &tools, &reads, &reviewed).await,
+            super::MutationLockKey::Exclusive,
+            "malformed persisted exports must downgrade ls to Exclusive"
+        );
+
+        // Non-empty shell_state.cwd pointing to a git repo with diff.external
+        // must downgrade git diff to Exclusive while keeping git status SharedRead.
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_repo = external_dir.path().canonicalize().unwrap();
+        init_temp_git_repo(&external_repo);
+        set_temp_git_config(&external_repo, &["diff.external", "/tmp/helper"]);
+        {
+            let state_lock = ctx.bridge.shell_state();
+            let mut state = state_lock.lock().unwrap();
+            state.exports.clear();
+            state.cwd = external_repo;
+        }
+        assert_eq!(
+            bash_lock_key("c4", "git diff", &ctx, &cancel, &tools, &reads, &reviewed).await,
+            super::MutationLockKey::Exclusive,
+            "diff.external in shell_state.cwd must downgrade git diff to Exclusive"
+        );
+        assert_eq!(
+            bash_lock_key("c5", "git status", &ctx, &cancel, &tools, &reads, &reviewed).await,
+            super::MutationLockKey::SharedRead,
+            "git status in shell_state.cwd without fsmonitor must remain SharedRead"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

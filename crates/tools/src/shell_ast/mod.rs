@@ -353,16 +353,35 @@ fn evaluate_output_option(args: &[String], long: bool, short: bool) -> Option<Sh
 }
 
 fn is_git_external_helper_option(arg: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "--ext-diff",
-        "--filters",
-        "--show-signature",
-        "--textconv",
-        "--open-files-in-pager",
+    const PREFIXES: &[(&str, usize)] = &[
+        ("--ext-diff", 6),
+        ("--filters", 9),
+        ("--show-signature", 10),
+        ("--textconv", 7),
+        ("--open-files-in-pager", 4),
     ];
+    let name = arg.split('=').next().unwrap_or(arg);
     PREFIXES
         .iter()
-        .any(|prefix| arg == *prefix || arg.starts_with(&format!("{prefix}=")))
+        .any(|&(full, min_len)| name.len() >= min_len && full.starts_with(name))
+}
+
+fn is_git_grep_open_pager_short_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    for ch in rest.chars() {
+        if ch == 'O' {
+            return true;
+        }
+        if matches!(ch, 'e' | 'f' | 'm' | 'A' | 'B' | 'C') {
+            return false;
+        }
+    }
+    false
 }
 
 fn has_gpg_format_placeholder(arg: &str) -> bool {
@@ -469,7 +488,10 @@ fn evaluate_git_safety(args: &[String]) -> ShellCommandSafety {
     let rest = &args[1..];
     let options = before_terminator(rest);
     let invokes_helper = options.iter().any(|arg| is_git_external_helper_option(arg))
-        || (subcommand == "grep" && options.iter().any(|arg| arg.starts_with("-O")))
+        || (subcommand == "grep"
+            && options
+                .iter()
+                .any(|arg| is_git_grep_open_pager_short_flag(arg)))
         || (matches!(subcommand.as_str(), "log" | "show")
             && options.iter().any(|arg| has_gpg_format_placeholder(arg)));
 

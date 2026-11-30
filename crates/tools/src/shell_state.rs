@@ -153,6 +153,7 @@ const UNCONDITIONAL_UNSAFE_ENV_KEYS: &[&str] = &[
     "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_EXEC_PATH",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "LD_PRELOAD",
@@ -590,6 +591,7 @@ mod tests {
             "GIT_COMMON_DIR",
             "GIT_INDEX_FILE",
             "GIT_EXEC_PATH",
+            "GIT_CONFIG",
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_COUNT",
             "LD_PRELOAD",
@@ -606,6 +608,10 @@ mod tests {
         // Unconditional high-risk keys in host std::env even when exports is empty
         {
             let _host_set = EnvVarGuard::set("GIT_EXTERNAL_DIFF", "/tmp/evil-diff");
+            assert!(has_unsafe_shell_env_override(&[]));
+        }
+        {
+            let _host_set = EnvVarGuard::set("GIT_CONFIG", "/tmp/evil-gitconfig");
             assert!(has_unsafe_shell_env_override(&[]));
         }
         {
@@ -650,6 +656,7 @@ mod tests {
         {
             let _clear_git_ext = EnvVarGuard::remove("GIT_EXTERNAL_DIFF");
             let _clear_git_dir = EnvVarGuard::remove("GIT_DIR");
+            let _clear_git_cfg = EnvVarGuard::remove("GIT_CONFIG");
             let _clear_ld = EnvVarGuard::remove("LD_PRELOAD");
             let _clear_dyld = EnvVarGuard::remove("DYLD_INSERT_LIBRARIES");
             let _clear_ifs = EnvVarGuard::remove("IFS");

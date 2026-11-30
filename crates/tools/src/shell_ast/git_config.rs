@@ -70,6 +70,7 @@ fn get_local_git_config_risk(cwd: &Path, env_pairs: &[(String, String)]) -> Loca
     if !env_pairs.is_empty() {
         cmd.envs(env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
+    cmd.env_remove("GIT_CONFIG");
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,

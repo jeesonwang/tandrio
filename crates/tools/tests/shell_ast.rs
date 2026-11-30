@@ -620,8 +620,26 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "find . -execdir",
         "find . -ok",
         "find . -okdir",
+        "git grep -O/tmp/pager.sh hello",
+        "git grep -iO/tmp/pager.sh hello",
+        "git grep -niO hello",
+        "git grep --open-files=/tmp/pager.sh hello",
+        "git grep --op=/tmp/pager.sh hello",
+        "git diff --ext-d",
+        "git grep --textc hello",
+        "git log --show-sig -1",
     ] {
         assert_safety(unknown_cmd, ShellCommandSafety::Unknown);
+    }
+
+    for read_only_cmd in [
+        "git grep --only-matching -eFOO hello.rs",
+        "git grep -e foo --or -e bar",
+        "git diff --text",
+        "git log --filter=blob:none -1",
+        "git log --show-notes -1",
+    ] {
+        assert_safety(read_only_cmd, ShellCommandSafety::ReadOnly);
     }
 
     for write_cmd in [
@@ -679,6 +697,26 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),
+            },
+        ),
+        ShellCommandSafety::ReadOnly
+    );
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git diff",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
+            },
+        ),
+        ShellCommandSafety::Unknown
+    );
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git status",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
             },
         ),
         ShellCommandSafety::ReadOnly
