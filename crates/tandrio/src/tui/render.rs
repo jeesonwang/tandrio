@@ -1631,7 +1631,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "list_dir" => "List",
         "grep" => "Search",
         "write_file" => "Write",
-        "edit_file" | "search_replace" => "Edit",
+        "edit_file" => "Edit",
         "bash" => "Run",
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
@@ -1648,7 +1648,7 @@ fn edit_header_display<'a>(
 ) -> Option<&'a EditDisplay> {
     match display {
         Some(ToolDisplayData::Edit(edit))
-            if matches!(name, "edit_file" | "search_replace") || !edit.hunks.is_empty() =>
+            if name == "edit_file" || !edit.hunks.is_empty() =>
         {
             Some(edit)
         }
@@ -2193,7 +2193,7 @@ fn paint_tool_output(
     };
     if matches!(
         name,
-        "read_file" | "grep" | "edit_file" | "search_replace" | "write_file"
+        "read_file" | "grep" | "edit_file" | "write_file"
     ) {
         lines.push(tool_output_spacer(spacer_frame));
     }

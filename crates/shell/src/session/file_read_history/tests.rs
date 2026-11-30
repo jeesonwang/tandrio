@@ -245,64 +245,62 @@ fn compact_ignores_full_write_and_ranges_from_old_versions() {
 }
 
 #[tokio::test]
-async fn cold_replay_preserves_legacy_edit_file_read_state() {
+async fn cold_replay_preserves_edit_file_read_state() {
     let scope = scope();
     let key = scope.key("f").unwrap();
-    for name in ["edit_file", "search_replace"] {
-        for with_proof in [false, true] {
-            let proof = FileReadEvidence::Replace {
-                key: key.clone(),
-                before_digest: file_read_digest("old"),
-                after_digest: file_read_digest("new"),
-                total_lines: 1,
-                retain_partial_ranges: false,
-            };
-            let items = vec![
-                ConversationItem::assistant("", vec![read_args(1, 1)]),
-                ConversationItem::ToolResult(read("old", 1, 1, "1|old", None)),
-                ConversationItem::assistant(
-                    "",
-                    vec![call(
-                        name,
-                        serde_json::json!({"file_path":"f","old_string":"old","new_string":"new"}),
-                    )],
-                ),
-                ConversationItem::ToolResult(result(
-                    "updated f",
-                    None,
-                    with_proof.then_some(&proof),
-                )),
-            ];
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("history.jsonl");
-            let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
-                .await
-                .unwrap();
-            for item in items {
-                chat.push_item(item).await.unwrap();
-            }
-            chat.shutdown_history().await.unwrap();
-            let chat = chat::ChatStateHandle::load(path, "sys".into())
-                .await
-                .unwrap();
-            let items = chat.items().await.unwrap();
-            let retained = vec![true; items.len()];
-            let bundle = ReplayHistoryBundle {
-                items,
-                is_v4: false,
-                tool_batches: vec![],
-                tool_result_bindings: vec![],
-            };
-            let restored = replay_file_reads(&bundle, &scope, FileReadReplayMode::Cold, &retained);
-            let entry = restored.0[0].get(&key).expect("restored read baseline");
-            assert_eq!(
-                entry.digest,
-                file_read_digest("new"),
-                "{name}, proof={with_proof}"
-            );
-            assert!(entry.full_read, "{name}, proof={with_proof}");
-            chat.shutdown_history().await.unwrap();
+    for with_proof in [false, true] {
+        let proof = FileReadEvidence::Replace {
+            key: key.clone(),
+            before_digest: file_read_digest("old"),
+            after_digest: file_read_digest("new"),
+            total_lines: 1,
+            retain_partial_ranges: false,
+        };
+        let items = vec![
+            ConversationItem::assistant("", vec![read_args(1, 1)]),
+            ConversationItem::ToolResult(read("old", 1, 1, "1|old", None)),
+            ConversationItem::assistant(
+                "",
+                vec![call(
+                    "edit_file",
+                    serde_json::json!({"file_path":"f","old_string":"old","new_string":"new"}),
+                )],
+            ),
+            ConversationItem::ToolResult(result(
+                "updated f",
+                None,
+                with_proof.then_some(&proof),
+            )),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        for item in items {
+            chat.push_item(item).await.unwrap();
         }
+        chat.shutdown_history().await.unwrap();
+        let chat = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        let retained = vec![true; items.len()];
+        let bundle = ReplayHistoryBundle {
+            items,
+            is_v4: false,
+            tool_batches: vec![],
+            tool_result_bindings: vec![],
+        };
+        let restored = replay_file_reads(&bundle, &scope, FileReadReplayMode::Cold, &retained);
+        let entry = restored.0[0].get(&key).expect("restored read baseline");
+        assert_eq!(
+            entry.digest,
+            file_read_digest("new"),
+            "proof={with_proof}"
+        );
+        assert!(entry.full_read, "proof={with_proof}");
+        chat.shutdown_history().await.unwrap();
     }
 }
 

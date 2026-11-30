@@ -23,8 +23,7 @@ impl ToolProfile {
     pub fn for_name(name: &str) -> Self {
         match name {
             "bash" => Self::Execute,
-            // The old name occurs in persisted sessions, not the live tool registry.
-            "edit_file" | "search_replace" | "write_file" => Self::Edit,
+            "edit_file" | "write_file" => Self::Edit,
             "read_file" => Self::Read,
             "grep" => Self::Search,
             "list_dir" => Self::List,

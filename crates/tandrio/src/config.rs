@@ -3055,12 +3055,6 @@ fn parse_tools_config(raw: Option<toml::Value>) -> Result<tools::ToolsConfig, Co
                 "tools.eager contains an empty tool name".into(),
             ));
         }
-        if eager.iter().any(|tool| tool.trim() == "search_replace") {
-            return Err(ConfigError::BadToolsConfig(
-                "tools.eager references renamed tool 'search_replace'; use 'edit_file' instead"
-                    .into(),
-            ));
-        }
     }
     let mut config = tools::ToolsConfig::default().with_mode(mode);
     if let Some(eager) = raw.eager {
@@ -3101,11 +3095,6 @@ fn parse_subagents_config(
             if tools.iter().any(|tool| tool.trim().is_empty()) {
                 return Err(ConfigError::BadSubagentConfig(format!(
                     "role '{key}' contains an empty tool name in allowed_tools"
-                )));
-            }
-            if tools.iter().any(|tool| tool.trim() == "search_replace") {
-                return Err(ConfigError::BadSubagentConfig(format!(
-                    "role '{key}' references renamed tool 'search_replace' in allowed_tools; use 'edit_file' instead"
                 )));
             }
         }

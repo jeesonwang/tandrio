@@ -17,7 +17,7 @@ pub(crate) fn kind_str_for_name(name: &str) -> &'static str {
     match name {
         "read_file" | "list_dir" => "read",
         "grep" | "tool_search" => "search",
-        "write_file" | "edit_file" | "search_replace" => "edit",
+        "write_file" | "edit_file" => "edit",
         "bash" | "get_task_output" | "kill_task" => "execute",
         "todo_write" => "think",
         _ => "other",

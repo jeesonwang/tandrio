@@ -6,7 +6,6 @@ use serde::Deserialize;
 
 use crate::implementations::tool_call::{ToolCallArgs, DEFERRED_TOOL_CALL_REFUSAL_PREFIX};
 use crate::registry::{RegisteredTool, ToolOrigin, ToolSnapshot};
-use crate::subagents::normalize_legacy_tool_name;
 
 pub const TOOL_DOCS_TOTAL_BUDGET_BYTES: usize = 48_000;
 pub const TOOL_DOCS_PER_TOOL_CAP_BYTES: usize = 10_000;
@@ -53,8 +52,7 @@ pub struct ToolsConfig {
 
 fn normalize_eager_entry(raw: &str) -> String {
     let trimmed = strip_matching_quotes(raw.trim()).trim();
-    let stripped = strip_mcp_prefix(trimmed).unwrap_or(trimmed);
-    normalize_legacy_tool_name(stripped).to_string()
+    strip_mcp_prefix(trimmed).unwrap_or(trimmed).to_string()
 }
 
 impl ToolsConfig {
@@ -534,12 +532,11 @@ pub fn resolve_registered_tool_name(raw: &str, snapshot: &ToolSnapshot) -> ToolN
     if trimmed.is_empty() {
         return ToolNameResolution::NotFound;
     }
-    let aliased = normalize_legacy_tool_name(trimmed);
-    if snapshot.contains(aliased) {
-        return ToolNameResolution::Exact(aliased.to_string());
+    if snapshot.contains(trimmed) {
+        return ToolNameResolution::Exact(trimmed.to_string());
     }
 
-    let mcp_stripped = strip_mcp_prefix(aliased);
+    let mcp_stripped = strip_mcp_prefix(trimmed);
     if let Some(stripped) = mcp_stripped {
         if snapshot.contains(stripped) {
             return ToolNameResolution::Exact(stripped.to_string());
@@ -549,7 +546,7 @@ pub fn resolve_registered_tool_name(raw: &str, snapshot: &ToolSnapshot) -> ToolN
     let mut matches: Vec<String> = snapshot
         .scope_allowed_tools()
         .filter_map(|(name, _)| {
-            if name.eq_ignore_ascii_case(aliased)
+            if name.eq_ignore_ascii_case(trimmed)
                 || mcp_stripped.is_some_and(|stripped| name.eq_ignore_ascii_case(stripped))
             {
                 Some(name.to_string())
@@ -630,7 +627,6 @@ fn extract_bridged_arguments_json(raw_arguments: &str) -> Option<String> {
 fn normalize_legacy_persisted_target_name(raw: &str) -> String {
     let trimmed = strip_matching_quotes(raw.trim()).trim();
     let stripped = strip_mcp_prefix(trimmed).unwrap_or(trimmed);
-    let normalized = normalize_legacy_tool_name(stripped);
     for builtin in [
         "bash",
         "read_file",
@@ -652,11 +648,11 @@ fn normalize_legacy_persisted_target_name(raw: &str) -> String {
         "list_agents",
         "wait_agent",
     ] {
-        if normalized.eq_ignore_ascii_case(builtin) {
+        if stripped.eq_ignore_ascii_case(builtin) {
             return builtin.to_string();
         }
     }
-    normalized.to_string()
+    stripped.to_string()
 }
 
 const TRUNCATED_TOOL_CALL_PREFIX: &str = "Tool call \"tool_call\" was not executed:";

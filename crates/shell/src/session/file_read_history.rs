@@ -1,5 +1,4 @@
 //! Rebuild file-read evidence from retained, observed tool invocations.
-//! Historical `search_replace` calls retain their meaning after the `edit_file` rename.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -383,9 +382,7 @@ fn canonical_builtin_file_tool(name: &str, allow_ascii_case_fold: bool) -> Optio
         if trimmed.eq_ignore_ascii_case("write_file") {
             return Some("write_file");
         }
-        if trimmed.eq_ignore_ascii_case("edit_file")
-            || trimmed.eq_ignore_ascii_case("search_replace")
-        {
+        if trimmed.eq_ignore_ascii_case("edit_file") {
             return Some("edit_file");
         }
         return None;
@@ -393,7 +390,7 @@ fn canonical_builtin_file_tool(name: &str, allow_ascii_case_fold: bool) -> Optio
     match trimmed {
         "read_file" => Some("read_file"),
         "write_file" => Some("write_file"),
-        "edit_file" | "search_replace" => Some("edit_file"),
+        "edit_file" => Some("edit_file"),
         _ => None,
     }
 }

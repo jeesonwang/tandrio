@@ -81,16 +81,6 @@ async fn edit_file_registry_preserves_exact_replacement_contract() {
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
-    let legacy = bridge
-        .call(
-            ctx_at(&dir),
-            "search_replace",
-            serde_json::json!({}),
-            "legacy",
-        )
-        .await;
-    assert!(!legacy.ok);
-    assert!(legacy.prompt_text.contains("unknown tool"));
 }
 
 async fn run_edit_file(file: &str, old: &str, new: &str) -> ToolRunResult {

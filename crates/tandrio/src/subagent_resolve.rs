@@ -231,10 +231,9 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         } else {
             routes.push(route.clone());
         }
-        let effective_tool_scope = saved.effective_tool_scope.normalize_legacy_tool_names();
+        let effective_tool_scope = saved.effective_tool_scope.clone();
         let mut reload_spec = saved.clone();
         reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
-        reload_spec.effective_tool_scope = effective_tool_scope.clone();
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,

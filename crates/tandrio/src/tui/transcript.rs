@@ -2541,7 +2541,7 @@ fn tool_search_result_summary(content: &str) -> Option<String> {
 }
 
 fn default_collapsed(name: &str, display: &Option<ToolDisplayData>, cards: RunEditCards) -> bool {
-    (cards == RunEditCards::Collapsed && matches!(name, "bash" | "edit_file" | "search_replace"))
+    (cards == RunEditCards::Collapsed && matches!(name, "bash" | "edit_file"))
         || readonly_tool(name)
         || matches!(name, "write_file" | "tool_search")
         || matches!(
@@ -5601,85 +5601,78 @@ mod tests {
 
     #[test]
     fn tool_display_replace_items_restores_persisted_snapshot() {
-        for name in ["edit_file", "search_replace"] {
-            let mut t = TranscriptModel::default();
-            let result: ConversationItem = serde_json::from_value(serde_json::json!({
-                "type": "tool_result",
-                "tool_call_id": "c1",
-                "content": "Updated /workspace/docs/progress.md",
-                "display": {
-                    "type": "edit",
-                    "data": {
-                        "path": "/workspace/docs/progress.md",
-                        "kind": "update",
-                        "hunks": [{
-                            "header": "@@ -1 +1 @@",
-                            "lines": [
-                                { "old_line": 1, "new_line": null, "kind": "delete", "text": "old" },
-                                { "old_line": null, "new_line": 1, "kind": "insert", "text": "new" }
-                            ]
-                        }],
-                        "additions": 1,
-                        "deletions": 1,
-                        "line_count": null,
-                        "preview": null
-                    }
-                }
-            }))
-            .unwrap();
-            t.replace_items(&[
-                ConversationItem::assistant(
-                    "",
-                    vec![protocol::ToolCall {
-                        id: "c1".into(),
-                        name: name.into(),
-                        arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+        let mut t = TranscriptModel::default();
+        let result: ConversationItem = serde_json::from_value(serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "c1",
+            "content": "Updated /workspace/docs/progress.md",
+            "display": {
+                "type": "edit",
+                "data": {
+                    "path": "/workspace/docs/progress.md",
+                    "kind": "update",
+                    "hunks": [{
+                        "header": "@@ -1 +1 @@",
+                        "lines": [
+                            { "old_line": 1, "new_line": null, "kind": "delete", "text": "old" },
+                            { "old_line": null, "new_line": 1, "kind": "insert", "text": "new" }
+                        ]
                     }],
-                ),
-                result,
-            ]);
-            match &t.entries()[0] {
-                TranscriptEntry::Tool {
-                    display: Some(ToolDisplayData::Edit(display)),
-                    ..
-                } => {
-                    assert_eq!(display.path, "/workspace/docs/progress.md");
-                    assert_eq!(display.additions, 1);
-                    assert_eq!(display.deletions, 1);
-                    assert_eq!(display.hunks.len(), 1);
+                    "additions": 1,
+                    "deletions": 1,
+                    "line_count": null,
+                    "preview": null
                 }
-                other => panic!("{other:?}"),
             }
-            let text = crate::tui::render::render_entry(&t.entries()[0], 80).join("\n");
-            assert!(
-                text.contains("old") && text.contains("new"),
-                "{name}: {text}"
-            );
+        }))
+        .unwrap();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                }],
+            ),
+            result,
+        ]);
+        match &t.entries()[0] {
+            TranscriptEntry::Tool {
+                display: Some(ToolDisplayData::Edit(display)),
+                ..
+            } => {
+                assert_eq!(display.path, "/workspace/docs/progress.md");
+                assert_eq!(display.additions, 1);
+                assert_eq!(display.deletions, 1);
+                assert_eq!(display.hunks.len(), 1);
+            }
+            other => panic!("{other:?}"),
         }
+        let text = crate::tui::render::render_entry(&t.entries()[0], 80).join("\n");
+        assert!(text.contains("old") && text.contains("new"), "{text}");
     }
 
     #[test]
     fn replayed_legacy_edit_uses_path_instead_of_argument_json() {
-        for name in ["edit_file", "search_replace"] {
-            let mut t = TranscriptModel::default();
-            t.replace_items(&[
-                ConversationItem::assistant(
-                    "",
-                    vec![protocol::ToolCall {
-                        id: "c1".into(),
-                        name: name.into(),
-                        arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
-                    }],
-                ),
-                ConversationItem::tool_result("c1", "Updated /workspace/docs/progress.md"),
-            ]);
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"file_path":"/workspace/docs/progress.md","old_string":"old","new_string":"new"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1", "Updated /workspace/docs/progress.md"),
+        ]);
 
-            match &t.entries()[0] {
-                TranscriptEntry::Tool { summary, .. } => {
-                    assert_eq!(summary, "/workspace/docs/progress.md")
-                }
-                other => panic!("{other:?}"),
+        match &t.entries()[0] {
+            TranscriptEntry::Tool { summary, .. } => {
+                assert_eq!(summary, "/workspace/docs/progress.md")
             }
+            other => panic!("{other:?}"),
         }
     }
 

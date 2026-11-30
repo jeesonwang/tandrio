@@ -151,11 +151,11 @@ pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
-    normalize_legacy_tool_name, AgentControl, AgentInterruptResult, AgentListResult, AgentListRow,
-    AgentMessageMode, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
-    AgentWaitResult, ForkTurns, InterruptAgentTool, ListAgentsTool, SendAgentMessageTool,
-    SpawnAgentTool, SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch,
-    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
+    AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
+    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool,
+    SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch, ToolScope,
+    TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
     remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,

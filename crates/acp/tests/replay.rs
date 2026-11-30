@@ -1437,9 +1437,7 @@ async fn abort_first_replay_barrier_holds_history_budget_until_actual_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_edit_display_replays_relative_partial_hunks_in_the_session_workspace() {
     for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
-        for name in ["edit_file", "search_replace"] {
-            check_replayed_partial_edit(version, name, "update", "Update", "modify").await;
-        }
+        check_replayed_partial_edit(version, "edit_file", "update", "Update", "modify").await;
     }
 }
 

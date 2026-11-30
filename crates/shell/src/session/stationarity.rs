@@ -80,35 +80,30 @@ pub(crate) fn effective_step_call(call: &ToolCall) -> (String, String) {
                 }
                 _ => trimmed,
             };
-            let normalized = if stripped.eq_ignore_ascii_case("search_replace") {
-                "edit_file".to_string()
-            } else {
-                let mut canonical = stripped.to_string();
-                for builtin in [
-                    "bash",
-                    "read_file",
-                    "write_file",
-                    "edit_file",
-                    "grep",
-                    "list_dir",
-                    "todo_write",
-                    "load_skill",
-                    "ask_user",
-                    "get_task_output",
-                    "kill_task",
-                    "spawn_agent",
-                    "send_agent_message",
-                    "interrupt_agent",
-                    "list_agents",
-                    "wait_agent",
-                ] {
-                    if stripped.eq_ignore_ascii_case(builtin) {
-                        canonical = builtin.to_string();
-                        break;
-                    }
+            let mut normalized = stripped.to_string();
+            for builtin in [
+                "bash",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "grep",
+                "list_dir",
+                "todo_write",
+                "load_skill",
+                "ask_user",
+                "get_task_output",
+                "kill_task",
+                "spawn_agent",
+                "send_agent_message",
+                "interrupt_agent",
+                "list_agents",
+                "wait_agent",
+            ] {
+                if stripped.eq_ignore_ascii_case(builtin) {
+                    normalized = builtin.to_string();
+                    break;
                 }
-                canonical
-            };
+            }
             if !normalized.is_empty() && !matches!(normalized.as_str(), "tool_call" | "tool_search")
             {
                 let args_json =

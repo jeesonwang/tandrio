@@ -2340,42 +2340,6 @@ can_delegate = false
 }
 
 #[test]
-fn subagents_config_rejects_renamed_search_replace_in_allowed_tools() {
-    let toml = r#"
-api_key = "test-key"
-
-[subagents.roles.legacy]
-allowed_tools = ["read_file", "search_replace"]
-"#;
-    let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(toml)).unwrap_err();
-    match err {
-        ConfigError::BadSubagentConfig(detail) => {
-            assert!(detail.contains("search_replace"), "{detail}");
-            assert!(detail.contains("edit_file"), "{detail}");
-        }
-        other => panic!("expected BadSubagentConfig, got {other:?}"),
-    }
-}
-
-#[test]
-fn tools_config_rejects_renamed_search_replace_in_eager() {
-    let toml = r#"
-api_key = "test-key"
-
-[tools]
-eager = ["read_file", "search_replace"]
-"#;
-    let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(toml)).unwrap_err();
-    match err {
-        ConfigError::BadToolsConfig(detail) => {
-            assert!(detail.contains("search_replace"), "{detail}");
-            assert!(detail.contains("edit_file"), "{detail}");
-        }
-        other => panic!("expected BadToolsConfig, got {other:?}"),
-    }
-}
-
-#[test]
 fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
     let default_cfg = empty_cfg();
     assert_eq!(default_cfg.max_resident_subagents, 4);

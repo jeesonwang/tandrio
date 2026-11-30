@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agent::{AgentDefinition, AgentRole, PermissionMode, PromptMode};
 use async_trait::async_trait;
 use mcp::McpServerConfig;
 use protocol::{ApiBackend, AuthScheme, ConversationItem, ThinkingLevel};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skills::{DiscoveryRoots, SkillsConfig};
 use tools::{
-    normalize_legacy_tool_name, BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule,
-    SessionPolicy, ToolScope, WaitBounds,
+    BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule, SessionPolicy, ToolScope,
+    WaitBounds,
 };
 
 use crate::session::RouteSnapshot;
@@ -91,41 +91,12 @@ impl std::fmt::Display for ReloadConfigError {
     }
 }
 
-fn normalize_tool_list(tools: &[String]) -> Vec<String> {
-    let mut seen = HashSet::with_capacity(tools.len());
-    let mut out = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let normalized = normalize_legacy_tool_name(tool);
-        if seen.insert(normalized) {
-            out.push(normalized.to_string());
-        }
-    }
-    out
-}
-
-fn deserialize_normalized_tool_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Vec::<String>::deserialize(deserializer)?;
-    Ok(normalize_tool_list(&raw))
-}
-
-fn deserialize_normalized_tool_scope<'de, D>(deserializer: D) -> Result<ToolScope, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let scope = ToolScope::deserialize(deserializer)?;
-    Ok(scope.normalize_legacy_tool_names())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedAgentDefinition {
     pub name: String,
     pub description: String,
     pub prompt_mode: String,
     pub permission_mode: String,
-    #[serde(deserialize_with = "deserialize_normalized_tool_list")]
     pub tools: Vec<String>,
     pub agents_md: bool,
     pub model: Option<String>,
@@ -138,7 +109,7 @@ impl PersistedAgentDefinition {
             description: self.description.clone(),
             prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
             permission_mode: parse_permission_mode(&self.permission_mode)?,
-            tools: normalize_tool_list(&self.tools),
+            tools: self.tools.clone(),
             agents_md: self.agents_md,
             model: self.model.clone(),
         })
@@ -264,7 +235,6 @@ pub struct PersistedChildConfig {
     pub credential_refs: Vec<CredentialRef>,
     pub role_name: String,
     pub role_instructions: String,
-    #[serde(deserialize_with = "deserialize_normalized_tool_scope")]
     pub effective_tool_scope: ToolScope,
     #[serde(default)]
     pub tools_config: tools::ToolsConfig,
@@ -281,7 +251,7 @@ impl PersistedChildConfig {
             name: self.role_name.clone(),
             description: String::new(),
             instructions: self.role_instructions.clone(),
-            allowed_tools: match &self.effective_tool_scope.normalize_legacy_tool_names() {
+            allowed_tools: match &self.effective_tool_scope {
                 ToolScope::All | ToolScope::Exclude(_) => None,
                 ToolScope::AllowSet(set) => Some(set.iter().cloned().collect()),
             },
@@ -488,107 +458,5 @@ mod tests {
             sanitize_base_url("https://api.example.com/users/@alice"),
             "https://api.example.com/users/@alice"
         );
-    }
-
-    #[test]
-    fn persisted_child_config_normalizes_legacy_search_replace_tool_names() {
-        let legacy_def = PersistedAgentDefinition {
-            name: "tandrio".into(),
-            description: "desc".into(),
-            prompt_mode: "extend".into(),
-            permission_mode: "default".into(),
-            tools: vec![
-                "read_file".into(),
-                "search_replace".into(),
-                "edit_file".into(),
-            ],
-            agents_md: true,
-            model: None,
-        };
-        let def_json = serde_json::to_string(&legacy_def).unwrap();
-        let reloaded_def: PersistedAgentDefinition = serde_json::from_str(&def_json).unwrap();
-        assert_eq!(reloaded_def.tools, vec!["read_file", "edit_file"]);
-        assert_eq!(
-            legacy_def.to_definition().unwrap().tools,
-            vec!["read_file", "edit_file"]
-        );
-
-        let base = PersistedChildConfig {
-            version: 1,
-            cwd: PathBuf::from("/workspace"),
-            definition: legacy_def.clone(),
-            policy: PersistedSessionPolicy {
-                writable_roots: vec![],
-                enforce_workspace_boundary: true,
-                bash_enforcement: "unrestricted".into(),
-                sandbox_available: false,
-                rules: vec![],
-                rule_layers: vec![],
-            },
-            skills: SkillsConfig::default(),
-            discovery_roots: DiscoveryRoots::default(),
-            auto_compact_threshold_percent: 85,
-            max_turns: 100,
-            route: PersistedRouteSettings {
-                provider_id: "p".into(),
-                model_id: "m".into(),
-                api_backend: ApiBackend::ChatCompletions,
-                auth_scheme: AuthScheme::Bearer,
-                base_url: "https://api.example.com".into(),
-                context_window: 100_000,
-                max_completion_tokens: 4096,
-                context_window_overridden: false,
-                max_completion_tokens_overridden: false,
-                parallel_tool_calls: None,
-                accepts_images: false,
-                reasoning: false,
-                thinking_level: None,
-                thinking_map: BTreeMap::new(),
-                model_discovery: false,
-                include_stream_options: false,
-            },
-            provider: ConfigRef {
-                source: ConfigSourceRef::Ephemeral,
-                selector: "provider:p".into(),
-                revision: "r1".into(),
-            },
-            mcp: BTreeMap::new(),
-            credential_refs: vec![],
-            role_name: "worker".into(),
-            role_instructions: String::new(),
-            effective_tool_scope: ToolScope::AllowSet(
-                ["read_file", "search_replace"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-            ),
-            tools_config: tools::ToolsConfig::default(),
-            can_delegate: false,
-            can_background_bash: true,
-            fork_turns: ForkTurns::All,
-            wait_bounds: WaitBounds::default(),
-            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
-        };
-
-        assert_eq!(
-            base.to_role().allowed_tools,
-            Some(vec!["edit_file".into(), "read_file".into()])
-        );
-
-        let allow_json = serde_json::to_string(&base).unwrap();
-        let reloaded_allow: PersistedChildConfig = serde_json::from_str(&allow_json).unwrap();
-        assert_eq!(
-            reloaded_allow.definition.tools,
-            vec!["read_file", "edit_file"]
-        );
-        assert!(reloaded_allow.effective_tool_scope.allows("edit_file"));
-        assert!(!reloaded_allow.effective_tool_scope.allows("search_replace"));
-
-        let mut exclude_cfg = base;
-        exclude_cfg.effective_tool_scope =
-            ToolScope::Exclude(["search_replace".to_string()].into_iter().collect());
-        let exclude_json = serde_json::to_string(&exclude_cfg).unwrap();
-        let reloaded_exclude: PersistedChildConfig = serde_json::from_str(&exclude_json).unwrap();
-        assert!(!reloaded_exclude.effective_tool_scope.allows("edit_file"));
     }
 }

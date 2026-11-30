@@ -315,13 +315,6 @@ pub const AGENT_COORDINATION_TOOLS: &[&str] = &[
     "wait_agent",
 ];
 
-pub fn normalize_legacy_tool_name(name: &str) -> &str {
-    match name {
-        "search_replace" => "edit_file",
-        other => other,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolScope {
@@ -332,24 +325,6 @@ pub enum ToolScope {
 }
 
 impl ToolScope {
-    pub fn normalize_legacy_tool_names(&self) -> Self {
-        match self {
-            Self::All => Self::All,
-            Self::AllowSet(allowed) => Self::AllowSet(
-                allowed
-                    .iter()
-                    .map(|name| normalize_legacy_tool_name(name).to_string())
-                    .collect(),
-            ),
-            Self::Exclude(excluded) => Self::Exclude(
-                excluded
-                    .iter()
-                    .map(|name| normalize_legacy_tool_name(name).to_string())
-                    .collect(),
-            ),
-        }
-    }
-
     pub fn allows(&self, name: &str) -> bool {
         match self {
             Self::All => true,
