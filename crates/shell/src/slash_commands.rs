@@ -14,6 +14,10 @@ pub enum SlashCommand {
     },
     Rewind,
     Resume,
+    Fork {
+        worktree: Option<bool>,
+        title: Option<String>,
+    },
     McpList,
     McpReconnect(String),
     SkillsList,
@@ -95,6 +99,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/resume",
                 usage: "/resume",
             },
+            "/fork" => parse_fork_command(line),
             "/mcps" | "/mcp" => parse_mcp_command(parts),
             "/skills" => parse_skills_command(line, parts),
             "/copy" => match (parts.next(), parts.next()) {
@@ -165,6 +170,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
 
 const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
+pub const FORK_USAGE: &str = "/fork [--worktree | --no-worktree] [title]";
 pub const RENAME_USAGE: &str = "/rename [title | --reset]";
 const MODEL_USAGE: &str = "/model [provider/id]";
 const EFFORT_USAGE: &str = "/effort [level]";
@@ -181,6 +187,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "compact",
     "rewind",
     "resume",
+    "fork",
     "mcp",
     "mcps",
     "skills",
@@ -197,6 +204,51 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "tasks",
     "quit",
 ];
+
+fn parse_fork_command(line: &str) -> SlashCommand {
+    let mut worktree = None;
+    let mut rest = line.strip_prefix("/fork").unwrap_or("").trim_start();
+    while !rest.is_empty() {
+        let (flag, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        match flag {
+            "--worktree" => {
+                if worktree.is_some() {
+                    return SlashCommand::InvalidUsage {
+                        command: "/fork",
+                        usage: FORK_USAGE,
+                    };
+                }
+                worktree = Some(true);
+                rest = after.trim_start();
+            }
+            "--no-worktree" => {
+                if worktree.is_some() {
+                    return SlashCommand::InvalidUsage {
+                        command: "/fork",
+                        usage: FORK_USAGE,
+                    };
+                }
+                worktree = Some(false);
+                rest = after.trim_start();
+            }
+            "--" => {
+                rest = after.trim_start();
+                break;
+            }
+            other if other.starts_with("--") => {
+                return SlashCommand::InvalidUsage {
+                    command: "/fork",
+                    usage: FORK_USAGE,
+                };
+            }
+            _ => break,
+        }
+    }
+    let title = Some(rest.trim())
+        .filter(|title| !title.is_empty())
+        .map(str::to_string);
+    SlashCommand::Fork { worktree, title }
+}
 
 fn parse_rename_command(line: &str) -> SlashCommand {
     let rest = line
@@ -350,6 +402,11 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("compact", "Compact the conversation", Some("[focus]")),
     ("rewind", "Choose a prompt and rewind to it", None),
     ("resume", "List resumable sessions", None),
+    (
+        "fork",
+        "Fork this session into a new session",
+        Some("[--worktree | --no-worktree] [title]"),
+    ),
     ("mcp", "List MCP servers", Some("[reconnect <server>]")),
     ("mcps", "List MCP servers", Some("[reconnect <server>]")),
     (
@@ -480,6 +537,7 @@ mod tests {
                 "compact",
                 "rewind",
                 "resume",
+                "fork",
                 "mcp",
                 "mcps",
                 "skills",
@@ -769,6 +827,89 @@ mod tests {
                 command: "/effort",
                 usage: "/effort [level]",
             })
+        ));
+    }
+
+    #[test]
+    fn parse_fork_flags_and_title() {
+        assert!(matches!(
+            parse_input("/fork"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: None,
+                title: None,
+            })
+        ));
+        assert!(matches!(
+            parse_input("/fork  My  branch "),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: None,
+                title: Some(ref title),
+            }) if title == "My  branch"
+        ));
+        assert!(matches!(
+            parse_input("/fork --worktree"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: Some(true),
+                title: None,
+            })
+        ));
+        assert!(matches!(
+            parse_input("/fork --no-worktree"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: Some(false),
+                title: None,
+            })
+        ));
+        assert!(matches!(
+            parse_input("/fork --worktree Fix  issue"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: Some(true),
+                title: Some(ref title),
+            }) if title == "Fix  issue"
+        ));
+        assert!(matches!(
+            parse_input("/fork --no-worktree Keep local"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: Some(false),
+                title: Some(ref title),
+            }) if title == "Keep local"
+        ));
+        for invalid in [
+            "/fork --worktree --no-worktree",
+            "/fork --no-worktree --worktree",
+            "/fork --worktree --worktree",
+            "/fork --no-worktree --no-worktree title",
+            "/fork --worktre",
+            "/fork --worktree --unknown title",
+        ] {
+            assert!(
+                matches!(
+                    parse_input(invalid),
+                    ParsedInput::Slash(SlashCommand::InvalidUsage {
+                        command: "/fork",
+                        usage: FORK_USAGE,
+                    })
+                ),
+                "{invalid}"
+            );
+        }
+        assert!(matches!(
+            parse_input("/fork -- --literal title"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: None,
+                title: Some(ref title),
+            }) if title == "--literal title"
+        ));
+        assert!(matches!(
+            parse_input("/fork --worktree -- --literal"),
+            ParsedInput::Slash(SlashCommand::Fork {
+                worktree: Some(true),
+                title: Some(ref title),
+            }) if title == "--literal"
+        ));
+        assert!(matches!(
+            parse_input("/forked"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref raw)) if raw == "/forked"
         ));
     }
 }

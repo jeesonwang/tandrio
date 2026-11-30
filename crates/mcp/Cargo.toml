@@ -35,21 +35,16 @@ sse-stream = "0.2"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util = { workspace = true }
-tracing = { workspace = true }
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-async-trait = { workspace = true }
-base64 = { workspace = true }
-futures = { workspace = true }
-tools = { path = "../tools" }
-rmcp = { version = "=3.2.0", default-features = false, features = ["client"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 toml = { workspace = true }
+tracing = { workspace = true }
 
 [[bin]]
 name = "mcp_fixture_server"

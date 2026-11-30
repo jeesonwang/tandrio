@@ -525,13 +525,34 @@ fn pty_login_synced(
     let echo = wait_until_echo_restored(master.as_raw_fd());
     let mut transcript = Vec::new();
     let mut bytes = [0; 4096];
-    loop {
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
         use std::io::Read;
         match master.read(&mut bytes) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break wait_child(&mut child),
             Ok(n) => transcript.extend_from_slice(&bytes[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(status) = child.try_wait().unwrap() {
+                    loop {
+                        match master.read(&mut bytes) {
+                            Ok(n) if n > 0 => transcript.extend_from_slice(&bytes[..n]),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            _ => break,
+                        }
+                    }
+                    break status;
+                }
+                if std::time::Instant::now() >= drain_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("pty child did not exit within 10s");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break wait_child(&mut child),
         }
-    }
+    };
     let transcript = String::from_utf8_lossy(&transcript);
     for secret in [
         "FIRST_KEY",
@@ -544,8 +565,6 @@ fn pty_login_synced(
     ] {
         assert!(!transcript.contains(secret), "PTY leaked a credential");
     }
-    // Keep the PTY master alive until the worker finishes persisting the key.
-    let status = wait_child(&mut child);
     drop(master);
     (status, echo)
 }
@@ -624,7 +643,8 @@ fn wait_child(child: &mut std::process::Child) -> std::process::ExitStatus {
         }
         if start.elapsed() > std::time::Duration::from_secs(10) {
             let _ = child.kill();
-            return child.wait().unwrap();
+            let _ = child.wait();
+            panic!("pty child did not exit within 10s");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }

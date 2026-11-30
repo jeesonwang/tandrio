@@ -129,6 +129,10 @@ struct RecordingView {
     task_log_pages: Arc<Mutex<Vec<tools::TaskLogPage>>>,
     tasks_open: Arc<AtomicBool>,
     exit_warnings: Arc<Mutex<Vec<String>>>,
+    fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    headers: Arc<Mutex<Vec<PathBuf>>>,
+    bound_changes: Arc<Mutex<Vec<String>>>,
+    changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
 }
 
 impl RecordingView {
@@ -158,6 +162,10 @@ impl RecordingView {
             task_log_pages: Arc::new(Mutex::new(Vec::new())),
             tasks_open: Arc::new(AtomicBool::new(false)),
             exit_warnings: Arc::new(Mutex::new(Vec::new())),
+            fork_overlays: Arc::new(Mutex::new(Vec::new())),
+            headers: Arc::new(Mutex::new(Vec::new())),
+            bound_changes: Arc::new(Mutex::new(Vec::new())),
+            changes_snapshots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -212,7 +220,22 @@ impl SessionView for RecordingView {
         self.inner.set_model(model);
     }
     fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
+        self.headers.lock().expect("headers").push(cwd.to_path_buf());
         self.inner.set_header(branch, cwd);
+    }
+    fn bind_changes(&mut self, session_id: &str) {
+        self.bound_changes
+            .lock()
+            .expect("bound_changes")
+            .push(session_id.to_string());
+        self.inner.bind_changes(session_id);
+    }
+    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        self.changes_snapshots
+            .lock()
+            .expect("changes_snapshots")
+            .push(snapshot.clone());
+        self.inner.set_changes(snapshot);
     }
     fn set_context_window(&mut self, window: u64) {
         self.inner.set_context_window(window);
@@ -352,6 +375,25 @@ impl SessionView for RecordingView {
                 self.tasks_open.store(false, Ordering::SeqCst);
                 OverlayAck::Hosted
             }
+            OverlayCommand::Open(OverlayOpen::Fork { title }) => {
+                self.fork_overlays
+                    .lock()
+                    .expect("fork_overlays")
+                    .push(Some(title));
+                if self.hosted {
+                    OverlayAck::Hosted
+                } else {
+                    OverlayAck::Unhosted
+                }
+            }
+            OverlayCommand::Close(OverlayKind::Fork) => {
+                self.fork_overlays.lock().expect("fork_overlays").push(None);
+                if self.hosted {
+                    OverlayAck::Hosted
+                } else {
+                    OverlayAck::Unhosted
+                }
+            }
             OverlayCommand::CloseAll => {
                 self.tasks_open.store(false, Ordering::SeqCst);
                 *self.delete_overlay.lock().expect("delete_overlay") = None;
@@ -359,6 +401,7 @@ impl SessionView for RecordingView {
                     .lock()
                     .expect("session_pickers")
                     .push(None);
+                self.fork_overlays.lock().expect("fork_overlays").push(None);
                 OverlayAck::Unhosted
             }
             other => self.inner.overlay(other),
@@ -401,8 +444,9 @@ fn live_host_factory(
     permission: Arc<InteractivePermission>,
     done: Arc<AtomicUsize>,
 ) -> SessionFactory {
-    Arc::new(move |resume_path| {
-        let cwd = cwd.clone();
+    Arc::new(move |target| {
+        let cwd = target.cwd.unwrap_or_else(|| cwd.clone());
+        let resume_path = target.resume_path;
         let permission = permission.clone();
         let done = done.clone();
         Box::pin(async move {
@@ -3091,6 +3135,7 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         provider_catalog: None,
         endpoint_override_notice: None,
         endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
+        writable_roots: Vec::new(),
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -8885,6 +8930,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
         guard: crate::session_ui::UninstalledHandleGuard::capture(new_handle),
         events: dummy_rx,
         items: chat::HistorySnapshot::default(),
+        worktree_root: None,
     };
 
     let mut view = RecordingView::new();
@@ -9675,6 +9721,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         guard: crate::session_ui::UninstalledHandleGuard::capture(new_handle),
         events: new_events,
         items: chat::HistorySnapshot::default(),
+        worktree_root: None,
     };
 
     let mut view = RecordingView::new();
@@ -10472,4 +10519,711 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
         }),
         "expected delete failure warning via add_exit_warnings: {captured:?}"
     );
+}
+
+struct ForkUiHarness {
+    ui: tokio::task::JoinHandle<i32>,
+    input_tx: mpsc::UnboundedSender<InputEvent>,
+    systems: Arc<Mutex<Vec<String>>>,
+    fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    headers: Arc<Mutex<Vec<PathBuf>>>,
+    bound_changes: Arc<Mutex<Vec<String>>>,
+    changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
+    turn_begun: Arc<AtomicUsize>,
+    turn_ended: Arc<AtomicUsize>,
+    ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
+    source_id: String,
+    source_path: PathBuf,
+}
+
+async fn wait_fork_cond(mut pred: impl FnMut() -> bool, msg: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !pred() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {msg}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn fork_git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git command should run")
+}
+
+fn init_fork_git_repo(dir: &std::path::Path) {
+    assert!(fork_git(dir, &["init"]).status.success());
+    assert!(fork_git(dir, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    assert!(fork_git(dir, &["config", "user.name", "Test User"])
+        .status
+        .success());
+    std::fs::write(dir.join("tracked.txt"), "committed\n").unwrap();
+    assert!(fork_git(dir, &["add", "tracked.txt"]).status.success());
+    assert!(fork_git(dir, &["commit", "-m", "initial commit"])
+        .status
+        .success());
+}
+
+async fn spawn_fork_session(
+    cwd: PathBuf,
+    storage_root: &std::path::Path,
+    responses: Vec<ScriptedResponse>,
+    hosted: bool,
+) -> ForkUiHarness {
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.to_path_buf(),
+    };
+    let sampler = test_sampler_config();
+    let (sampler_handle, _probe) = scripted_handle(responses);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let mut wiring = test_wiring()
+        .with_storage(layout)
+        .with_sampler_override(sampler_handle);
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        route_memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring.clone(),
+    )
+    .await
+    .expect("spawn session");
+    let source_id = handle.session_id();
+    let source_path = handle.session_path();
+    let events = handle.subscribe().expect("subscribe");
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.hosted = hosted;
+    let systems = view.systems.clone();
+    let fork_overlays = view.fork_overlays.clone();
+    let headers = view.headers.clone();
+    let bound_changes = view.bound_changes.clone();
+    let changes_snapshots = view.changes_snapshots.clone();
+    let turn_begun = view.turn_begun.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui_ops = view.ui_ops.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            sampler,
+            wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    ForkUiHarness {
+        ui,
+        input_tx,
+        systems,
+        fork_overlays,
+        headers,
+        bound_changes,
+        changes_snapshots,
+        turn_begun,
+        turn_ended,
+        ui_ops,
+        source_id,
+        source_path,
+    }
+}
+
+async fn finish_fork_harness(h: ForkUiHarness) {
+    let _ = h.input_tx.send(InputEvent::Line("/exit".into()));
+    let code = timeout(Duration::from_secs(10), h.ui)
+        .await
+        .expect("ui exit timeout")
+        .expect("ui join");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_command_forks_live_session_in_place_preserves_source_and_initializes_changes() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    let source_bytes_before = std::fs::read(&h.source_path).unwrap();
+    let initial_bound = h.bound_changes.lock().unwrap().len();
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree My branch".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > initial_bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("Forked from"))
+        },
+        "fork completed and published notice",
+    )
+    .await;
+
+    let bound = h.bound_changes.lock().unwrap().clone();
+    let forked_id = bound.last().unwrap().clone();
+    assert_ne!(forked_id, h.source_id);
+
+    let snapshots = h.changes_snapshots.lock().unwrap().clone();
+    let ready_for_fork = snapshots.iter().any(|snap| {
+        snap.parent_session_id == forked_id
+            && snap.availability == tools::ChangesAvailability::Ready
+    });
+    assert!(
+        ready_for_fork,
+        "expected Ready ChangesLedger for forked session {forked_id}: {snapshots:?}"
+    );
+
+    let systems = h.systems.lock().unwrap().clone();
+    assert!(
+        systems.iter().any(|msg| msg.contains(&h.source_id) && msg.contains("Forked from")),
+        "expected fork confirmation citing {}: {systems:?}",
+        h.source_id
+    );
+
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.clone(),
+    };
+    let forked_path = chat::SessionTransactions::new(layout)
+        .resolve_path(&forked_id)
+        .unwrap();
+    assert_eq!(
+        chat::session_picker_title(&forked_path).as_deref(),
+        Some("My branch")
+    );
+
+    let source_bytes_after = std::fs::read(&h.source_path).unwrap();
+    assert_eq!(
+        source_bytes_before, source_bytes_after,
+        "source session transcript must remain untouched"
+    );
+    assert_ne!(
+        chat::session_picker_title(&h.source_path).as_deref(),
+        Some("My branch")
+    );
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_without_title_inherits_source_title() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/rename Original Title".into()))
+        .unwrap();
+    wait_fork_cond(
+        || chat::session_picker_title(&h.source_path).as_deref() == Some("Original Title"),
+        "source rename persisted",
+    )
+    .await;
+
+    let initial_bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > initial_bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("Forked from"))
+        },
+        "fork completed and published notice",
+    )
+    .await;
+
+    let forked_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    assert_ne!(forked_id, h.source_id);
+
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.clone(),
+    };
+    let forked_path = chat::SessionTransactions::new(layout)
+        .resolve_path(&forked_id)
+        .unwrap();
+    assert_eq!(
+        chat::session_picker_title(&forked_path).as_deref(),
+        Some("Original Title")
+    );
+    assert_eq!(
+        chat::session_picker_title(&h.source_path).as_deref(),
+        Some("Original Title")
+    );
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+    std::fs::write(repo.join("tracked.txt"), "dirty edit\n").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "scratch\n").unwrap();
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        repo.clone(),
+        &storage_root,
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    let initial_bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::Line("/fork --worktree WT branch".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > initial_bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("Forked from"))
+        },
+        "worktree fork completed and published notice",
+    )
+    .await;
+
+    let wt_base = storage_root.join(".tandrio").join("worktrees");
+    let headers = h.headers.lock().unwrap().clone();
+    let switched_cwd = headers.last().expect("header updated on fork").clone();
+    assert!(
+        switched_cwd.starts_with(&wt_base),
+        "expected switched cwd inside {}: {switched_cwd:?}",
+        wt_base.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(switched_cwd.join("tracked.txt")).unwrap(),
+        "committed\n"
+    );
+    assert!(!switched_cwd.join("untracked.txt").exists());
+
+    let src_head = String::from_utf8_lossy(&fork_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let wt_head = String::from_utf8_lossy(
+        &fork_git(&switched_cwd, &["rev-parse", "HEAD"]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(src_head, wt_head);
+
+    let systems = h.systems.lock().unwrap().clone();
+    assert!(
+        systems.iter().any(|msg| {
+            msg.contains(&h.source_id) && msg.contains(&switched_cwd.display().to_string())
+        }),
+        "expected confirmation citing source id {} and worktree path {}: {systems:?}",
+        h.source_id,
+        switched_cwd.display()
+    );
+
+    finish_fork_harness(h).await;
+    let _ = crate::worktree::remove_worktree(&repo, &switched_cwd);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        repo.clone(),
+        &storage_root,
+        vec![completed_text("hello")],
+        true,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/fork Picked title".into()))
+        .unwrap();
+    wait_fork_cond(
+        || !h.fork_overlays.lock().unwrap().is_empty(),
+        "fork picker overlay opened",
+    )
+    .await;
+    assert_eq!(
+        h.fork_overlays.lock().unwrap().as_slice(),
+        &[Some(Some("Picked title".to_string()))]
+    );
+
+    let initial_bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::ForkConfirm {
+            worktree: false,
+            title: Some("Picked title".into()),
+        })
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > initial_bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("Forked from"))
+        },
+        "fork confirmed and published notice",
+    )
+    .await;
+
+    let forked_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    assert_ne!(forked_id, h.source_id);
+    let layout = chat::SessionStorageLayout { root: storage_root };
+    let forked_path = chat::SessionTransactions::new(layout)
+        .resolve_path(&forked_id)
+        .unwrap();
+    assert_eq!(
+        chat::session_picker_title(&forked_path).as_deref(),
+        Some("Picked title")
+    );
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_rejects_empty_session() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(cwd, &storage_root, vec![], false).await;
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cannot fork an empty session")
+        },
+        "empty session rejection message",
+    )
+    .await;
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_rejects_busy_turn_without_cancelling() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        cwd,
+        &storage_root,
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "call-wait",
+                    "bash",
+                    r#"{"command":"sleep 0.4 && echo done","description":"wait"}"#,
+                )],
+            ),
+            completed_text("turn finished"),
+        ],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("run".into())).unwrap();
+    wait_fork_cond(|| h.turn_begun.load(Ordering::SeqCst) >= 1, "turn begun").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cannot fork while a turn or queued prompt is pending")
+        },
+        "busy turn fork rejection",
+    )
+    .await;
+
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn finished cleanly").await;
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_rejects_running_background_task() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        cwd,
+        &storage_root,
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "call-bg",
+                    "bash",
+                    r#"{"command":"sleep 30","description":"bg task","block_until_ms":0}"#,
+                )],
+            ),
+            completed_text("bg running"),
+        ],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("start bg".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 done").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cannot fork while background tasks are running or pending")
+        },
+        "background task fork rejection",
+    )
+    .await;
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_worktree_flag_outside_git_repo_errors() {
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+
+    let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "cannot create worktree: not in a git repository")
+        },
+        "non-git worktree error",
+    )
+    .await;
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_rolls_back_worktree_when_fork_history_fails() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        repo.clone(),
+        &storage_root,
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    // Remove the backing session file so `fork_history` fails after worktree creation.
+    std::fs::remove_file(&h.source_path).unwrap();
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.ui_ops
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|op| *op == Some(UiOperation::ForkingSession))
+                && h.ui_ops.lock().unwrap().last() == Some(&None)
+                && !h.systems.lock().unwrap().is_empty()
+        },
+        "fork failed and cleared UI operation",
+    )
+    .await;
+
+    let wt_base = storage_root.join(".tandrio").join("worktrees");
+    if wt_base.exists() {
+        let entries: Vec<_> = std::fs::read_dir(&wt_base).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "expected worktree bucket to be rolled back cleanly, found: {entries:?}"
+        );
+    }
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_picker_cancel_leaves_session_unchanged() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        repo.clone(),
+        &storage_root,
+        vec![completed_text("hello")],
+        true,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    h.input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+    wait_fork_cond(
+        || !h.fork_overlays.lock().unwrap().is_empty(),
+        "fork picker overlay opened",
+    )
+    .await;
+
+    h.input_tx.send(InputEvent::ForkCancel).unwrap();
+    wait_fork_cond(
+        || h.fork_overlays.lock().unwrap().last() == Some(&None),
+        "fork picker overlay closed",
+    )
+    .await;
+
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+    let wt_base = storage_root.join(".tandrio").join("worktrees");
+    assert!(!wt_base.exists());
+
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_into_worktree_from_untracked_subdir_errors_and_rolls_back() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+    let untracked_sub = repo.join("untracked-subdir");
+    std::fs::create_dir_all(&untracked_sub).unwrap();
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(
+        untracked_sub,
+        &storage_root,
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+
+    h.input_tx
+        .send(InputEvent::Line("/fork --worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("worktree missing working directory"))
+        },
+        "untracked subdir worktree error",
+    )
+    .await;
+
+    assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
+    let wt_base = storage_root.join(".tandrio").join("worktrees");
+    if wt_base.exists() {
+        let entries: Vec<_> = std::fs::read_dir(&wt_base).unwrap().collect();
+        assert!(entries.is_empty(), "expected clean rollback: {entries:?}");
+    }
+
+    finish_fork_harness(h).await;
 }

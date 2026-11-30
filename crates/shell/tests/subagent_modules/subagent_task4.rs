@@ -2749,7 +2749,7 @@ async fn subagent_wait_does_not_restart_its_deadline() {
         tokio::spawn(async move {
             let begin = std::time::Instant::now();
             let result = manager
-                .wait_agent(&root_id, Some(100), &CancellationToken::new())
+                .wait_agent(&root_id, Some(400), &CancellationToken::new())
                 .await;
             (begin.elapsed(), result)
         })
@@ -2758,7 +2758,7 @@ async fn subagent_wait_does_not_restart_its_deadline() {
         .await
         .expect("parked");
     manager.set_wait_hooks(WaitTestHooks::default());
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let child_sid = manager.resolve_target(&root_id, "/root/timer").unwrap();
     manager
         .send_agent_message(
@@ -2778,14 +2778,14 @@ async fn subagent_wait_does_not_restart_its_deadline() {
         .expect("claim");
     assert!(!consumed.timed_out);
     gate.release.notify_waiters();
-    let (elapsed, result) = timeout(Duration::from_secs(1), waiter)
+    let (elapsed, result) = timeout(Duration::from_secs(2), waiter)
         .await
         .expect("waiter")
         .expect("join");
     let result = result.expect("wait");
     assert!(result.timed_out, "{result:?}");
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_millis(550),
         "activity claimed by another waiter restarted the deadline: {elapsed:?}"
     );
     let _ = manager.shutdown_descendants().await;

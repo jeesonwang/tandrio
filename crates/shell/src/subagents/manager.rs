@@ -2610,7 +2610,6 @@ impl AgentTreeManager {
             task_name,
             "default".to_string(),
             ForkTurns::None,
-            tools::ToolScope::All,
         );
         node.status = AgentStatus::Completed;
         state.nodes_by_session.insert(sid.clone(), node);
@@ -3196,7 +3195,6 @@ impl AgentTreeManager {
             task_name.to_string(),
             spawned.config.role.name.clone(),
             fork_turns,
-            spawned.config.effective_tool_scope.clone(),
         );
         node.creation_config = Some(spawned.config.reload_spec.clone());
         node.session_path = Some(spawned.artifacts.session_path.display().to_string());

@@ -153,31 +153,6 @@ fn invalid_arguments(message: &str) -> ToolRunResult {
     ToolRunResult::new(false, text, "invalid_arguments")
 }
 
-#[allow(dead_code)]
-fn tool_error_owned(error: crate::OwnedSubagentError) -> ToolRunResult {
-    let (category, message) = match &error {
-        crate::OwnedSubagentError::Known(_)
-        | crate::OwnedSubagentError::StaticInvalidArguments(_) => {
-            return tool_error(error.into_native())
-        }
-        crate::OwnedSubagentError::Persistence(_) => {
-            ("persistence", "Subagent state could not be saved.")
-        }
-        crate::OwnedSubagentError::Native(error) => match &error.error {
-            SubagentError::InvalidArguments(_) => {
-                ("invalid_arguments", "Invalid subagent arguments.")
-            }
-            SubagentError::Persistence(_) => ("persistence", "Subagent state could not be saved."),
-            _ => ("runtime", "The subagent runtime failed."),
-        },
-        _ => ("runtime", "The subagent runtime failed."),
-    };
-    let result = ToolRunResult::new(false, error_json(category, message), category);
-    // The original paid source remains alive through the safe output conversion.
-    drop(error);
-    result
-}
-
 fn tool_error(err: SubagentError) -> ToolRunResult {
     let (category, message) = match &err {
         SubagentError::InvalidArguments(detail) => ("invalid_arguments", detail.clone()),

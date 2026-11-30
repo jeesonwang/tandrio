@@ -8992,9 +8992,12 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // First synthetic wake should fire with 16 tasks
     let wake_1 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
-            {
-                break (turn_id, task_ids);
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    break (turn_id, task_ids);
+                }
+                Some(_) => {}
+                None => panic!("events closed before wake 1 started"),
             }
         }
     })
@@ -9006,10 +9009,12 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // Wait for wake 1 to end
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
-                if prompt_id == wake_1.0 {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_1.0 => {
                     break;
                 }
+                Some(_) => {}
+                None => panic!("events closed before wake 1 ended"),
             }
         }
     })
@@ -9019,9 +9024,12 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // Second synthetic wake should fire with remaining 2 tasks
     let wake_2 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
-            {
-                break (turn_id, task_ids);
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    break (turn_id, task_ids);
+                }
+                Some(_) => {}
+                None => panic!("events closed before wake 2 started"),
             }
         }
     })
@@ -9033,10 +9041,12 @@ async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder
     // Wait for wake 2 to end
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
-                if prompt_id == wake_2.0 {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_2.0 => {
                     break;
                 }
+                Some(_) => {}
+                None => panic!("events closed before wake 2 ended"),
             }
         }
     })

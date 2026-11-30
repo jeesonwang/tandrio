@@ -13,7 +13,8 @@ pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
     clamp_retained_thinking, config_save_fault, fail_next_compaction_identity,
-    format_runtime_compaction_reminder, interjection_reminder, merge_pending_transition,
+    format_runtime_compaction_reminder, initialize_empty_changes_ledger, interjection_reminder,
+    merge_pending_transition,
     route_snapshot_from_sampler, sampler_config_from_route, script_compaction_notify_faults,
     session_event_channel, AgentEventCorrelation, AgentInboxDrainer, ChangesError, ChangesLedger,
     ChildCompletionAdmission, ClientPromptReceipts, ClientSubmission, CommittedConfig,
@@ -39,12 +40,12 @@ pub use subagents::{
     AgentControlView, AgentInboxDrainerSlot, AgentRecord, AgentTreeManager, AgentTreeManagerConfig,
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, ChildConfigResolver,
     ChildPermissionHandle, ChildSessionConfig, ChildSessionFactory, ConfigRef, ConfigSourceRef,
-    CredentialRef, InMemoryTurnEffectRecorder, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin, ProvisionalTaintGuard,
-    ReloadConfigError, ReloadRequest, SessionCheckpointTaint, SpawnPause, SpawnRequest,
-    SpawnTestGate, SubagentBoot, SubagentOrigins, SubagentStore, TurnEffectKey, TurnEffectKind,
-    TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, WaitTestHooks,
-    AGENT_RECORD_VERSION, DEFAULT_MAX_RESIDENT_SUBAGENTS, SUBAGENT_TAINT_REASON,
+    CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
+    PersistedSessionPolicy, ProviderOrigin, ProvisionalTaintGuard, ReloadConfigError,
+    ReloadRequest, SessionCheckpointTaint, SpawnPause, SpawnRequest, SpawnTestGate, SubagentBoot,
+    SubagentOrigins, SubagentStore, TurnEffectKey, TurnEffectKind, TurnEffectRecord,
+    TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, WaitTestHooks, AGENT_RECORD_VERSION,
+    DEFAULT_MAX_RESIDENT_SUBAGENTS, SUBAGENT_TAINT_REASON,
 };
 pub use tools::{
     AgentControl, AgentSnapshot, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
@@ -52,4 +53,4 @@ pub use tools::{
 };
 
 mod fork;
-pub use fork::freeze_disk_tree;
+pub use fork::{freeze_disk_tree, ForkHandle};

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mcp::{
-    dispatch_mcp_input, role_from_config, split_mcp_input, typed_id, McpClient, McpElicitation,
+    dispatch_mcp_input, role_from_config, split_mcp_input, typed_id, McpElicitation,
     McpElicitationReply, McpInbound, McpInteractionError, McpInteractionHandler,
     McpMessageTransport, McpNotificationStream, McpProtocolGeneration, McpReverseOrigin,
     McpReverseRequest, McpReverseStream, McpRpcError, McpRuntime, McpRuntimeBinding,
@@ -1934,10 +1934,4 @@ impl McpMessageTransport for ResultTransport {
     fn notification_stream(&self) -> McpNotificationStream {
         Box::pin(futures::stream::pending())
     }
-}
-
-// Silence unused import if the client type is only needed by the helper test.
-#[allow(dead_code)]
-fn _client_ty(client: &McpClient) -> &str {
-    client.name()
 }

@@ -19,7 +19,6 @@ pub fn content_width(term_width: usize) -> usize {
 ///
 /// Implemented as a single-span [`wrap_spans`] then join so User/Thought/Tool
 /// output share the same grapheme primitive as Assistant Markdown.
-#[allow(dead_code)]
 pub fn wrap_display(text: &str, width: usize) -> Vec<String> {
     wrap_spans(
         &[MdSpan {

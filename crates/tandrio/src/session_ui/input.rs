@@ -20,8 +20,9 @@ use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
-    handle_exit_with_warnings, reject_rewind_message, remember_exit_after_cancel, request_cancel,
-    request_session_replace, session_busy, session_is_empty, settle_idle_permissions, start_rewind,
+    handle_exit_with_warnings, has_active_or_pending_background_tasks, reject_fork_message,
+    reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
+    session_busy, session_is_empty, settle_idle_permissions, start_fork_replace, start_rewind,
     SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
@@ -129,6 +130,62 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                 None
             }
+            InputEvent::ForkCancel => {
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
+                None
+            }
+            InputEvent::ForkConfirm { worktree, title } => {
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    view.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    return None;
+                }
+                let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
+                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
+                    view.system(
+                        reject_fork_message(
+                            self.compact_rx.is_some(),
+                            self.rewind_rx.is_some(),
+                            tasks_busy,
+                        ),
+                        SystemKind::Error,
+                    );
+                    return None;
+                }
+                if session_is_empty(&self.handle).await {
+                    view.system("cannot fork an empty session", SystemKind::Error);
+                    return None;
+                }
+                if worktree {
+                    let cwd = self.handle.cwd();
+                    let in_git =
+                        tokio::task::spawn_blocking(move || crate::worktree::is_git_repo(&cwd))
+                            .await
+                            .unwrap_or(false);
+                    if !in_git {
+                        view.system(
+                            "cannot create worktree: not in a git repository",
+                            SystemKind::Error,
+                        );
+                        return None;
+                    }
+                }
+                start_fork_replace(
+                    &self.handle,
+                    worktree,
+                    title,
+                    &self.factory,
+                    &mut self.replace_phase,
+                    view,
+                );
+                None
+            }
             InputEvent::DeleteListedSession(path) => {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
@@ -197,8 +254,10 @@ impl SessionRuntime {
                 request_session_replace(
                     SessionReplaceRequest {
                         operation: UiOperation::LoadingSession,
+                        cwd: Some(self.handle.cwd()),
                         resume_path: Some(path),
                         abandon_path,
+                        post_replace: super::session_ops::PostReplaceAction::None,
                     },
                     &self.handle,
                     &self.queue,

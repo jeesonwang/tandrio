@@ -18,8 +18,6 @@ struct ToolKey {
 #[derive(Clone, Debug)]
 struct StoredTool {
     display_id: String,
-    #[allow(dead_code)]
-    provider_call_id: String,
 }
 
 #[derive(Debug)]
@@ -86,11 +84,6 @@ impl EventIdentity {
                         .get("ordinal")
                         .and_then(|ordinal| ordinal.as_u64())
                         .unwrap_or(0);
-                    let provider_call_id = value
-                        .get("provider_call_id")
-                        .and_then(|id| id.as_str())
-                        .unwrap_or("")
-                        .to_string();
                     self.tools.insert(
                         ToolKey {
                             turn_id: turn_id.to_string(),
@@ -98,7 +91,6 @@ impl EventIdentity {
                         },
                         StoredTool {
                             display_id: display_id.to_string(),
-                            provider_call_id,
                         },
                     );
                     let next = self.next_ordinal.entry(turn_id.to_string()).or_insert(0);
@@ -238,7 +230,6 @@ impl EventIdentity {
             },
             StoredTool {
                 display_id: display_id.to_string(),
-                provider_call_id: provider_call_id.to_string(),
             },
         );
         Ok(display_id.to_string())
@@ -284,7 +275,6 @@ impl EventIdentity {
             key,
             StoredTool {
                 display_id: display_id.clone(),
-                provider_call_id: provider_call_id.to_string(),
             },
         );
         Ok(display_id)

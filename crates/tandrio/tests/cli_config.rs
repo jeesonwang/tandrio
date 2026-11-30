@@ -351,7 +351,7 @@ query_params = { "api-version" = "2024-05-01" }
 
 #[test]
 fn env_http_headers_resolves_from_environment() {
-    std::env::set_var("TANDRIO_TEST_TENANT_TOKEN", "secret-token");
+    let _guard = EnvGuard::set("TANDRIO_TEST_TENANT_TOKEN", "secret-token");
     let file = r#"
 api_key = "k"
 extra_headers = { "X-Tenant-Token" = "stale-token" }
@@ -362,12 +362,11 @@ env_http_headers = { "x-tenant-token" = "TANDRIO_TEST_TENANT_TOKEN" }
         cfg.headers,
         vec![("x-tenant-token".to_string(), "secret-token".to_string())]
     );
-    std::env::remove_var("TANDRIO_TEST_TENANT_TOKEN");
 }
 
 #[test]
 fn env_http_headers_missing_env_var_is_config_error() {
-    std::env::remove_var("TANDRIO_TEST_MISSING_TOKEN");
+    let _guard = EnvGuard::clear("TANDRIO_TEST_MISSING_TOKEN");
     let file = r#"
 api_key = "k"
 env_http_headers = { "x-token" = "TANDRIO_TEST_MISSING_TOKEN" }
@@ -380,7 +379,7 @@ env_http_headers = { "x-token" = "TANDRIO_TEST_MISSING_TOKEN" }
 
 #[test]
 fn env_http_headers_empty_env_var_is_config_error() {
-    std::env::set_var("TANDRIO_TEST_EMPTY_TOKEN", "  ");
+    let _guard = EnvGuard::set("TANDRIO_TEST_EMPTY_TOKEN", "  ");
     let file = r#"
 api_key = "k"
 env_http_headers = { "x-token" = "TANDRIO_TEST_EMPTY_TOKEN" }
@@ -389,7 +388,6 @@ env_http_headers = { "x-token" = "TANDRIO_TEST_EMPTY_TOKEN" }
         load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
         Err(ConfigError::MissingEnvVar { .. })
     ));
-    std::env::remove_var("TANDRIO_TEST_EMPTY_TOKEN");
 }
 
 #[test]
@@ -1047,24 +1045,60 @@ startup_timeout_sec = 1
 tool_timeout_sec = 1
 "#;
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct EnvGuard {
-    key: &'static str,
-    previous: Option<String>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+    entries: Vec<(&'static str, Option<String>)>,
 }
 
 impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
+        let mut guard = Self {
+            _lock: ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            entries: Vec::new(),
+        };
+        guard.put(key, value);
+        guard
+    }
+
+    fn clear(key: &'static str) -> Self {
+        let mut guard = Self {
+            _lock: ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            entries: Vec::new(),
+        };
+        guard.unset(key);
+        guard
+    }
+
+    fn record_previous(&mut self, key: &'static str) {
+        if !self.entries.iter().any(|(existing, _)| *existing == key) {
+            self.entries.push((key, std::env::var(key).ok()));
+        }
+    }
+
+    fn put(&mut self, key: &'static str, value: &str) {
+        self.record_previous(key);
         std::env::set_var(key, value);
-        Self { key, previous }
+    }
+
+    fn unset(&mut self, key: &'static str) {
+        self.record_previous(key);
+        std::env::remove_var(key);
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
+        for (key, previous) in self.entries.drain(..).rev() {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
         }
     }
 }
@@ -1204,7 +1238,7 @@ fn env_snapshot_key(value: &str) -> EnvSnapshot {
 
 #[tokio::test]
 async fn subagent_config_sources() {
-    let _guard = EnvGuard::set(TASK6_KEY, ENV_V1);
+    let mut env_guard = EnvGuard::set(TASK6_KEY, ENV_V1);
     let dir = tempfile::tempdir().unwrap();
     let path = write_startup_file(dir.path(), SOURCE_FIXTURE);
     let cfg = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
@@ -1395,7 +1429,7 @@ async fn subagent_config_sources() {
         Some("docs-bin")
     );
 
-    std::env::set_var(TASK6_KEY, ENV_V2);
+    env_guard.put(TASK6_KEY, ENV_V2);
     let rotated = resolver.resolve(&envy_saved).await.expect("rotated env");
     assert_eq!(rotated.route.endpoint.api_key.as_deref(), Some(ENV_V2));
     assert_eq!(rotated.route.endpoint.context_window, 424242);
@@ -1411,13 +1445,13 @@ async fn subagent_config_sources() {
         envy.config_ref.revision
     );
 
-    std::env::remove_var(TASK6_KEY);
+    env_guard.unset(TASK6_KEY);
     let missing = resolver.resolve(&envy_saved).await.unwrap_err();
     assert_eq!(missing, ReloadConfigError::CredentialMissing);
     assert_eq!(missing.to_string(), "credential_missing");
     assert_no_secret_text("credential error", &missing.to_string());
 
-    std::env::set_var(TASK6_KEY, ENV_V1);
+    env_guard.put(TASK6_KEY, ENV_V1);
     let spaced = SOURCE_FIXTURE.replace(
         "base_url = \"https://envy.example/v1\"",
         "base_url  =  \"https://envy.example/v1\"",
@@ -1609,7 +1643,7 @@ async fn subagent_config_sources() {
         ConfigSourceRef::Ephemeral
     ));
 
-    let _header = EnvGuard::set("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
+    env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
     let top_home = tempfile::tempdir().unwrap();
     let top_text = r#"
 api = "chat_completions"
@@ -1676,7 +1710,7 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         .headers
         .iter()
         .any(|(name, value)| name == "x-env" && value == "hdr-secret-v1"));
-    std::env::set_var("TANDRIO_TASK6_HEADER", "hdr-secret-v2");
+    env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v2");
     let top_rotated = top_resolver
         .resolve(&top_saved)
         .await
@@ -1698,10 +1732,10 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
             .revision,
         top_origin.config_ref.revision
     );
-    std::env::remove_var("TANDRIO_TASK6_HEADER");
+    env_guard.unset("TANDRIO_TASK6_HEADER");
     let top_missing = top_resolver.resolve(&top_saved).await.unwrap_err();
     assert_eq!(top_missing, ReloadConfigError::CredentialMissing);
-    std::env::set_var("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
+    env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
     let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
     std::fs::write(&top_path, top_model).unwrap();
     let top_changed =
@@ -1721,7 +1755,7 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         ReloadConfigError::ConfigChanged
     );
 
-    let _process_key = EnvGuard::set("TANDRIO_API_KEY", "sk-test-secret");
+    env_guard.put("TANDRIO_API_KEY", "sk-test-secret");
     let env_home = tempfile::tempdir().unwrap();
     let env_text = r#"
 base_url = "https://envdefault.example/v1"
@@ -1781,7 +1815,7 @@ model = "envkey-model"
         env_resolved.route.endpoint.api_key.as_deref(),
         Some("sk-test-secret")
     );
-    std::env::set_var("TANDRIO_API_KEY", "rotated-env-key");
+    env_guard.put("TANDRIO_API_KEY", "rotated-env-key");
     let env_rotated = env_resolver.resolve(&env_saved).await.expect("rotate env");
     assert_eq!(
         env_rotated.route.endpoint.api_key.as_deref(),
@@ -1803,12 +1837,12 @@ model = "envkey-model"
             .revision,
         env_origin.config_ref.revision
     );
-    std::env::remove_var("TANDRIO_API_KEY");
+    env_guard.unset("TANDRIO_API_KEY");
     assert_eq!(
         env_resolver.resolve(&env_saved).await.unwrap_err(),
         ReloadConfigError::CredentialMissing
     );
-    std::env::set_var("TANDRIO_API_KEY", "sk-test-secret");
+    env_guard.put("TANDRIO_API_KEY", "sk-test-secret");
 
     let both_home = tempfile::tempdir().unwrap();
     let both_text = r#"

@@ -61,15 +61,6 @@ async fn permission_preview_checked(
     }
 }
 
-pub async fn permission_preview_for(
-    ctx: &ToolContext,
-    call_id: &str,
-    registered: &RegisteredTool,
-    args: &Value,
-) -> PermissionPreview {
-    permission_preview_for_checked(ctx, call_id, registered, args, None).await
-}
-
 /// Build the diff directly from the snapshot returned by edit preflight.
 pub async fn permission_preview_for_checked(
     ctx: &ToolContext,

@@ -299,8 +299,6 @@ fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolO
 const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
 
 enum LogSink {
-    #[allow(dead_code)]
-    None,
     Buffer {
         bytes: Vec<u8>,
         dropped: u64,
@@ -331,7 +329,6 @@ async fn read_pipe<R: AsyncRead + Unpin>(
                 push_stream(&mut pending, chunk, output.as_ref());
                 let mut sink = log_sink.lock().unwrap();
                 match &mut *sink {
-                    LogSink::None => {}
                     LogSink::Buffer { bytes, dropped } => {
                         let take = MAX_PRE_PROMOTE_LOG_BUF
                             .saturating_sub(bytes.len())

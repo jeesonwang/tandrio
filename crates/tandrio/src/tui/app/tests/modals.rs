@@ -76,6 +76,47 @@ fn delete_confirm_card_shows_permanent_delete_and_return_home_action() {
 }
 
 #[test]
+fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        title: Some("Alt path".into()),
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Fork session"));
+    assert!(buffer_has(&v, "Use current directory"));
+    assert!(buffer_has(&v, "Create new Git worktree"));
+
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::ForkConfirm {
+            worktree: false,
+            title: Some("Alt path".into()),
+        })
+    );
+    assert!(!v.overlay_open(OverlayKind::Fork));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        title: Some("WT path".into()),
+    }));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::ForkConfirm {
+            worktree: true,
+            title: Some("WT path".into()),
+        })
+    );
+    assert!(!v.overlay_open(OverlayKind::Fork));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork { title: None }));
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::ForkCancel)
+    );
+    assert!(!v.overlay_open(OverlayKind::Fork));
+}
+
+#[test]
 fn ctrl_d_is_ignored_while_modal_overlay_is_open() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {

@@ -40,6 +40,7 @@ impl TuiView {
                 self.overlays.agents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
+                self.overlays.fork = None;
                 self.overlays.rename = None;
                 self.overlays.unfocus_queue();
                 Some(InputEvent::CtrlC {
@@ -137,6 +138,7 @@ impl TuiView {
                     || self.overlays.agents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
+                    || self.overlays.fork.is_some()
                     || self.overlays.tasks.is_some()
                     || self.overlays.queue_focused() =>
             {

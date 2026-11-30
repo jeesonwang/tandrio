@@ -17,7 +17,6 @@ pub const MAX_COMPLETED_TASKS: usize = 64;
 pub const SIGTERM_GRACE: Duration = Duration::from_millis(200);
 pub const DEFAULT_PIPE_DRAIN: Duration = Duration::from_millis(2000);
 pub const STOP_POST_KILL_DRAIN: Duration = Duration::from_millis(200);
-pub const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_millis(3000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,13 +57,6 @@ pub enum LogAvailability {
     Unavailable,
     Incomplete(String),
     Evicted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputDrainState {
-    Complete,
-    Incomplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,50 +404,6 @@ impl BackgroundTask {
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
             needs_model_delivery: Arc::new(AtomicBool::new(false)),
-            origin_branch_active: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_handles(
-        command: String,
-        pgid: i32,
-        output: Arc<Mutex<String>>,
-        status: Arc<Mutex<TaskStatus>>,
-        notify: Arc<Notify>,
-        waiter: Option<JoinHandle<()>>,
-        pump: Option<JoinHandle<()>>,
-        completed_seq: Arc<AtomicU64>,
-    ) -> Self {
-        let (terminal_tx, terminal_rx) = watch::channel(None);
-        Self {
-            command,
-            handle: None,
-            description: None,
-            tool_call_id: None,
-            owner_session_id: None,
-            cwd: None,
-            started_at_ms: 0,
-            finished_at_ms: Mutex::new(None),
-            pgid,
-            output,
-            status,
-            notify,
-            waiter: Mutex::new(waiter),
-            pump: Mutex::new(pump),
-            completed_seq,
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-            phase: Mutex::new(TaskPhase::Running),
-            provisional_exit: Mutex::new(None),
-            final_termination: Mutex::new(None),
-            stop_intent: Mutex::new(None),
-            stop_notify: Arc::new(Notify::new()),
-            terminal_tx,
-            terminal_rx,
-            cleanup_unconfirmed: Arc::new(AtomicBool::new(false)),
-            output_drain_incomplete: Arc::new(AtomicBool::new(false)),
-            log_availability: Mutex::new(LogAvailability::Available),
-            needs_model_delivery: Arc::new(AtomicBool::new(true)),
             origin_branch_active: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -956,19 +904,6 @@ impl TaskRegistry {
             }
         }
         prune_completed_locked(&mut inner);
-    }
-
-    pub fn mark_completed(&self, completed_seq: &AtomicU64) {
-        let seq = self.completion_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        completed_seq.store(seq, Ordering::Release);
-        prune_completed_locked(&mut self.inner.lock().expect("task registry"));
-    }
-
-    pub fn attach_pump(&self, id: &str, pump: JoinHandle<()>) {
-        let inner = self.inner.lock().expect("task registry");
-        if let Some(task) = inner.tasks.get(id) {
-            *task.pump.lock().expect("task pump") = Some(pump);
-        }
     }
 
     pub fn attach_waiter(&self, id: &str, waiter: JoinHandle<()>) {

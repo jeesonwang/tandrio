@@ -6,13 +6,11 @@ use tools::{AgentPath, AgentStatus, SubagentError};
 use super::config::ChildConfigResolver;
 use super::store::{valid_session_id, AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 
-#[allow(dead_code)]
 pub struct SubagentBoot {
     pub store: SubagentStore,
     pub records: Vec<AgentRecord>,
 }
 
-#[allow(dead_code)]
 impl SubagentBoot {
     pub fn empty(store: SubagentStore) -> Self {
         Self {

@@ -36,21 +36,6 @@ impl AgentControlView {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn manager(&self) -> &AgentTreeManager {
-        &self.manager
-    }
-
-    #[allow(dead_code)]
-    pub fn caller_session_id(&self) -> &str {
-        &self.caller_session_id
-    }
-
-    #[allow(dead_code)]
-    pub fn caller_path(&self) -> &AgentPath {
-        &self.caller_path
-    }
-
     fn resolve_view_path(&self, raw: &str) -> Result<AgentPath, SubagentError> {
         match self.caller_path.resolve(raw) {
             Ok(path) => Ok(path),

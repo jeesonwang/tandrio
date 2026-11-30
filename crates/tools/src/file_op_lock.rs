@@ -558,8 +558,6 @@ impl LocalFilePin {
 
 struct QuarantineEntry {
     operation_id: String,
-    #[allow(dead_code)]
-    owner: ExecutionOwner,
     kind: QuarantineKind,
     local_file_pin: Option<LocalFilePin>,
 }
@@ -725,9 +723,9 @@ impl WorkspaceMutationCoordinator {
         authority: &BackendAuthorityId,
         path: &Path,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) -> Option<TrackedWorkspaceWrite> {
-        self.try_begin_tracked_key(quarantine_key(authority, path), operation_id, owner, None)
+        self.try_begin_tracked_key(quarantine_key(authority, path), operation_id, None)
     }
 
     /// Reserve a verified local file identity independently of path spellings.
@@ -737,12 +735,11 @@ impl WorkspaceMutationCoordinator {
         device: u64,
         inode: u64,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) -> Option<TrackedWorkspaceWrite> {
         self.try_begin_tracked_key(
             local_file_key(authority, device, inode),
             operation_id,
-            owner,
             None,
         )
     }
@@ -754,12 +751,11 @@ impl WorkspaceMutationCoordinator {
         authority: &BackendAuthorityId,
         pin: &LocalFilePin,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) -> Option<TrackedWorkspaceWrite> {
         self.try_begin_tracked_key(
             local_file_key(authority, pin.device(), pin.inode()),
             operation_id,
-            owner,
             Some(pin.clone()),
         )
     }
@@ -768,7 +764,6 @@ impl WorkspaceMutationCoordinator {
         &self,
         key: QuarantineKey,
         operation_id: &str,
-        owner: &ExecutionOwner,
         local_file_pin: Option<LocalFilePin>,
     ) -> Option<TrackedWorkspaceWrite> {
         let mut quarantine = self
@@ -791,7 +786,6 @@ impl WorkspaceMutationCoordinator {
             key.clone(),
             vec![QuarantineEntry {
                 operation_id: operation_id.to_string(),
-                owner: owner.clone(),
                 kind: QuarantineKind::Tracked {
                     ticket,
                     phase: TrackedPhase::Preflight,
@@ -813,9 +807,9 @@ impl WorkspaceMutationCoordinator {
         authority: &BackendAuthorityId,
         path: &Path,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) {
-        self.note_unconfirmed_key(quarantine_key(authority, path), operation_id, owner, None);
+        self.note_unconfirmed_key(quarantine_key(authority, path), operation_id, None);
     }
 
     pub fn note_unconfirmed_local_file(
@@ -824,12 +818,11 @@ impl WorkspaceMutationCoordinator {
         device: u64,
         inode: u64,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) {
         self.note_unconfirmed_key(
             local_file_key(authority, device, inode),
             operation_id,
-            owner,
             None,
         );
     }
@@ -839,12 +832,11 @@ impl WorkspaceMutationCoordinator {
         authority: &BackendAuthorityId,
         pin: &LocalFilePin,
         operation_id: &str,
-        owner: &ExecutionOwner,
+        _owner: &ExecutionOwner,
     ) {
         self.note_unconfirmed_key(
             local_file_key(authority, pin.device(), pin.inode()),
             operation_id,
-            owner,
             Some(pin.clone()),
         );
     }
@@ -853,7 +845,6 @@ impl WorkspaceMutationCoordinator {
         &self,
         key: QuarantineKey,
         operation_id: &str,
-        owner: &ExecutionOwner,
         local_file_pin: Option<LocalFilePin>,
     ) {
         let mut quarantine = self
@@ -865,7 +856,6 @@ impl WorkspaceMutationCoordinator {
         }
         quarantine.entry(key).or_default().push(QuarantineEntry {
             operation_id: operation_id.to_string(),
-            owner: owner.clone(),
             kind: QuarantineKind::Legacy,
             local_file_pin,
         });

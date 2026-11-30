@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vte::{Params, Parser, Perform};
@@ -22,6 +20,7 @@ impl TerminalLimits {
         }
     }
 
+    #[cfg(test)]
     pub fn test() -> Self {
         Self {
             max_rows: 32,
@@ -99,6 +98,7 @@ impl TerminalOutput {
         lines
     }
 
+    #[cfg(test)]
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         for (index, row) in self.rows.iter().enumerate() {

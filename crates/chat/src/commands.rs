@@ -148,10 +148,6 @@ pub(crate) enum ChatCommand {
         target: crate::SessionDescriptor,
         reply: oneshot::Sender<ChatResult<crate::ForkedSession>>,
     },
-    CloseWriterOwned {
-        prepared: tools::PreparedDiagnostic,
-        reply: tools::DiagnosticSender<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
-    },
     CloseWriter {
         reply: oneshot::Sender<ChatResult<()>>,
     },
@@ -222,9 +218,6 @@ pub(crate) enum ChatCommand {
     },
     Replace {
         items: crate::history_items::HistoryItems,
-        /// Compact installs the last route still on the actor, including ones
-        /// appended while the summary was running.
-        keep_last_route: bool,
         reply: oneshot::Sender<ChatResult<()>>,
     },
     DiscardUnacceptedPrompt {

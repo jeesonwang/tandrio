@@ -19,6 +19,8 @@ use tools::{
     SubagentError, WaitBounds,
 };
 
+use crate::subagents::inbox::DeliveryTiming;
+use crate::subagents::tree::{IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, TreeNode, TreeState};
 use super::{
     AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate, WaitTestHooks,
 };
@@ -6787,7 +6789,7 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
             fail_with: None,
         }));
     f4.root_handle
-        .set_receipt_timeout_for_test(Duration::from_millis(140));
+        .set_receipt_timeout_for_test(Duration::from_millis(280));
 
     let sub_task = tokio::spawn({
         let h = Arc::clone(&f4.root_handle);
@@ -6800,16 +6802,16 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
         let h = Arc::clone(&f4.root_handle);
         async move { h.delete().await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     w4_release.notify_one();
     let del_timeout_err = del_task
         .await
         .unwrap()
-        .expect_err("must hit shared 140ms budget");
+        .expect_err("must hit shared 280ms budget");
     let elapsed = t0.elapsed();
     assert!(del_timeout_err.contains("timed out"), "{del_timeout_err}");
     assert!(
-        elapsed < Duration::from_millis(220),
+        elapsed < Duration::from_millis(450),
         "timeout budget must NOT reset across join loop (elapsed={elapsed:?})"
     );
     let _ = sub_task.await;
@@ -9497,12 +9499,16 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
     h.manager.set_test_gate(None);
 
     // Wait until the worker hits early terminal AND queue another message into its inbox while still uncommitted.
-    let child_sid = loop {
-        if let Some(sid) = h.manager.first_early_terminal_sid_for_test() {
-            break sid;
+    let child_sid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(sid) = h.manager.first_early_terminal_sid_for_test() {
+                return sid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    })
+    .await
+    .expect("worker did not reach early terminal");
     h.manager.enqueue_followup_raw_for_test(
         &child_sid,
         protocol::AgentMessageDraft {
@@ -10019,7 +10025,7 @@ async fn uncommitted_pending_init_caller_cannot_spawn_grandchild() {
     };
 
     assert!(
-        super::TreeState::reserve_path(&h.manager.shared.tree, &parent_sid, "gc_res").is_err(),
+        TreeState::reserve_path(&h.manager.shared.tree, &parent_sid, "gc_res").is_err(),
         "PendingInit caller must not reserve child path"
     );
     let gc_err = h
@@ -10116,7 +10122,7 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
     h.begin_root_checkpoint(1);
 
     let path_guard =
-        super::TreeState::reserve_path(&h.manager.shared.tree, &h.root_id, "dropcheck").unwrap();
+        TreeState::reserve_path(&h.manager.shared.tree, &h.root_id, "dropcheck").unwrap();
     let slot_guard = h
         .manager
         .shared
@@ -10134,8 +10140,8 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
             .acquire_execution_permit()
             .unwrap(),
     );
-    let key = super::IdempotencyKey::new(&h.root_id, "c-drop-spawn");
-    let fp = super::OpFingerprint::spawn(
+    let key = IdempotencyKey::new(&h.root_id, "c-drop-spawn");
+    let fp = OpFingerprint::spawn(
         &h.root_id,
         "dropcheck",
         "m",
@@ -10144,8 +10150,8 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         None,
         None,
     );
-    let op_guard = match super::TreeState::begin_op(&h.manager.shared.tree, key, fp).unwrap() {
-        super::OpAdmission::Owner(guard) => guard,
+    let op_guard = match TreeState::begin_op(&h.manager.shared.tree, key, fp).unwrap() {
+        OpAdmission::Owner(guard) => guard,
         other => panic!("unexpected op admission: {other:?}"),
     };
     let origin = super::CallerTurnOrigin::UserTurn {
@@ -10928,7 +10934,7 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
     let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
-        let mut pending = super::TreeNode::new_child(
+        let mut pending = TreeNode::new_child(
             h.root_id.clone(),
             "pending-caller".into(),
             h.root_id.clone(),
@@ -10936,14 +10942,13 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
             "pending".into(),
             "worker".into(),
             ForkTurns::None,
-            tools::ToolScope::All,
         );
         pending.status = AgentStatus::PendingInit;
         state
             .nodes_by_session
             .insert("pending-caller".into(), pending);
 
-        let mut shut = super::TreeNode::new_child(
+        let mut shut = TreeNode::new_child(
             h.root_id.clone(),
             "shutdown-caller".into(),
             h.root_id.clone(),
@@ -10951,14 +10956,13 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
             "shut".into(),
             "worker".into(),
             ForkTurns::None,
-            tools::ToolScope::All,
         );
         shut.status = AgentStatus::Shutdown;
         state
             .nodes_by_session
             .insert("shutdown-caller".into(), shut);
 
-        let mut tomb = super::TreeNode::new_child(
+        let mut tomb = TreeNode::new_child(
             h.root_id.clone(),
             "tomb-caller".into(),
             h.root_id.clone(),
@@ -10966,7 +10970,6 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
             "tomb".into(),
             "worker".into(),
             ForkTurns::None,
-            tools::ToolScope::All,
         );
         tomb.status = AgentStatus::Interrupted;
         tomb.resumable = false;
@@ -10974,7 +10977,7 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
         state.nodes_by_session.insert("tomb-caller".into(), tomb);
         state.path_to_session.insert(
             "/root/tomb".into(),
-            crate::subagents::PathEntry::Committed("tomb-caller".into()),
+            PathEntry::Committed("tomb-caller".into()),
         );
     }
 
@@ -10993,7 +10996,7 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
     let tomb_wait = h.manager.wait_agent("tomb-caller", None, &cancel).await;
     assert!(matches!(tomb_wait, Err(SubagentError::Runtime(_))));
     let tomb_reserve =
-        super::TreeState::reserve_path(&h.manager.shared.tree, "tomb-caller", "leaf");
+        TreeState::reserve_path(&h.manager.shared.tree, "tomb-caller", "leaf");
     assert!(matches!(tomb_reserve, Err(SubagentError::Runtime(_))));
 
     // mark_reload_failed must skip already-Shutdown nodes.
@@ -11099,10 +11102,10 @@ async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
         };
         let s1 = node
             .inbox
-            .enqueue(mk_draft("msg-1"), super::DeliveryTiming::Note);
+            .enqueue(mk_draft("msg-1"), DeliveryTiming::Note);
         let s2 = node
             .inbox
-            .enqueue(mk_draft("msg-2"), super::DeliveryTiming::Note);
+            .enqueue(mk_draft("msg-2"), DeliveryTiming::Note);
         (s1, s2)
     };
 

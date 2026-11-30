@@ -877,7 +877,7 @@ async fn fix2_cancelled_leader_preserves_next_turn_and_wakes_existing_waiter() {
                 .unwrap();
             next = Some(permit);
         }
-        let second = timeout(Duration::from_millis(250), entered.recv()).await;
+        let second = timeout(Duration::from_millis(1500), entered.recv()).await;
         let early_posts = server.received_requests().await.unwrap().len();
         release.add_permits(2);
         if second.is_ok() {

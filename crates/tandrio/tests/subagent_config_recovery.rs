@@ -746,6 +746,44 @@ fn warm_missing_mcp_credentials_rejects_send_before_side_effects() {
     missing_credentials_after_boot(true);
 }
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    key: String,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    async fn set(key: String, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let previous = std::env::var(&key).ok();
+        std::env::set_var(&key, value);
+        Self {
+            _lock: lock,
+            key,
+            previous,
+        }
+    }
+
+    fn put(&self, value: &str) {
+        std::env::set_var(&self.key, value);
+    }
+
+    fn remove(&self) {
+        std::env::remove_var(&self.key);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(&self.key, value),
+            None => std::env::remove_var(&self.key),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_fails_explicitly_on_missing_credential_or_changed_source_without_plaintext_secrets()
 {
@@ -753,7 +791,7 @@ async fn reload_fails_explicitly_on_missing_credential_or_changed_source_without
     let config_path = tmp.path().join("config.toml");
     let env_key = format!("TANDRIO_V2_RELOAD_SECRET_{}", uuid::Uuid::now_v7().simple());
     let secret = "sk-v2-recovery-plaintext-must-not-persist";
-    std::env::set_var(&env_key, secret);
+    let env_guard = EnvGuard::set(env_key.clone(), secret).await;
 
     let initial_toml = format!(
         r#"
@@ -793,7 +831,7 @@ providers = [
     assert_eq!(initial_resolved.reload_spec.version, AGENT_RECORD_VERSION);
 
     // 1. Remove env credential -> explicit ReloadConfigError::CredentialMissing and child .jsonl stays readable.
-    std::env::remove_var(&env_key);
+    env_guard.remove();
     assert_eq!(
         resolver.resolve(&saved).await.map(|_| ()),
         Err(ReloadConfigError::CredentialMissing)
@@ -838,7 +876,7 @@ providers = [
         .unwrap();
 
     // 2. Reject unsupported version explicitly (before mutating TOML source).
-    std::env::set_var(&env_key, secret);
+    env_guard.put(secret);
     let mut unsupported_ver = saved.clone();
     unsupported_ver.version = 99;
     assert_eq!(
@@ -863,8 +901,6 @@ providers = [
         .unwrap();
     let loaded_items = loaded.items().await.unwrap();
     assert!(loaded_items.len() >= 2);
-
-    std::env::remove_var(&env_key);
 }
 
 struct PausingGrantPermission {

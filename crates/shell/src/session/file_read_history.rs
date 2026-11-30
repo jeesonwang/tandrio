@@ -468,10 +468,7 @@ fn apply_call(
                     ..
                 })
             );
-            let Some((display, range)) = read_display(result, &args, scope, truncated_for_context)
-            else {
-                return None;
-            };
+            let (display, range) = read_display(result, &args, scope, truncated_for_context)?;
             let full = !truncated_for_context
                 && (display.total_lines == 0 || range == Some(1..=display.total_lines));
             let terminated = if full && display.total_lines > 0 {

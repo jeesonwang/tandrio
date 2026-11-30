@@ -10,13 +10,6 @@ pub struct Trace {
 
 impl Trace {
     #[allow(dead_code)]
-    pub fn codes_for(&self, id: &str) -> Vec<i64> {
-        self.matching(id)
-            .filter_map(|frame| frame["error"]["code"].as_i64())
-            .collect()
-    }
-
-    #[allow(dead_code)]
     pub fn matching<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Value> + 'a {
         let id = id.to_string();
         self.frames.iter().flat_map(move |frame| {

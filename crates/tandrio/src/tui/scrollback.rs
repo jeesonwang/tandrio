@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::activity::{scan_activity, ActivityRun, ActivityState, ActivityUnit, InteractionTarget};
+#[cfg(test)]
+use super::activity::scan_activity;
+use super::activity::{ActivityRun, ActivityState, ActivityUnit, InteractionTarget};
 use super::activity_header::ActivityHeader;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
@@ -183,7 +185,7 @@ impl ScrollbackCache {
         self.sync_with_cwd(model, width, None);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn sync_with_cwd(
         &mut self,
         model: &TranscriptModel,
@@ -810,7 +812,7 @@ impl ScrollbackCache {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn empty_activity_state() -> &'static ActivityState {
     static STATE: std::sync::OnceLock<ActivityState> = std::sync::OnceLock::new();
     STATE.get_or_init(ActivityState::default)

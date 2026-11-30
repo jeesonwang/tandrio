@@ -106,12 +106,12 @@ impl TuiView {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshot] {
         &self.subagents
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn subagent_open_request(&self) -> Option<&str> {
         self.subagent_open_request.as_deref()
     }
@@ -293,6 +293,7 @@ impl SessionView for TuiView {
             self.overlays.agents = None;
             self.overlays.model = None;
             self.overlays.effort = None;
+            self.overlays.fork = None;
             self.overlays.rename = None;
             self.overlays.yield_queue();
         }
@@ -324,6 +325,7 @@ impl SessionView for TuiView {
         self.overlays.agents = None;
         self.overlays.model = None;
         self.overlays.effort = None;
+        self.overlays.fork = None;
         self.overlays.rename = None;
         self.overlays.yield_queue();
         permission_overlay::clear_state(self);
@@ -501,6 +503,8 @@ impl SessionView for TuiView {
         let _ = branch;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
+        self.mention_list = None;
+        self.mention_truncation_toasted = false;
         self.sync_open_child_settings();
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
         self.branch_cache.set_cwd(cwd);

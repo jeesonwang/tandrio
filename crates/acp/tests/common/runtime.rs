@@ -262,7 +262,6 @@ impl AcpTestRig {
         }
     }
 
-    #[allow(dead_code)]
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
     }
@@ -306,10 +305,6 @@ impl AcpTestRig {
         self.writer_idle_bytes
     }
 
-    pub fn agent_finished(&self) -> bool {
-        self._agent.is_finished()
-    }
-
     /// Consumes a completed JoinHandle exactly once; never format its payload.
     /// The task discards serve_streams result, so normal join is not serve success.
     pub async fn agent_join_status(&mut self, budget: Duration) -> Option<bool> {
@@ -334,7 +329,6 @@ impl AcpTestRig {
         self.peer.call(method, params).await
     }
 
-    #[allow(dead_code)]
     pub async fn begin_call(&mut self, method: &str, params: Value) -> String {
         self.peer.begin_call(method, params).await
     }
@@ -423,7 +417,6 @@ impl AcpTestRig {
         self.peer.try_shutdown().await
     }
 
-    #[allow(dead_code)]
     pub async fn call_allowing_close(&mut self, method: &str, params: Value) -> Value {
         self.peer.call_allowing_close(method, params).await
     }

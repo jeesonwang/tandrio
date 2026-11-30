@@ -1,7 +1,7 @@
 //! Actual immutable request allocation. Claims and DTO have one lifetime.
 use crate::{
     BudgetExceeded, ContentBudget, ContentReservation, ConversationItem, ConversationRequest,
-    ProviderScope, ReasoningRequest, ToolChoice, ToolSpec,
+    ProviderScope, ReasoningRequest, ToolSpec,
 };
 use std::{collections::BTreeSet, mem::size_of, ops::Deref, path::Path, sync::Arc};
 
@@ -386,9 +386,6 @@ impl RequestBuilder {
         images[image] = crate::ImageRef::Url { url };
         self.retire_bytes(retired);
         Ok(())
-    }
-    pub fn set_tool_choice(&mut self, choice: ToolChoice) {
-        self.allocation.request.tool_choice = choice;
     }
     pub fn set_parallel_tool_calls(&mut self, parallel: Option<bool>) {
         self.allocation.request.parallel_tool_calls = parallel;

@@ -266,6 +266,21 @@ impl TuiView {
             card_selected = (!overlay.levels.is_empty()).then_some(selected);
         } else if let Some(overlay) = self
             .overlays
+            .fork
+            .as_ref()
+            .filter(|_| screen.card.height > 0)
+        {
+            let selected = overlay.selected;
+            card_title = match overlay.title.as_deref().and_then(crate::input::sanitize_fork_title) {
+                Some(title) => format!("Fork session · {title}"),
+                None => "Fork session".to_string(),
+            };
+            card_body_lines = fork_overlay::render(inner_w);
+            let n = card_body_lines.len();
+            card_layout = Some(layout_card(screen.card, 0, n, 0, 0));
+            card_selected = Some(selected);
+        } else if let Some(overlay) = self
+            .overlays
             .rename
             .as_ref()
             .filter(|_| screen.card.height > 0)

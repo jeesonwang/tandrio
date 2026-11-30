@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -839,6 +838,3 @@ async fn no_mcp_config_does_not_start_initialize() {
     let _ = SESSION_STARTUP_DEADLINE_SECS;
     spawned.handle.send(SessionCommand::Shutdown);
 }
-
-#[allow(dead_code)]
-fn _path_type(_cwd: PathBuf) {}

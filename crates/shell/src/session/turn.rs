@@ -682,9 +682,6 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
-#[allow(dead_code)]
-pub(crate) type ExecEnv = TurnExecution;
-
 pub(crate) struct TurnStart {
     pub request: TurnRequest,
     pub persisted_prompt_index: Option<u64>,
@@ -3882,12 +3879,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let budget_end = timeout(Duration::from_secs(10), async {
+        let budget_end = timeout(Duration::from_secs(30), async {
             loop {
-                if let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = ev3.recv().await {
-                    if prompt_id == "turn-budget" {
+                match ev3.recv().await {
+                    Some(SessionEvent::TurnEnded { prompt_id, outcome })
+                        if prompt_id == "turn-budget" =>
+                    {
                         break outcome;
                     }
+                    Some(_) => {}
+                    None => panic!("event channel closed before TurnEnded"),
                 }
             }
         })

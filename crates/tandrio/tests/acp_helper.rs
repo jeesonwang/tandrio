@@ -562,19 +562,26 @@ fn cleanup_does_not_open_replaced_pid() {
 
     let root_for_reap = root.clone();
     let token_for_reap = token.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let reap = thread::spawn(move || {
         // Not a live pid. The signal path must not open `pid` before kill.
         helper_reap_recorded_job(&root_for_reap, &token_for_reap, i32::MAX);
+        let _ = done_tx.send(());
     });
 
     let started = Instant::now();
     let mut opened = false;
-    while started.elapsed() < Duration::from_millis(400) {
+    let mut finished = false;
+    while started.elapsed() < Duration::from_secs(2) {
         if pid_reader_waiting(&pid_path) {
             opened = true;
             break;
         }
-        if reap.is_finished() {
+        if matches!(
+            done_rx.try_recv(),
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ) {
+            finished = true;
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -582,6 +589,11 @@ fn cleanup_does_not_open_replaced_pid() {
     if opened {
         let _ = reap.join();
         panic!("cleanup opened the replaced pid file");
+    }
+    if !finished {
+        let _ = pid_reader_waiting(&pid_path);
+        let _ = reap.join();
+        panic!("recorded cleanup timed out");
     }
     reap.join().expect("cleanup");
     assert!(

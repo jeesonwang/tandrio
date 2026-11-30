@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tools::AtomicPermission;
 
 use super::*;
-use crate::session_ui::session_ops::{host_session_factory, wait_cancel_ack};
+use crate::session_ui::session_ops::{host_session_factory, wait_cancel_ack, SessionOpenTarget};
 use crate::tui::NullView;
 use crate::{load_config_from_path, session_wiring_from_app_config, Cli, EnvSnapshot};
 
@@ -103,6 +103,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
         None,
         wiring.clone(),
         Arc::new(AtomicU8::new(60)),
+        Vec::new(),
     );
     let handle = AgentHost::new_session(
         tmp.path().to_path_buf(),
@@ -167,7 +168,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
         unselected.reload_spec.credential_refs,
         before.creation_config.credential_refs
     );
-    let mut unselected_new = timeout(Duration::from_secs(5), factory(None))
+    let mut unselected_new = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
         .await
         .unwrap()
         .unwrap();
@@ -253,7 +254,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     ));
 
     // `/new` consumes the same captured factory after the parent is replaced.
-    let mut created = timeout(Duration::from_secs(5), factory(None))
+    let mut created = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
         .await
         .unwrap()
         .unwrap();
@@ -421,6 +422,7 @@ command = "/original-mcp-command"
         None,
         wiring.clone(),
         Arc::new(AtomicU8::new(60)),
+        Vec::new(),
     );
     let handle = AgentHost::new_session(
         tmp.path().to_path_buf(),
@@ -500,7 +502,7 @@ command = "/original-mcp-command"
         "/model changes provider routes while the existing MCP runtime stays in effect"
     );
     assert_ne!(rebound.reload_spec.mcp, updated_cfg.subagent_origins().mcp);
-    let mut fresh = timeout(Duration::from_secs(5), factory(None))
+    let mut fresh = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
         .await
         .unwrap()
         .unwrap();

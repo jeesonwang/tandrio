@@ -82,7 +82,7 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
             prompt_text: String::new(),
             generation: 1,
         });
-        v.overlay(OverlayCommand::Open(open));
+        v.overlay(OverlayCommand::Open(open.clone()));
         v.draw().unwrap();
         let layout = v.geometry.card_layout.as_ref().expect("operation window");
         assert_eq!(layout.outer.y, (v.height - layout.outer.height) / 2);
@@ -96,18 +96,45 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
             .row_hits
             .iter()
             .all(|(_, hit)| layout.outer.contains(Position::new(hit.x, hit.y))));
-        let selected = layout.row_hits.last().cloned();
-        if let Some((idx, hit)) = selected {
-            v.handle_crossterm(mouse_down(hit.x, hit.y));
-            if let Some(state) = v.overlays.model.as_ref() {
+        match open {
+            OverlayOpen::Rename { .. } => {
+                assert_eq!(layout.row_hits.len(), 1);
+                let (idx, hit) = layout.row_hits[0];
+                assert_eq!(idx, 0);
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                assert!(v.overlays.rename.is_some(), "rename overlay stays open");
+            }
+            OverlayOpen::Model { .. } => {
+                let (idx, hit) = layout
+                    .row_hits
+                    .last()
+                    .cloned()
+                    .expect("model overlay must expose row_hits");
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                let state = v.overlays.model.as_ref().expect("model overlay stays open");
                 assert_eq!(state.selected, idx);
             }
-            if let Some(state) = v.overlays.effort.as_ref() {
+            OverlayOpen::Effort { .. } => {
+                let (idx, hit) = layout
+                    .row_hits
+                    .last()
+                    .cloned()
+                    .expect("effort overlay must expose row_hits");
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                let state = v.overlays.effort.as_ref().expect("effort overlay stays open");
                 assert_eq!(state.selected, idx);
             }
-            if let Some(state) = v.overlays.copy.as_ref() {
+            OverlayOpen::Copy { .. } => {
+                let (idx, hit) = layout
+                    .row_hits
+                    .last()
+                    .cloned()
+                    .expect("copy overlay must expose row_hits");
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                let state = v.overlays.copy.as_ref().expect("copy overlay stays open");
                 assert_eq!(state.selected, idx);
             }
+            other => panic!("unexpected overlay variant in loop: {other:?}"),
         }
         v.handle_crossterm(key_code(KeyCode::Esc));
         v.draw().unwrap();

@@ -186,16 +186,6 @@ pub fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_con
     }
 }
 
-pub fn estimate_items_tokens_excluding(
-    items: &[ConversationItem],
-    excluded_indexes: &std::collections::BTreeSet<u64>,
-) -> u64 {
-    estimate_items_tokens(&crate::model_context::omit_excluded_turns(
-        items,
-        excluded_indexes,
-    ))
-}
-
 fn delta_outside_exclusion(
     items: &[ConversationItem],
     anchor: usize,

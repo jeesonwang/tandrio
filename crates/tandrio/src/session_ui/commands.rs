@@ -32,9 +32,10 @@ use super::overlay_build::{
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, dismiss_delete_overlay, handle_exit_with_warnings, reject_compact_message,
+    cancellable_busy, dismiss_delete_overlay, handle_exit_with_warnings,
+    has_active_or_pending_background_tasks, reject_compact_message, reject_fork_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
-    session_busy, session_is_empty, start_rewind, SessionReplaceRequest,
+    session_busy, session_is_empty, start_fork_replace, start_rewind, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -449,6 +450,72 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::Resume) => {
                 open_session_picker(view, &self.handle.session_path());
             }
+            ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
+                let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
+                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
+                    view.system(
+                        reject_fork_message(
+                            self.compact_rx.is_some(),
+                            self.rewind_rx.is_some(),
+                            tasks_busy,
+                        ),
+                        SystemKind::Error,
+                    );
+                    return None;
+                }
+                if session_is_empty(&self.handle).await {
+                    view.system("cannot fork an empty session", SystemKind::Error);
+                    return None;
+                }
+                let cwd = self.handle.cwd();
+                let in_git =
+                    tokio::task::spawn_blocking(move || crate::worktree::is_git_repo(&cwd))
+                        .await
+                        .unwrap_or(false);
+                match worktree {
+                    Some(true) if !in_git => {
+                        view.system(
+                            "cannot create worktree: not in a git repository",
+                            SystemKind::Error,
+                        );
+                    }
+                    Some(wt) => {
+                        start_fork_replace(
+                            &self.handle,
+                            wt,
+                            title,
+                            &self.factory,
+                            &mut self.replace_phase,
+                            view,
+                        );
+                    }
+                    None if !in_git => {
+                        start_fork_replace(
+                            &self.handle,
+                            false,
+                            title,
+                            &self.factory,
+                            &mut self.replace_phase,
+                            view,
+                        );
+                    }
+                    None => {
+                        if view.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+                            title: title.clone(),
+                        })) == OverlayAck::Unhosted
+                        {
+                            start_fork_replace(
+                                &self.handle,
+                                false,
+                                title,
+                                &self.factory,
+                                &mut self.replace_phase,
+                                view,
+                            );
+                        }
+                    }
+                }
+            }
             ParsedInput::Slash(SlashCommand::Compact { focus }) => {
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
@@ -512,8 +579,10 @@ impl SessionRuntime {
                 request_session_replace(
                     SessionReplaceRequest {
                         operation: UiOperation::ClearingSession,
+                        cwd: Some(self.handle.cwd()),
                         resume_path: None,
                         abandon_path: None,
+                        post_replace: super::session_ops::PostReplaceAction::None,
                     },
                     &self.handle,
                     &self.queue,

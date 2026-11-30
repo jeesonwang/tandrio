@@ -726,13 +726,7 @@ impl SessionActor {
                 (None, None, None)
             };
         self.hub.parent_input.set_pending(parent_input_pending);
-        self.hub.admission.set_queue(
-            running_prompt_id,
-            running_key,
-            parent_input_pending,
-            !self.queued.is_empty(),
-            mirror,
-        );
+        self.hub.admission.set_queue(running_key, mirror);
         let previews = queued.iter().map(|row| row.preview.clone()).collect();
         *self
             .hub
@@ -2543,9 +2537,7 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
-        self.hub
-            .admission
-            .note_prompt_started(&prompt_id, mirror_hold);
+        self.hub.admission.note_prompt_started(mirror_hold);
         if let Some(hook) = self
             .hub
             .prompt_started
@@ -2709,9 +2701,7 @@ impl SessionActor {
                 return false;
             }
         };
-        self.hub
-            .admission
-            .note_prompt_started(&prompt_id, mirror_hold);
+        self.hub.admission.note_prompt_started(mirror_hold);
         if let Some(hook) = self
             .hub
             .prompt_started

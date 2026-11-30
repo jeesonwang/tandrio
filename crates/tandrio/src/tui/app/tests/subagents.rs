@@ -4074,6 +4074,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
         guard: UninstalledHandleGuard::capture(new_handle),
         events: dummy_rx,
         items: snap_items,
+        worktree_root: None,
     };
 
     let mut view = TuiView::headless_for_test(100, 24);

@@ -3221,7 +3221,7 @@ pub(crate) fn session_policy_for_workspace(
     })
 }
 
-fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+pub(crate) fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
     let cwd = canonicalize_nearest_existing(cwd)
         .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
     roots
@@ -4419,10 +4419,9 @@ id = "gpt-5"
 
     #[test]
     fn provider_catalog_tandrio_api_key_is_not_copied_to_named_provider() {
-        let catalog = with_provider_catalog_env("TANDRIO_API_KEY", "env-secret", || {
-            load_provider_catalog(
-                Some(
-                    r#"
+        let catalog = load_provider_catalog_with_key(
+            Some(
+                r#"
 [[providers]]
 id = "openai"
 base_url = "https://api.openai.com/v1"
@@ -4430,11 +4429,12 @@ base_url = "https://api.openai.com/v1"
 [[providers.models]]
 id = "gpt-5"
 "#,
-                ),
-                "gpt-5",
-            )
-            .unwrap()
-        });
+            ),
+            "gpt-5",
+            Some("env-secret".into()),
+            CredentialPolicy::RequireCredentials,
+        )
+        .unwrap();
         assert!(catalog
             .providers
             .iter()
@@ -4462,9 +4462,13 @@ id = "gpt-5"
 
     #[test]
     fn provider_catalog_tandrio_api_key_fills_implicit_default() {
-        let catalog = with_provider_catalog_env("TANDRIO_API_KEY", "env-secret", || {
-            load_provider_catalog(None, "gpt-5").unwrap()
-        });
+        let catalog = load_provider_catalog_with_key(
+            None,
+            "gpt-5",
+            Some("env-secret".into()),
+            CredentialPolicy::RequireCredentials,
+        )
+        .unwrap();
         assert_eq!(catalog.providers.len(), 1);
         assert_eq!(catalog.providers[0].route_name, "default");
         assert_eq!(catalog.providers[0].api_key.as_deref(), Some("env-secret"));

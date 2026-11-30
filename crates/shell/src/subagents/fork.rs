@@ -438,7 +438,7 @@ pub(crate) struct ChildBridgeOverrides {
     pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn build_child_tool_bridge_and_agent(
     config: &ChildSessionConfig,
     file_op_lock: FileOpLock,
@@ -546,7 +546,7 @@ pub(crate) fn preview_child_agent_surface_with(
 
 /// Builds a preview `ToolBridge` + `Agent` to compute the child's exact system prompt,
 /// `<environment_context>`, and `ToolSpec` definitions before `spawn_forked`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn preview_child_agent_surface(
     config: &ChildSessionConfig,
     agent_path: &str,
@@ -583,6 +583,8 @@ pub fn build_child_initial_items(
     .map(|(items, _)| items)
 }
 
+pub(crate) type ForkedHistoryItems = (Vec<ConversationItem>, Vec<(usize, usize)>);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_child_initial_items_with_rows(
     child_system_prompt: String,
@@ -594,7 +596,7 @@ pub(crate) fn build_child_initial_items_with_rows(
     fork_turns: ForkTurns,
     parent_items: &[ConversationItem],
     parent_is_mid_turn: bool,
-) -> Result<(Vec<ConversationItem>, Vec<(usize, usize)>), SubagentError> {
+) -> Result<ForkedHistoryItems, SubagentError> {
     let mut items = vec![
         ConversationItem::system(child_system_prompt),
         ConversationItem::user(child_env_context),
@@ -648,7 +650,7 @@ pub fn items_have_path_images(items: &[ConversationItem]) -> bool {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn copy_inherited_images_nofollow(
     items: &mut [ConversationItem],
     parent_session_path: &Path,

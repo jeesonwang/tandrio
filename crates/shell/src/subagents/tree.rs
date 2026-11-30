@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +11,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
     AgentInterruptResult, AgentListRow, AgentMessageMode, AgentPath, AgentSendResult,
-    AgentSnapshot, AgentSpawnResult, AgentStatus, ForkTurns, PathError, SubagentError, ToolScope,
+    AgentSnapshot, AgentSpawnResult, AgentStatus, ForkTurns, PathError, SubagentError,
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
@@ -57,7 +55,6 @@ pub struct TreeNode {
     pub task_name: String,
     pub role_name: String,
     pub fork_turns: ForkTurns,
-    pub effective_tool_scope: ToolScope,
     pub status: AgentStatus,
     pub resumable: bool,
     pub history_only: bool,
@@ -97,7 +94,6 @@ impl TreeNode {
             task_name: "root".to_string(),
             role_name: "default".to_string(),
             fork_turns: ForkTurns::All,
-            effective_tool_scope: ToolScope::All,
             status: AgentStatus::Completed,
             resumable: true,
             history_only: false,
@@ -136,7 +132,6 @@ impl TreeNode {
         task_name: String,
         role_name: String,
         fork_turns: ForkTurns,
-        effective_tool_scope: ToolScope,
     ) -> Self {
         Self {
             root_session_id,
@@ -146,7 +141,6 @@ impl TreeNode {
             task_name,
             role_name,
             fork_turns,
-            effective_tool_scope,
             status: AgentStatus::PendingInit,
             resumable: false,
             history_only: false,
@@ -185,7 +179,6 @@ impl TreeNode {
             task_name: record.task_name.clone(),
             role_name: record.role_name.clone(),
             fork_turns: record.fork_turns,
-            effective_tool_scope: record.creation_config.effective_tool_scope.clone(),
             status: record.status,
             resumable: record.resumable,
             history_only: record.history_only,
@@ -255,13 +248,10 @@ pub struct ResidentRuntime {
     pub permission_waiting_count: Arc<AtomicUsize>,
     pub stopping: bool,
     pub stop_failed: bool,
-    pub stop_rx: watch::Receiver<bool>,
-    stop_tx: watch::Sender<bool>,
 }
 
 impl ResidentRuntime {
     pub fn new(runtime_gen: u64) -> Self {
-        let (stop_tx, stop_rx) = watch::channel(false);
         Self {
             runtime_gen,
             residency_gate: Arc::new(RwLock::new(())),
@@ -269,14 +259,11 @@ impl ResidentRuntime {
             permission_waiting_count: Arc::new(AtomicUsize::new(0)),
             stopping: false,
             stop_failed: false,
-            stop_rx,
-            stop_tx,
         }
     }
 
     pub fn mark_stopping(&mut self) {
         self.stopping = true;
-        let _ = self.stop_tx.send(true);
     }
 
     pub fn mark_stop_failed(&mut self) {
@@ -349,7 +336,6 @@ pub enum OpFingerprint {
         caller_session_id: String,
         target: String,
     },
-    Custom(String),
 }
 
 impl OpFingerprint {
@@ -475,14 +461,6 @@ pub struct OpGuard {
 }
 
 impl OpGuard {
-    pub fn key(&self) -> &IdempotencyKey {
-        &self.key
-    }
-
-    pub fn attempt_id(&self) -> u64 {
-        self.attempt_id
-    }
-
     pub fn commit(mut self, result: CachedOpResult) {
         let tree = Arc::clone(&self.tree);
         let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -558,6 +536,7 @@ impl PathReservationGuard {
         &self.canonical_path
     }
 
+    #[cfg(test)]
     pub fn commit(mut self, session_id: String) -> Result<(), SubagentError> {
         let tree = Arc::clone(&self.tree);
         let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -630,16 +609,6 @@ impl ResidencySlotGuard {
         self.reserved_slots.fetch_sub(1, Ordering::SeqCst);
         tree.runtimes_by_session.insert(session_id, runtime);
         Ok(())
-    }
-
-    pub fn commit_shared(
-        self,
-        tree: &Arc<Mutex<TreeState>>,
-        session_id: String,
-        runtime: ResidentRuntime,
-    ) -> Result<(), SubagentError> {
-        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
-        self.commit(&mut guard, session_id, runtime)
     }
 }
 
@@ -747,6 +716,7 @@ impl ExecutionPool {
         })
     }
 
+    #[cfg(test)]
     fn active_count(&self) -> usize {
         self.inner
             .lock()
@@ -1029,6 +999,7 @@ impl TreeState {
         }
     }
 
+    #[cfg(test)]
     pub fn new_shared(
         root_session_id: impl Into<String>,
         max_resident_subagents: usize,
@@ -1041,14 +1012,6 @@ impl TreeState {
 
     pub fn root_session_id(&self) -> &str {
         &self.root_session_id
-    }
-
-    pub fn max_resident_subagents(&self) -> usize {
-        self.max_resident_subagents
-    }
-
-    pub fn max_active_turns(&self) -> usize {
-        1usize.saturating_add(self.max_resident_subagents)
     }
 
     pub fn reserved_slots(&self) -> usize {
@@ -1104,16 +1067,13 @@ impl TreeState {
             .count()
     }
 
+    #[cfg(test)]
     pub fn active_turn_count(&self) -> usize {
         self.execution_pool.active_count()
     }
 
     pub fn admission_mode(&self) -> AdmissionMode {
         self.admission_mode
-    }
-
-    pub fn set_admission_mode(&mut self, mode: AdmissionMode) {
-        self.admission_mode = mode;
     }
 
     pub fn enter_admission_barrier(&mut self) -> bool {
@@ -1283,6 +1243,7 @@ impl TreeState {
         candidates
     }
 
+    #[cfg(test)]
     pub fn pick_eviction_victim(
         &self,
         excluded_session_ids: &HashSet<String>,
@@ -2015,7 +1976,7 @@ mod tests {
 
     use protocol::{AgentMessageDraft, AgentMessageKind, AgentTurnStatus};
     use tools::{
-        AgentMessageMode, AgentSpawnResult, AgentStatus, ForkTurns, SubagentError, ToolScope,
+        AgentMessageMode, AgentSpawnResult, AgentStatus, ForkTurns, SubagentError,
     };
 
     use super::{
@@ -2056,7 +2017,6 @@ mod tests {
             task_name.to_string(),
             "default".to_string(),
             ForkTurns::All,
-            ToolScope::All,
         );
         node.status = status;
         node.last_used_seq = lru_seq;
@@ -2184,7 +2144,6 @@ mod tests {
             "build".to_string(),
             "default".to_string(),
             ForkTurns::All,
-            ToolScope::All,
         );
         node.status = AgentStatus::PendingInit;
         tree.path_to_session.insert(
@@ -2449,7 +2408,6 @@ mod tests {
                 name,
                 "default".to_string(),
                 ForkTurns::All,
-                ToolScope::All,
             );
             n.status = AgentStatus::Completed;
             deep_tree
@@ -2655,7 +2613,6 @@ mod tests {
             "build".to_string(),
             "default".to_string(),
             ForkTurns::All,
-            ToolScope::All,
         );
         node.status = AgentStatus::PendingInit;
         tree.path_to_session.insert(
@@ -2775,7 +2732,6 @@ mod tests {
             "c1".into(),
             "worker".into(),
             ForkTurns::None,
-            tools::ToolScope::All,
         );
         child.status = AgentStatus::Running;
         let msg_id = "m-unconsumed".to_string();

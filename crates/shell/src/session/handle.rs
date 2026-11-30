@@ -1979,7 +1979,7 @@ impl SessionHandle {
     }
 
     /// Capture the real actor owner; the snapshot barrier holds its safe point.
-    pub(crate) fn fork_handle(&self) -> Result<crate::fork::ForkHandle, String> {
+    pub fn fork_handle(&self) -> Result<crate::fork::ForkHandle, String> {
         Ok(crate::fork::ForkHandle {
             path: self.session_path.clone(),
             cmd: self.cmd_tx.clone(),
@@ -1995,14 +1995,9 @@ impl SessionHandle {
         transactions: chat::SessionTransactions,
         target: chat::SessionDescriptor,
     ) -> Result<chat::ForkedSession, String> {
-        let children = self.fork_tree(transactions.content_budget()).await?;
-        let owner = self.fork_handle()?;
-        let _actor = owner.freeze_actor().await?;
-        owner
-            .chat
-            .fork_with_children(transactions, target, children)
+        self.fork_handle()?
+            .fork_history(transactions, target)
             .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn prepare_delete(&self) -> Result<chat::DeleteGuard, String> {

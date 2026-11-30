@@ -21,7 +21,6 @@ fn syntax_theme() -> &'static Theme {
     THEME.get_or_init(build_syntax_theme)
 }
 
-#[allow(dead_code)]
 pub fn highlight_bash(source: &str) -> Vec<MdSpan> {
     let Some(syntax) = syntax_set().find_syntax_by_extension("sh") else {
         return plain_fallback(source);
@@ -32,7 +31,7 @@ pub fn highlight_bash(source: &str) -> Vec<MdSpan> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn highlight_file_line(path: impl AsRef<Path>, text: &str) -> Vec<MdSpan> {
     let syntax = syntax_for_file(syntax_set(), path.as_ref());
     highlight_with(syntax, text).unwrap_or_else(|| plain_fallback(text))

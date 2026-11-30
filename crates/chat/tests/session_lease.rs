@@ -29,17 +29,47 @@ fn foreign_probe(path: &Path, op: &str) -> Result<(), String> {
     }
 }
 
-fn hold_probe(path: &Path, op: &str, ready: &Path) -> std::process::Child {
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "lease_process_probe", "--test-threads=1"])
-        .env("CHAT_SESSION_LEASE_PROBE", path)
-        .env("CHAT_SESSION_LEASE_OP", op)
-        .env("CHAT_SESSION_LEASE_READY", ready)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn wait_within(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                panic!("probe child did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn hold_probe(path: &Path, op: &str, ready: &Path) -> ChildGuard {
+    ChildGuard(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lease_process_probe", "--test-threads=1"])
+            .env("CHAT_SESSION_LEASE_PROBE", path)
+            .env("CHAT_SESSION_LEASE_OP", op)
+            .env("CHAT_SESSION_LEASE_READY", ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 fn wait_ready(ready: &Path) {
@@ -73,7 +103,11 @@ fn lease_process_probe() {
                 let ready = ready.expect("ready path");
                 fs::write(&ready, b"ready").unwrap();
                 let release = ready.with_extension("release");
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 while !release.exists() {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 0
@@ -96,7 +130,11 @@ fn lease_process_probe() {
                         if let Some(ready) = &ready {
                             fs::write(ready, b"ready").unwrap();
                             let release = ready.with_extension("release");
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                             while !release.exists() {
+                                if tokio::time::Instant::now() >= deadline {
+                                    break;
+                                }
                                 tokio::time::sleep(Duration::from_millis(20)).await;
                             }
                         }
@@ -316,7 +354,7 @@ fn lease_released_after_normal_and_killed_process() {
     let release = ready.with_extension("release");
     let mut release_file = fs::File::create(&release).unwrap();
     writeln!(release_file, "go").unwrap();
-    let status = child.wait().unwrap();
+    let status = child.wait_within(Duration::from_secs(5));
     assert!(status.success(), "{status:?}");
     let recovered = SessionWriteLease::acquire(&path);
     assert!(recovered.is_ok());
@@ -325,8 +363,8 @@ fn lease_released_after_normal_and_killed_process() {
     let ready = dir.path().join("ready-kill");
     let mut child = hold_probe(&path, "acquire_hold", &ready);
     wait_ready(&ready);
-    child.kill().unwrap();
-    let status = child.wait().unwrap();
+    child.0.kill().unwrap();
+    let status = child.wait_within(Duration::from_secs(5));
     assert!(!status.success(), "{status:?}");
     assert!(SessionWriteLease::acquire(&path).is_ok());
 }

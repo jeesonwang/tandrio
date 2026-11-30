@@ -542,6 +542,7 @@ fn ui_operation_style(kind: UiOperation) -> ((u8, u8, u8), String, bool) {
     match kind {
         UiOperation::LoadingSession => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
         UiOperation::ClearingSession => (WRITING, "Clearing session…".to_string(), false),
+        UiOperation::ForkingSession => (ACCENT_PRIMARY, "Forking session…".to_string(), false),
     }
 }
 

@@ -263,7 +263,7 @@ impl TranscriptModel {
         self.entries.iter().find(|entry| entry.id() == id)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn entry_index(&self, id: EntryId) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id() == id)
     }

@@ -16,6 +16,36 @@ fn server_bin() -> std::path::PathBuf {
     mcp::fixture_server_bin()
 }
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    entries: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    async fn set(key: &str, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self {
+            _lock: lock,
+            entries: vec![(key.to_string(), previous)],
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in self.entries.drain(..).rev() {
+            match previous {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+    }
+}
+
 async fn cancel_hang(client: &McpClient) -> McpError {
     let cancel = CancellationToken::new();
     let hang = client.call("hang", serde_json::json!({}), cancel.clone());
@@ -200,7 +230,7 @@ async fn reject_illegal_env_before_start() {
         .insert("CALL_LOG".into(), log.display().to_string());
     config.env.insert("TOKEN".into(), "env-secret-value".into());
     config.env_vars.push("TOKEN".into());
-    std::env::set_var("TOKEN", "from-process");
+    let _env_guard = EnvGuard::set("TOKEN", "from-process").await;
     let err = McpClient::connect_scoped(
         config,
         std::env::temp_dir(),
@@ -209,7 +239,7 @@ async fn reject_illegal_env_before_start() {
     )
     .await
     .expect_err("duplicate env");
-    std::env::remove_var("TOKEN");
+    drop(_env_guard);
     assert!(matches!(err, McpError::Config(_)), "{err}");
     assert!(!err.to_string().contains("env-secret-value"));
     assert!(

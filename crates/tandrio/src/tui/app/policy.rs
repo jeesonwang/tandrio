@@ -15,6 +15,7 @@ impl TuiView {
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
+            || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
     }
@@ -35,6 +36,7 @@ impl TuiView {
         self.permission.is_none()
             && (self.overlays.model.is_some()
                 || self.overlays.effort.is_some()
+                || self.overlays.fork.is_some()
                 || self.overlays.copy.is_some()
                 || self.overlays.rename.is_some())
     }

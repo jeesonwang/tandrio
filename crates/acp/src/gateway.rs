@@ -55,10 +55,7 @@ pub struct AcpServerOptions {
 
 enum Phase {
     New,
-    Ready {
-        #[allow(dead_code)]
-        flavor: ProtocolFlavor,
-    },
+    Ready { flavor: ProtocolFlavor },
     Closed,
 }
 
@@ -88,8 +85,6 @@ pub(crate) struct GatewayInner {
     pub lifecycle: SessionLifecycleService,
     pub mcp_registry: crate::AcpMcpRegistry,
     pub content: Arc<ContentBudget>,
-    #[allow(dead_code)]
-    pub storage: SessionStorageLayout,
     pub workspace: WorkspaceProfile,
     pub shutdown: CancellationToken,
     #[cfg(all(test, feature = "test-local-accepted"))]
@@ -219,7 +214,7 @@ impl Gateway {
         };
         let lifecycle = SessionLifecycleService::from_factory(
             factory,
-            options.storage.clone(),
+            options.storage,
             Arc::clone(&resources),
             options.limits,
             links,
@@ -234,7 +229,6 @@ impl Gateway {
             lifecycle,
             mcp_registry,
             content,
-            storage: options.storage,
             workspace: options.workspace,
             shutdown: options.shutdown.clone(),
             #[cfg(all(test, feature = "test-local-accepted"))]

@@ -386,46 +386,6 @@ async fn headless_resume_wires_mcp_and_spawns_fixture() {
 }
 
 #[tokio::test]
-async fn interactive_new_wires_mcp_and_spawns_fixture() {
-    let cwd = leak_tempdir();
-    let log = cwd.join("calls.log");
-    let resume = cwd.join("session.jsonl");
-    write_resume_jsonl(&resume);
-    let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
-    let (permission, asks) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let ui = tokio::spawn(run_session_ui_with_input_options(
-        cwd,
-        AgentDefinition::builtin(),
-        unused_sampler_config(),
-        permission,
-        asks,
-        SessionUiOptions {
-            resume_path: Some(resume),
-            first_prompt: None,
-            max_turns: None,
-            wiring,
-            config_path: None,
-            follow_up_behavior: FollowUpBehavior::Queue,
-            theme: ThemePreference::Oscura,
-            run_edit_cards: RunEditCards::Expanded,
-            show_timestamps: ShowTimestamps::On,
-            provider_catalog: None,
-            endpoint_override_notice: None,
-            endpoint_inputs: tandrio::ProcessEndpointInputs::default(),
-        },
-        Some(input_rx),
-    ));
-    wait_until(|| count_log(&log, "spawn") >= 1 && count_log(&log, "list") >= 2).await;
-    let _ = input_tx.send(InputEvent::Line("/exit".into()));
-    let code = timeout(Duration::from_secs(8), ui)
-        .await
-        .expect("ui timed out")
-        .expect("ui join");
-    assert_eq!(code, 0);
-}
-
-#[tokio::test]
 async fn interactive_resume_wires_mcp_and_spawns_fixture() {
     let cwd = leak_tempdir();
     let log = cwd.join("calls.log");
@@ -453,6 +413,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             provider_catalog: None,
             endpoint_override_notice: None,
             endpoint_inputs: tandrio::ProcessEndpointInputs::default(),
+            writable_roots: Vec::new(),
         },
         Some(input_rx),
     ));

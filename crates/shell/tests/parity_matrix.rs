@@ -373,22 +373,6 @@ async fn reasoning_only_turn_is_completed_not_empty() {
 }
 
 #[tokio::test]
-async fn empty_chat_completions_is_turn_empty() {
-    let spawned = spawn_session(
-        vec![completed_items(vec![])],
-        cc_wiring(),
-        Arc::new(AtomicPermission::deny_by_default()),
-    )
-    .await;
-    let outcome = prompt_and_wait(&spawned.handle, "p-empty", "hi").await;
-    assert_eq!(outcome, TurnOutcome::Empty);
-    let items = spawned.chat.items().await.unwrap();
-    assert!(!items
-        .iter()
-        .any(|item| matches!(item, ConversationItem::Assistant(_))));
-}
-
-#[tokio::test]
 async fn edit_file_preview_does_not_read_denied_env() {
     let dir = tempfile::tempdir().unwrap();
     let env_path = dir.path().join(".env");

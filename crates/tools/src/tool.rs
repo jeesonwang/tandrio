@@ -308,11 +308,6 @@ impl ToolContext {
         self
     }
 
-    pub fn with_snapshot(mut self, snapshot: Option<Arc<dyn SnapshotObserver>>) -> Self {
-        self.snapshot = snapshot;
-        self
-    }
-
     pub fn with_image_store(mut self, image_store: Arc<dyn ImageStore>) -> Self {
         self.image_store = Some(image_store);
         self
@@ -330,11 +325,6 @@ impl ToolContext {
 
     pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
         self.call_id = Some(call_id.into());
-        self
-    }
-
-    pub fn with_opt_call_id(mut self, call_id: Option<String>) -> Self {
-        self.call_id = call_id;
         self
     }
 
@@ -390,13 +380,6 @@ impl ToolContext {
             Err(err) if err.kind() == std::io::ErrorKind::Unsupported => File::open(path),
             other => other,
         }
-    }
-
-    pub fn read_to_string_guarded(&self, path: &Path) -> std::io::Result<String> {
-        let mut file = self.open_guarded(path)?;
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut file, &mut buf)?;
-        Ok(buf)
     }
 
     fn has_path_guard(&self) -> bool {
@@ -693,7 +676,7 @@ struct LocalToolFiles {
 
 impl LocalToolFiles {
     /// Conditional creation always walks from an authorized root without following links.
-    fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), BackendError> {
+    fn create_target(&self, path: &PathIdentity) -> Result<(PathBuf, PathBuf), Box<BackendError>> {
         let logical = &path.logical_path;
         let expected = path.verified.as_str();
         let target = match &self.write_guard {
@@ -711,10 +694,14 @@ impl LocalToolFiles {
             ),
         };
         let (root, target) = target.ok_or_else(|| {
-            BackendError::denied("path is outside workspace roots or its resolved entry changed")
+            Box::new(BackendError::denied(
+                "path is outside workspace roots or its resolved entry changed",
+            ))
         })?;
         if let Some(guard) = &self.write_guard {
-            guard.check_create(&target).map_err(BackendError::denied)?;
+            guard
+                .check_create(&target)
+                .map_err(|msg| Box::new(BackendError::denied(msg)))?;
         }
         Ok((root, target))
     }

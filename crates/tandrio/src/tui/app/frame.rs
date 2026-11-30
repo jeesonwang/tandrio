@@ -70,6 +70,7 @@ impl TuiView {
             status_rows,
             model_rows,
             effort_rows,
+            fork_rows,
             rename_rows,
             rewind_rows,
             delete_rows,
@@ -94,6 +95,7 @@ impl TuiView {
             .max(status_rows)
             .max(model_rows)
             .max(effort_rows)
+            .max(fork_rows)
             .max(rename_rows)
             .max(mention_rows);
         let card_footer_rows = self

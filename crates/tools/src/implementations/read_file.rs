@@ -1,6 +1,4 @@
 #[cfg(test)]
-use std::fs::File;
-#[cfg(test)]
 use std::io::Read;
 
 use async_trait::async_trait;
@@ -249,51 +247,6 @@ fn image_success(
 }
 
 const IMAGE_MAGIC_LEN: usize = 12;
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) enum ApprovedFile {
-    Image(Vec<u8>),
-    Text { prefix: Vec<u8>, file: File },
-}
-
-/// Sniff `file` and keep reading that same handle. The prefix already consumed
-/// stays in the result, so a FIFO does not need `seek`.
-#[cfg(test)]
-pub(crate) fn read_approved_file(mut file: File) -> std::io::Result<ApprovedFile> {
-    let mut magic = [0u8; IMAGE_MAGIC_LEN];
-    let read_len = read_prefix(&mut file, &mut magic)?;
-    let prefix = magic[..read_len].to_vec();
-    if image_magic(&prefix) {
-        let rest_cap = (protocol::MAX_RAW_IMAGE_BYTES + 1).saturating_sub(prefix.len());
-        let mut bytes = prefix;
-        bytes.extend(read_limited(&mut file, rest_cap)?);
-        return Ok(ApprovedFile::Image(bytes));
-    }
-    Ok(ApprovedFile::Text { prefix, file })
-}
-
-#[cfg(test)]
-fn read_prefix(file: &mut File, magic: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0usize;
-    while filled < magic.len() {
-        match file.read(&mut magic[filled..]) {
-            Ok(0) => return Ok(filled),
-            Ok(count) => filled += count,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(filled)
-}
-
-#[cfg(test)]
-fn read_limited(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
-    let mut limited = file.take(max_len as u64);
-    let mut bytes = Vec::new();
-    limited.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
 
 fn image_magic(input: &[u8]) -> bool {
     if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -1009,8 +962,6 @@ mod tests {
 
     use protocol::ImageRef;
 
-    use crate::tool::ImageStore;
-
     const TINY_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
@@ -1249,21 +1200,32 @@ mod tests {
 
         let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
         let path = crate::paths::resolve_path(&ctx.cwd, "link/pic.png");
-        let file = ctx.open_guarded(&path).unwrap();
+        let mut file = ctx.open_guarded(&path).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&decoy, &link).unwrap();
 
-        let approved = read_approved_file(file).unwrap();
-        let ApprovedFile::Image(bytes) = approved else {
-            panic!("approved handle should still be the original image");
-        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, TINY_PNG);
 
-        let fitted = protocol::fit_image(&bytes).unwrap();
-        let store = SnapshotStore {
-            dir: dir.path().join("session.jsonl.images"),
+        let store_dir = dir.path().join("session.jsonl.images");
+        let tool_ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+            .with_image_store(Arc::new(SnapshotStore { dir: store_dir }));
+        let result = ReadFileTool
+            .run(
+                &tool_ctx,
+                ReadFileArgs {
+                    target_file: "real/pic.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        let ImageRef::Path { path } = &result.images[0] else {
+            panic!("expected path image ref, got {:?}", result.images);
         };
-        let stored = store.store_fitted(&fitted).unwrap();
+        let stored = std::path::PathBuf::from(path);
         assert_eq!(std::fs::read(&stored).unwrap(), TINY_PNG);
         assert_ne!(std::fs::read(decoy.join("pic.png")).unwrap(), TINY_PNG);
         let parent_name = stored

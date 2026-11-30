@@ -45,11 +45,11 @@ mod runtime;
 mod session_ops;
 
 pub(crate) use crate::ui::UiOperation;
-#[allow(unused_imports)]
 pub use crate::ui::{
-    ComposerDraft, InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry,
-    SkillsOverlayItem, Submission,
+    ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission,
 };
+#[cfg(test)]
+pub(crate) use crate::ui::{RewindPick, SkillsOverlayItem};
 pub use shell::{QueuedKind, QueuedPromptView};
 
 #[cfg(test)]
@@ -57,35 +57,29 @@ pub(crate) use commands::{apply_setting_cycle, show_settings};
 pub use event_loop::run_session_loop;
 #[cfg(test)]
 pub(crate) use event_loop::run_session_loop_with_factory;
-#[allow(unused_imports)]
-pub(crate) use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
+use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
 #[cfg(test)]
-pub(crate) use overlay_build::reload_model_catalog;
-#[allow(unused_imports)]
-pub(crate) use overlay_build::show_rewind_report;
-#[allow(unused_imports)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
     model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
-    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, rename_overlay_from,
-    resume_picker_entries, skills_overlay_items, status_overlay_from, toggle_skill_enabled,
+    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
+    rename_overlay_from, resume_picker_entries, rewind_picks_from_items, rewind_preview,
+    show_rewind_report, skills_overlay_items, status_overlay_from, toggle_skill_enabled,
     try_invoke_skill, unknown_skill_parts, SkillReloadContext, SkillToggleContext,
 };
-#[allow(unused_imports)]
-pub use overlay_build::{rewind_picks_from_items, rewind_preview};
-#[allow(unused_imports)]
-pub(crate) use runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
-pub(crate) use session_ops::drop_agent_permission_asks;
-#[allow(unused_imports)]
+pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
+pub(crate) use session_ops::host_session_factory;
+#[cfg(test)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
     bind_view_session_images, confirm_delete, current_agent_should_drop_permissions,
-    drop_agent_permission_asks_for_session, handle_exit_with_warnings, host_session_factory,
-    install_prepared_session, permission_should_drop, queue_permission_ask, reject_compact_message,
-    session_busy, settle_idle_permissions, show_queued_permission, start_session_replace,
-    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
-    SessionReplaceRequest, UninstalledHandleGuard,
+    drop_agent_permission_asks, handle_exit_with_warnings, install_prepared_session,
+    permission_should_drop, queue_permission_ask, reject_compact_message, session_busy,
+    settle_idle_permissions, start_session_replace, PostReplaceAction, PreparedSession,
+    ReplaceBusy, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
+    UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 
@@ -119,41 +113,7 @@ pub struct SessionUiOptions {
     pub provider_catalog: Option<ProviderCatalog>,
     pub endpoint_override_notice: Option<&'static str>,
     pub endpoint_inputs: crate::config::ProcessEndpointInputs,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_session_ui(
-    cwd: PathBuf,
-    definition: AgentDefinition,
-    sampler: SamplerConfig,
-    permission: Arc<InteractivePermission>,
-    asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
-    resume_path: Option<PathBuf>,
-    first_prompt: Option<String>,
-    wiring: SessionWiring,
-) -> i32 {
-    run_session_ui_with_options(
-        cwd,
-        definition,
-        sampler,
-        permission,
-        asks_rx,
-        SessionUiOptions {
-            resume_path,
-            first_prompt,
-            max_turns: None,
-            wiring,
-            config_path: None,
-            follow_up_behavior: FollowUpBehavior::Queue,
-            theme: ThemePreference::Oscura,
-            run_edit_cards: RunEditCards::Expanded,
-            show_timestamps: ShowTimestamps::On,
-            provider_catalog: None,
-            endpoint_override_notice: None,
-            endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
-        },
-    )
-    .await
+    pub writable_roots: Vec<PathBuf>,
 }
 
 pub async fn run_session_ui_with_options(
@@ -199,6 +159,7 @@ pub async fn run_session_ui_with_input(
             provider_catalog: None,
             endpoint_override_notice: None,
             endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
+            writable_roots: Vec::new(),
         },
         input_rx,
     )
@@ -227,6 +188,7 @@ pub async fn run_session_ui_with_input_options(
         provider_catalog,
         endpoint_override_notice,
         endpoint_inputs,
+        writable_roots,
     } = options;
     let mut wiring = wiring;
     let mut route_memory = RouteMemory::install(&mut wiring, &sampler);
@@ -267,6 +229,7 @@ pub async fn run_session_ui_with_input_options(
         max_turns,
         wiring.clone(),
         live_auto_compact_threshold.clone(),
+        writable_roots,
     );
     if let Some(input_rx) = input_rx {
         let mut view = NullView::default();
@@ -405,8 +368,10 @@ mod tests {
     fn sample_replace_request() -> SessionReplaceRequest {
         SessionReplaceRequest {
             operation: UiOperation::ClearingSession,
+            cwd: None,
             resume_path: None,
             abandon_path: None,
+            post_replace: PostReplaceAction::None,
         }
     }
 
@@ -2055,10 +2020,13 @@ id = "gpt-5"
             None,
             wiring,
             Arc::new(AtomicU8::new(85)),
+            Vec::new(),
         );
         memory.set_routes(vec![startup.clone(), beta.clone()], ThinkingLevel::High);
 
-        let mut created = factory(None).await.expect("new session");
+        let mut created = factory(session_ops::SessionOpenTarget::default())
+            .await
+            .expect("new session");
         let thinking = created.items.iter().find_map(|item| match item {
             ConversationItem::Route(route) => route.thinking,
             _ => None,
@@ -2092,7 +2060,12 @@ id = "gpt-5"
         let resumed_path = recorded.path();
         recorded.shutdown_history().await.unwrap();
         drop(recorded);
-        let mut resumed = factory(Some(resumed_path)).await.expect("resume session");
+        let mut resumed = factory(session_ops::SessionOpenTarget {
+            resume_path: Some(resumed_path),
+            ..Default::default()
+        })
+        .await
+        .expect("resume session");
         {
             let slot = live.lock().expect("live");
             assert_eq!(slot.route_name, "beta");
@@ -2861,10 +2834,14 @@ id = "gpt-5-mini"
             None,
             wiring.clone(),
             Arc::new(AtomicU8::new(85)),
+            Vec::new(),
         );
-        let prepared = factory(Some(next_resume))
-            .await
-            .expect("prepare replacement");
+        let prepared = factory(session_ops::SessionOpenTarget {
+            resume_path: Some(next_resume),
+            ..Default::default()
+        })
+        .await
+        .expect("prepare replacement");
         let mut queue = PromptQueueView::default();
         let mut active_ask = None;
         let mut cancel_ack = None;
@@ -2925,9 +2902,15 @@ id = "gpt-5-mini"
             None,
             wiring,
             live.clone(),
+            Vec::new(),
         );
         live.store(90, Ordering::SeqCst);
-        let prepared = factory(Some(resume)).await.expect("prepare replacement");
+        let prepared = factory(session_ops::SessionOpenTarget {
+            resume_path: Some(resume),
+            ..Default::default()
+        })
+        .await
+        .expect("prepare replacement");
         // Guard handle is private; install, then read the spawned sampler.
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         drop(cmd_rx);

@@ -925,16 +925,19 @@ async fn item5_idle_wake_no_user_item_and_no_prompt_index() {
     .await
     .expect("wake started");
 
-    let _ = timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
-                if prompt_id == wake_turn_id {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_turn_id => {
                     break;
                 }
+                Some(_) => {}
+                None => panic!("events closed before wake TurnEnded"),
             }
         }
     })
-    .await;
+    .await
+    .expect("wake ended");
 
     let items = s.handle.items().await.unwrap();
     let user_count = items
@@ -1053,9 +1056,12 @@ async fn item5_multi_task_overflow_splits_batch_keeping_remainder_pending() {
     // Wake 1 should deliver 16 tasks
     let wake_1 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
-            {
-                return (turn_id, task_ids);
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    return (turn_id, task_ids);
+                }
+                Some(_) => {}
+                None => panic!("events closed before wake 1 started"),
             }
         }
     })
@@ -1064,23 +1070,29 @@ async fn item5_multi_task_overflow_splits_batch_keeping_remainder_pending() {
     assert_eq!(wake_1.1.len(), 16);
 
     // Drain wake 1
-    let _ = timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
-                if prompt_id == wake_1.0 {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, .. }) if prompt_id == wake_1.0 => {
                     break;
                 }
+                Some(_) => {}
+                None => panic!("events closed before wake 1 ended"),
             }
         }
     })
-    .await;
+    .await
+    .expect("wake 1 ended");
 
     // Wake 2 should deliver remaining 2 tasks
     let wake_2 = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await
-            {
-                return (turn_id, task_ids);
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    return (turn_id, task_ids);
+                }
+                Some(_) => {}
+                None => panic!("events closed before wake 2 started"),
             }
         }
     })

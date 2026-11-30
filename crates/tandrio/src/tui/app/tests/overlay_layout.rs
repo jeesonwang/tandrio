@@ -61,6 +61,12 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             },
         ),
         (
+            OverlayKind::Fork,
+            OverlayOpen::Fork {
+                title: Some("Branch".into()),
+            },
+        ),
+        (
             OverlayKind::Rename,
             OverlayOpen::Rename {
                 initial: "title".into(),

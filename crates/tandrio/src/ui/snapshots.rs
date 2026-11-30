@@ -6,8 +6,6 @@ use shell::{QueuedPromptView, SessionEvent};
 use skills::{SkillDiagnostic, SkillInfo};
 
 use crate::extensions_ui::SkillModalGroup;
-#[allow(unused_imports)]
-pub use tools::{TaskLogPage, TaskRecordSnapshot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPickerEntry {
@@ -110,6 +108,7 @@ impl PromptQueueView {
 pub(crate) enum UiOperation {
     LoadingSession,
     ClearingSession,
+    ForkingSession,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

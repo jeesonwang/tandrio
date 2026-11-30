@@ -159,7 +159,7 @@ impl WriterSupervisor {
             .map_err(|message| ChatError::PersistenceFailed(message.into()))
     }
 
-    pub(crate) fn join_raw(&self) -> Result<(), &'static str> {
+    fn join_raw(&self) -> Result<(), &'static str> {
         // A cancelled shutdown waiter releases close_gate while its blocking
         // join still runs. Serialize the actual join and its cached result.
         let mut receipt = self
@@ -652,9 +652,6 @@ fn close_and_drain_close_waiters(cmd_rx: &mut mpsc::UnboundedReceiver<ChatComman
             ChatCommand::CloseWriter { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            ChatCommand::CloseWriterOwned { prepared, reply } => {
-                let _ = reply.send(Ok(prepared));
-            }
             _ => drop(queued),
         }
     }
@@ -695,9 +692,7 @@ pub(crate) async fn run(
         if deleting
             && !matches!(
                 &cmd,
-                ChatCommand::PrepareDelete { .. }
-                    | ChatCommand::CloseWriter { .. }
-                    | ChatCommand::CloseWriterOwned { .. }
+                ChatCommand::PrepareDelete { .. } | ChatCommand::CloseWriter { .. }
             )
         {
             drop(cmd);
@@ -829,60 +824,6 @@ pub(crate) async fn run(
                         .await
                 }
                 .await;
-                let _ = reply.send(result);
-            }
-            ChatCommand::CloseWriterOwned { prepared, reply } => {
-                // Keep the original OS/static source. Do not create a Custom IO
-                // error (String + boxes) or stringify it on this connected path.
-                let result = if pending_native.is_some() {
-                    Err(prepared.static_error("original native append awaiting recovery"))
-                } else {
-                    match &mut persistence {
-                        ChatPersistence::File { writer, path, .. } => {
-                            let flushed = match writer {
-                                persist::PrivateFile::Direct { file, .. } => {
-                                    std::io::Write::flush(file).and_then(|()| file.sync_data())
-                                }
-                                persist::PrivateFile::Async(_) => {
-                                    let _ = reply.send(Err(prepared.static_error(
-                                        "owned close requires the supervised direct history writer",
-                                    )));
-                                    continue;
-                                }
-                            };
-                            match flushed {
-                                Err(error) => Err(prepared.os_error(error).unwrap_or_else(|(_, error)| {
-                                    // std::fs::File::sync_data on supported Unix
-                                    // is the OS fdatasync/fsync wrapper; it creates
-                                    // only last_os_error, never a Custom payload.
-                                    panic!("std File sync_data violated its OS-error contract: {:?}", error.kind())
-                                })),
-                                Ok(()) => match persist::fault::take_fail_history_close(path) {
-                                    Some(message) => Err(prepared.static_error(message)),
-                                    None => Ok(prepared),
-                                },
-                            }
-                        }
-                        ChatPersistence::Injected(_) => Ok(prepared),
-                        ChatPersistence::Poisoned { .. } => {
-                            Err(prepared.static_error("session persistence writer is closed"))
-                        }
-                    }
-                };
-                let stop = result.is_ok();
-                if stop {
-                    if let Some(path) = persistence.session_path() {
-                        crate::lease::pause_if_armed_blocking(
-                            path,
-                            crate::lease::WriterPause::HistoryClose,
-                        );
-                    }
-                }
-                if stop {
-                    close_and_drain_close_waiters(&mut cmd_rx);
-                    let _ = reply.send(result);
-                    break;
-                }
                 let _ = reply.send(result);
             }
             ChatCommand::CloseWriter { reply } => {
@@ -1417,22 +1358,7 @@ pub(crate) async fn run(
                 };
                 let _ = reply.send(result);
             }
-            ChatCommand::Replace {
-                items: next,
-                keep_last_route,
-                reply,
-            } => {
-                let next = if keep_last_route {
-                    match install_last_recorded_route(next, &items) {
-                        Ok(next) => next,
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            continue;
-                        }
-                    }
-                } else {
-                    next
-                };
+            ChatCommand::Replace { items: next, reply } => {
                 let result = replace(
                     &mut persistence,
                     &mut items,
@@ -1991,25 +1917,6 @@ async fn append_route(
             Err(err)
         }
     }
-}
-
-fn install_last_recorded_route(
-    mut next: HistoryItems,
-    current: &HistoryItems,
-) -> ChatResult<HistoryItems> {
-    // Reserve and clone before touching next; the prepared item carries its claim.
-    let route = current
-        .iter()
-        .rev()
-        .find(|item| matches!(item, ConversationItem::Route(_)));
-    if let Some(route) = route {
-        let mut paid = HistoryItems::copy_slice(std::slice::from_ref(route), next.budget())?;
-        next.retain(|item| !matches!(item, ConversationItem::Route(_)));
-        next.try_append_owned(&mut paid)?;
-    } else {
-        next.retain(|item| !matches!(item, ConversationItem::Route(_)));
-    }
-    Ok(next)
 }
 
 #[allow(clippy::too_many_arguments)]

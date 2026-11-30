@@ -191,12 +191,6 @@ pub fn write_nofollow_with_mode(
 
 /// Rename `from` to `to` through anchored parent handles (`renameat`, no-follow).
 pub fn rename_nofollow(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    fault::take_before_rename(from, to);
-    #[cfg(test)]
-    if fault::take_fail_rename(from) || fault::take_fail_rename(to) {
-        return Err(io::Error::other("injected rename failure"));
-    }
     let (from_parent, from_leaf) = walk_under_root(root, from, Mkdir::No)?;
     let (to_parent, to_leaf) = walk_under_root(root, to, Mkdir::No)?;
     renameat_between(&from_parent, &from_leaf, &to_parent, &to_leaf)
@@ -236,8 +230,6 @@ pub fn filesystem_available_bytes(path: &Path) -> io::Result<u64> {
 
 /// Unlink a regular file through an anchored parent handle.
 pub fn unlink_nofollow(root: &Path, path: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    fault::take_before_unlink(root, path);
     let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
     unlinkat_file(&parent, &leaf)
 }
@@ -1367,23 +1359,13 @@ fn unsupported() -> io::Error {
 }
 
 #[cfg(test)]
-#[allow(clippy::type_complexity, dead_code)]
+#[allow(clippy::type_complexity)]
 pub(crate) mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    static BEFORE_UNLINK: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
-    static BEFORE_RENAME: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
     static BEFORE_OPEN: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
-    static FAIL_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static UNCONFIRM_WRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-    pub fn set_before_unlink_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-        BEFORE_UNLINK
-            .lock()
-            .expect("unlink fault")
-            .push((path, Box::new(hook)));
-    }
 
     pub fn set_before_open_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
         BEFORE_OPEN
@@ -1402,53 +1384,6 @@ pub(crate) mod fault {
         };
         if let Some(hook) = hook {
             hook();
-        }
-    }
-
-    pub fn take_before_unlink(_root: &Path, path: &Path) {
-        let hook = {
-            let mut pending = BEFORE_UNLINK.lock().expect("unlink fault");
-            pending
-                .iter()
-                .position(|(p, _)| p == path)
-                .map(|index| pending.remove(index).1)
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub fn set_before_rename_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-        BEFORE_RENAME
-            .lock()
-            .expect("rename fault")
-            .push((path, Box::new(hook)));
-    }
-
-    pub fn take_before_rename(from: &Path, to: &Path) {
-        let hook = {
-            let mut pending = BEFORE_RENAME.lock().expect("rename fault");
-            pending
-                .iter()
-                .position(|(p, _)| p == from || p == to)
-                .map(|index| pending.remove(index).1)
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub fn fail_rename_for(path: PathBuf) {
-        FAIL_RENAME.lock().expect("rename fault").push(path);
-    }
-
-    pub fn take_fail_rename(path: &Path) -> bool {
-        let mut pending = FAIL_RENAME.lock().expect("rename fault");
-        if let Some(index) = pending.iter().position(|p| p == path) {
-            pending.remove(index);
-            true
-        } else {
-            false
         }
     }
 

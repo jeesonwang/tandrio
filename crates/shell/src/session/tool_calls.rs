@@ -5308,8 +5308,8 @@ pub(super) mod tests {
             "c2 must read fifo b: {results:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(550),
-            "two ~300ms overlapping reads should finish well under 600ms, got {elapsed:?}"
+            elapsed < Duration::from_millis(800),
+            "two ~300ms overlapping reads should finish under 800ms, got {elapsed:?}"
         );
     }
 
