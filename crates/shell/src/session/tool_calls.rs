@@ -319,6 +319,7 @@ pub enum ToolBatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MutationLockKey {
     None,
+    SharedRead,
     SharedPath(String),
     WritePath(String),
     Exclusive,
@@ -329,6 +330,7 @@ impl MutationLockKey {
         match (self, edit) {
             (Self::None, _) | (_, Self::None) => false,
             (Self::Exclusive, _) | (_, Self::Exclusive) => true,
+            (Self::SharedRead, Self::WritePath(_)) | (Self::WritePath(_), Self::SharedRead) => true,
             (Self::SharedPath(a) | Self::WritePath(a), Self::WritePath(b)) => {
                 tools::file_paths_overlap(a.as_ref(), b.as_ref())
             }
@@ -342,7 +344,7 @@ impl MutationLockKey {
 }
 
 fn is_mutating_slot(tool_name: &str, lock_key: &MutationLockKey) -> bool {
-    tool_name == "todo_write" || lock_key.is_mutating()
+    tool_name == "todo_write" || tool_name == "bash" || lock_key.is_mutating()
 }
 
 #[derive(Clone)]
@@ -660,11 +662,62 @@ impl Drop for Slot {
     }
 }
 
+fn effective_bash_git_probe<'a>(
+    ctx: &TurnCtx,
+    shell_cwd: &'a mut std::path::PathBuf,
+    logical: bool,
+    has_unfinished_mutating_ahead: bool,
+) -> Result<tools::GitConfigProbe<'a>, ()> {
+    let (state_cwd, parsed_exports) = {
+        let state_lock = ctx.bridge.shell_state();
+        let Ok(state) = state_lock.lock() else {
+            return Err(());
+        };
+        let Some(parsed) = state.parse_exports() else {
+            return Err(());
+        };
+        (state.cwd.clone(), parsed)
+    };
+    if tools::has_unsafe_shell_env_override(&parsed_exports) {
+        return Err(());
+    }
+    if logical || !ctx.bridge.commands().is_native() || has_unfinished_mutating_ahead {
+        return Ok(tools::GitConfigProbe::UnavailableFailClosed);
+    }
+    *shell_cwd = if state_cwd.as_os_str().is_empty() {
+        ctx.cwd.clone()
+    } else {
+        state_cwd
+    };
+    Ok(tools::GitConfigProbe::LocalDir {
+        cwd: shell_cwd.as_path(),
+        env: Some(parsed_exports),
+    })
+}
+
 fn mutation_lock_key(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
     args: &serde_json::Value,
     remote: bool,
+) -> MutationLockKey {
+    let bash_probe = Ok(if remote {
+        tools::GitConfigProbe::UnavailableFailClosed
+    } else {
+        tools::GitConfigProbe::LocalDir {
+            cwd,
+            env: Some(Vec::new()),
+        }
+    });
+    mutation_lock_key_with_probe(tool, cwd, args, remote, bash_probe)
+}
+
+fn mutation_lock_key_with_probe(
+    tool: &RegisteredTool,
+    cwd: &std::path::Path,
+    args: &serde_json::Value,
+    remote: bool,
+    bash_probe: Result<tools::GitConfigProbe<'_>, ()>,
 ) -> MutationLockKey {
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
@@ -685,6 +738,20 @@ fn mutation_lock_key(
             }
             "write_file" => lock_write_path_key(cwd, args, &["path"], remote),
             "edit_file" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
+            "bash" if matches!(tool.origin, ToolOrigin::Builtin) => {
+                let Ok(probe) = bash_probe else {
+                    return MutationLockKey::Exclusive;
+                };
+                if args
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|cmd| tools::is_shell_command_read_only_ast(cmd, probe))
+                {
+                    MutationLockKey::SharedRead
+                } else {
+                    MutationLockKey::Exclusive
+                }
+            }
             "todo_write" | "load_skill" | "get_task_output" | "kill_task" | "ask_user"
             | "spawn_agent" | "send_agent_message" | "wait_agent" | "interrupt_agent"
             | "list_agents" | "tool_search" | "tool_call" => MutationLockKey::None,
@@ -743,6 +810,7 @@ fn reserve_mutation_lock(
 ) -> Option<PendingFileOpLock> {
     match key {
         MutationLockKey::None => None,
+        MutationLockKey::SharedRead => Some(lock.reserve_shared_read()),
         MutationLockKey::SharedPath(path) => Some(lock.reserve_shared_path(path)),
         MutationLockKey::WritePath(path) => Some(lock.reserve_write_path(path)),
         MutationLockKey::Exclusive => Some(lock.reserve_exclusive()),
@@ -1123,6 +1191,7 @@ impl StreamToolDispatcher {
                         &worker_tools,
                         &worker_reads,
                         &worker_reviewed,
+                        false,
                         false,
                     );
                     tokio::pin!(preflight);
@@ -1888,6 +1957,10 @@ impl Coordinator<'_> {
                 Some(EarlyState::Cancelled) => Preflight::Cancelled,
                 None | Some(EarlyState::NotPreflighted) => {
                     let display_id = self.slots[index].display_id.clone();
+                    let has_unfinished_mutating_ahead = (0..index).any(|k| {
+                        !self.slots[k].finished
+                            && (self.slots[k].lock_key.is_mutating() || pending.contains(&k))
+                    });
                     let preflight = preflight_one(
                         &current.call,
                         &display_id,
@@ -1897,6 +1970,7 @@ impl Coordinator<'_> {
                         reads,
                         self.reviewed,
                         current.automatic_only,
+                        has_unfinished_mutating_ahead,
                     );
                     tokio::pin!(preflight);
                     loop {
@@ -2439,6 +2513,7 @@ async fn preflight_one(
     reads: &BatchFileReads,
     reviewed: &tools::ReviewedDeclarations,
     automatic_only: bool,
+    has_unfinished_mutating_ahead: bool,
 ) -> Preflight {
     let published = tokio::select! {
         biased;
@@ -2554,28 +2629,26 @@ async fn preflight_one(
         ..
     } = admission;
     match decision {
-        PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
-            automatic_only,
-            approved_target,
-            create_only,
-            reads: reads.clone(),
-            reviewed: reviewed.clone(),
-            display_id: display_id.to_string(),
-            lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
-            call: call.clone(),
-            effective_name,
-            bridged_via_tool_call,
-            args,
-            accesses,
-            summary,
-            evaluated,
-            origin: registered.origin.clone(),
-            invocation,
-        })),
-        PermissionDecision::AllowSession => {
-            if let Some(g) = grant {
-                ctx.permission.grant(g);
+        PermissionDecision::Allow | PermissionDecision::AllowSession => {
+            if matches!(decision, PermissionDecision::AllowSession) {
+                if let Some(g) = grant {
+                    ctx.permission.grant(g);
+                }
             }
+            let mut shell_cwd = std::path::PathBuf::new();
+            let bash_probe =
+                if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
+                    effective_bash_git_probe(
+                        ctx,
+                        &mut shell_cwd,
+                        logical,
+                        has_unfinished_mutating_ahead,
+                    )
+                } else {
+                    Err(())
+                };
+            let lock_key =
+                mutation_lock_key_with_probe(&registered, &ctx.cwd, &args, logical, bash_probe);
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
                 approved_target,
@@ -2583,7 +2656,7 @@ async fn preflight_one(
                 reads: reads.clone(),
                 reviewed: reviewed.clone(),
                 display_id: display_id.to_string(),
-                lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
+                lock_key,
                 call: call.clone(),
                 effective_name,
                 bridged_via_tool_call,
@@ -2871,6 +2944,14 @@ async fn execute_prepared(
             call_id: call_id.clone(),
             _hold: hold,
         }))
+    } else {
+        tool_ctx
+    };
+    let tool_ctx = if name == "bash"
+        && matches!(prepared.origin, ToolOrigin::Builtin)
+        && matches!(prepared.lock_key, MutationLockKey::SharedRead)
+    {
+        tool_ctx.with_read_only_bash(true)
     } else {
         tool_ctx
     };
@@ -5746,7 +5827,7 @@ pub(super) mod tests {
             let reads = super::committed_reads(&ctx);
             let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
             let super::Preflight::Run(prepared) = super::preflight_one(
-                &call, "edit", &ctx, &cancel, &tools, &reads, &reviewed, true,
+                &call, "edit", &ctx, &cancel, &tools, &reads, &reviewed, true, false,
             )
             .await
             else {
@@ -6183,6 +6264,19 @@ pub(super) mod tests {
 
         // 5. bash, kill_task, MCP, unknown builtin
         let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({"command":"ls"}), false);
+        assert_eq!(key, super::MutationLockKey::SharedRead);
+        assert!(super::is_mutating_slot("bash", &key));
+
+        let key = super::mutation_lock_key(
+            &bash,
+            cwd,
+            &serde_json::json!({"command":"rm -rf tmp"}),
+            false,
+        );
+        assert_eq!(key, super::MutationLockKey::Exclusive);
+        assert!(super::is_mutating_slot("bash", &key));
+
+        let key = super::mutation_lock_key(&bash, cwd, &serde_json::json!({}), false);
         assert_eq!(key, super::MutationLockKey::Exclusive);
         assert!(super::is_mutating_slot("bash", &key));
 
@@ -6936,5 +7030,1302 @@ pub(super) mod tests {
         reviewed.sync_from_items(&items);
         assert!(reviewed.get("docs__first").is_some());
         assert!(reviewed.get("docs__last").is_some());
+    }
+
+    fn init_temp_git_repo(dir: &std::path::Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init should run");
+        assert!(status.success(), "git init failed");
+    }
+
+    fn set_temp_git_config(dir: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("config")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git config should run");
+        assert!(status.success(), "git config {args:?} failed");
+    }
+
+    struct MockSpawnedCommand {
+        command: String,
+        capture_shell_state: bool,
+        release_tx: tokio::sync::oneshot::Sender<()>,
+    }
+
+    struct MockCommandHandle {
+        release_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        cancel: CancellationToken,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        released: Arc<std::sync::atomic::AtomicUsize>,
+        release_entered_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+        release_allow: Option<tokio::sync::watch::Receiver<bool>>,
+    }
+
+    #[async_trait]
+    impl tools::CommandHandle for MockCommandHandle {
+        async fn output(
+            &self,
+            cursor: Option<tools::OutputCursor>,
+        ) -> tools::BackendResult<tools::CommandOutput> {
+            let view = if cursor.is_some() {
+                tools::OutputView::Chunk
+            } else {
+                tools::OutputView::Snapshot
+            };
+            Ok(tools::CommandOutput::empty(view))
+        }
+
+        async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+            Ok(self.wait_completion().await?.exit)
+        }
+
+        async fn wait_completion(&self) -> tools::BackendResult<tools::CommandCompletion> {
+            let rx = self.release_rx.lock().await.take();
+            let cancelled = match rx {
+                Some(rx) => tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => true,
+                    _ = rx => false,
+                },
+                None => self.cancel.is_cancelled(),
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(tools::CommandCompletion {
+                exit: tools::CommandExit {
+                    code: (!cancelled).then_some(0),
+                    signal: None,
+                    timed_out: false,
+                    cancelled,
+                    shell: None,
+                },
+                output_failed: false,
+            })
+        }
+
+        fn request_kill(&self) {
+            self.cancel.cancel();
+        }
+
+        async fn kill(&self) -> tools::BackendResult<()> {
+            self.cancel.cancel();
+            Ok(())
+        }
+
+        async fn release(&self) -> tools::BackendResult<()> {
+            if let Some(tx) = &self.release_entered_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = &self.release_allow {
+                let mut rx = rx.clone();
+                let _ = rx.wait_for(|&allowed| allowed).await;
+            }
+            self.released.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct MockCommandBackend {
+        spawns_tx: tokio::sync::mpsc::UnboundedSender<MockSpawnedCommand>,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        max_active: Arc<std::sync::atomic::AtomicUsize>,
+        released: Arc<std::sync::atomic::AtomicUsize>,
+        release_entered_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+        release_allow: Option<tokio::sync::watch::Receiver<bool>>,
+    }
+
+    impl MockCommandBackend {
+        fn new() -> (
+            Self,
+            tokio::sync::mpsc::UnboundedReceiver<MockSpawnedCommand>,
+        ) {
+            let (spawns_tx, spawns_rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Self {
+                    spawns_tx,
+                    active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    max_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    released: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    release_entered_tx: None,
+                    release_allow: None,
+                },
+                spawns_rx,
+            )
+        }
+
+        fn with_release_gate(
+            mut self,
+            entered_tx: tokio::sync::mpsc::UnboundedSender<()>,
+            allow_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> Self {
+            self.release_entered_tx = Some(entered_tx);
+            self.release_allow = Some(allow_rx);
+            self
+        }
+    }
+
+    #[async_trait]
+    impl tools::CommandBackend for MockCommandBackend {
+        fn accepts_shell_wrapper(&self) -> bool {
+            false
+        }
+
+        fn is_native(&self) -> bool {
+            true
+        }
+
+        async fn spawn(
+            &self,
+            spec: tools::CommandSpec,
+            cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            let prev = self.active.fetch_add(1, Ordering::SeqCst);
+            self.max_active.fetch_max(prev + 1, Ordering::SeqCst);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let _ = self.spawns_tx.send(MockSpawnedCommand {
+                command: spec.command,
+                capture_shell_state: spec.capture_shell_state,
+                release_tx,
+            });
+            Ok(Arc::new(MockCommandHandle {
+                release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+                cancel,
+                active: Arc::clone(&self.active),
+                released: Arc::clone(&self.released),
+                release_entered_tx: self.release_entered_tx.clone(),
+                release_allow: self.release_allow.clone(),
+            }))
+        }
+    }
+
+    struct WriteGate {
+        suffix: String,
+        entered_tx: tokio::sync::oneshot::Sender<()>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
+    }
+
+    struct GatedFileBackend {
+        inner: tools::NativeFileBackend,
+        write_gate: Mutex<Option<WriteGate>>,
+        write_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GatedFileBackend {
+        fn new(cwd: &std::path::Path, lock: tools::FileOpLock) -> Self {
+            let workspace =
+                protocol::WorkspaceIdentity::new("native".into(), cwd.to_path_buf(), vec![])
+                    .unwrap();
+            Self {
+                inner: tools::NativeFileBackend::new(workspace, empty_policy(), lock),
+                write_gate: Mutex::new(None),
+                write_count: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn arm_write_gate(
+            &self,
+            suffix: &str,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::watch::Sender<bool>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+            *self.write_gate.lock().unwrap() = Some(WriteGate {
+                suffix: suffix.to_string(),
+                entered_tx,
+                release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+    }
+
+    #[async_trait]
+    impl tools::FileBackend for GatedFileBackend {
+        fn authority(&self) -> tools::BackendAuthorityId {
+            self.inner.authority()
+        }
+
+        fn supports_conditional_create(&self) -> bool {
+            self.inner.supports_conditional_create()
+        }
+
+        async fn resolve_for_create(
+            &self,
+            path: &std::path::Path,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::PathIdentity> {
+            self.inner.resolve_for_create(path, op).await
+        }
+
+        fn matches_approved_create(
+            &self,
+            resolved: &tools::PathIdentity,
+            approved: &std::path::Path,
+        ) -> bool {
+            self.inner.matches_approved_create(resolved, approved)
+        }
+
+        async fn is_absent_for_write(
+            &self,
+            path: &tools::PathIdentity,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<bool> {
+            self.inner.is_absent_for_write(path, op).await
+        }
+
+        fn disk_edit(&self) -> bool {
+            self.inner.disk_edit()
+        }
+
+        async fn resolve(
+            &self,
+            path: &std::path::Path,
+            intent: tools::FileIntent,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::PathIdentity> {
+            self.inner.resolve(path, intent, op).await
+        }
+
+        async fn read_text(
+            &self,
+            path: &tools::PathIdentity,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::TextSnapshot> {
+            self.inner.read_text(path, op).await
+        }
+
+        async fn write_text(
+            &self,
+            path: &tools::PathIdentity,
+            text: &str,
+            precondition: tools::WritePrecondition,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::WriteReceipt> {
+            let matched = {
+                let mut guard = self.write_gate.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|gate| path.logical_path.ends_with(&gate.suffix))
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut gate) = matched {
+                let _ = gate.entered_tx.send(());
+                let _ = gate.release_rx.wait_for(|&allowed| allowed).await;
+            }
+            let receipt = self.inner.write_text(path, text, precondition, op).await?;
+            self.write_count.fetch_add(1, Ordering::SeqCst);
+            Ok(receipt)
+        }
+
+        async fn read_binary(
+            &self,
+            path: &tools::PathIdentity,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<Vec<u8>> {
+            self.inner.read_binary(path, op).await
+        }
+
+        async fn read_image(
+            &self,
+            path: &tools::PathIdentity,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<Option<Vec<u8>>> {
+            self.inner.read_image(path, op).await
+        }
+
+        async fn list_dir(
+            &self,
+            path: &tools::PathIdentity,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+            self.inner.list_dir(path, op).await
+        }
+    }
+
+    async fn wait_for_recorded_event(
+        event_rx: &mut SessionEventReceiver,
+        seen: &mut Vec<SessionEvent>,
+        description: &str,
+        mut pred: impl FnMut(&SessionEvent) -> bool,
+    ) {
+        if seen.iter().any(&mut pred) {
+            return;
+        }
+        timeout(Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                let matched = pred(&event);
+                seen.push(event);
+                if matched {
+                    return;
+                }
+            }
+            panic!("event channel closed before observing: {description}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for event: {description}"));
+    }
+
+    async fn wait_for_prepared_ids(
+        event_rx: &mut SessionEventReceiver,
+        seen: &mut Vec<SessionEvent>,
+        expected_count: usize,
+    ) -> Vec<String> {
+        let prepared_ids = |events: &[SessionEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|ev| match ev {
+                    SessionEvent::ToolCallPrepared { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if prepared_ids(seen).len() >= expected_count {
+            return prepared_ids(seen);
+        }
+        timeout(Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                seen.push(event);
+                let ids = prepared_ids(seen);
+                if ids.len() >= expected_count {
+                    return ids;
+                }
+            }
+            panic!("event channel closed before {expected_count} ToolCallPrepared events");
+        })
+        .await
+        .expect("timed out waiting for ToolCallPrepared events")
+    }
+
+    async fn turn_ctx_with_backends(
+        cwd: PathBuf,
+        permission: Arc<dyn PermissionHandle>,
+        files: Option<Arc<dyn tools::FileBackend>>,
+        commands: Arc<dyn tools::CommandBackend>,
+        lock: tools::FileOpLock,
+        reliable: bool,
+    ) -> (TurnCtx, ChatStateHandle, SessionEventReceiver) {
+        let (mut ctx, chat, event_rx) =
+            turn_ctx_with_events(cwd.clone(), permission, empty_policy()).await;
+        let bridge = Arc::new(ToolBridge::mvp_with(files, commands, lock));
+        *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd);
+        ctx.bridge = bridge;
+        if reliable {
+            ctx.events =
+                ctx.events
+                    .with_policy(crate::session::events::EventDeliveryPolicy::Reliable(
+                        protocol::ContentBudget::new(1024, 4 * 1024 * 1024),
+                    ));
+        }
+        (ctx, chat, event_rx)
+    }
+
+    #[tokio::test]
+    async fn readonly_bash_calls_execute_in_parallel_and_with_read_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        init_temp_git_repo(&cwd);
+        std::fs::write(cwd.join("a.txt"), "READ_OK").unwrap();
+
+        let (backend, mut spawns_rx) = MockCommandBackend::new();
+        let backend = Arc::new(backend);
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, chat, mut event_rx) = turn_ctx_with_backends(
+            cwd,
+            permission,
+            None,
+            backend.clone(),
+            tools::FileOpLock::new(),
+            true,
+        )
+        .await;
+
+        let batch_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                run_tool_calls(
+                    vec![
+                        tool_call("b1", "bash", r#"{"command":"git status"}"#),
+                        tool_call("b2", "bash", r#"{"command":"git diff"}"#),
+                        tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
+                    ],
+                    &ctx,
+                    &CancellationToken::new(),
+                )
+                .await
+            }
+        });
+
+        let first = timeout(Duration::from_secs(5), spawns_rx.recv())
+            .await
+            .expect("first bash spawn timed out")
+            .expect("first bash spawn");
+        let second = timeout(Duration::from_secs(5), spawns_rx.recv())
+            .await
+            .expect("second bash spawn timed out while first was held")
+            .expect("second bash spawn");
+
+        assert_eq!(first.command, "git status");
+        assert_eq!(second.command, "git diff");
+        assert!(
+            !first.capture_shell_state && !second.capture_shell_state,
+            "both read-only bash calls must run with read_only_bash=true (capture_shell_state=false)"
+        );
+        assert_eq!(
+            backend.active.load(Ordering::SeqCst),
+            2,
+            "both SharedRead bash calls must be active in CommandBackend::spawn concurrently"
+        );
+
+        let mut seen = Vec::new();
+        let ids = wait_for_prepared_ids(&mut event_rx, &mut seen, 3).await;
+        let r1_id = &ids[2];
+        wait_for_recorded_event(&mut event_rx, &mut seen, "read_file finished", |ev| {
+            matches!(
+                ev,
+                SessionEvent::ToolFinished {
+                    call_id,
+                    outcome: protocol::InvocationOutcome::Succeeded,
+                    ..
+                } if call_id == r1_id
+            )
+        })
+        .await;
+
+        let _ = first.release_tx.send(());
+        let _ = second.release_tx.send(());
+
+        let batch = timeout(Duration::from_secs(5), batch_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(batch, ToolBatch::Continue));
+        assert_eq!(backend.max_active.load(Ordering::SeqCst), 2);
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 3);
+        assert!(results[2].contains("READ_OK"), "{}", results[2]);
+    }
+
+    #[tokio::test]
+    async fn mutating_or_unknown_bash_serializes_exclusively() {
+        // Case A: [bash("python3 -c pass"), bash("ls")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let (backend, mut spawns_rx) = MockCommandBackend::new();
+            let backend = Arc::new(backend);
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, _chat, mut event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                None,
+                backend.clone(),
+                tools::FileOpLock::new(),
+                true,
+            )
+            .await;
+
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("c1", "bash", r#"{"command":"python3 -c pass"}"#),
+                            tool_call("c2", "bash", r#"{"command":"ls"}"#),
+                        ],
+                        &ctx,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            let first = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.command, "python3 -c pass");
+            assert!(first.capture_shell_state);
+
+            let mut seen = Vec::new();
+            let ids = wait_for_prepared_ids(&mut event_rx, &mut seen, 2).await;
+            let c2_id = &ids[1];
+            wait_for_recorded_event(&mut event_rx, &mut seen, "c2 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == c2_id
+                )
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                spawns_rx.try_recv().is_err(),
+                "ls must not enter CommandBackend::spawn while Exclusive python3 call is active"
+            );
+
+            let _ = first.release_tx.send(());
+            let second = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.command, "ls");
+            assert!(!second.capture_shell_state);
+            let _ = second.release_tx.send(());
+
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Continue));
+            assert_eq!(backend.max_active.load(Ordering::SeqCst), 1);
+        }
+
+        // Case B: [bash("rm -f tmp"), read_file("a.txt")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            std::fs::write(cwd.join("a.txt"), "FILE_DATA").unwrap();
+            let (backend, mut spawns_rx) = MockCommandBackend::new();
+            let backend = Arc::new(backend);
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, chat, mut event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                None,
+                backend.clone(),
+                tools::FileOpLock::new(),
+                true,
+            )
+            .await;
+
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("c1", "bash", r#"{"command":"rm -f tmp"}"#),
+                            tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
+                        ],
+                        &ctx,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            let first = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.command, "rm -f tmp");
+            assert!(first.capture_shell_state);
+
+            let mut seen = Vec::new();
+            let ids = wait_for_prepared_ids(&mut event_rx, &mut seen, 2).await;
+            let r1_id = &ids[1];
+            wait_for_recorded_event(&mut event_rx, &mut seen, "r1 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == r1_id
+                )
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            assert!(
+                !seen.iter().any(|ev| matches!(
+                    ev,
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == r1_id
+                )),
+                "read_file must not start while Exclusive rm call holds FileOpLock"
+            );
+
+            let _ = first.release_tx.send(());
+            wait_for_recorded_event(&mut event_rx, &mut seen, "r1 finished", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolFinished { call_id, .. } if call_id == r1_id
+                )
+            })
+            .await;
+
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Continue));
+            let results = tool_results(&chat.items().await.unwrap());
+            assert_eq!(results.len(), 2);
+            assert!(results[1].contains("FILE_DATA"), "{}", results[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn same_batch_mutating_slot_fences_git_probe_and_rw_order() {
+        // 1. [write_file("a.txt", "V2"), bash("cat a.txt")] -> cat runs after write and observes "V2"
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            std::fs::write(cwd.join("a.txt"), "V1").unwrap();
+            let lock = tools::FileOpLock::new();
+            let files = Arc::new(GatedFileBackend::new(&cwd, lock.clone()));
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, chat, mut event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                Some(files.clone()),
+                Arc::new(tools::NativeCommandBackend::new()),
+                lock,
+                false,
+            )
+            .await;
+
+            // Prime FileReadState so write_file can overwrite existing a.txt.
+            let prime = run_tool_calls(
+                vec![tool_call("p1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(prime, ToolBatch::Continue));
+
+            let (entered_rx, release_tx) = files.arm_write_gate("a.txt");
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
+                            tool_call("b1", "bash", r#"{"command":"cat a.txt"}"#),
+                        ],
+                        &ctx,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut seen = Vec::new();
+            wait_for_recorded_event(&mut event_rx, &mut seen, "b1 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == "b1"
+                )
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            assert!(
+                !seen.iter().any(|ev| matches!(
+                    ev,
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == "b1"
+                )),
+                "bash(cat a.txt) must wait for write_file lock before starting"
+            );
+
+            release_tx.send(true).unwrap();
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Continue));
+            let results = tool_results(&chat.items().await.unwrap());
+            let cat_output = results.last().unwrap();
+            assert!(cat_output.contains("V2"), "expected V2, got: {cat_output}");
+            assert!(!cat_output.contains("V1"), "unexpected V1: {cat_output}");
+        }
+
+        // 2. [bash("cat a.txt"), write_file("a.txt", "V2")] -> cat completes before write_file runs
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            std::fs::write(cwd.join("a.txt"), "V1").unwrap();
+            let lock = tools::FileOpLock::new();
+            let files = Arc::new(GatedFileBackend::new(&cwd, lock.clone()));
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, chat, mut event_rx) = turn_ctx_with_backends(
+                cwd.clone(),
+                permission,
+                Some(files.clone()),
+                Arc::new(tools::NativeCommandBackend::new()),
+                lock,
+                false,
+            )
+            .await;
+
+            let prime = run_tool_calls(
+                vec![tool_call("p1", "read_file", r#"{"target_file":"a.txt"}"#)],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(prime, ToolBatch::Continue));
+            let writes_before = files.write_count.load(Ordering::SeqCst);
+            let mut seen = Vec::new();
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            seen.clear();
+
+            let batch = run_tool_calls(
+                vec![
+                    tool_call("b1", "bash", r#"{"command":"cat a.txt"}"#),
+                    tool_call("w1", "write_file", r#"{"path":"a.txt","content":"V2"}"#),
+                ],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(batch, ToolBatch::Continue));
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            let b1_finished_pos = seen
+                .iter()
+                .position(|ev| matches!(ev, SessionEvent::ToolFinished { call_id, .. } if call_id == "b1"))
+                .expect("b1 ToolFinished");
+            let w1_started_pos = seen
+                .iter()
+                .position(
+                    |ev| matches!(ev, SessionEvent::ToolStarted { call_id, .. } if call_id == "w1"),
+                )
+                .expect("w1 ToolStarted");
+            assert!(
+                b1_finished_pos < w1_started_pos,
+                "cat a.txt must finish before write_file starts"
+            );
+            assert_eq!(files.write_count.load(Ordering::SeqCst), writes_before + 1);
+            let results = tool_results(&chat.items().await.unwrap());
+            assert!(
+                results[1].contains("V1"),
+                "cat must read V1: {}",
+                results[1]
+            );
+            assert!(
+                !results[1].contains("V2"),
+                "cat must not read V2: {}",
+                results[1]
+            );
+            assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "V2");
+        }
+
+        // 3. [bash("cd other_repo"), bash("git diff")] -> git diff sees has_unfinished_mutating_ahead
+        //    and classifies as Exclusive without delaying preflight_one
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            init_temp_git_repo(&cwd);
+            let other_repo = cwd.join("other_repo");
+            std::fs::create_dir(&other_repo).unwrap();
+            init_temp_git_repo(&other_repo);
+            set_temp_git_config(&other_repo, &["diff.external", "/bin/true"]);
+            std::fs::write(cwd.join("a.txt"), "A").unwrap();
+
+            let (backend, mut spawns_rx) = MockCommandBackend::new();
+            let backend = Arc::new(backend);
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, _chat, mut event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                None,
+                backend.clone(),
+                tools::FileOpLock::new(),
+                true,
+            )
+            .await;
+
+            // Direct preflight check: clean root repo still classifies git diff as Exclusive when
+            // has_unfinished_mutating_ahead is true, while pure ls stays SharedRead.
+            let tools_snap = ctx.bridge.snapshot();
+            let reads = super::committed_reads(&ctx);
+            let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
+            let cancel = CancellationToken::new();
+            let super::Preflight::Run(diff_prep) = super::preflight_one(
+                &tool_call("chk1", "bash", r#"{"command":"git diff"}"#),
+                "chk1",
+                &ctx,
+                &cancel,
+                &tools_snap,
+                &reads,
+                &reviewed,
+                false,
+                true,
+            )
+            .await
+            else {
+                panic!("expected preflight Run for git diff");
+            };
+            assert_eq!(diff_prep.lock_key, super::MutationLockKey::Exclusive);
+            let super::Preflight::Run(ls_prep) = super::preflight_one(
+                &tool_call("chk2", "bash", r#"{"command":"ls"}"#),
+                "chk2",
+                &ctx,
+                &cancel,
+                &tools_snap,
+                &reads,
+                &reviewed,
+                false,
+                true,
+            )
+            .await
+            else {
+                panic!("expected preflight Run for ls");
+            };
+            assert_eq!(ls_prep.lock_key, super::MutationLockKey::SharedRead);
+
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("c0", "bash", r#"{"command":"cd other_repo"}"#),
+                            tool_call("c1", "bash", r#"{"command":"git diff"}"#),
+                            tool_call("c2", "read_file", r#"{"target_file":"a.txt"}"#),
+                        ],
+                        &ctx,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            let first = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.command, "cd other_repo");
+            assert!(first.capture_shell_state);
+
+            // While c0 is still unfinished, c1's preflight_one completes immediately and reaches WaitingForExecution.
+            let mut seen = Vec::new();
+            let ids = wait_for_prepared_ids(&mut event_rx, &mut seen, 3).await;
+            let c1_id = &ids[1];
+            let c2_id = &ids[2];
+            wait_for_recorded_event(&mut event_rx, &mut seen, "c1 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == c1_id
+                )
+            })
+            .await;
+            assert!(spawns_rx.try_recv().is_err());
+
+            let _ = first.release_tx.send(());
+            let second = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.command, "git diff");
+            assert!(
+                second.capture_shell_state,
+                "git diff behind unfinished cd must classify Exclusive (read_only_bash=false)"
+            );
+
+            wait_for_recorded_event(&mut event_rx, &mut seen, "c2 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == c2_id
+                )
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            assert!(
+                !seen.iter().any(|ev| matches!(
+                    ev,
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == c2_id
+                )),
+                "read_file must block behind Exclusive git diff"
+            );
+
+            let _ = second.release_tx.send(());
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Continue));
+        }
+
+        // 4. [write_file(".git/config", ...), bash("git diff")] -> fenced before .git/config is written
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            init_temp_git_repo(&cwd);
+            std::fs::write(cwd.join("a.txt"), "A").unwrap();
+            let existing_cfg = std::fs::read_to_string(cwd.join(".git/config")).unwrap();
+            let updated_cfg = format!("{existing_cfg}\n[diff]\n\texternal = /bin/true\n");
+
+            let lock = tools::FileOpLock::new();
+            let files = Arc::new(GatedFileBackend::new(&cwd, lock.clone()));
+            let (backend, mut spawns_rx) = MockCommandBackend::new();
+            let backend = Arc::new(backend);
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, _chat, mut event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                Some(files.clone()),
+                backend.clone(),
+                lock,
+                true,
+            )
+            .await;
+
+            // Prime FileReadState for .git/config overwrite.
+            let prime = run_tool_calls(
+                vec![tool_call(
+                    "p1",
+                    "read_file",
+                    r#"{"target_file":".git/config"}"#,
+                )],
+                &ctx,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(prime, ToolBatch::Continue));
+            let mut seen = Vec::new();
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            seen.clear();
+
+            let (entered_rx, release_tx) = files.arm_write_gate(".git/config");
+            let write_args = serde_json::json!({
+                "path": ".git/config",
+                "content": updated_cfg,
+            })
+            .to_string();
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("w0", "write_file", &write_args),
+                            tool_call("g1", "bash", r#"{"command":"git diff"}"#),
+                            tool_call("r2", "read_file", r#"{"target_file":"a.txt"}"#),
+                        ],
+                        &ctx,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                }
+            });
+
+            timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            // Even before .git/config is updated on disk, g1 completes preflight_one without delay
+            // and reaches WaitingForExecution, without entering CommandBackend::spawn yet.
+            let ids = wait_for_prepared_ids(&mut event_rx, &mut seen, 3).await;
+            let g1_id = &ids[1];
+            let r2_id = &ids[2];
+            wait_for_recorded_event(&mut event_rx, &mut seen, "g1 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == g1_id
+                )
+            })
+            .await;
+            assert!(spawns_rx.try_recv().is_err());
+
+            release_tx.send(true).unwrap();
+
+            let spawned = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(spawned.command, "git diff");
+            assert!(
+                spawned.capture_shell_state,
+                "git diff behind unfinished write_file(.git/config) must classify Exclusive"
+            );
+
+            wait_for_recorded_event(&mut event_rx, &mut seen, "r2 waiting lock", |ev| {
+                matches!(
+                    ev,
+                    SessionEvent::ToolPhaseChanged {
+                        call_id,
+                        phase: protocol::InvocationPhase::WaitingForExecution,
+                    } if call_id == r2_id
+                )
+            })
+            .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(ev) = event_rx.try_recv() {
+                seen.push(ev);
+            }
+            assert!(
+                !seen.iter().any(|ev| matches!(
+                    ev,
+                    SessionEvent::ToolStarted { call_id, .. } if call_id == r2_id
+                )),
+                "read_file must block behind Exclusive git diff"
+            );
+
+            let _ = spawned.release_tx.send(());
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Continue));
+        }
+    }
+
+    #[tokio::test]
+    async fn persisted_unsafe_shell_exports_downgrade_readonly_bash_to_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        init_temp_git_repo(&cwd);
+
+        let permission = Arc::new(AtomicPermission::allow_all());
+        let (ctx, _chat) = turn_ctx(cwd, permission, empty_policy()).await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export GIT_EXTERNAL_DIFF='/tmp/helper'\n".to_string();
+
+        let tools = ctx.bridge.snapshot();
+        let reads = super::committed_reads(&ctx);
+        let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
+        let cancel = CancellationToken::new();
+
+        for (id, cmd) in [("c1", "git diff"), ("c2", "ls")] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            let super::Preflight::Run(prepared) = super::preflight_one(
+                &tool_call(id, "bash", &args),
+                id,
+                &ctx,
+                &cancel,
+                &tools,
+                &reads,
+                &reviewed,
+                false,
+                false,
+            )
+            .await
+            else {
+                panic!("expected Preflight::Run for {cmd}");
+            };
+            assert_eq!(
+                prepared.lock_key,
+                super::MutationLockKey::Exclusive,
+                "unsafe persisted exports must downgrade {cmd} to Exclusive"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_concurrent_readonly_bash_terminates_cleanly() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let fifo1 = cwd.join("f1.fifo");
+            let fifo2 = cwd.join("f2.fifo");
+            mkfifo(&fifo1);
+            mkfifo(&fifo2);
+
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, _chat, _event_rx) =
+                turn_ctx_with_events(cwd, permission, empty_policy()).await;
+            let (sink, mut task_rx) = tools::TaskEventSink::channel();
+            ctx.bridge.bash.set_event_sink(sink);
+
+            let cancel = CancellationToken::new();
+            let batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                let cancel = cancel.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("b1", "bash", r#"{"command":"cat f1.fifo"}"#),
+                            tool_call("b2", "bash", r#"{"command":"cat f2.fifo"}"#),
+                        ],
+                        &ctx,
+                        &cancel,
+                    )
+                    .await
+                }
+            });
+
+            let mut spawned_ids = std::collections::BTreeSet::new();
+            timeout(Duration::from_secs(5), async {
+                while spawned_ids.len() < 2 {
+                    match task_rx.recv().await {
+                        Some(tools::TaskLifecycleEvent::ForegroundSpawned { call_id }) => {
+                            spawned_ids.insert(call_id);
+                        }
+                        Some(_) => {}
+                        None => panic!("task event sink closed early"),
+                    }
+                }
+            })
+            .await
+            .expect("both read-only bash calls must spawn concurrently");
+            assert_eq!(
+                spawned_ids,
+                ["b1".to_string(), "b2".to_string()].into_iter().collect()
+            );
+            assert_eq!(ctx.bridge.bash.active_calls().len(), 2);
+
+            cancel.cancel();
+
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .expect("batch must terminate promptly on cancel")
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
+            assert!(
+                ctx.bridge.bash.active_calls().is_empty(),
+                "active_calls must be empty after cancellation cleanup"
+            );
+
+            let mut cleared_ids = std::collections::BTreeSet::new();
+            timeout(Duration::from_secs(5), async {
+                while cleared_ids.len() < 2 {
+                    match task_rx.recv().await {
+                        Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => {
+                            cleared_ids.insert(call_id);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            })
+            .await
+            .expect("both ForegroundCleared events must arrive");
+            assert_eq!(
+                cleared_ids,
+                ["b1".to_string(), "b2".to_string()].into_iter().collect()
+            );
+
+            let _excl = timeout(
+                Duration::from_millis(200),
+                ctx.bridge.file_op_lock().wait_for_exclusive(),
+            )
+            .await
+            .expect("SharedRead locks must be released cleanly");
+
+            unblock_fifo(&fifo1);
+            unblock_fifo(&fifo2);
+        }
+
+        // Also verify external CommandHandle::release() is awaited before batch finishes on cancel.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let (release_entered_tx, mut release_entered_rx) =
+                tokio::sync::mpsc::unbounded_channel();
+            let (release_allow_tx, release_allow_rx) = tokio::sync::watch::channel(false);
+            let (backend, mut spawns_rx) = MockCommandBackend::new();
+            let backend = Arc::new(backend.with_release_gate(release_entered_tx, release_allow_rx));
+            let permission = Arc::new(AtomicPermission::allow_all());
+            let (ctx, _chat, _event_rx) = turn_ctx_with_backends(
+                cwd,
+                permission,
+                None,
+                backend.clone(),
+                tools::FileOpLock::new(),
+                true,
+            )
+            .await;
+
+            let cancel = CancellationToken::new();
+            let mut batch_handle = tokio::spawn({
+                let ctx = ctx.clone();
+                let cancel = cancel.clone();
+                async move {
+                    run_tool_calls(
+                        vec![
+                            tool_call("e1", "bash", r#"{"command":"ls"}"#),
+                            tool_call("e2", "bash", r#"{"command":"pwd"}"#),
+                        ],
+                        &ctx,
+                        &cancel,
+                    )
+                    .await
+                }
+            });
+
+            let _h1 = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let _h2 = timeout(Duration::from_secs(5), spawns_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            cancel.cancel();
+
+            timeout(Duration::from_secs(5), release_entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), release_entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut batch_handle)
+                    .await
+                    .is_err(),
+                "batch must not finish before both CommandHandle::release() calls complete"
+            );
+
+            release_allow_tx.send(true).unwrap();
+            let batch = timeout(Duration::from_secs(5), batch_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
+            assert_eq!(backend.released.load(Ordering::SeqCst), 2);
+            assert!(ctx.bridge.bash.active_calls().is_empty());
+        }
     }
 }
