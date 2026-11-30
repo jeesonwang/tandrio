@@ -668,3 +668,94 @@ async fn foreground_only_bash_runs_foreground_and_rejects_background_transfer() 
         ))
     );
 }
+
+#[tokio::test]
+async fn concurrent_foreground_bashes_track_independently_and_gate_transfer() {
+    let registry = std::sync::Arc::new(tools::BashRegistry::new());
+    let (sink, mut rx) = tools::TaskEventSink::channel();
+    registry.set_event_sink(sink);
+
+    let (mut rx1, guard1) = registry.register_foreground("call-1".into(), 101);
+    let (mut rx2, guard2) = registry.register_foreground("call-2".into(), 102);
+
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundSpawned {
+            call_id: "call-1".into(),
+        })
+    );
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundSpawned {
+            call_id: "call-2".into(),
+        })
+    );
+
+    let active = registry.active_calls();
+    assert_eq!(active.len(), 2);
+    assert!(active.contains(&"call-1".to_string()));
+    assert!(active.contains(&"call-2".to_string()));
+
+    let transfer_err = registry.transfer().await;
+    assert!(
+        matches!(transfer_err, Err(tools::TransferError::Other(_))),
+        "expected TransferError::Other when multiple foreground bashes are active, got: {transfer_err:?}"
+    );
+    assert!(rx1.try_recv().is_err());
+    assert!(rx2.try_recv().is_err());
+
+    drop(guard1);
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundCleared {
+            call_id: "call-1".into(),
+        })
+    );
+    assert_eq!(registry.active_calls(), vec!["call-2".to_string()]);
+
+    let registry_for_transfer = std::sync::Arc::clone(&registry);
+    let transfer_handle = tokio::spawn(async move { registry_for_transfer.transfer().await });
+
+    let req = tokio::time::timeout(std::time::Duration::from_millis(200), rx2)
+        .await
+        .expect("call-2 should receive TransferRequest")
+        .expect("transfer channel open");
+    let _ = req.reply_to.send(Ok("task-2".into()));
+
+    assert_eq!(transfer_handle.await.unwrap(), Ok("task-2".into()));
+    registry.mark_transferred("call-2");
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundCleared {
+            call_id: "call-2".into(),
+        })
+    );
+    let mut guard2 = guard2;
+    guard2.mark_transferred();
+    drop(guard2);
+    assert!(registry.active_calls().is_empty());
+
+    // Arm two concurrent cancellation slots and verify disarm + kill isolation.
+    let (gen1, tok1) = registry.arm();
+    let (gen2, tok2) = registry.arm();
+    assert!(!tok1.is_cancelled());
+    assert!(!tok2.is_cancelled());
+
+    registry.disarm(gen1);
+    assert!(!tok1.is_cancelled());
+    assert!(!tok2.is_cancelled());
+
+    registry.kill();
+    assert!(!tok1.is_cancelled(), "disarmed slot must not be cancelled");
+    assert!(tok2.is_cancelled(), "armed slot must be cancelled");
+
+    registry.disarm(gen2);
+
+    let (gen3, tok3) = registry.arm();
+    let (gen4, tok4) = registry.arm();
+    registry.kill();
+    assert!(tok3.is_cancelled(), "both armed slots must be cancelled");
+    assert!(tok4.is_cancelled(), "both armed slots must be cancelled");
+    registry.disarm(gen3);
+    registry.disarm(gen4);
+}

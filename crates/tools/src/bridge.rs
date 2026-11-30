@@ -36,6 +36,34 @@ struct ForegroundSlot {
     cancel: CancellationToken,
 }
 
+enum ForegroundBashEntry {
+    Spawned {
+        call_id: String,
+        pgid: i32,
+        transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
+    },
+    Transferring {
+        call_id: String,
+    },
+    Transferred {
+        call_id: String,
+    },
+    Finishing {
+        call_id: String,
+    },
+}
+
+impl ForegroundBashEntry {
+    fn call_id(&self) -> &str {
+        match self {
+            Self::Spawned { call_id, .. }
+            | Self::Transferring { call_id }
+            | Self::Transferred { call_id }
+            | Self::Finishing { call_id } => call_id,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ActiveBashCallState {
     Idle,
@@ -122,10 +150,10 @@ impl Drop for ForegroundBashGuard {
 
 #[derive(Clone)]
 pub struct BashRegistry {
-    state: Arc<Mutex<ActiveBashCallState>>,
+    entries: Arc<Mutex<Vec<ForegroundBashEntry>>>,
     event_sink: Arc<Mutex<Option<crate::tasks::TaskEventSink>>>,
     can_background_bash: Arc<AtomicBool>,
-    slot: Arc<Mutex<Option<ForegroundSlot>>>,
+    slots: Arc<Mutex<Vec<ForegroundSlot>>>,
     next: Arc<AtomicU64>,
 }
 
@@ -138,10 +166,10 @@ impl Default for BashRegistry {
 impl BashRegistry {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(ActiveBashCallState::Idle)),
+            entries: Arc::new(Mutex::new(Vec::new())),
             event_sink: Arc::new(Mutex::new(None)),
             can_background_bash: Arc::new(AtomicBool::new(true)),
-            slot: Arc::new(Mutex::new(None)),
+            slots: Arc::new(Mutex::new(Vec::new())),
             next: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -149,21 +177,21 @@ impl BashRegistry {
     pub fn arm(&self) -> (u64, CancellationToken) {
         let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
-        *self.slot.lock().expect("bash registry") = Some(ForegroundSlot {
-            generation,
-            cancel: cancel.clone(),
-        });
+        self.slots
+            .lock()
+            .expect("bash registry")
+            .push(ForegroundSlot {
+                generation,
+                cancel: cancel.clone(),
+            });
         (generation, cancel)
     }
 
     pub fn disarm(&self, generation: u64) {
-        let mut slot = self.slot.lock().expect("bash registry");
-        if slot
-            .as_ref()
-            .is_some_and(|item| item.generation == generation)
-        {
-            *slot = None;
-        }
+        self.slots
+            .lock()
+            .expect("bash registry")
+            .retain(|item| item.generation != generation);
     }
 
     pub fn set_can_background_bash(&self, enabled: bool) {
@@ -200,12 +228,13 @@ impl BashRegistry {
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
-            let mut state = self.state.lock().expect("bash registry");
-            *state = ActiveBashCallState::Spawned {
+            let mut entries = self.entries.lock().expect("bash registry");
+            entries.retain(|entry| entry.call_id() != call_id);
+            entries.push(ForegroundBashEntry::Spawned {
                 call_id: call_id.clone(),
                 pgid,
                 transfer_tx: tx,
-            };
+            });
         }
         self.emit_spawned(&call_id);
         (
@@ -219,17 +248,19 @@ impl BashRegistry {
     }
 
     pub fn mark_finishing(&self, call_id: &str) -> bool {
-        let mut state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Spawned {
-            call_id: ref active_id,
-            ..
-        } = *state
-        {
-            if active_id == call_id {
-                *state = ActiveBashCallState::Finishing {
-                    call_id: call_id.to_string(),
-                };
-                return true;
+        let mut entries = self.entries.lock().expect("bash registry");
+        for entry in entries.iter_mut() {
+            if let ForegroundBashEntry::Spawned {
+                call_id: ref active_id,
+                ..
+            } = *entry
+            {
+                if active_id == call_id {
+                    *entry = ForegroundBashEntry::Finishing {
+                        call_id: call_id.to_string(),
+                    };
+                    return true;
+                }
             }
         }
         false
@@ -241,36 +272,41 @@ impl BashRegistry {
         pgid: i32,
         new_transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
     ) {
-        let mut state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Transferring { call_id: ref id } = *state {
-            if id == call_id {
-                *state = ActiveBashCallState::Spawned {
-                    call_id: call_id.to_string(),
-                    pgid,
-                    transfer_tx: new_transfer_tx,
-                };
+        let mut entries = self.entries.lock().expect("bash registry");
+        for entry in entries.iter_mut() {
+            if let ForegroundBashEntry::Transferring { call_id: ref id } = *entry {
+                if id == call_id {
+                    *entry = ForegroundBashEntry::Spawned {
+                        call_id: call_id.to_string(),
+                        pgid,
+                        transfer_tx: new_transfer_tx,
+                    };
+                    break;
+                }
             }
         }
     }
 
     pub fn mark_transferred(&self, call_id: &str) {
         let should_emit = {
-            let mut state = self.state.lock().expect("bash registry");
-            match &*state {
-                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
-                    *state = ActiveBashCallState::Transferred {
-                        call_id: call_id.to_string(),
-                    };
-                    true
+            let mut entries = self.entries.lock().expect("bash registry");
+            let mut matched = false;
+            for entry in entries.iter_mut() {
+                match entry {
+                    ForegroundBashEntry::Transferring { call_id: id }
+                    | ForegroundBashEntry::Spawned { call_id: id, .. }
+                        if id == call_id =>
+                    {
+                        *entry = ForegroundBashEntry::Transferred {
+                            call_id: call_id.to_string(),
+                        };
+                        matched = true;
+                        break;
+                    }
+                    _ => {}
                 }
-                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
-                    *state = ActiveBashCallState::Transferred {
-                        call_id: call_id.to_string(),
-                    };
-                    true
-                }
-                _ => false,
             }
+            matched
         };
         if should_emit {
             self.emit_cleared(call_id);
@@ -278,31 +314,27 @@ impl BashRegistry {
     }
 
     pub fn finish_transferred(&self, call_id: &str) {
-        let mut state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Transferred { call_id: ref id } = *state {
-            if id == call_id {
-                *state = ActiveBashCallState::Idle;
-            }
+        let mut entries = self.entries.lock().expect("bash registry");
+        if let Some(pos) = entries.iter().position(|entry| {
+            matches!(entry, ForegroundBashEntry::Transferred { call_id: id } if id == call_id)
+        }) {
+            entries.remove(pos);
         }
     }
 
     pub fn clear_foreground(&self, call_id: &str) {
         let cleared = {
-            let mut state = self.state.lock().expect("bash registry");
-            match &*state {
-                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
-                    *state = ActiveBashCallState::Idle;
-                    true
-                }
-                ActiveBashCallState::Finishing { call_id: id } if id == call_id => {
-                    *state = ActiveBashCallState::Idle;
-                    true
-                }
-                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
-                    *state = ActiveBashCallState::Idle;
-                    true
-                }
-                _ => false,
+            let mut entries = self.entries.lock().expect("bash registry");
+            if let Some(pos) = entries.iter().position(|entry| match entry {
+                ForegroundBashEntry::Spawned { call_id: id, .. }
+                | ForegroundBashEntry::Finishing { call_id: id }
+                | ForegroundBashEntry::Transferring { call_id: id } => id == call_id,
+                ForegroundBashEntry::Transferred { .. } => false,
+            }) {
+                entries.remove(pos);
+                true
+            } else {
+                false
             }
         };
         if cleared {
@@ -312,33 +344,36 @@ impl BashRegistry {
 
     pub fn register(&self, pgid: i32) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let mut state = self.state.lock().expect("bash registry");
-        *state = ActiveBashCallState::Spawned {
+        let mut entries = self.entries.lock().expect("bash registry");
+        entries.push(ForegroundBashEntry::Spawned {
             call_id: String::new(),
             pgid,
             transfer_tx: tx,
-        };
+        });
     }
 
     pub fn clear(&self, pgid: i32) {
         let cleared_call_id = {
-            let mut state = self.state.lock().expect("bash registry");
-            match &*state {
-                ActiveBashCallState::Spawned {
-                    pgid: current_pgid,
-                    call_id,
-                    ..
-                } if *current_pgid == pgid => {
-                    let id = call_id.clone();
-                    *state = ActiveBashCallState::Idle;
-                    Some(id)
-                }
-                ActiveBashCallState::Finishing { call_id } => {
-                    let id = call_id.clone();
-                    *state = ActiveBashCallState::Idle;
-                    Some(id)
-                }
-                _ => None,
+            let mut entries = self.entries.lock().expect("bash registry");
+            if let Some(pos) = entries.iter().position(|entry| {
+                matches!(
+                    entry,
+                    ForegroundBashEntry::Spawned {
+                        pgid: current_pgid,
+                        ..
+                    } if *current_pgid == pgid
+                )
+            }) {
+                let removed = entries.remove(pos);
+                Some(removed.call_id().to_string())
+            } else if let Some(pos) = entries
+                .iter()
+                .position(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
+            {
+                let removed = entries.remove(pos);
+                Some(removed.call_id().to_string())
+            } else {
+                None
             }
         };
         if let Some(id) = cleared_call_id {
@@ -350,39 +385,47 @@ impl BashRegistry {
 
     pub fn kill(&self) {
         {
-            let state = self.state.lock().expect("bash registry");
-            if let ActiveBashCallState::Spawned { pgid, .. } = &*state {
-                // Keep the state lock through the signal: the owner must acquire it
-                // before it can enter Finishing and reap the process-group leader.
-                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+            let entries = self.entries.lock().expect("bash registry");
+            for entry in entries.iter() {
+                if let ForegroundBashEntry::Spawned { pgid, .. } = entry {
+                    // Keep the entries lock through the signal: the owner must acquire it
+                    // before it can enter Finishing and reap the process-group leader.
+                    let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+                }
             }
         }
-        let cancel = self
-            .slot
+        let cancels: Vec<CancellationToken> = self
+            .slots
             .lock()
             .expect("bash registry")
-            .as_ref()
-            .map(|item| item.cancel.clone());
-        if let Some(cancel) = cancel {
+            .iter()
+            .map(|item| item.cancel.clone())
+            .collect();
+        for cancel in cancels {
             cancel.cancel();
         }
     }
 
     pub fn kill_active_call(&self, target_call_id: &str) {
-        let state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Spawned { call_id, pgid, .. } = &*state {
-            if call_id == target_call_id {
-                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+        let entries = self.entries.lock().expect("bash registry");
+        for entry in entries.iter() {
+            if let ForegroundBashEntry::Spawned { call_id, pgid, .. } = entry {
+                if call_id == target_call_id {
+                    let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
+                }
             }
         }
     }
 
     pub fn active_calls(&self) -> Vec<String> {
-        let state = self.state.lock().expect("bash registry");
-        match &*state {
-            ActiveBashCallState::Spawned { call_id, .. } => vec![call_id.clone()],
-            _ => Vec::new(),
-        }
+        let entries = self.entries.lock().expect("bash registry");
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ForegroundBashEntry::Spawned { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub async fn transfer(&self) -> Result<String, TransferError> {
@@ -393,38 +436,56 @@ impl BashRegistry {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
-            let mut state = self.state.lock().expect("bash registry");
-            match std::mem::replace(&mut *state, ActiveBashCallState::Idle) {
-                ActiveBashCallState::Idle => {
-                    *state = ActiveBashCallState::Idle;
-                    return Err(TransferError::NoActiveSpawnedBash);
+            let mut entries = self.entries.lock().expect("bash registry");
+            let spawned_count = entries
+                .iter()
+                .filter(|entry| matches!(entry, ForegroundBashEntry::Spawned { .. }))
+                .count();
+            if spawned_count > 1 {
+                return Err(TransferError::Other(
+                    "multiple foreground bash commands are running".into(),
+                ));
+            }
+            if spawned_count == 0 {
+                if entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        ForegroundBashEntry::Transferring { .. }
+                            | ForegroundBashEntry::Transferred { .. }
+                    )
+                }) {
+                    return Err(TransferError::AlreadyTransferred);
                 }
-                ActiveBashCallState::Finishing { call_id } => {
-                    *state = ActiveBashCallState::Finishing { call_id };
+                if entries
+                    .iter()
+                    .any(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
+                {
                     return Err(TransferError::AlreadyFinishing);
                 }
-                ActiveBashCallState::Transferring { call_id } => {
-                    *state = ActiveBashCallState::Transferring { call_id };
-                    return Err(TransferError::AlreadyTransferred);
-                }
-                ActiveBashCallState::Transferred { call_id } => {
-                    *state = ActiveBashCallState::Transferred { call_id };
-                    return Err(TransferError::AlreadyTransferred);
-                }
-                ActiveBashCallState::Spawned {
-                    call_id,
-                    pgid: _,
-                    transfer_tx,
-                } => {
-                    *state = ActiveBashCallState::Transferring {
-                        call_id: call_id.clone(),
-                    };
-                    let req = TransferRequest { reply_to: tx };
-                    if transfer_tx.send(req).is_err() {
-                        *state = ActiveBashCallState::Finishing { call_id };
-                        return Err(TransferError::AlreadyFinishing);
-                    }
-                }
+                return Err(TransferError::NoActiveSpawnedBash);
+            }
+            let idx = entries
+                .iter()
+                .position(|entry| matches!(entry, ForegroundBashEntry::Spawned { .. }))
+                .expect("spawned_count == 1");
+            let placeholder = ForegroundBashEntry::Finishing {
+                call_id: String::new(),
+            };
+            let ForegroundBashEntry::Spawned {
+                call_id,
+                pgid: _,
+                transfer_tx,
+            } = std::mem::replace(&mut entries[idx], placeholder)
+            else {
+                unreachable!("position matched Spawned");
+            };
+            entries[idx] = ForegroundBashEntry::Transferring {
+                call_id: call_id.clone(),
+            };
+            let req = TransferRequest { reply_to: tx };
+            if transfer_tx.send(req).is_err() {
+                entries[idx] = ForegroundBashEntry::Finishing { call_id };
+                return Err(TransferError::AlreadyFinishing);
             }
         }
         match rx.await {

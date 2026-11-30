@@ -4,7 +4,7 @@
 //! while a write is only queued. Waiter Drop releases a grant even if the task
 //! is aborted between oneshot send and guard construction.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +21,7 @@ pub fn file_paths_overlap(a: &Path, b: &Path) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum WaitKind {
+    SharedRead,
     SharedPath(String),
     WritePath(String),
     Exclusive,
@@ -30,7 +31,12 @@ impl WaitKind {
     fn conflicts_with(&self, other: &WaitKind) -> bool {
         match (self, other) {
             (WaitKind::Exclusive, _) | (_, WaitKind::Exclusive) => true,
-            (WaitKind::SharedPath(_), WaitKind::SharedPath(_)) => false,
+            (WaitKind::SharedRead, WaitKind::SharedRead)
+            | (WaitKind::SharedRead, WaitKind::SharedPath(_))
+            | (WaitKind::SharedPath(_), WaitKind::SharedRead)
+            | (WaitKind::SharedPath(_), WaitKind::SharedPath(_)) => false,
+            (WaitKind::SharedRead, WaitKind::WritePath(_))
+            | (WaitKind::WritePath(_), WaitKind::SharedRead) => true,
             (WaitKind::SharedPath(p1), WaitKind::WritePath(p2))
             | (WaitKind::WritePath(p1), WaitKind::SharedPath(p2))
             | (WaitKind::WritePath(p1), WaitKind::WritePath(p2)) => {
@@ -47,6 +53,7 @@ pub struct FileOpLock {
 }
 
 struct LockInner {
+    active_global_readers: HashSet<u64>,
     active_path_readers: HashMap<u64, String>,
     active_writers: HashMap<u64, String>,
     exclusive_owner: Option<u64>,
@@ -79,6 +86,7 @@ impl FileOpLock {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(LockInner {
+                active_global_readers: HashSet::new(),
                 active_path_readers: HashMap::new(),
                 active_writers: HashMap::new(),
                 exclusive_owner: None,
@@ -106,6 +114,7 @@ impl FileOpLock {
     fn release_id(&self, id: u64) {
         let mut inner = self.lock_inner();
         inner.wait_queue.retain(|waiter| waiter.id != id);
+        inner.active_global_readers.remove(&id);
         inner.active_path_readers.remove(&id);
         inner.active_writers.remove(&id);
         if inner.exclusive_owner == Some(id) {
@@ -192,6 +201,10 @@ impl FileOpLock {
         }
     }
 
+    pub fn reserve_shared_read(&self) -> PendingFileOpLock {
+        self.reserve_kind(WaitKind::SharedRead)
+    }
+
     pub fn reserve_shared_path(&self, path: &str) -> PendingFileOpLock {
         self.reserve_kind(WaitKind::SharedPath(path.to_string()))
     }
@@ -202,6 +215,13 @@ impl FileOpLock {
 
     pub fn reserve_exclusive(&self) -> PendingFileOpLock {
         self.reserve_kind(WaitKind::Exclusive)
+    }
+
+    pub async fn wait_for_shared_read(&self) -> FileOpLockGuard {
+        if self.held_by_current_task(None) {
+            return self.guard(0, false);
+        }
+        self.reserve_shared_read().wait().await
     }
 
     pub async fn wait_for_shared_path(&self, path: &str) -> FileOpLockGuard {
@@ -312,6 +332,7 @@ impl FileOpLockReleaser {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed_global_reader = inner.active_global_readers.remove(&self.id);
         let removed_reader = inner.active_path_readers.remove(&self.id).is_some();
         let removed_writer = inner.active_writers.remove(&self.id).is_some();
         let removed_exclusive = if inner.exclusive_owner == Some(self.id) {
@@ -320,7 +341,7 @@ impl FileOpLockReleaser {
         } else {
             false
         };
-        if removed_reader || removed_writer || removed_exclusive {
+        if removed_global_reader || removed_reader || removed_writer || removed_exclusive {
             inner.holders.remove(&self.id);
             inner.process_queue();
         }
@@ -330,6 +351,9 @@ impl FileOpLockReleaser {
 impl LockInner {
     fn activate(&mut self, id: u64, kind: &WaitKind) {
         match kind {
+            WaitKind::SharedRead => {
+                self.active_global_readers.insert(id);
+            }
             WaitKind::SharedPath(path) => {
                 self.active_path_readers.insert(id, path.clone());
             }
@@ -344,6 +368,9 @@ impl LockInner {
 
     fn deactivate(&mut self, id: u64, kind: &WaitKind) {
         match kind {
+            WaitKind::SharedRead => {
+                self.active_global_readers.remove(&id);
+            }
             WaitKind::SharedPath(_) => {
                 self.active_path_readers.remove(&id);
             }
@@ -364,12 +391,16 @@ impl LockInner {
         }
         match kind {
             WaitKind::Exclusive => {
-                !self.active_path_readers.is_empty() || !self.active_writers.is_empty()
+                !self.active_global_readers.is_empty()
+                    || !self.active_path_readers.is_empty()
+                    || !self.active_writers.is_empty()
             }
             WaitKind::WritePath(p) => {
-                self.active_writers
-                    .values()
-                    .any(|w| file_paths_overlap(Path::new(w), Path::new(p)))
+                !self.active_global_readers.is_empty()
+                    || self
+                        .active_writers
+                        .values()
+                        .any(|w| file_paths_overlap(Path::new(w), Path::new(p)))
                     || self
                         .active_path_readers
                         .values()
@@ -379,6 +410,7 @@ impl LockInner {
                 .active_writers
                 .values()
                 .any(|w| file_paths_overlap(Path::new(w), Path::new(p))),
+            WaitKind::SharedRead => !self.active_writers.is_empty(),
         }
     }
 
@@ -1486,5 +1518,140 @@ mod tests {
             .await
             .expect("should acquire without timeout");
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn shared_read_runs_concurrently_with_shared_read_and_shared_path() {
+        let mgr = FileOpLock::new();
+        let p1 = mgr.reserve_shared_read();
+        let p2 = mgr.reserve_shared_read();
+        let p3 = mgr.reserve_shared_path("a.rs");
+
+        assert!(p1.is_ready());
+        assert!(p2.is_ready());
+        assert!(p3.is_ready());
+
+        let g1 = p1.wait().await;
+        let g2 = p2.wait().await;
+        let g3 = p3.wait().await;
+
+        let g4 = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            mgr.wait_for_shared_read(),
+        )
+        .await
+        .expect("wait_for_shared_read should acquire immediately while shared reads are held");
+
+        drop((g1, g2, g3, g4));
+    }
+
+    #[tokio::test]
+    async fn shared_read_conflicts_with_write_path_and_exclusive() {
+        let mgr = FileOpLock::new();
+        let g_read = mgr.wait_for_shared_read().await;
+        let p_write = mgr.reserve_write_path("any.rs");
+        let p_excl = mgr.reserve_exclusive();
+        assert!(!p_write.is_ready());
+        assert!(!p_excl.is_ready());
+        drop(p_write);
+        drop(p_excl);
+        drop(g_read);
+
+        let g_write = mgr.wait_for_path("any.rs").await;
+        let p_read = mgr.reserve_shared_read();
+        assert!(!p_read.is_ready());
+        drop(p_read);
+        drop(g_write);
+
+        let g_excl = mgr.wait_for_exclusive().await;
+        let p_read2 = mgr.reserve_shared_read();
+        assert!(!p_read2.is_ready());
+        drop(p_read2);
+        drop(g_excl);
+    }
+
+    #[tokio::test]
+    async fn shared_read_waits_behind_queued_write_path_without_starvation() {
+        let mgr = FileOpLock::new();
+        let g_path = mgr.wait_for_shared_path("a.rs").await;
+
+        let p_writer = mgr.reserve_write_path("a.rs");
+        assert!(!p_writer.is_ready());
+        let p_shared_read = mgr.reserve_shared_read();
+        assert!(!p_shared_read.is_ready());
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let order_w = order.clone();
+        let h_writer = tokio::spawn(async move {
+            let _g = p_writer.wait().await;
+            order_w.lock().unwrap().push("writer");
+        });
+
+        let order_r = order.clone();
+        let h_reader = tokio::spawn(async move {
+            let _g = p_shared_read.wait().await;
+            order_r.lock().unwrap().push("shared_read");
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(g_path);
+
+        h_writer.await.unwrap();
+        h_reader.await.unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec!["writer", "shared_read"]);
+    }
+
+    #[tokio::test]
+    async fn releaser_releases_active_shared_read_holder() {
+        let mgr = FileOpLock::new();
+        let p = mgr.reserve_shared_read();
+        let r = p.releaser();
+        let g = p.wait().await;
+
+        let w = mgr.reserve_write_path("a.rs");
+        let w2 = mgr.reserve_write_path("a.rs");
+        assert!(!w.is_ready());
+        assert!(!w2.is_ready());
+
+        let (w_acquired_tx, w_acquired_rx) = oneshot::channel();
+        let (release_w_tx, release_w_rx) = oneshot::channel();
+        let h_w = tokio::spawn(async move {
+            let g_w = w.wait().await;
+            let _ = w_acquired_tx.send(());
+            let _ = release_w_rx.await;
+            drop(g_w);
+        });
+
+        r.release_if_active();
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), w_acquired_rx)
+            .await
+            .expect("w should acquire within 100ms after releaser")
+            .unwrap();
+
+        let (w2_acquired_tx, mut w2_acquired_rx) = oneshot::channel();
+        let h_w2 = tokio::spawn(async move {
+            let _g_w2 = w2.wait().await;
+            let _ = w2_acquired_tx.send(());
+        });
+
+        // Late drop of g must be a no-op and must not release w.
+        drop(g);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            w2_acquired_rx.try_recv().is_err(),
+            "w2 must not acquire while w is held despite late g drop"
+        );
+
+        let _ = release_w_tx.send(());
+        h_w.await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut w2_acquired_rx)
+            .await
+            .expect("w2 acquires after w released")
+            .unwrap();
+        h_w2.await.unwrap();
     }
 }
