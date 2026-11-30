@@ -122,6 +122,7 @@ pub struct ToolContext {
     pub turn_id: Option<String>,
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub tool_snapshot: Option<crate::ToolSnapshot>,
+    pub read_only_bash: bool,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -145,6 +146,7 @@ impl std::fmt::Debug for ToolContext {
             .field("call_id", &self.call_id)
             .field("turn_id", &self.turn_id)
             .field("has_output_pump_slot", &self.output_pump_slot.is_some())
+            .field("read_only_bash", &self.read_only_bash)
             .finish_non_exhaustive()
     }
 }
@@ -180,7 +182,13 @@ impl ToolContext {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         }
+    }
+
+    pub fn with_read_only_bash(mut self, read_only: bool) -> Self {
+        self.read_only_bash = read_only;
+        self
     }
 
     pub fn with_tool_snapshot(mut self, snapshot: crate::ToolSnapshot) -> Self {

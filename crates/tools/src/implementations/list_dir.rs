@@ -621,6 +621,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let listed = ListDirTool
             .run(
@@ -688,6 +689,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
 
         let listed = ListDirTool

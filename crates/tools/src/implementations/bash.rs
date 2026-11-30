@@ -952,10 +952,13 @@ impl BashTool {
         summary: String,
         command: &str,
         timeout_ms: Option<u64>,
+        read_only_bash: bool,
     ) -> ToolRunResult {
         let exit = completion.exit;
-        if let Some(shell) = &exit.shell {
-            apply_snapshot(&self.state, shell);
+        if !read_only_bash {
+            if let Some(shell) = &exit.shell {
+                apply_snapshot(&self.state, shell);
+            }
         }
         let output = handle.output(None).await;
         let snapshot_failed = output.is_err();
@@ -1074,7 +1077,7 @@ impl BashTool {
         spec.restored_shell = Some(snapshot.snapshot());
         // ACP confirmation must not downgrade RequireSandbox.
         spec.acp_confirmed = ctx.acp_confirmed;
-        spec.capture_shell_state = !immediate_bg;
+        spec.capture_shell_state = !immediate_bg && !ctx.read_only_bash;
         spec.stream = stream_sink(ctx);
         spec.byte_stream = byte_stream_sink(ctx);
         spec.output_observer = ctx.output_observer.clone();
@@ -1159,8 +1162,15 @@ impl BashTool {
                 }
                 return match exit_result {
                     Ok(exit) => {
-                        self.finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
-                            .await
+                        self.finish_foreground(
+                            spawned,
+                            exit,
+                            summary,
+                            &args.command,
+                            timeout_ms,
+                            ctx.read_only_bash,
+                        )
+                        .await
                     }
                     Err(err) => {
                         self.retain_unconfirmed(spawned, live.clone(), &args.command, summary, err)
@@ -1180,7 +1190,14 @@ impl BashTool {
                 }
             };
             return self
-                .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
+                .finish_foreground(
+                    spawned,
+                    exit,
+                    summary,
+                    &args.command,
+                    timeout_ms,
+                    ctx.read_only_bash,
+                )
                 .await;
         }
 
@@ -1609,21 +1626,27 @@ impl Tool for BashTool {
                 .with_display(execute_display(&args.command, Some(id), None));
         }
 
-        let state_file = match private_state_file() {
-            Ok(file) => file,
-            Err(err) => {
-                if let Some(res) = reservation {
-                    res.release_start_failed();
+        let mut state_file = if ctx.read_only_bash {
+            None
+        } else {
+            match private_state_file() {
+                Ok(file) => Some(file),
+                Err(err) => {
+                    if let Some(res) = reservation {
+                        res.release_start_failed();
+                    }
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to create shell state file: {err}"),
+                        summary,
+                    );
                 }
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to create shell state file: {err}"),
-                    summary,
-                );
             }
         };
-        let state_path = state_file.path().to_path_buf();
-        let wrapped = snapshot.wrap_command(&args.command, &state_path);
+        let wrapped = match &state_file {
+            Some(file) => snapshot.wrap_command(&args.command, file.path()),
+            None => snapshot.wrap_restore_only(&args.command),
+        };
 
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-lc")
@@ -1749,7 +1772,7 @@ impl Tool for BashTool {
                                         pipe_drain_timeout,
                                         pump_handle,
                                         out_tx,
-                                        Some(state_file),
+                                        state_file,
                                     )
                                     .await;
                                 });
@@ -1843,8 +1866,9 @@ impl Tool for BashTool {
 
                     match leader_exit {
                         LeaderExit::Exited(0) => {
-                            apply_state_dump(&self.state, &state_path);
-                            drop(state_file);
+                            if let Some(file) = state_file.take() {
+                                apply_state_dump(&self.state, file.path());
+                            }
                             return foreground_result(
                                 !cleanup.cleanup_unconfirmed,
                                 prompt_text_from_combined(combined, "exit: 0"),
@@ -1854,8 +1878,9 @@ impl Tool for BashTool {
                             );
                         }
                         LeaderExit::Exited(code) => {
-                            apply_state_dump(&self.state, &state_path);
-                            drop(state_file);
+                            if let Some(file) = state_file.take() {
+                                apply_state_dump(&self.state, file.path());
+                            }
                             return foreground_result(
                                 false,
                                 prompt_text_from_combined(combined, format!("exit: {code}")),
@@ -1865,8 +1890,9 @@ impl Tool for BashTool {
                             );
                         }
                         LeaderExit::Signaled(sig) => {
-                            apply_state_dump(&self.state, &state_path);
-                            drop(state_file);
+                            if let Some(file) = state_file.take() {
+                                apply_state_dump(&self.state, file.path());
+                            }
                             return foreground_result(
                                 false,
                                 prompt_text_from_combined(combined, format!("signal: {sig}")),
@@ -2002,7 +2028,7 @@ impl Tool for BashTool {
                             pipe_drain_timeout,
                             pump_handle,
                             out_tx,
-                            Some(state_file),
+                            state_file,
                         )
                         .await;
                     });
@@ -2084,7 +2110,7 @@ impl Tool for BashTool {
                                             pipe_drain_timeout,
                                             pump_handle,
                                             out_tx,
-                                            Some(state_file),
+                                            state_file,
                                         )
                                         .await;
                                     });
@@ -2177,8 +2203,9 @@ impl Tool for BashTool {
 
                 match leader_exit {
                     LeaderExit::Exited(0) => {
-                        apply_state_dump(&self.state, &state_path);
-                        drop(state_file);
+                        if let Some(file) = state_file.take() {
+                            apply_state_dump(&self.state, file.path());
+                        }
                         foreground_result(
                             !cleanup.cleanup_unconfirmed,
                             prompt_text_from_combined(combined, "exit: 0"),
@@ -2188,8 +2215,9 @@ impl Tool for BashTool {
                         )
                     }
                     LeaderExit::Exited(code) => {
-                        apply_state_dump(&self.state, &state_path);
-                        drop(state_file);
+                        if let Some(file) = state_file.take() {
+                            apply_state_dump(&self.state, file.path());
+                        }
                         foreground_result(
                             false,
                             prompt_text_from_combined(combined, format!("exit: {code}")),
@@ -2199,8 +2227,9 @@ impl Tool for BashTool {
                         )
                     }
                     LeaderExit::Signaled(sig) => {
-                        apply_state_dump(&self.state, &state_path);
-                        drop(state_file);
+                        if let Some(file) = state_file.take() {
+                            apply_state_dump(&self.state, file.path());
+                        }
                         foreground_result(
                             false,
                             prompt_text_from_combined(combined, format!("signal: {sig}")),

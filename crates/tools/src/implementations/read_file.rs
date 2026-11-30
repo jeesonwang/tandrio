@@ -397,6 +397,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let read = ReadFileTool
             .run(
@@ -465,6 +466,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let preview_read = ReadFileTool
             .run(
@@ -579,6 +581,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let allowed = ReadFileTool
             .run(
@@ -627,6 +630,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let blocked = ReadFileTool
             .run(
@@ -710,6 +714,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = GrepTool
             .run(
@@ -785,6 +790,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = ReadFileTool
             .run(
@@ -847,6 +853,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -914,6 +921,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = ReadFileTool
             .run(

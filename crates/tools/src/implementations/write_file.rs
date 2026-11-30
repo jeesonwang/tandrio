@@ -285,6 +285,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = WriteFileTool
             .run(

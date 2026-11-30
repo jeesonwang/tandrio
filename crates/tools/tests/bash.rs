@@ -2282,3 +2282,45 @@ async fn cancelling_foreground_during_pipe_drain_returns_cancelled_promptly() {
     );
     assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
 }
+
+#[tokio::test]
+async fn read_only_bash_restores_shell_state_without_mutating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let subdir_canon = std::fs::canonicalize(&subdir).unwrap();
+
+    let mut initial_state = tools::ShellState::new(subdir.clone());
+    initial_state.exports = "export FOO='bar'\n".into();
+    let state = Arc::new(std::sync::Mutex::new(initial_state));
+
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::clone(&state),
+        Arc::new(TaskRegistry::new()),
+    );
+
+    let result = tool
+        .run(
+            &ctx(dir.path()).with_read_only_bash(true),
+            BashArgs {
+                command: "pwd && printf ':%s' \"$FOO\" && cd .. && export FOO=baz".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(result.ok, "{}", result.prompt_text);
+    let expected_raw = format!("{}\n:bar", subdir.display());
+    let expected_canon = format!("{}\n:bar", subdir_canon.display());
+    assert!(
+        result.prompt_text.contains(&expected_raw) || result.prompt_text.contains(&expected_canon),
+        "{}",
+        result.prompt_text
+    );
+
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.cwd, subdir);
+    assert_eq!(guard.exports, "export FOO='bar'\n");
+}

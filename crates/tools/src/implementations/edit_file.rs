@@ -490,6 +490,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = EditFileTool
             .run(
@@ -567,6 +568,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

@@ -2156,6 +2156,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = grep
             .run(
@@ -2223,6 +2224,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = GrepTool
             .run(
@@ -2325,6 +2327,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -2387,6 +2390,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let result = GrepTool
             .run(
@@ -2449,6 +2453,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
 
         let result = GrepTool
@@ -2513,6 +2518,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
 
         let result = GrepTool
@@ -2595,6 +2601,7 @@ mod tests {
             turn_id: None,
             output_pump_slot: None,
             tool_snapshot: None,
+            read_only_bash: false,
         };
         let walked = GrepTool
             .run(

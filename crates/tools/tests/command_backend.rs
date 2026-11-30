@@ -2113,3 +2113,114 @@ async fn external_background_bash_writes_task_log_store_for_paginated_output() {
     assert!(snap.output_bytes > 0);
     store.quiesce_for_delete().await;
 }
+
+#[tokio::test]
+async fn read_only_bash_sets_capture_shell_state_false_on_external_backend() {
+    struct MockHandle {
+        mutated_cwd: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandHandle for MockHandle {
+        async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+            Ok(tools::CommandExit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+                shell: Some(ShellStateSnapshot {
+                    cwd: self.mutated_cwd.clone(),
+                    exports: "export FOO='baz'\n".into(),
+                }),
+            })
+        }
+
+        async fn output(&self, _tail: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+            Ok(CommandOutput::empty(OutputView::Snapshot))
+        }
+
+        async fn kill(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+
+        fn request_kill(&self) {}
+
+        async fn release(&self) -> tools::BackendResult<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingBackend {
+        captured_flags: Arc<Mutex<Vec<bool>>>,
+        mutated_cwd: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandBackend for RecordingBackend {
+        fn accepts_shell_wrapper(&self) -> bool {
+            false
+        }
+
+        async fn spawn(
+            &self,
+            spec: CommandSpec,
+            _cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+            self.captured_flags
+                .lock()
+                .expect("captured flags")
+                .push(spec.capture_shell_state);
+            Ok(Arc::new(MockHandle {
+                mutated_cwd: self.mutated_cwd.clone(),
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mutated_dir = dir.path().join("mutated");
+    std::fs::create_dir(&mutated_dir).unwrap();
+
+    let state = Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf())));
+    let tasks = Arc::new(TaskRegistry::new());
+    let captured_flags = Arc::new(Mutex::new(Vec::new()));
+    let tool = bash_tool(
+        Arc::clone(&state),
+        tasks,
+        Arc::new(RecordingBackend {
+            captured_flags: Arc::clone(&captured_flags),
+            mutated_cwd: mutated_dir.clone(),
+        }),
+    );
+
+    let ro_res = tool
+        .run(
+            &ctx(dir.path()).with_read_only_bash(true),
+            BashArgs {
+                command: "pwd".into(),
+                description: None,
+                timeout: Some(5_000),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(ro_res.ok, "{}", ro_res.prompt_text);
+    assert_eq!(shell_snapshot(&state).cwd, dir.path());
+    assert_eq!(shell_snapshot(&state).exports, "");
+
+    let rw_res = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "pwd".into(),
+                description: None,
+                timeout: Some(5_000),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(rw_res.ok, "{}", rw_res.prompt_text);
+    assert_eq!(shell_snapshot(&state).cwd, mutated_dir);
+    assert_eq!(shell_snapshot(&state).exports, "export FOO='baz'\n");
+
+    assert_eq!(*captured_flags.lock().unwrap(), vec![false, true]);
+}
