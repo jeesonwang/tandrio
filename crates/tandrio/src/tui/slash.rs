@@ -102,6 +102,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/fork",
+        help: "Fork this session",
+        tab: "/fork ",
+        ghost: " [--worktree | --no-worktree] [title]",
+    },
+    SlashEntry {
         command: "/delete",
         help: "Delete this session",
         tab: "/delete ",
@@ -435,7 +441,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 21);
+        assert_eq!(slash_matches("/").len(), 22);
     }
 
     #[test]
@@ -485,7 +491,7 @@ mod tests {
                 && tasks < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 22);
     }
 
     #[test]
@@ -641,6 +647,12 @@ mod tests {
                 ),
                 ("/new", "Start a new session", "/new ", ""),
                 ("/resume", "Resume a previous session", "/resume ", ""),
+                (
+                    "/fork",
+                    "Fork this session",
+                    "/fork ",
+                    " [--worktree | --no-worktree] [title]"
+                ),
                 ("/delete", "Delete this session", "/delete ", ""),
                 (
                     "/compact",
@@ -964,5 +976,25 @@ mod tests {
         assert_eq!(entry.help, "Change session preferences");
         assert_eq!(entry.tab, "/settings ");
         assert_eq!(entry.ghost, "");
+    }
+
+    #[test]
+    fn fork_slash_entry_matches_and_shows_ghost() {
+        let names: Vec<_> = slash_matches("/fo").iter().map(|e| e.command).collect();
+        assert_eq!(names.first().copied(), Some("/fork"));
+        let exact_names: Vec<_> = slash_matches("/fork").iter().map(|e| e.command).collect();
+        assert_eq!(exact_names, vec!["/fork"]);
+        let fork = slash_commands()
+            .iter()
+            .find(|entry| entry.command == "/fork")
+            .unwrap();
+        assert_eq!(
+            slash_ghost("/fo", fork.command, fork.ghost),
+            "rk [--worktree | --no-worktree] [title]"
+        );
+        assert_eq!(
+            slash_argument_ghost("/fork ", "/fork ".len()),
+            "[--worktree | --no-worktree] [title]"
+        );
     }
 }

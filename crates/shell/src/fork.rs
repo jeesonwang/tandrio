@@ -4,11 +4,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone)]
-pub(crate) struct ForkHandle {
-    pub cmd: mpsc::UnboundedSender<SessionCommand>,
-    pub path: std::path::PathBuf,
-    pub chat: chat::ChatStateHandle,
-    pub children: Option<Arc<dyn tools::AgentControl>>,
+pub struct ForkHandle {
+    pub(crate) cmd: mpsc::UnboundedSender<SessionCommand>,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) chat: chat::ChatStateHandle,
+    pub(crate) children: Option<Arc<dyn tools::AgentControl>>,
 }
 impl ForkHandle {
     pub(crate) async fn freeze_actor(&self) -> Result<oneshot::Sender<()>, String> {
@@ -25,6 +25,26 @@ impl ForkHandle {
             .map_err(|_| "fork barrier unconfirmed".to_string())?
             .map_err(|_| "session actor closed".to_string())??;
         Ok(hold)
+    }
+
+    pub async fn fork_history(
+        self,
+        transactions: chat::SessionTransactions,
+        target: chat::SessionDescriptor,
+    ) -> Result<chat::ForkedSession, String> {
+        let budget = transactions.content_budget();
+        let children = match &self.children {
+            Some(children) => children
+                .freeze_for_fork(budget)
+                .await
+                .map_err(|e| e.to_string())?,
+            None => freeze_disk_tree(&self.path, budget).await?,
+        };
+        let _actor = self.freeze_actor().await?;
+        self.chat
+            .fork_with_children(transactions, target, children)
+            .await
+            .map_err(|e| e.to_string())
     }
     pub(crate) async fn freeze(
         &self,

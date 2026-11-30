@@ -3221,7 +3221,7 @@ pub(crate) fn session_policy_for_workspace(
     })
 }
 
-fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+pub(crate) fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
     let cwd = canonicalize_nearest_existing(cwd)
         .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
     roots

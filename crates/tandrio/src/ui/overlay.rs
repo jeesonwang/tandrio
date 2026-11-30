@@ -21,6 +21,7 @@ pub enum OverlayKind {
     Agents,
     Model,
     Effort,
+    Fork,
     Rename,
     Queue,
     Rewind,
@@ -73,6 +74,9 @@ pub enum OverlayOpen {
     Effort {
         current: String,
         levels: Vec<String>,
+    },
+    Fork {
+        title: Option<String>,
     },
     Rename {
         initial: String,

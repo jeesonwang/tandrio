@@ -15,6 +15,7 @@ impl TuiView {
             && self.overlays.agents.is_none()
             && self.overlays.model.is_none()
             && self.overlays.effort.is_none()
+            && self.overlays.fork.is_none()
             && self.overlays.rename.is_none()
             && !self.overlays.queue_focused()
             && self.input.overlay_open()

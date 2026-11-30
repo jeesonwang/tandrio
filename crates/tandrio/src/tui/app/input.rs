@@ -173,6 +173,7 @@ impl TuiView {
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
+            || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
             || queue_was_focused
@@ -428,6 +429,7 @@ impl TuiView {
         self.overlays.agents = None;
         self.overlays.model = None;
         self.overlays.effort = None;
+        self.overlays.fork = None;
         self.overlays.rename = None;
         self.overlays.settings = None;
         self.overlays.tasks = None;

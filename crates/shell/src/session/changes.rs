@@ -311,6 +311,26 @@ impl ChangesLedger {
         .expect("changes ledger open")
     }
 
+    pub async fn initialize_empty_store(
+        parent_session_id: String,
+        cwd: PathBuf,
+        session_path: PathBuf,
+    ) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || {
+            let cwd_canon = canonical_cwd(&cwd);
+            commit_op(
+                &session_path,
+                &parent_session_id,
+                &cwd_canon,
+                PersistOp::EnsureEmpty,
+            )
+            .map(|_| ())
+            .map_err(|err| format!("failed to initialize changes ledger: {err}"))
+        })
+        .await
+        .map_err(|err| format!("changes ledger init task failed: {err}"))?
+    }
+
     pub(crate) fn open_stored(
         resume: bool,
         parent_session_id: String,
@@ -4527,5 +4547,27 @@ mod tests {
         assert_eq!(file(&snap, "left.txt").status, FileChangeStatus::Added);
         assert_eq!(file(&snap, "right.txt").status, FileChangeStatus::Added);
         assert_eq!(snap.files.len(), 2, "{snap:?}");
+    }
+
+    #[tokio::test]
+    async fn initialize_empty_changes_ledger_opens_resume_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("forked.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+
+        ChangesLedger::initialize_empty_store("forked".into(), cwd.clone(), session.clone())
+            .await
+            .expect("init empty changes store");
+        let resumed = ChangesLedger::open_resume("forked".into(), cwd.clone(), session).await;
+        let snap = settled(&resumed).await;
+        assert!(
+            matches!(snap.availability, ChangesAvailability::Ready),
+            "{snap:?}"
+        );
+        assert!(snap.files.is_empty());
+        assert!(commit(&resumed, &cwd, "new.txt", "hello\n", call("forked", "t1", "w1")).await);
+        let snap = settled(&resumed).await;
+        assert_eq!(file(&snap, "new.txt").status, FileChangeStatus::Added);
     }
 }

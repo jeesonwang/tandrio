@@ -54,6 +54,14 @@ fn commands_and_skills_refresh_catalog() {
         .find(|command| command.name == "model")
         .expect("model");
     assert_eq!(model.hint.as_deref(), Some("[provider/id]"));
+    let fork = hints
+        .iter()
+        .find(|command| command.name == "fork")
+        .expect("fork");
+    assert_eq!(
+        fork.hint.as_deref(),
+        Some("[--worktree | --no-worktree] [title]")
+    );
 }
 
 struct Probes {
@@ -336,6 +344,20 @@ async fn commands_and_skills_refresh() {
     assert!(
         invalid_text.to_string().contains("usage: /new"),
         "{invalid_text}"
+    );
+    assert_eq!(probes.calls(), 0);
+
+    let fork = rig
+        .call("session/prompt", prompt(&session, "/fork"))
+        .await;
+    assert!(fork.get("error").is_none(), "{fork}");
+    let fork_text = wait_text(&mut rig, "use session/fork to fork this session").await;
+    wait_idle_after_user(&mut rig, &session, "/fork").await;
+    assert!(
+        fork_text
+            .to_string()
+            .contains("use session/fork to fork this session"),
+        "{fork_text}"
     );
     assert_eq!(probes.calls(), 0);
 

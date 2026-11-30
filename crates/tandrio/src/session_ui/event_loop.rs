@@ -31,11 +31,12 @@ use super::runtime::{
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
     current_agent_should_drop_permissions, delete_pending, dismiss_delete_overlay,
-    drop_agent_permission_asks_for_session, finish_session_loop, handle_exit_with_warnings,
-    host_session_factory, install_prepared_session, maybe_enter_creating_from_cancel,
-    maybe_enter_creating_from_waiting, queue_permission_ask, remember_exit_after_cancel,
-    settle_idle_permissions, shutdown_exit_with_warnings, take_turn_ended_restore, SessionFactory,
-    SessionReplacePhase, TurnEndedRestore,
+    drop_agent_permission_asks_for_session, finish_session_loop, format_retained_worktree_error,
+    handle_exit_with_warnings, host_session_factory, install_prepared_session,
+    maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting, queue_permission_ask,
+    remember_exit_after_cancel, settle_idle_permissions, shutdown_exit_with_warnings,
+    take_turn_ended_restore, PostReplaceAction, SessionFactory, SessionReplacePhase,
+    TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -116,6 +117,7 @@ pub async fn run_session_loop(
         None,
         wiring.clone(),
         live_auto_compact_threshold.clone(),
+        Vec::new(),
     );
     let mut view = NullView::default();
     run_session_loop_with_max_turns(
@@ -401,6 +403,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                     rt.apply_prompt_lifecycle(&event, view);
                     events.finish_write();
+                    if let SessionEvent::ForkBarrier { done } = &event {
+                        if let Some(tx) = done.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     if matches!(event, SessionEvent::PromptStarted { .. }) {
                         rt.images_omitted_noted = false;
                     }
@@ -727,17 +734,28 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 match rt.replace_phase.as_mut() {
                     Some(SessionReplacePhase::Creating { future, request, .. }) => {
                         let abandon_path = request.abandon_path.clone();
-                        Some((future.as_mut().await, abandon_path))
+                        let post_replace = request.post_replace.clone();
+                        Some((future.as_mut().await, abandon_path, post_replace))
                     }
                     _ => None,
                 }
             }, if matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
-                let Some((result, abandon_path)) = prepared else { continue };
+                let Some((result, abandon_path, post_replace)) = prepared else { continue };
                 rt.replace_phase = None;
                 match result {
                     Ok(prepared) => {
                         if let Err(err) = rt.handle.shutdown_subagents().await {
-                            view.system(&err.to_string(), SystemKind::Error);
+                            let msg = match (post_replace, prepared.worktree_root.as_deref()) {
+                                (
+                                    PostReplaceAction::Forked {
+                                        into_worktree: true,
+                                        ..
+                                    },
+                                    Some(wt_root),
+                                ) => format_retained_worktree_error(&err.to_string(), wt_root),
+                                _ => err.to_string(),
+                            };
+                            view.system(&msg, SystemKind::Error);
                             clear_replace_ui(view);
                             drop(prepared);
                             continue;
@@ -793,6 +811,50 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         changes_rx = rt.handle.subscribe_changes();
                         changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
+                        match post_replace {
+                            PostReplaceAction::None => {}
+                            PostReplaceAction::Forked {
+                                source_id,
+                                title,
+                                into_worktree,
+                            } => {
+                                if let Some(clean) = title
+                                    .as_deref()
+                                    .and_then(crate::input::sanitize_fork_title)
+                                {
+                                    let truncated: String = clean
+                                        .chars()
+                                        .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+                                        .collect();
+                                    if let Err(err) = rt
+                                        .handle
+                                        .push_item(protocol::ConversationItem::SessionMeta(
+                                            protocol::SessionMetaItem {
+                                                title: Some(truncated),
+                                                manual: true,
+                                            },
+                                        ))
+                                        .await
+                                    {
+                                        view.system(
+                                            &format!("failed to name forked session: {err}"),
+                                            SystemKind::Error,
+                                        );
+                                    }
+                                }
+                                let notice = if into_worktree {
+                                    format!(
+                                        "Forked from {source_id} into worktree {} · you can continue here",
+                                        rt.handle.cwd().display()
+                                    )
+                                } else {
+                                    format!(
+                                        "Forked from {source_id} · you can continue here (use /resume to return)"
+                                    )
+                                };
+                                view.system(&notice, SystemKind::Info);
+                            }
+                        }
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);

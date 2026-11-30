@@ -413,6 +413,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             provider_catalog: None,
             endpoint_override_notice: None,
             endpoint_inputs: tandrio::ProcessEndpointInputs::default(),
+            writable_roots: Vec::new(),
         },
         Some(input_rx),
     ));

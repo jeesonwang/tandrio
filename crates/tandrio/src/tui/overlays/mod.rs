@@ -1,6 +1,7 @@
 pub(crate) mod copy;
 pub(crate) mod delete;
 pub(crate) mod effort;
+pub(crate) mod fork;
 pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
@@ -34,6 +35,7 @@ use shell::QueuedPromptView;
 pub(crate) use copy::CopyState;
 pub(crate) use delete::DeleteState;
 pub(crate) use effort::EffortState;
+pub(crate) use fork::ForkState;
 pub(crate) use help::HelpState;
 pub(crate) use mcps::McpsState;
 pub(crate) use model::ModelState;
@@ -62,6 +64,7 @@ pub(crate) struct OverlayLayout {
     pub status_rows: usize,
     pub model_rows: usize,
     pub effort_rows: usize,
+    pub fork_rows: usize,
     pub rename_rows: usize,
     pub rewind_rows: usize,
     pub delete_rows: usize,
@@ -77,6 +80,7 @@ pub(crate) struct OverlayHost {
     pub agents: Option<AgentsState>,
     pub model: Option<ModelState>,
     pub effort: Option<EffortState>,
+    pub fork: Option<ForkState>,
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
     pub(crate) queue_scroll: usize,
@@ -105,6 +109,7 @@ impl Default for OverlayHost {
             agents: None,
             model: None,
             effort: None,
+            fork: None,
             rename: None,
             queue: None,
             queue_scroll: 0,
@@ -194,6 +199,10 @@ impl OverlayHost {
                     levels,
                     selected,
                 });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Fork { title } => {
+                self.fork = Some(ForkState::new(title));
                 OverlayAck::Hosted
             }
             OverlayOpen::Rename { initial } => {
@@ -313,6 +322,7 @@ impl OverlayHost {
             OverlayKind::Agents => self.agents = None,
             OverlayKind::Model => self.model = None,
             OverlayKind::Effort => self.effort = None,
+            OverlayKind::Fork => self.fork = None,
             OverlayKind::Rename => self.rename = None,
             OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => {
@@ -347,6 +357,7 @@ impl OverlayHost {
         self.agents = None;
         self.model = None;
         self.effort = None;
+        self.fork = None;
         self.rename = None;
         self.hide_queue();
         self.rewind = None;
@@ -434,6 +445,7 @@ impl OverlayHost {
             OverlayKind::Agents => self.agents.is_some(),
             OverlayKind::Model => self.model.is_some(),
             OverlayKind::Effort => self.effort.is_some(),
+            OverlayKind::Fork => self.fork.is_some(),
             OverlayKind::Rename => self.rename.is_some(),
             OverlayKind::Queue => self.queue.is_some(),
             OverlayKind::Rewind => self.rewind.is_some(),
@@ -615,6 +627,16 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.fork.is_some() {
+            let event = fork::handle_key(self.fork.as_mut().unwrap(), key, ctx);
+            if matches!(
+                event,
+                Some(InputEvent::ForkConfirm { .. } | InputEvent::ForkCancel)
+            ) {
+                self.fork = None;
+            }
+            return event;
+        }
         if self.rename.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
             let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
@@ -698,6 +720,8 @@ impl OverlayHost {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {
             effort::move_selection(state, delta);
+        } else if let Some(state) = self.fork.as_mut() {
+            fork::move_selection(state, delta);
         } else if let Some(state) = self.tasks.as_mut() {
             tasks::move_selection(state, delta, ctx);
         } else if let Some(state) = self.queue.as_mut() {
@@ -770,6 +794,7 @@ impl OverlayHost {
                 .as_ref()
                 .map(|overlay| overlay.levels.len())
                 .unwrap_or(0),
+            fork_rows: self.fork.as_ref().map(|_| 2).unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             rewind_rows: self
                 .rewind
@@ -810,6 +835,7 @@ impl OverlayHost {
         self.agents = None;
         self.model = None;
         self.effort = None;
+        self.fork = None;
         self.rename = None;
         if keep == OverlayKind::Queue {
             self.queue_yielded = false;

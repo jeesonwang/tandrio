@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -24,11 +24,29 @@ use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
 use super::runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime};
 use super::UiOperation;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionOpenTarget {
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) resume_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PostReplaceAction {
+    None,
+    Forked {
+        source_id: String,
+        title: Option<String>,
+        into_worktree: bool,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionReplaceRequest {
     pub(crate) operation: UiOperation,
+    pub(crate) cwd: Option<PathBuf>,
     pub(crate) resume_path: Option<PathBuf>,
     pub(crate) abandon_path: Option<PathBuf>,
+    pub(crate) post_replace: PostReplaceAction,
 }
 
 pub(crate) enum SessionReplacePhase {
@@ -42,7 +60,8 @@ pub(crate) enum SessionReplacePhase {
 
 pub(crate) type SessionCreateFuture =
     Pin<Box<dyn Future<Output = Result<PreparedSession, String>> + Send>>;
-pub(crate) type SessionFactory = Arc<dyn Fn(Option<PathBuf>) -> SessionCreateFuture + Send + Sync>;
+pub(crate) type SessionFactory =
+    Arc<dyn Fn(SessionOpenTarget) -> SessionCreateFuture + Send + Sync>;
 
 pub(crate) struct UninstalledHandleGuard {
     handle: Option<SessionHandle>,
@@ -72,6 +91,7 @@ pub(crate) struct PreparedSession {
     pub(crate) guard: UninstalledHandleGuard,
     pub(crate) events: SessionEventReceiver,
     pub(crate) items: chat::HistorySnapshot,
+    pub(crate) worktree_root: Option<PathBuf>,
 }
 
 impl PreparedSession {
@@ -93,6 +113,7 @@ impl PreparedSession {
             guard,
             events,
             items,
+            worktree_root: None,
         })
     }
 }
@@ -136,7 +157,10 @@ pub(crate) fn enter_creating(
     request: SessionReplaceRequest,
     factory: &SessionFactory,
 ) -> SessionReplacePhase {
-    let future = factory(request.resume_path.clone());
+    let future = factory(SessionOpenTarget {
+        cwd: request.cwd.clone(),
+        resume_path: request.resume_path.clone(),
+    });
     SessionReplacePhase::Creating { request, future }
 }
 
@@ -443,6 +467,20 @@ pub(crate) fn bind_view_session_images(view: &mut dyn SessionView, handle: &Sess
     view.set_session_image_store(&handle.session_id(), handle.image_store());
 }
 
+pub(crate) fn retarget_wiring_policy(
+    wiring: &mut SessionWiring,
+    default_cwd: &Path,
+    target_cwd: &Path,
+    raw_writable_roots: &[PathBuf],
+) -> Result<(), String> {
+    if target_cwd != default_cwd {
+        wiring.policy.writable_roots =
+            crate::config::resolve_writable_roots(target_cwd, raw_writable_roots)
+                .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn host_session_factory(
     cwd: PathBuf,
@@ -452,20 +490,25 @@ pub(crate) fn host_session_factory(
     max_turns: Option<u32>,
     wiring: SessionWiring,
     live: Arc<AtomicU8>,
+    raw_writable_roots: Vec<PathBuf>,
 ) -> SessionFactory {
-    Arc::new(move |resume_path| {
-        let cwd = cwd.clone();
+    Arc::new(move |target| {
+        let default_cwd = cwd.clone();
+        let target_cwd = target.cwd.unwrap_or_else(|| default_cwd.clone());
+        let resume_path = target.resume_path;
         let definition = definition.clone();
         let memory = memory.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();
         let live = live.clone();
+        let raw_writable_roots = raw_writable_roots.clone();
         Box::pin(async move {
             let resume = resume_path.is_some();
             let config = memory.configuration_for_call(resume);
             let percent = live.load(Ordering::SeqCst);
             let sampler = sampler_config_from_route(&config.chosen, percent)?;
             let mut wiring = wiring;
+            retarget_wiring_policy(&mut wiring, &default_cwd, &target_cwd, &raw_writable_roots)?;
             wiring.routes = config.routes.clone();
             wiring.default_thinking_level = config.default_thinking_level;
             wiring.startup_route = Some(memory.startup.clone());
@@ -473,7 +516,7 @@ pub(crate) fn host_session_factory(
             wiring.active_route = Some(config.chosen);
             wiring = wiring.with_subagent_origins(config.origins);
             let handle = AgentHost::new_session_with_max_turns(
-                cwd,
+                target_cwd,
                 definition,
                 sampler,
                 permission,
@@ -537,6 +580,220 @@ pub(crate) fn reject_rewind_message(rewind_running: bool) -> &'static str {
     } else {
         "a turn or queued prompt is already pending"
     }
+}
+
+pub(crate) fn has_active_or_pending_background_tasks(handle: &SessionHandle) -> bool {
+    !handle.running_tasks().is_empty()
+        || handle.tasks().is_some_and(|tasks| {
+            tasks
+                .snapshots()
+                .iter()
+                .any(|snap| snap.status.is_running())
+                || tasks.undelivered_count() > 0
+        })
+}
+
+pub(crate) fn reject_fork_message(
+    compact_running: bool,
+    rewind_running: bool,
+    tasks_busy: bool,
+) -> &'static str {
+    if rewind_running {
+        "cannot fork while rewind is running"
+    } else if compact_running {
+        "cannot fork while compact is running"
+    } else if tasks_busy {
+        "cannot fork while background tasks are running or pending"
+    } else {
+        "cannot fork while a turn or queued prompt is pending"
+    }
+}
+
+pub(crate) fn storage_layout_for_session_path(
+    path: &Path,
+) -> Result<chat::SessionStorageLayout, String> {
+    let hash_dir = path
+        .parent()
+        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+    let sessions_dir = hash_dir
+        .parent()
+        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+    let dot_tandrio = sessions_dir
+        .parent()
+        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+    let root = dot_tandrio
+        .parent()
+        .ok_or_else(|| "session storage layout unavailable".to_string())?;
+    if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("sessions")
+        || dot_tandrio.file_name().and_then(|s| s.to_str()) != Some(".tandrio")
+    {
+        return Err("session storage layout unavailable".to_string());
+    }
+    Ok(chat::SessionStorageLayout {
+        root: root.to_path_buf(),
+    })
+}
+
+pub(crate) fn format_retained_worktree_error(err: &str, path: &Path) -> String {
+    let display = path.display().to_string();
+    let quoted = format!("'{}'", display.replace('\'', "'\\''"));
+    format!("{err} (worktree retained at {display}; remove with `git worktree remove {quoted}`)")
+}
+
+struct WorktreeRollbackGuard(Option<crate::worktree::CreatedWorktree>);
+
+impl WorktreeRollbackGuard {
+    fn take(&mut self) -> Option<crate::worktree::CreatedWorktree> {
+        self.0.take()
+    }
+
+    async fn rollback_async(&mut self) {
+        if let Some(created) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::worktree::remove_worktree(&created.source_root, &created.root)
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for WorktreeRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(created) = self.0.take() {
+            let _ = crate::worktree::remove_worktree(&created.source_root, &created.root);
+        }
+    }
+}
+
+async fn execute_fork_replace(
+    src_cwd: PathBuf,
+    session_path: PathBuf,
+    fork_handle: shell::ForkHandle,
+    worktree: bool,
+    factory: SessionFactory,
+) -> Result<PreparedSession, String> {
+    let layout = storage_layout_for_session_path(&session_path)?;
+    let mut created_guard = if worktree {
+        let wt_base = layout.root.join(".tandrio").join("worktrees");
+        let wt_cwd = src_cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::worktree::create_detached_worktree(&wt_base, &wt_cwd)
+                .map(|wt| WorktreeRollbackGuard(Some(wt)))
+        })
+        .await
+        .map_err(|err| format!("worktree task failed: {err}"))??
+    } else {
+        WorktreeRollbackGuard(None)
+    };
+
+    let target_cwd = created_guard
+        .0
+        .as_ref()
+        .map(|wt| wt.cwd.clone())
+        .unwrap_or(src_cwd);
+    let canonical_cwd = match tokio::fs::canonicalize(&target_cwd).await {
+        Ok(path) => path,
+        Err(err) => {
+            created_guard.rollback_async().await;
+            return Err(format!("cannot resolve target cwd: {err}"));
+        }
+    };
+    let workspace = match protocol::WorkspaceIdentity::new(
+        "native".into(),
+        canonical_cwd.clone(),
+        Vec::new(),
+    ) {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            created_guard.rollback_async().await;
+            return Err(err.to_string());
+        }
+    };
+
+    let target = chat::SessionTransactions::target(workspace);
+    let transactions = chat::SessionTransactions::new(layout);
+    let forked = match fork_handle.fork_history(transactions, target).await {
+        Ok(forked) => forked,
+        Err(err) => {
+            created_guard.rollback_async().await;
+            return Err(err);
+        }
+    };
+    // History is now committed cleanly on disk; disarm rollback and report retained
+    // worktree on any subsequent failure rather than destroying forked workspace state.
+    let committed_wt = created_guard.take();
+
+    if let Err(err) = shell::initialize_empty_changes_ledger(
+        forked.id.clone(),
+        canonical_cwd.clone(),
+        forked.path.clone(),
+    )
+    .await
+    {
+        if let Some(wt) = committed_wt {
+            return Err(format_retained_worktree_error(&err, &wt.root));
+        }
+        return Err(err);
+    }
+
+    match factory(SessionOpenTarget {
+        cwd: Some(canonical_cwd),
+        resume_path: Some(forked.path),
+    })
+    .await
+    {
+        Ok(mut prepared) => {
+            prepared.worktree_root = committed_wt.map(|wt| wt.root);
+            Ok(prepared)
+        }
+        Err(err) => {
+            if let Some(wt) = committed_wt {
+                return Err(format_retained_worktree_error(&err, &wt.root));
+            }
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn start_fork_replace(
+    handle: &SessionHandle,
+    worktree: bool,
+    title: Option<String>,
+    factory: &SessionFactory,
+    replace_phase: &mut Option<SessionReplacePhase>,
+    view: &mut dyn SessionView,
+) {
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
+    let fork_handle = match handle.fork_handle() {
+        Ok(fork_handle) => fork_handle,
+        Err(err) => {
+            view.system(&err, SystemKind::Error);
+            return;
+        }
+    };
+    let request = SessionReplaceRequest {
+        operation: UiOperation::ForkingSession,
+        cwd: None,
+        resume_path: None,
+        abandon_path: None,
+        post_replace: PostReplaceAction::Forked {
+            source_id: handle.session_id(),
+            title,
+            into_worktree: worktree,
+        },
+    };
+    let future = Box::pin(execute_fork_replace(
+        handle.cwd(),
+        handle.session_path(),
+        fork_handle,
+        worktree,
+        factory.clone(),
+    ));
+    let phase = SessionReplacePhase::Creating { request, future };
+    apply_replace_phase_to_view(&phase, view);
+    *replace_phase = Some(phase);
 }
 
 pub async fn handle_clear<F, Fut>(
@@ -987,6 +1244,42 @@ mod tests {
         assert!(
             warnings.iter().any(|w| w == "session shutdown timed out"),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn retarget_wiring_policy_reresolves_relative_roots_against_new_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_cwd = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        let new_cwd = std::fs::canonicalize(dir.path()).unwrap().join("wt");
+        let abs_extra = std::fs::canonicalize(dir.path()).unwrap().join("shared");
+        std::fs::create_dir_all(old_cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(new_cwd.join("sub")).unwrap();
+        std::fs::create_dir_all(&abs_extra).unwrap();
+
+        let raw = vec![std::path::PathBuf::from("sub"), abs_extra.clone()];
+        let mut wiring = shell::SessionWiring::new(protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "gpt-5",
+        ));
+        wiring.policy.writable_roots =
+            crate::config::resolve_writable_roots(&old_cwd, &raw).unwrap();
+
+        super::retarget_wiring_policy(&mut wiring, &old_cwd, &new_cwd, &raw).unwrap();
+        assert_eq!(
+            wiring.policy.writable_roots,
+            vec![new_cwd.join("sub"), abs_extra]
+        );
+    }
+
+    #[test]
+    fn format_retained_worktree_error_quotes_spaces_and_single_quotes() {
+        let path = std::path::Path::new("/tmp/my work's tree/repo");
+        let msg = super::format_retained_worktree_error("boom", path);
+        assert_eq!(
+            msg,
+            "boom (worktree retained at /tmp/my work's tree/repo; remove with `git worktree remove '/tmp/my work'\\''s tree/repo'`)"
         );
     }
 }

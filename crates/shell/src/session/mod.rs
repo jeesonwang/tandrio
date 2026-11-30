@@ -34,6 +34,14 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use changes::{ChangesError, ChangesLedger};
+
+pub async fn initialize_empty_changes_ledger(
+    parent_session_id: String,
+    cwd: PathBuf,
+    session_path: PathBuf,
+) -> Result<(), String> {
+    ChangesLedger::initialize_empty_store(parent_session_id, cwd, session_path).await
+}
 pub use client_prompt::ClientSubmission;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;

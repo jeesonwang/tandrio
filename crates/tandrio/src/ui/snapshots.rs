@@ -108,6 +108,7 @@ impl PromptQueueView {
 pub(crate) enum UiOperation {
     LoadingSession,
     ClearingSession,
+    ForkingSession,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

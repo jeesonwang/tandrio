@@ -258,6 +258,16 @@ fn set_header_draws_branch_name() {
 }
 
 #[test]
+fn set_header_clears_cached_mention_list() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.mention_list = Some(vec!["old.rs".into()]);
+    v.mention_truncation_toasted = true;
+    v.set_header(None, Path::new("/tmp/other-worktree"));
+    assert!(v.mention_list.is_none());
+    assert!(!v.mention_truncation_toasted);
+}
+
+#[test]
 fn turn_end_requests_a_branch_refresh_without_painting_a_guess() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(Some("ignored"), Path::new("/tmp"));

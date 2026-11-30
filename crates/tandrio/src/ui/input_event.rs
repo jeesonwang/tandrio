@@ -58,6 +58,11 @@ pub enum InputEvent {
     RewindCancel,
     DeleteConfirm,
     DeleteCancel,
+    ForkConfirm {
+        worktree: bool,
+        title: Option<String>,
+    },
+    ForkCancel,
     McpsReconnect {
         server: String,
     },
