@@ -45,6 +45,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 toml_edit = "0.22"
 tracing = "0.1"
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v7", "std"] }

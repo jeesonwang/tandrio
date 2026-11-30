@@ -33,6 +33,7 @@ mod registry;
 pub mod rules;
 mod schema;
 mod serde_lenient;
+mod shell_ast;
 mod shell_state;
 mod subagents;
 pub mod task_logs;
@@ -148,7 +149,14 @@ pub use rules::{
     WritePathGuard,
 };
 pub use schema::{generate_schema, IntegerSchema};
-pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
+pub use shell_ast::{
+    classify_shell_command_safety, classify_shell_command_safety_with_probe,
+    is_shell_command_read_only_ast, GitConfigProbe, ShellCommandSafety,
+};
+pub use shell_state::{
+    has_unsafe_shell_env_override, private_state_file, OwnedStateDump, ShellState,
+    ShellStateSnapshot,
+};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,

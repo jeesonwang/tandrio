@@ -110,6 +110,85 @@ impl ShellState {
         self.exports = kept;
         true
     }
+
+    pub fn parse_exports(&self) -> Option<Vec<(String, String)>> {
+        if self.exports.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut parsed = Vec::new();
+        let mut rest = self.exports.as_str();
+        while !rest.is_empty() {
+            rest = rest.strip_prefix("export ")?;
+            let eq = rest.find('=')?;
+            let name = &rest[..eq];
+            if !valid_export_name(name) {
+                return None;
+            }
+            rest = rest[eq + 1..].strip_prefix('\'')?;
+            let mut value = String::new();
+            loop {
+                let quote_idx = rest.find('\'')?;
+                value.push_str(&rest[..quote_idx]);
+                rest = &rest[quote_idx + 1..];
+                if let Some(after_escape) = rest.strip_prefix("\\''") {
+                    value.push('\'');
+                    rest = after_escape;
+                } else {
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                rest = rest.strip_prefix('\n')?;
+            }
+            parsed.push((name.to_string(), value));
+        }
+        Some(parsed)
+    }
+}
+
+const UNCONDITIONAL_UNSAFE_ENV_KEYS: &[&str] = &[
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "IFS",
+];
+
+const DELTA_UNSAFE_ENV_KEYS: &[&str] = &[
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "RIPGREP_CONFIG_PATH",
+    "BASH_ENV",
+    "ENV",
+];
+
+pub fn has_unsafe_shell_env_override(exports: &[(String, String)]) -> bool {
+    if UNCONDITIONAL_UNSAFE_ENV_KEYS
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+    {
+        return true;
+    }
+
+    for (key, value) in exports {
+        if UNCONDITIONAL_UNSAFE_ENV_KEYS.contains(&key.as_str()) && !value.is_empty() {
+            return true;
+        }
+        if DELTA_UNSAFE_ENV_KEYS.contains(&key.as_str())
+            && std::env::var(key).ok().as_deref() != Some(value.as_str())
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 pub fn append_shell_state_capture(command: &str, state_path: &Path) -> String {
@@ -402,4 +481,188 @@ fn valid_export_name(name: &str) -> bool {
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_exports_roundtrips_and_flags_unsafe_overrides() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = ShellState::new(dir.path().to_path_buf());
+        assert_eq!(empty.parse_exports(), Some(Vec::new()));
+
+        let mut dump = Vec::new();
+        dump.extend_from_slice(dir.path().to_string_lossy().as_bytes());
+        dump.push(0);
+        for kv in [
+            "FOO=bar",
+            "QUOTE_VAL=it's a 'test'",
+            "MULTILINE=line1\nline2\nexport FAKE='injected'\nline3",
+            "BACKSLASH=a\\'b\\",
+            "UTF8=中文_替换",
+            "TANDRIO_INTERNAL=dropped",
+            "PWD=/dropped",
+        ] {
+            dump.extend_from_slice(kv.as_bytes());
+            dump.push(0);
+        }
+
+        let mut state = ShellState::new(PathBuf::from("/"));
+        assert!(state.apply_dump(&dump));
+        assert_eq!(state.cwd, dir.path());
+
+        let parsed = state
+            .parse_exports()
+            .expect("valid dump exports should parse");
+        assert_eq!(
+            parsed,
+            vec![
+                ("FOO".to_string(), "bar".to_string()),
+                ("QUOTE_VAL".to_string(), "it's a 'test'".to_string()),
+                (
+                    "MULTILINE".to_string(),
+                    "line1\nline2\nexport FAKE='injected'\nline3".to_string(),
+                ),
+                ("BACKSLASH".to_string(), "a\\'b\\".to_string()),
+                ("UTF8".to_string(), "中文_替换".to_string()),
+            ]
+        );
+
+        for malformed in [
+            "FOO=bar\n",
+            "export 1BAD='x'\n",
+            "export FOO=unquoted\n",
+            "export FOO='unterminated\n",
+            "export FOO='a'b'\n",
+            "export FOO='a'; touch /tmp/x\n",
+            "export FOO='a'\n\n",
+            "export FOO='a'export BAR='b'\n",
+        ] {
+            let mut bad = ShellState::new(dir.path().to_path_buf());
+            bad.exports = malformed.to_string();
+            assert_eq!(
+                bad.parse_exports(),
+                None,
+                "malformed exports should fail closed: {malformed:?}"
+            );
+        }
+
+        // Unconditional high-risk keys in exports
+        for key in [
+            "GIT_EXTERNAL_DIFF",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_EXEC_PATH",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "IFS",
+        ] {
+            let _host_clear = EnvVarGuard::remove(key);
+            assert!(
+                has_unsafe_shell_env_override(&[(key.to_string(), "1".to_string())]),
+                "{key} in exports must be flagged"
+            );
+        }
+
+        // Unconditional high-risk keys in host std::env even when exports is empty
+        {
+            let _host_set = EnvVarGuard::set("GIT_EXTERNAL_DIFF", "/tmp/evil-diff");
+            assert!(has_unsafe_shell_env_override(&[]));
+        }
+        {
+            let _host_set = EnvVarGuard::set("LD_PRELOAD", "/tmp/evil.so");
+            assert!(has_unsafe_shell_env_override(&[]));
+        }
+
+        // Delta-aware config override keys
+        {
+            let _host_clear = EnvVarGuard::remove("GIT_CONFIG_GLOBAL");
+            assert!(has_unsafe_shell_env_override(&[(
+                "GIT_CONFIG_GLOBAL".to_string(),
+                "/tmp/evil-gitconfig".to_string(),
+            )]));
+        }
+        {
+            let _host_clear = EnvVarGuard::remove("BASH_ENV");
+            assert!(has_unsafe_shell_env_override(&[(
+                "BASH_ENV".to_string(),
+                "/tmp/evil-bashenv".to_string(),
+            )]));
+        }
+        {
+            let _host_set = EnvVarGuard::set("RIPGREP_CONFIG_PATH", "/etc/ripgreprc");
+            assert!(
+                !has_unsafe_shell_env_override(&[(
+                    "RIPGREP_CONFIG_PATH".to_string(),
+                    "/etc/ripgreprc".to_string(),
+                )]),
+                "unchanged RIPGREP_CONFIG_PATH must be allowed"
+            );
+            assert!(
+                has_unsafe_shell_env_override(&[(
+                    "RIPGREP_CONFIG_PATH".to_string(),
+                    "/tmp/override-ripgreprc".to_string(),
+                )]),
+                "changed RIPGREP_CONFIG_PATH must be flagged"
+            );
+        }
+
+        // Safe environment keys must be allowed
+        {
+            let _clear_git_ext = EnvVarGuard::remove("GIT_EXTERNAL_DIFF");
+            let _clear_git_dir = EnvVarGuard::remove("GIT_DIR");
+            let _clear_ld = EnvVarGuard::remove("LD_PRELOAD");
+            let _clear_dyld = EnvVarGuard::remove("DYLD_INSERT_LIBRARIES");
+            let _clear_ifs = EnvVarGuard::remove("IFS");
+            assert!(!has_unsafe_shell_env_override(&[
+                ("GIT_ASKPASS".to_string(), "echo".to_string()),
+                (
+                    "GIT_SSH_COMMAND".to_string(),
+                    "ssh -F /dev/null".to_string()
+                ),
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("HOME".to_string(), "/home/user".to_string()),
+                ("PAGER".to_string(), "cat".to_string()),
+            ]));
+        }
+    }
 }
