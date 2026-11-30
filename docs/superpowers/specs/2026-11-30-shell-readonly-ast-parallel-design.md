@@ -51,8 +51,12 @@
 - **`\\\n` 行续接绕过防护**：`tree-sitter-bash` 对双引号内 `"$\\\n(touch ...)"` 不会像真实 `/bin/sh` 那样折叠续行再识别命令替换；当初始判定为 `ReadOnly` 且命令含 `"\\\n"` 时，必须对 `command.replace("\\\n", "")` 做单次复检（通过布尔参数限制仅复检一层，避免构造输入递归），复检非 `ReadOnly` 则降级为 `Unknown`。
 - **有效工作目录与持久化环境变量对齐**：
   - 本地 `.git/config` 风险探测必须读取 `ctx.bridge.shell_state()` 当前非空的 `cwd`（为空时回退 `ctx.cwd`），与 `BashTool::run` 实际 `cd` 的目录严格一致；`git config` 子进程设置 `1s` 超时与 `64KiB` 输出上限，退出码 `1` 视为无风险，其余非零退出/超时/I/O 错误/格式异常一律按有风险（`Unknown`）fail-closed。
-  - **跨回合 `ShellState.exports` 防护**（我们的默认决定 / Our Call）：`ShellState` 结构体字段保持不变（仅 `cwd` 与 `exports: String`，确保跨 crate 构造兼容性），新增只读解析方法 `ShellState::parse_exports(&self) -> Option<Vec<(String, String)>>` 解析 `apply_dump` 生成的 `export K='V'\n` 文本。在非空 `exports` 下，若文本无法完整解析，或包含可劫持外部命令/解析行为的高危变量（`GIT_EXTERNAL_DIFF`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE`、`GIT_EXEC_PATH`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`、`GIT_SSH`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`、`LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`RIPGREP_CONFIG_PATH`、`BASH_ENV`、`ENV`、`IFS`），直接将本条 `bash` 判为非只读（`Unknown` -> `Exclusive`）；同时将解析出的 `exports` 环境变量传入 `git -C <cwd> config` 子进程，确保探测环境与 `wrap_restore_only` 实际执行环境一致。
-  - **同批次前序可变槽位防 TOCTOU 降级**（我们的默认决定 / Our Call）：在 `Coordinator::dispatch_selected` 调用 `preflight_one` 时，若同批前序槽位 `slots[..index]` 中存在尚未完成的 `Exclusive` 或 `WritePath` 槽位（可能在其完成时修改 `ShellState.cwd`、`ShellState.exports` 或工作区 `.git/config`），则直接向本条 `bash` 传入 `GitConfigProbe::UnavailableFailClosed`，避免基于过期目录或旧 `.git/config` 误将排在写操作之后的 `git diff`/`git status` 判为 `SharedRead`（且不阻塞其他可安全确认只读的 `ls`/`cat` 等命令，也不推迟权限弹窗时机）。
+  - **跨回合 `ShellState.exports` 防护**（我们的默认决定 / Our Call）：`ShellState` 结构体字段保持不变（仅 `cwd` 与 `exports: String`，确保跨 crate 构造兼容性），新增只读解析方法 `ShellState::parse_exports(&self) -> Option<Vec<(String, String)>>` 解析 `apply_dump` 生成的 `export K='V'\n` 文本。在非空 `exports` 下，若文本无法完整解析，或命中 `has_unsafe_shell_env_override`：
+    1. 移除了本地只读 Git 命令不会触发且常由 IDE/SSH 终端注入的远端认证变量（`GIT_SSH`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`）；
+    2. 对纯高危劫持变量（`GIT_EXTERNAL_DIFF`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE`、`GIT_EXEC_PATH`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`、`LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`IFS`），只要在 `exports` 或宿主 `std::env` 中非空，即无条件拦截判为非只读（`Unknown` -> `Exclusive`）；
+    3. 对用户配置类变量（`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`、`RIPGREP_CONFIG_PATH`、`BASH_ENV`、`ENV`），仅当其在 `exports` 中的值与宿主当前 `std::env::var(k)` 不一致（即会话内被新增或篡改）时才 fail-closed 拦截，避免 `apply_dump` 捕获开发者启动配置后在下一轮全部误杀；
+    同时将解析出的 `exports` 环境变量叠加到 `git -C <cwd> config` 子进程（不使用 `.env_clear()`，保持与 `wrap_restore_only` 一致）。
+  - **同批次前序可变槽位防 TOCTOU 降级**（我们的默认决定 / Our Call）：在 `Coordinator::dispatch_selected` 调用 `preflight_one` 时，若同批前序槽位 `0..index` 中存在尚未完成且锁键可变或尚未完成 preflight 的槽位（`(0..index).any(|k| !self.slots[k].finished && (self.slots[k].lock_key.is_mutating() || pending.contains(&k)))`，注意不看 `slot.mutating`，以免 `SharedRead` 只读 `bash` 阻塞后续 `git status`/`git diff`），则直接向本条 `bash` 传入 `GitConfigProbe::UnavailableFailClosed`，避免基于过期目录或旧 `.git/config` 误将排在写操作之后的 `git diff`/`git status` 判为 `SharedRead`（且不阻塞其他可安全确认只读的 `ls`/`cat` 等命令，也不推迟权限弹窗时机）。
 - **既有单测向后兼容**：`ToolContext::new(...)` 中 `read_only_bash` 默认 `false`，直接调用 `BashTool::run` 的底层测试维持原有 `capture_shell_state = !immediate_bg` 行为不变；仅由调度器对 `MutationLockKey::SharedRead` 的 `bash` 显式注入 `with_read_only_bash(true)`。
 - **离线构建约束说明**：当前本地 Cargo 缓存尚无 `tree-sitter` / `tree-sitter-bash`，在实施阶段合入 `Cargo.toml` 变更时需先执行一次联网 `cargo fetch` 写入 `Cargo.lock` 与本地缓存，随后即可继续 `--offline` 增量编译与测试。
 
@@ -113,7 +117,7 @@ pub fn is_shell_command_read_only_ast(command: &str, git_probe: GitConfigProbe<'
 
 判定基本原则：
 - `command.trim().is_empty()` -> `Unknown`（对应 `is_shell_command_read_only_ast` 返回 `false`）；
-- `parse_shell_command(command)` 失败、`root.named_child_count() == 0` 或 `root.has_error()` -> `Unknown`；
+- `parse_shell_command(command)` 失败、`root.named_child_count() == 0`、`root.has_error()` 或 `root.named_children` 中不存在任何非 `"comment"` 节点（即纯 `# ...` 注释串）-> `Unknown`；
 - 合并策略 `merge_safety(results)`：`Write` 优先级高于 `Unknown`，全部为 `ReadOnly` 才返回 `ReadOnly`（保证在复合语句如 `ls && rm a` 中仍能识别出 `Write`，同时绝不将 `Unknown` 放宽为 `ReadOnly`）；
 - **双引号续行复检**：仅在最外层（`allow_continuation_recheck = true`）且初判为 `ReadOnly` 且 `command.contains("\\\n")` 时，对 `command.replace("\\\n", "")` 调用内部函数（`allow_continuation_recheck = false`），若复检结果不是 `ReadOnly` 则降级为 `Unknown`；
 - 仅当 `safety == ShellCommandSafety::ReadOnly` 时才进入 `.git/config` 风险探测，探测有风险或不可用时降级为 `Unknown`。
@@ -127,6 +131,7 @@ pub fn is_shell_command_read_only_ast(command: &str, git_probe: GitConfigProbe<'
 
 2. **语句节点分派（`evaluate_statement_safety`）**：
    - `"command"` -> `evaluate_command_safety(node)`；
+   - `"comment"` -> `ReadOnly`（允许脚本中出现 `# 说明\ngit status`；若整段输入仅含注释则已在根节点门禁判为 `Unknown`）；
    - `"pipeline" | "list" | "subshell" | "compound_statement" | "negated_command"` -> 合并所有 `named_children`（floor 为 `ReadOnly`）；
    - `"redirected_statement"` -> 合并非 `*_redirect` 子语句的安全性与 `evaluate_redirection_safety(node)`；
    - `"variable_assignment" | "variable_assignments"` -> **Tandrio 适配**：与 Qwen 允许纯 `FOO=bar` 不同，Tandrio 的前台 `bash` 会在会话级 `ShellState.exports` 中持久化环境变量，因此统一按 `merge_safety(&[Unknown, evaluate_substitutions(node)])` 处理（既防止环境污染并发竞态，又保留对 `FOO=$(rm a)` 判 `Write`）；
@@ -140,13 +145,14 @@ pub fn is_shell_command_read_only_ast(command: &str, git_probe: GitConfigProbe<'
      - `>&`：读取 `destination` 字段并剥离外层引号：若匹配纯数字或 `-`（如 `2>&1`、`>&-`）则安全跳过；若含 `$`, `` ` ``, `*`, `?`, `(`, `)`, `[`, `]`, `{`, `}` 判 `Unknown`，否则判 `Write`（如 `echo >& out`）；
      - `<>` 等未明确允许的非只读写操作符 -> `Unknown`（注：`herestring_redirect` `<<<`、`heredoc_redirect` `<<`/`<<-`、输入 `file_redirect` `<` 均不触发写，同时 `heredoc_redirect` 本身会在遍历 `named_children` 时检查内嵌 `$()`，例如 `cat <<EOF\n$(rm target)\nEOF` 会被 `evaluate_substitutions` 捕获为 `Write`）。
 
-4. **命令节点求值与展开防护（`evaluate_command_safety`）**：
-   - 获取 `name` 字段文本 `raw_root` 与小写化 `root`：若 `name` 不存在（如纯重定向 `> out`）基线 `ReadOnly` 再合并重定向与替换检查；若 `raw_root != root`（如 `LS -la`）判 `Unknown`。
+4. **命令节点求值、AST 还原解引与展开防护（`evaluate_command_safety`）**：
+   - 获取 `name` 字段文本 `raw_root` 与小写化 `root`：若 `name` 不存在（如纯重定向 `> out`）基线 `ReadOnly` 再合并重定向与替换检查；否则要求 `command_name` 必须是不含引号、反斜杠或展开字符的裸小写 `word`（`!raw_root.contains(['\'', '"', '\\', '$', '`']) && raw_root == root`），从而拦下 `'ls'`、`\ls`、`"rm"`、`LS -la` 等非裸命令名并判为 `Unknown`。
+   - **AST 感知的参数解引（`unquote_argument`）**：禁止使用简单剥外层引号的 `stripOuterQuotes`（会漏过 `find . -''delete`、`find . -\delete`、`git diff --''output=pwned`、`sort --\output=pwned`）。按 AST 节点类型还原 `/bin/sh` 真实字面量参数：`raw_string` 去单引号；`string` 还原 `\$`、`` \` ``、`\"`、`\\` 并折叠 `\\\n`；`word` / `number` 还原 POSIX 反斜杠转义（移除 `\\\n`，`\c -> c`）；`concatenation` 逐子段还原后拼接。
    - **前导环境变量赋值**：若 `command` 包含 `variable_assignment` 子节点（如 `FOO=bar ls`、`GIT_EXTERNAL_DIFF=... git diff`），将基线与 `Unknown` 合并。
-   - **替换与 `${...}` 展开**：对非 `*_redirect` 子节点运行 `evaluate_substitutions`：
+   - **替换与 `${...}` / `$'...'` 展开**：对非 `*_redirect` 子节点运行 `evaluate_substitutions`：
      - 若存在最外层 `command_substitution` 或 `process_substitution`，以 `Unknown` 为底并递归合并其 `named_children` 的 `evaluateStatementSafety`；
      - 若无替换节点，检查所有 `expansion` 子孙节点是否包含连续的 `@` 子节点与 `P` 子节点（拦截 `${two@P}` prompt 展开注入），命中则判 `Unknown`。
-   - **敏感命令的参数展开/通配符降级**：若 `result == ReadOnly` 且 `root` 属于 `{awk, find, git, printf, rg, ripgrep, sed, sort, tree, uniq}`，只要任一参数 AST 节点内部含 `simple_expansion`、`expansion`、`arithmetic_expansion`，或 `word`/`concatenation` 节点的文本含 glob（`[`/`*`/`?`）或 brace 展开（`{a,b}` / `{1..2}`），立即降级为 `Unknown`。
+   - **敏感命令的参数展开/通配符降级**：若 `result == ReadOnly` 且 `root` 属于 `{awk, find, git, printf, rg, ripgrep, sed, sort, tree, uniq}`，只要任一参数 AST 节点内部含 `simple_expansion`、`expansion`、`arithmetic_expansion`、`ansi_c_string`（`$'...'`）或 `translated_string`（`$"..."`），或 `word`/`concatenation` 中的未转义字符含 glob（`[`/`*`/`?`）或 brace 展开（`{a,b}` / `{1..2}`；已转义 `\{` 如 `git status \{\{\{` 仍保持 `ReadOnly`），立即降级为 `Unknown`。
    - **内置子命令与标志专用规则**（完全对齐 `shellAstParser.ts:754-1052`）：
      - `git`：禁止前置选项（如 `-C`、`-p`、`--paginate`、`--config-env`、`--`）；屏蔽外部 helper 选项（`--ext-diff`/`--filters`/`--show-signature`/`--textconv`/`--open-files-in-pager`、`grep -O*`、`log`/`show` 的 `%G[?GKFPST]`）；`git diff/log/show` 检查 `--output`、`git blame` 禁 `--output`；`git remote` 区分只读 `show`/`get-url`/无子动作 与写动作/`prune`；`git branch` 区分列表标志、创建/删除/修改标志、`--format`/`--sort` 消费；写子命令支持 `--help`/`--dry-run`/`-n` 降级为 `Unknown`。
      - `find`：支持 `--` 与 `--help`/`--version` 降级 `Unknown`；安全消费带值谓词；拦截 `-delete`、`-fls`/`-fprint`/`-fprintf` 判 `Write`；检查 `-exec`/`-execdir`/`-ok`/`-okdir` 被调命令（命中写根命令或 `kill`/`killall`/`pkill` 合并其风险，其余合并 `Unknown`）。
@@ -173,7 +179,7 @@ pub fn is_shell_command_read_only_ast(command: &str, git_probe: GitConfigProbe<'
     - 若为 `GitConfigProbe::Skip`，返回 `false`。
     - 若为 `GitConfigProbe::LocalDir { cwd, env }`：
       - 若 `env` 为 `None`（即 `ShellState.exports` 非空但无法严格解析），直接 fail-closed 返回 `true`；
-      - 验证 `cwd.is_dir()` 后，使用独立子线程超时等待或带管道容量限制（最多读取 `64KiB`，超时 `1000ms` 则 `kill()` + `wait()` 回收子进程）的方式执行 `git -C <cwd> config --includes --show-scope --null --get-regexp ^diff\.external$|^core\.fsmonitor$`；若 `env` 为 `Some(pairs)` 且非空，使用 `.env_clear().envs(pairs)` 使其严格匹配 `wrap_restore_only` 实际运行时的环境变量。退出码为 `1`（无匹配项）返回无风险；退出码非 `0`、超时、超缓冲或解析 `\0` 分隔记录失败一律 fail-closed 视为有风险；仅当有效作用域为 `local` 或 `worktree` 且 `diff.external` 非空或 `core.fsmonitor` 非布尔开关值（`true`/`false`/`yes`/`no`/`on`/`off`/`0`/`1`）时返回 `true`。
+      - 验证 `cwd.is_dir()` 后，使用独立子线程超时等待或带管道容量限制（最多读取 `64KiB`，超时 `1000ms` 则 `kill()` + `wait()` 回收子进程）的方式执行 `git -C <cwd> config --includes --show-scope --null --get-regexp ^diff\.external$|^core\.fsmonitor$`；若 `env` 为 `Some(pairs)` 且非空，直接调用 `.envs(pairs)` 叠加在继承的宿主进程环境之上（**禁止调用 `.env_clear()`**，保持与 `ShellState::wrap_restore_only` 一致，避免抹掉未出现在快照中的 `PATH` / `HOME`）。退出码为 `1`（无匹配项）返回无风险；退出码非 `0`、超时、超缓冲或解析 `\0` 分隔记录失败一律 fail-closed 视为有风险；仅当有效作用域为 `local` 或 `worktree` 且 `diff.external` 非空或 `core.fsmonitor` 非布尔开关值（`true`/`false`/`yes`/`no`/`on`/`off`/`0`/`1`）时返回 `true`。
 
 ---
 
@@ -263,17 +269,20 @@ enum WaitKind {
    - **关键原因**：`Coordinator::harvest_or_cancel`（[tool_calls.rs](file:///Users/wjs/work/ossp/tandrio/crates/shell/src/session/tool_calls.rs#L2136-L2164)）对 `mutating == false` 的槽位会直接执行 `handle.abort()` + `ready(())` 立即返回并外置释放锁。而 `BashTool` 持有子进程组 `ChildOwnershipGuard` 或远程 ACP `CommandHandle`，必须通过 `cancel` 令牌走 `SIGTERM -> SIGKILL -> reap` 与 `handle.release()` 异步收尾（即 `handle.await`）；保持 `"bash"` 恒为 `mutating == true`（且因此 `spawn_prepared_call` 对其 `lock_releaser` 传 `None`），确保进程清理与锁释放绝对严密。
 
 3. **有效的 `cwd`、`ShellState.exports` 安全检查与 `GitConfigProbe` 计算**：
-   - 在 `crates/tools/src/shell_state.rs` 新增 `pub fn parse_exports(&self) -> Option<Vec<(String, String)>>` 与高危环境覆写键检测辅助函数 `pub fn has_unsafe_shell_env_override(exports: &[(String, String)]) -> bool`（检查 `GIT_EXTERNAL_DIFF`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE`、`GIT_EXEC_PATH`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`、`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`、`GIT_SSH`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`、`LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`RIPGREP_CONFIG_PATH`、`BASH_ENV`、`ENV`、`IFS`）。
-   - 在 `Coordinator::dispatch_selected` 调用 `preflight_one` 时传入 `has_unfinished_mutating_ahead: bool`：即 `self.slots[..index]` 中是否存在 `!slot.finished && (slot.mutating || matches!(slot.lock_key, MutationLockKey::WritePath(_) | MutationLockKey::Exclusive))` 的前序槽位（覆盖尚未完成的前序 `bash` / `write_file` / `edit_file` / MCP 等，但不包含已完成槽位或并行的 `SharedPath`/`SharedRead`/`None` 槽位）。
+   - 在 `crates/tools/src/shell_state.rs` 新增 `pub fn parse_exports(&self) -> Option<Vec<(String, String)>>` 与高危环境覆写键检测辅助函数 `pub fn has_unsafe_shell_env_override(exports: &[(String, String)]) -> bool`：
+     - 对纯高危劫持键（`GIT_EXTERNAL_DIFF`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_COMMON_DIR`、`GIT_INDEX_FILE`、`GIT_EXEC_PATH`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`、`LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`IFS`），若在 `exports` 或当前进程 `std::env` 中存在非空值即返回 `true`；
+     - 对用户配置覆写键（`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_SYSTEM`、`GIT_CONFIG_NOSYSTEM`、`RIPGREP_CONFIG_PATH`、`BASH_ENV`、`ENV`），仅当其在 `exports` 中的值与当前 `std::env::var(k)` 不一致（`std::env::var(k).ok().as_deref() != Some(v)`）时返回 `true`；
+     - 移除 `GIT_SSH` / `GIT_SSH_COMMAND` / `GIT_ASKPASS`（本地只读 git 子命令不使用，且常由 IDE/SSH 终端默认注入）。
+   - 在 `Coordinator::dispatch_selected` 调用 `preflight_one` 时传入 `has_unfinished_mutating_ahead: bool`：即 `(0..index).any(|k| !self.slots[k].finished && (self.slots[k].lock_key.is_mutating() || pending.contains(&k)))`（严格检查锁键可变性或尚未进入 preflight 的前序槽位，**不检查 `slot.mutating`**，从而使 `[bash("git status"), bash("git diff")]` 等连续只读 `bash` 仍可并行，而 `[bash("cd other_repo"), bash("git diff")]` 或 `[write_file(".git/config", ...), bash("git diff")]` 正确触发 `UnavailableFailClosed`）。
    - 新增辅助函数 `effective_bash_git_probe<'a>(ctx: &TurnCtx, shell_cwd: &'a mut PathBuf, logical: bool, has_unfinished_mutating_ahead: bool) -> Result<tools::GitConfigProbe<'a>, ()>`：
-     - 先读取 `ctx.bridge.shell_state().lock()`：若 `!exports.is_empty()` 且 `parse_exports()` 返回 `None` 或命中 `has_unsafe_shell_env_override(...)`，返回 `Err(())`（调度器对内置 `"bash"` 直接返回 `MutationLockKey::Exclusive`，fail-closed）；
-     - 若 `logical || !ctx.bridge.commands().is_native() || has_unfinished_mutating_ahead`：返回 `Ok(GitConfigProbe::UnavailableFailClosed)`（远程工作区或同批前序仍有未完成写/独占槽位时无法安全探测目标 `cwd` 与 `.git/config`，遇到 `git diff` / `git status` 自动 fail-closed 为 `Exclusive`，其余纯只读命令如 `ls`/`cat` 仍可映射为 `SharedRead` 并在 `FileOpLock` 上安全排队）；
-     - 否则取 `shell_state.cwd`（为空时回退 `ctx.cwd`）与解析出的 `env`（`exports` 为空时 `Some(Vec::new())` 或保留宿主环境），返回 `Ok(GitConfigProbe::LocalDir { cwd: effective_cwd, env })`。
+     - 先读取 `ctx.bridge.shell_state().lock()`：若 `!exports.is_empty()` 且 `parse_exports()` 返回 `None`，或 `parse_exports()` 为 `Some(parsed)` 且命中 `has_unsafe_shell_env_override(&parsed)`（以及 `exports` 为空时宿主环境仍命中无条件高危键 `has_unsafe_shell_env_override(&[])`），返回 `Err(())`（调度器对内置 `"bash"` 直接返回 `MutationLockKey::Exclusive`，fail-closed）；
+     - 若 `logical || !ctx.bridge.commands().is_native() || has_unfinished_mutating_ahead`：返回 `Ok(GitConfigProbe::UnavailableFailClosed)`（远程工作区或同批前序仍有未完成写/独占/待判定槽位时无法安全探测目标 `cwd` 与 `.git/config`，遇到 `git diff` / `git status` 自动 fail-closed 为 `Exclusive`，其余纯只读命令如 `ls`/`cat` 仍可映射为 `SharedRead` 并在 `FileOpLock` 上安全排队）；
+     - 否则取 `shell_state.cwd`（为空时回退 `ctx.cwd`）与解析出的 `env`，返回 `Ok(GitConfigProbe::LocalDir { cwd: effective_cwd, env })`。
    - 保留 `mutation_lock_key(tool, cwd, args, remote)` 供 `SelectedCall::edit_keys` 与单元测试调用（其中 `remote == true` 时传 `UnavailableFailClosed`，`remote == false` 时传 `LocalDir { cwd, env: Some(Vec::new()) }`）；新增 `mutation_lock_key_with_probe(tool, cwd, args, remote, bash_probe)`，在 `preflight_one`（[tool_calls.rs](file:///Users/wjs/work/ossp/tandrio/crates/shell/src/session/tool_calls.rs#L2556-L2597)）中为内置 `"bash"` 传入真实会话有效的 `bash_probe`。
    - 对内置 `"bash"`：仅当 `bash_probe` 为 `Ok(probe)`、成功提取 `args.get("command").and_then(serde_json::Value::as_str)` 为 `Some(cmd)` 且 `tools::is_shell_command_read_only_ast(cmd, probe)` 为 `true` 时，返回 `MutationLockKey::SharedRead`，否则一律返回 `MutationLockKey::Exclusive`。
 
 4. **`execute_prepared` 注入 `read_only_bash`**：
-   - 在 `execute_prepared` 构造 `tool_ctx` 后，当 `name == "bash" && matches!(prepared.lock_key, MutationLockKey::SharedRead)` 时，调用 `.with_read_only_bash(true)`。
+   - 在 `execute_prepared` 构造 `tool_ctx` 后，当 `name == "bash" && matches!(prepared.origin, ToolOrigin::Builtin) && matches!(prepared.lock_key, MutationLockKey::SharedRead)` 时，调用 `.with_read_only_bash(true)`。
 
 ---
 
@@ -285,8 +294,8 @@ enum WaitKind {
 2. **会话状态改变类命令处理**：由于 Tandrio 前台 `bash` 会持久化 `ShellState`（`cwd` + `exports`），设计上将 `cd` 从只读命令白名单移除，并将顶层赋值（`FOO=bar`）统一归为非只读（`Unknown` -> `Exclusive`）；已判定为只读并行的 `bash` 不回写 `ShellState`（`read_only_bash = true`）。
 3. **派发阶段与权限**：流式提前派发（`is_early_eligible`）保持不变，仅在 `finish_batch` 阶段并发调度只读 `bash`；不修改任何 `bash` 权限策略或自动允许列表。
 4. **`bash` 取消收尾策略**：只读 `bash` 在 `Coordinator` 中仍标记为 `slot.mutating = true`，保证取消时等待 `SIGTERM -> SIGKILL` 与 ACP `release()` 完成，不直接裸 `abort()`。
-5. **同批次前序可变槽位防 TOCTOU（Builder Check 决议）**：当同批 `slots[..index]` 存在未完成的 `Exclusive` / `WritePath` 槽位时，后序 `bash` 传入 `GitConfigProbe::UnavailableFailClosed`（不阻塞权限弹窗，但对依赖 `.git/config` 的 `git diff`/`git status` 保守降级为 `Exclusive`）。
-6. **跨回合 `ShellState.exports` 防护（Builder Check 决议）**：保持 `ShellState` 仅含 `cwd` + `exports: String` 不变，新增 `ShellState::parse_exports()` 与高危覆写变量检测（`GIT_EXTERNAL_DIFF`、`GIT_DIR`、`GIT_WORK_TREE`、`LD_PRELOAD`、`IFS` 等）；命中高危变量或无法解析时 `bash` 整体 fail-closed 退回 `Exclusive`，未命中时将解析后的 `exports` 传入 `git -C <cwd> config` 探测子进程。
+5. **同批次前序可变槽位防 TOCTOU（Builder Check & 审核修订）**：当同批 `0..index` 存在尚未完成且锁键可变或仍在等待 preflight 的槽位（`!s.finished && (s.lock_key.is_mutating() || pending.contains(&k))`，不看 `s.mutating`）时，后序 `bash` 传入 `GitConfigProbe::UnavailableFailClosed`（不阻塞权限弹窗，也不误串行化 `[git status, git diff]`，仅对排在写操作之后的 `git diff`/`git status` 保守降级为 `Exclusive`）。
+6. **跨回合 `ShellState.exports` 防护（Builder Check & 审核修订）**：保持 `ShellState` 仅含 `cwd` + `exports: String` 不变，新增 `ShellState::parse_exports()` 与差分敏感的 `has_unsafe_shell_env_override`；纯高危键在 `exports` 或宿主环境中非空即拦截，用户配置键（如 `RIPGREP_CONFIG_PATH`、`GIT_CONFIG_GLOBAL`）仅在会话内被修改时拦截，无法解析时整体 fail-closed 退回 `Exclusive`，放行时以 `.envs(pairs)` 叠加传给 `git -C <cwd> config` 探测子进程。
 
 ### 既有测试适配说明
 
@@ -297,8 +306,8 @@ enum WaitKind {
 
 1. **`crates/tools` — AST 规则与性能测试（新增 `crates/tools/tests/shell_ast.rs` 或单元模块）**：
    - 完整迁移 Qwen `shellAstParser.test.ts` 的只读、`write`、`unknown` 用例集（含 `#8582` 双引号 `\\\n` 绕过与 `${two@P}`、PR #4386 变量赋值与重定向内部命令替换、`awk`/`sed`/`find`/`git` 各子场景、10,000 次重复对抗输入无超时）；
-   - 验证 Tandrio 特有差异：`cd /tmp`、`FOO=bar`、`export X=1`、`pushd` 均判为 `Unknown`（非只读）；
-   - 验证 `.git/config` 本地仓库探测（`diff.external` 降级 `git diff` 而不影响 `git status`；`core.fsmonitor` 降级 `git status` 而不影响 `git diff`；`include.path` 生效；`GitConfigProbe::UnavailableFailClosed` 对 `git diff`/`git status` 降级而对 `ls` 放行）。
+   - 验证 Tandrio 特有差异与防御增强：`cd /tmp`、`FOO=bar`、`export X=1`、`pushd` 与纯注释 `# only comment` 均判为 `Unknown`（非只读）；`# check\ngit status` 为 `ReadOnly`；`find . -''delete`、`find . -\delete`、`find . $'-delete'`、`git diff --''output=pwned`、`git diff --\ext-diff`、`sort --\output=pwned input`、`rg --\pre=sh pat`、`'ls'`、`\ls` 均严格拦截（`Write` 或 `Unknown`）；
+   - 验证 `.git/config` 本地仓库探测（`diff.external` 降级 `git diff` 而不影响 `git status`；`core.fsmonitor` 降级 `git status` 而不影响 `git diff`；`include.path` 生效；`GIT_CONFIG_GLOBAL` 叠加 `env` 时仍保留 `PATH` 生效；`GitConfigProbe::UnavailableFailClosed` 对 `git diff`/`git status` 降级而对 `ls` 放行）。
 2. **`crates/tools` — `FileOpLock::SharedRead` 与 `BashRegistry` 单元测试**：
    - `SharedRead` 与 `SharedRead` / `SharedPath` 并发就绪（`is_ready() == true`）；
    - `SharedRead` 与 `WritePath` / `Exclusive` 严格互斥；
@@ -307,7 +316,7 @@ enum WaitKind {
 3. **`crates/tools` — `BashTool` `read_only_bash` 状态隔离测试**：
    - `read_only_bash = true` 时继承读取前序 `ShellState.cwd` / `exports`，但不创建/修改 `ShellState` 且运行可观察命令不污染会话状态。
 4. **`crates/shell` — `tool_calls.rs` 端到端批次并发与读写栅栏集成测试**：
-   - 两个耗时只读 `bash`（例如使用真实脚本后端/门闩同步，非脆弱 sleep 竞态）在同一批内真正并发启动；
+   - 真实 Git 仓库下同批 `[bash("git status"), bash("git diff"), read_file("a.txt")]` 真正并发启动（验证 `slot.mutating == true` 不会自阻并行）；
    - 只读 `bash` 与 `read_file` / `grep` / `list_dir` 并发执行；
    - `[write_file("a.txt"), bash("cat a.txt")]` 与 `[bash("cat a.txt"), write_file("a.txt")]` 严格按槽位顺序串行且能读到预期版本；
    - 同批次前序依赖防护：`[bash("cd other-repo"), bash("git diff")]` 与 `[write_file(".git/config", ...), bash("git diff")]` 中，`git diff` 因前序未完成写/独占槽位而走 `UnavailableFailClosed` 串行执行；
