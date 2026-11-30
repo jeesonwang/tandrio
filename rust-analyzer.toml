@@ -1,0 +1,2 @@
+[imports]
+granularity = { enforce = true, group = "crate" }
