@@ -37,6 +37,10 @@ impl Tool for ListDirTool {
         "list_dir"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "list directory ls tree files folder"
+    }
+
     fn description(&self) -> &'static str {
         "Lists files and directories in a given path.\n\
          The 'target_directory' parameter can be relative to the workspace root or absolute.\n\n\
@@ -616,6 +620,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let listed = ListDirTool
             .run(
@@ -682,6 +687,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
 
         let listed = ListDirTool

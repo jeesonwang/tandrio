@@ -86,6 +86,8 @@ impl RoleCatalog {
                     "read_file".to_string(),
                     "list_dir".to_string(),
                     "grep".to_string(),
+                    "tool_search".to_string(),
+                    "tool_call".to_string(),
                 ]),
                 default_model: None,
                 default_reasoning_effort: None,
@@ -110,6 +112,8 @@ impl RoleCatalog {
                     "kill_task".to_string(),
                     "todo_write".to_string(),
                     "load_skill".to_string(),
+                    "tool_search".to_string(),
+                    "tool_call".to_string(),
                     "spawn_agent".to_string(),
                     "send_agent_message".to_string(),
                     "interrupt_agent".to_string(),
@@ -195,7 +199,7 @@ mod tests {
         assert_eq!(
             explorer.allowed_tools.as_deref(),
             Some(
-                ["read_file", "list_dir", "grep"]
+                ["read_file", "list_dir", "grep", "tool_search", "tool_call"]
                     .map(str::to_string)
                     .as_slice()
             )
@@ -208,6 +212,8 @@ mod tests {
                 "read_file".to_string(),
                 "list_dir".to_string(),
                 "grep".to_string(),
+                "tool_search".to_string(),
+                "tool_call".to_string(),
             ]))
         );
 

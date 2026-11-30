@@ -93,7 +93,13 @@ auto_compact_threshold_percent = 85
 # paths = ["~/team-skills"]
 # ignore = ["/absolute/path/team-skills/legacy"]
 # disabled = ["deploy"]
+
+# [tools]
+# mode = "auto"                    # "auto" (default) | "inline" | "catalog"
+# eager = ["read_file", "bash"]    # optional explicit allowlist; non-listed tools stay deferred behind tool_search + tool_call
 ```
+
+`[tools]` controls how tool schemas are exposed to the model. Resident built-in tools stay inline within the 48,000-byte total and 10,000-byte per-tool specification budget (external/MCP inline descriptions are capped at 200 bytes with a `tool_search` pointer). Under `mode = "auto"` (default), deferred MCP tools remain inline while they fit inside the remaining 48,000-byte budget and switch atomically to the compact `<deferred_tools>` catalog once they overflow; `mode = "inline"` fills per-tool within budget, and `mode = "catalog"` defers all `should_defer` tools. Setting `eager = [...]` keeps only the named tools (plus `always_load` tools `tool_search` and `tool_call`) in the initial tool table; custom `[subagents.roles.<name>]` entries that specify `allowed_tools` must include `"tool_search"` and `"tool_call"` if the role needs to call deferred tools or tools outside `eager`.
 
 | Env | Default |
 | --- | --- |

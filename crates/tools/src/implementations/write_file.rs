@@ -31,6 +31,10 @@ impl Tool for WriteFileTool {
         "write_file"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "write create save overwrite file"
+    }
+
     fn description(&self) -> &'static str {
         "Create or overwrite a file.\n\n\
          - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use edit_file.\n\
@@ -280,6 +284,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = WriteFileTool
             .run(

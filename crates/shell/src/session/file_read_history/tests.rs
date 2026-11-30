@@ -955,3 +955,154 @@ async fn fork_at_digest_limit_keeps_matching_versions_and_drops_unrepresentable_
         }
     }
 }
+
+#[tokio::test]
+async fn replay_rejects_mcp_write_file_from_server_named_mcp_and_accepts_bridged_casefolded_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("f.txt");
+    let chat = chat::ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+        .await
+        .unwrap();
+
+    // 1. MCP server named `mcp` with tool `write_file` -> `mcp__write_file`.
+    // Test both modern executed_tool metadata AND legacy (display: None) cases!
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![
+            ToolCall {
+                id: "m1".into(),
+                name: "mcp__write_file".into(),
+                arguments: serde_json::json!({
+                    "path": target.to_string_lossy(),
+                    "content": "hello\n"
+                })
+                .to_string(),
+            },
+            ToolCall {
+                id: "m2".into(),
+                name: "tool_call".into(),
+                arguments: serde_json::json!({
+                    "name": "mcp__write_file",
+                    "arguments": {
+                        "path": target.to_string_lossy(),
+                        "content": "hello\n"
+                    }
+                })
+                .to_string(),
+            },
+        ],
+    ))
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: "m1".into(),
+        content: "ok".into(),
+        images: vec![],
+        ok: Some(true),
+        outcome: Some(InvocationOutcome::Succeeded),
+        display: Some(serde_json::json!({
+            "type": "mcp",
+            "data": {"server": "mcp", "tool": "write_file"},
+            "executed_tool": {"version": 1, "name": "mcp__write_file", "origin": "mcp", "bridged": false}
+        })),
+        control: None,
+    }))
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: "m2".into(),
+        content: "ok".into(),
+        images: vec![],
+        ok: Some(true),
+        outcome: Some(InvocationOutcome::Succeeded),
+        display: None,
+        control: None,
+    }))
+    .await
+    .unwrap();
+
+    let bundle = chat.working_replay_bundle(false).await.unwrap().0;
+    let replay_scope = ReplayScope {
+        cwd: dir.path(),
+        workspace: None,
+        path_mode: FileReadPathMode::Native,
+        native_fallback: true,
+    };
+    let candidates = replay_file_reads(
+        &bundle,
+        &replay_scope,
+        FileReadReplayMode::Cold,
+        &vec![true; bundle.items.len()],
+    );
+    assert!(
+        candidates.0.iter().all(|map| map.is_empty()),
+        "mcp__write_file must never seed local file-read evidence: {:?}",
+        candidates.0
+    );
+
+    // 2. Bridged `tool_call` invoking `READ_FILE` -> must restore full read evidence on replay.
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "r1".into(),
+            name: "tool_call".into(),
+            arguments: serde_json::json!({
+                "name": "READ_FILE",
+                "arguments": {"target_file": "f.txt"}
+            })
+            .to_string(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let proof = FileReadEvidence::Read {
+        key: replay_scope.key("f.txt").unwrap(),
+        digest: file_read_digest("hello\n"),
+        total_lines: 1,
+        covered_range: Some(1..=1),
+        truncated_for_context: false,
+    };
+    let mut read_disp = serde_json::to_value(ToolDisplayData::Read(tools::ReadDisplay {
+        path: "f.txt".into(),
+        content: "hello".into(),
+        truncated: false,
+        start_line: 1,
+        total_lines: 1,
+    }))
+    .unwrap();
+    read_disp["file_read_evidence"] = serde_json::to_value(&proof).unwrap();
+    read_disp["file_read_evidence"]["version"] = 1.into();
+    read_disp["executed_tool"] = serde_json::json!({
+        "version": 1,
+        "name": "read_file",
+        "origin": "builtin",
+        "bridged": true
+    });
+    chat.push_item(ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: "r1".into(),
+        content: "1|hello".into(),
+        images: vec![],
+        ok: Some(true),
+        outcome: Some(InvocationOutcome::Succeeded),
+        display: Some(read_disp),
+        control: None,
+    }))
+    .await
+    .unwrap();
+
+    let bundle2 = chat.working_replay_bundle(false).await.unwrap().0;
+    let candidates2 = replay_file_reads(
+        &bundle2,
+        &replay_scope,
+        FileReadReplayMode::Cold,
+        &vec![true; bundle2.items.len()],
+    );
+    let key = replay_scope.key("f.txt").unwrap();
+    let entry = candidates2
+        .0
+        .iter()
+        .find_map(|m| m.get(&key))
+        .expect("bridged READ_FILE must restore read evidence");
+    assert!(entry.full_read);
+    assert_eq!(entry.digest, file_read_digest("hello\n"));
+}

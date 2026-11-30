@@ -36,9 +36,17 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &'static str {
-        "Ask the user an ordinary question and wait until a later prompt continues the turn. \
+        "Ask the user an ordinary question and wait until a later prompt continues the turn.\n\n\
          Do not use this for API keys, tokens, passwords, or other secrets. \
          Host detection is limited and cannot recognize every secret request."
+    }
+
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "ask user question prompt confirm input form"
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

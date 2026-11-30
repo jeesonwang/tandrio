@@ -22,6 +22,50 @@ pub struct ChatRequest {
     pub ledger: TokenLedger,
     pub anchor: RequestAnchor,
     pub live_rows: LiveRequestRows,
+    pub observed_tool_search_rows: ObservedResultRows,
+}
+
+#[derive(Clone, Default)]
+pub struct ObservedResultRows(Option<std::sync::Arc<ObservedResultRowStorage>>);
+
+impl std::fmt::Debug for ObservedResultRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+struct ObservedResultRowStorage {
+    rows: Vec<usize>,
+    _claim: Option<protocol::ContentReservation>,
+}
+
+impl ObservedResultRows {
+    pub(crate) fn collect(
+        rows: Vec<usize>,
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        if rows.is_empty() {
+            return Ok(Self::default());
+        }
+        let bytes = rows
+            .capacity()
+            .saturating_mul(std::mem::size_of::<usize>())
+            .saturating_add(
+                std::mem::size_of::<ObservedResultRowStorage>() + 2 * std::mem::size_of::<usize>(),
+            );
+        let claim = budget
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+            .map_err(|_| crate::ChatError::ContentBudgetExceeded)?;
+        Ok(Self(Some(std::sync::Arc::new(ObservedResultRowStorage {
+            rows,
+            _claim: claim,
+        }))))
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        self.0.as_ref().map_or(&[], |storage| &storage.rows)
+    }
 }
 
 #[derive(Clone, Default)]

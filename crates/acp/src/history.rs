@@ -679,6 +679,76 @@ impl HistoryProjector {
         let mut tool_ids = std::collections::HashMap::<String, String>::new();
         let mut tool_names = std::collections::HashMap::<String, String>::new();
         let mut cross = crate::projection::CrossProjection::with_cwd(handle.cwd());
+        let mut slot_results =
+            std::collections::HashMap::<(usize, usize), &protocol::ToolResultItem>::new();
+        let mut legacy_result_names = std::collections::HashMap::<usize, String>::new();
+        for (&res_idx, binding) in &binding_by_index {
+            let Some((_end_idx, window, _batch)) = batch_windows.get(binding.batch_id.as_str())
+            else {
+                continue;
+            };
+            let Some(&asst_pos) = window.get(binding.assistant_offset) else {
+                continue;
+            };
+            if let ConversationItem::ToolResult(result) = &items[res_idx] {
+                slot_results.insert((asst_pos, binding.raw_index), result);
+            }
+        }
+        {
+            let mut open_slots: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<(usize, usize)>,
+            > = std::collections::HashMap::new();
+            let mut saw_result = false;
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    ConversationItem::User(_) if !item.is_environment_context() => {
+                        open_slots.clear();
+                        saw_result = false;
+                    }
+                    ConversationItem::TurnAborted(_) => {
+                        open_slots.clear();
+                        saw_result = false;
+                    }
+                    ConversationItem::Assistant(assistant) => {
+                        if saw_result {
+                            open_slots.clear();
+                            saw_result = false;
+                        }
+                        if assistant_batch_slots[idx].is_none() {
+                            for (slot, call) in assistant.tool_calls.iter().enumerate() {
+                                open_slots
+                                    .entry(call.id.as_str())
+                                    .or_default()
+                                    .push_back((idx, slot));
+                            }
+                        }
+                    }
+                    ConversationItem::ToolResult(result)
+                        if !binding_by_index.contains_key(&idx) =>
+                    {
+                        saw_result = true;
+                        if let Some((asst_idx, slot)) = open_slots
+                            .get_mut(result.tool_call_id.as_str())
+                            .and_then(|queue| queue.pop_front())
+                        {
+                            slot_results.insert((asst_idx, slot), result);
+                            if let ConversationItem::Assistant(asst) = &items[asst_idx] {
+                                let (effective_name, _) = tools::resolve_persisted_tool_call(
+                                    &asst.tool_calls[slot],
+                                    Some(result),
+                                );
+                                legacy_result_names.insert(idx, effective_name);
+                            }
+                        }
+                    }
+                    ConversationItem::ToolResult(_) => {
+                        saw_result = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         for (index, item) in items.iter().enumerate() {
             if item.is_environment_context() {
                 continue;
@@ -912,7 +982,14 @@ impl HistoryProjector {
                             if covered_tools.iter().any(|item| item["toolCallId"] == id) {
                                 continue;
                             }
-                            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
+                            let matched_result = slot_results.get(&(index, ordinal)).copied();
+                            let update = replay_tool_call_json(
+                                &handle.cwd(),
+                                id,
+                                call,
+                                matched_result,
+                                true,
+                            );
                             if flavor == ProtocolFlavor::V2 {
                                 updates.extend(cross.convert(&update, flavor, id)?);
                             } else {
@@ -921,6 +998,9 @@ impl HistoryProjector {
                         }
                     } else {
                         for (ordinal, call) in assistant.tool_calls.iter().enumerate() {
+                            let matched_result = slot_results.get(&(index, ordinal)).copied();
+                            let (effective_name, _) =
+                                tools::resolve_persisted_tool_call(call, matched_result);
                             let bound = native_bindings
                                 .get(&(current_turn.clone(), "tool".into(), tool_ordinal))
                                 .and_then(|binding| binding["displayId"].as_str());
@@ -931,7 +1011,7 @@ impl HistoryProjector {
                             if let Some(id) = bound {
                                 if covered_tools.iter().any(|item| item["toolCallId"] == id) {
                                     tool_ids.insert(call.id.clone(), id.to_string());
-                                    tool_names.insert(call.id.clone(), call.name.clone());
+                                    tool_names.insert(call.id.clone(), effective_name);
                                     continue;
                                 }
                             }
@@ -952,8 +1032,14 @@ impl HistoryProjector {
                                 )?
                             };
                             tool_ids.insert(call.id.clone(), id.clone());
-                            tool_names.insert(call.id.clone(), call.name.clone());
-                            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
+                            tool_names.insert(call.id.clone(), effective_name);
+                            let update = replay_tool_call_json(
+                                &handle.cwd(),
+                                &id,
+                                call,
+                                matched_result,
+                                true,
+                            );
                             if flavor == ProtocolFlavor::V2 {
                                 updates.extend(cross.convert(&update, flavor, &id)?);
                             } else {
@@ -972,10 +1058,11 @@ impl HistoryProjector {
                         else {
                             unreachable!("validated assistant slot");
                         };
-                        (
-                            binding.display_id.clone(),
-                            Some(asst.tool_calls[binding.raw_index].name.clone()),
-                        )
+                        let (effective_name, _) = tools::resolve_persisted_tool_call(
+                            &asst.tool_calls[binding.raw_index],
+                            Some(result),
+                        );
+                        (binding.display_id.clone(), Some(effective_name))
                     } else {
                         let id = if let Some(id) = tool_ids.get(&result.tool_call_id) {
                             id.clone()
@@ -993,7 +1080,15 @@ impl HistoryProjector {
                                 },
                             )?
                         };
-                        (id, tool_names.get(&result.tool_call_id).cloned())
+                        let resolved = legacy_result_names
+                            .get(&index)
+                            .cloned()
+                            .or_else(|| tool_names.get(&result.tool_call_id).cloned())
+                            .or_else(|| {
+                                tools::parse_executed_tool_metadata(result.display.as_ref())
+                                    .map(|meta| meta.name)
+                            });
+                        (id, resolved)
                     };
                     flush_public_native(
                         &mut pending_public,
@@ -1056,6 +1151,39 @@ impl HistoryProjector {
         updates.extend(unbound);
         Ok((updates, reservations))
     }
+}
+
+pub(crate) fn replay_tool_call_json(
+    cwd: &std::path::Path,
+    id: &str,
+    call: &protocol::ToolCall,
+    result: Option<&protocol::ToolResultItem>,
+    include_name: bool,
+) -> Value {
+    let (effective_name, effective_args) = tools::resolve_persisted_tool_call(call, result);
+    let unwrapped = call.name == "tool_call" && effective_name != "tool_call";
+    let raw_input = serde_json::from_str::<Value>(&effective_args)
+        .unwrap_or_else(|_| Value::String(effective_args.clone()));
+    let (title, kind) = if unwrapped {
+        let title = tools::history_summary(cwd, &effective_name, &raw_input)
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or_else(|| effective_name.clone());
+        (title, crate::events::kind_str_for_name(&effective_name))
+    } else {
+        (effective_name.clone(), "other")
+    };
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": title,
+        "kind": kind,
+        "status": "pending",
+        "rawInput": raw_input,
+    });
+    if include_name {
+        update["name"] = json!(effective_name);
+    }
+    update
 }
 
 fn budget_error() -> ProtocolError {

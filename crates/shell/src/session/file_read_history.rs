@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use chat::{ReplayHistoryBundle, ToolResultSource};
+use chat::ReplayHistoryBundle;
 use protocol::{ConversationItem, InvocationOutcome, ToolCall, ToolResultItem};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -44,138 +44,37 @@ fn can_copy_fork_digests(display: Option<&serde_json::Value>, digest: &[u8; 32])
 
 /// (assistant row, raw call slot, observed result row).
 fn observed_calls(bundle: &ReplayHistoryBundle) -> Vec<(usize, usize, usize)> {
-    if !bundle.is_v4 {
-        return legacy_calls(&bundle.items);
-    }
-    let batches: HashMap<_, _> = bundle.tool_batches.iter().map(|(i, b)| (*i, b)).collect();
-    let results: HashMap<_, _> = bundle
-        .tool_result_bindings
-        .iter()
-        .map(|(i, b)| (*i, b))
-        .collect();
-    let mut active = None;
-    let mut slots = HashMap::new();
-    let mut observed = Vec::new();
-    for (i, item) in bundle.items.iter().enumerate() {
-        match item {
-            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => {
-                active = None;
-                slots.clear();
-            }
-            ConversationItem::Assistant(_) => {
-                slots.clear();
-                active = batches
-                    .get(&i)
-                    .copied()
-                    .filter(|b| b.version == chat::TOOL_BATCH_IDENTITY_VERSION);
-                if let Some(batch) = active {
-                    if batch.assistant_count > i + 1 {
-                        continue;
-                    }
-                    if let Ok(rows) = chat::batch_assistant_indices(
-                        &bundle.items,
-                        |j| batches.contains_key(&j),
-                        i,
-                        batch.assistant_count,
-                    ) {
-                        for entry in batch.entries.iter().filter(|entry| entry.selected) {
-                            let Some(&row) = rows.get(entry.assistant_offset) else {
-                                continue;
-                            };
-                            let ConversationItem::Assistant(a) = &bundle.items[row] else {
-                                continue;
-                            };
-                            if a.tool_calls
-                                .get(entry.raw_index)
-                                .is_some_and(|c| c.id == entry.provider_call_id)
-                            {
-                                slots.insert(
-                                    (entry.assistant_offset, entry.raw_index),
-                                    (row, entry),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            ConversationItem::ToolResult(result) => {
-                let (Some(batch), Some(binding)) = (active, results.get(&i)) else {
-                    continue;
-                };
-                if binding.version != chat::TOOL_RESULT_BINDING_VERSION
-                    || binding.batch_id != batch.batch_id
-                    || binding.provider_call_id != result.tool_call_id
-                {
-                    continue;
-                }
-                let slot = (binding.assistant_offset, binding.raw_index);
-                let Some(&(row, entry)) = slots.get(&slot) else {
-                    continue;
-                };
-                if entry.provider_call_id == binding.provider_call_id
-                    && entry.display_id.as_deref() == Some(&binding.display_id)
-                {
-                    slots.remove(&slot);
-                    if binding.source == ToolResultSource::Observed {
-                        observed.push((row, entry.raw_index, i));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    observed
+    bundle.observed_calls()
 }
 
-/// Older JSONL has no slot identity. Require the whole group to close, with one
-/// unique nonempty provider ID on each side, before admitting any of its proof.
-fn legacy_calls(items: &[ConversationItem]) -> Vec<(usize, usize, usize)> {
-    let mut calls = HashMap::new();
-    let mut results = Vec::new();
-    let mut ambiguous = false;
-    let mut output = Vec::new();
-    let flush = |calls: &mut HashMap<&str, (usize, usize)>,
-                 results: &mut Vec<(usize, usize, usize)>,
-                 ambiguous: &mut bool,
-                 output: &mut Vec<_>| {
-        if calls.is_empty() && !*ambiguous {
-            output.append(results);
-        }
-        calls.clear();
-        results.clear();
-        *ambiguous = false;
-    };
-    let mut saw_result = false;
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => {
-                flush(&mut calls, &mut results, &mut ambiguous, &mut output);
-                saw_result = false;
+pub(crate) fn sync_reviewed_from_bundle(
+    reviewed: &tools::ReviewedDeclarations,
+    bundle: &ReplayHistoryBundle,
+    excluded: &BTreeSet<u64>,
+) {
+    let retained = retained_rows(&bundle.items, excluded);
+    let results: Vec<&ToolResultItem> = bundle
+        .observed_calls()
+        .into_iter()
+        .filter_map(|(row, slot, result_row)| {
+            if !retained.get(row).copied().unwrap_or(false)
+                || !retained.get(result_row).copied().unwrap_or(false)
+            {
+                return None;
             }
-            ConversationItem::Assistant(assistant) => {
-                if saw_result {
-                    flush(&mut calls, &mut results, &mut ambiguous, &mut output);
-                    saw_result = false;
-                }
-                for (j, call) in assistant.tool_calls.iter().enumerate() {
-                    if call.id.is_empty() || calls.insert(call.id.as_str(), (i, j)).is_some() {
-                        ambiguous = true;
-                    }
-                }
-            }
-            ConversationItem::ToolResult(result) => {
-                saw_result = true;
-                if let Some((i_call, j)) = calls.remove(result.tool_call_id.as_str()) {
-                    results.push((i_call, j, i));
-                } else {
-                    ambiguous = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    flush(&mut calls, &mut results, &mut ambiguous, &mut output);
-    output
+            let ConversationItem::Assistant(a) = &bundle.items[row] else {
+                return None;
+            };
+            let ConversationItem::ToolResult(result) = &bundle.items[result_row] else {
+                return None;
+            };
+            (a.tool_calls
+                .get(slot)
+                .is_some_and(|c| c.name == "tool_search"))
+            .then_some(result)
+        })
+        .collect();
+    reviewed.sync_from_tool_search_results(results);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,10 +187,15 @@ fn replay_file_reads(
     retained: &[bool],
 ) -> ReplayCandidates {
     let observed = observed_calls(bundle);
-    let needs_bodies = observed.iter().any(|&(row,slot,result_row)| {
-        retained[row] && retained[result_row]
-            && matches!(&bundle.items[row], ConversationItem::Assistant(a) if matches!(a.tool_calls[slot].name.as_str(), "edit_file" | "search_replace"))
-            && matches!(&bundle.items[result_row], ConversationItem::ToolResult(r) if r.display.as_ref().and_then(|d| d.get("file_read_evidence")).is_none())
+    let needs_bodies = observed.iter().any(|&(row, slot, result_row)| {
+        retained[row]
+            && retained[result_row]
+            && matches!(
+                (&bundle.items[row], &bundle.items[result_row]),
+                (ConversationItem::Assistant(a), ConversationItem::ToolResult(r))
+                    if matches!(effective_observed_file_tool_call(&a.tool_calls[slot], r), Some(("edit_file", _)))
+                        && r.display.as_ref().and_then(|d| d.get("file_read_evidence")).is_none()
+            )
     });
     let mut lanes = std::array::from_fn(|_| ReplayLane {
         needs_bodies,
@@ -329,7 +233,7 @@ fn replay_file_reads(
         let mut limited_key = None;
         let limits = result.display.as_ref().and_then(|d| d.get(FORK_DIGESTS));
         if limits.is_some() || !fork_limits.is_empty() {
-            if let Some(key) = call_key(scope, call) {
+            if let Some(key) = observed_call_key(scope, call, result) {
                 let next: Vec<[u8; 32]> = match limits {
                     Some(value) => match fork_digests(value) {
                         Some(limits) => limits,
@@ -470,6 +374,70 @@ fn builtin_args<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, se
     })
 }
 
+fn canonical_builtin_file_tool(name: &str, allow_ascii_case_fold: bool) -> Option<&'static str> {
+    let trimmed = tools::strip_matching_quotes(name.trim()).trim();
+    if allow_ascii_case_fold {
+        if trimmed.eq_ignore_ascii_case("read_file") {
+            return Some("read_file");
+        }
+        if trimmed.eq_ignore_ascii_case("write_file") {
+            return Some("write_file");
+        }
+        if trimmed.eq_ignore_ascii_case("edit_file")
+            || trimmed.eq_ignore_ascii_case("search_replace")
+        {
+            return Some("edit_file");
+        }
+        return None;
+    }
+    match trimmed {
+        "read_file" => Some("read_file"),
+        "write_file" => Some("write_file"),
+        "edit_file" | "search_replace" => Some("edit_file"),
+        _ => None,
+    }
+}
+
+fn effective_observed_file_tool_call(
+    call: &ToolCall,
+    result: &ToolResultItem,
+) -> Option<(&'static str, serde_json::Value)> {
+    if result
+        .display
+        .as_ref()
+        .and_then(|d| d.get("type"))
+        .and_then(serde_json::Value::as_str)
+        == Some("mcp")
+    {
+        return None;
+    }
+    if let Some(meta) = tools::parse_executed_tool_metadata(result.display.as_ref()) {
+        if meta.origin != tools::ExecutedToolOrigin::Builtin {
+            return None;
+        }
+        let canonical = canonical_builtin_file_tool(&meta.name, false)?;
+        let args = if call.name == "tool_call" {
+            let envelope: tools::ToolCallArgs = builtin_args(call).ok()?;
+            serde_json::Value::Object(envelope.arguments)
+        } else {
+            builtin_args(call).ok()?
+        };
+        return Some((canonical, args));
+    }
+    effective_file_tool_call(call)
+}
+
+fn effective_file_tool_call(call: &ToolCall) -> Option<(&'static str, serde_json::Value)> {
+    if call.name == "tool_call" {
+        let envelope: tools::ToolCallArgs = builtin_args(call).ok()?;
+        let name = canonical_builtin_file_tool(&envelope.name, true)?;
+        return Some((name, serde_json::Value::Object(envelope.arguments)));
+    }
+    let name = canonical_builtin_file_tool(&call.name, false)?;
+    let args = builtin_args(call).ok()?;
+    Some((name, args))
+}
+
 fn apply_call(
     lanes: &mut [ReplayLane; 2],
     scope: &ReplayScope<'_>,
@@ -489,9 +457,10 @@ fn apply_call(
         Some(_) => return None,
         None => None,
     };
-    match call.name.as_str() {
+    let (effective_name, raw_args) = effective_observed_file_tool_call(call, result)?;
+    match effective_name {
         "read_file" => {
-            let Ok(args) = builtin_args::<ReadFileArgs>(call) else {
+            let Ok(args) = serde_json::from_value::<ReadFileArgs>(raw_args) else {
                 return None;
             };
             let key = scope.key(&args.target_file)?;
@@ -583,7 +552,7 @@ fn apply_call(
             Some(key)
         }
         "write_file" => {
-            let Ok(args) = builtin_args::<WriteFileArgs>(call) else {
+            let Ok(args) = serde_json::from_value::<WriteFileArgs>(raw_args) else {
                 return None;
             };
             let key = scope.key(&args.path)?;
@@ -598,8 +567,8 @@ fn apply_call(
             }
             Some(key)
         }
-        "edit_file" | "search_replace" => {
-            let Ok(args) = builtin_args::<EditFileArgs>(call) else {
+        "edit_file" => {
+            let Ok(args) = serde_json::from_value::<EditFileArgs>(raw_args) else {
                 return None;
             };
             if args.old_string.is_empty() {
@@ -808,7 +777,8 @@ pub(crate) async fn exclude_file_read_turn(
     ctx.bridge.file_reads().replace(Default::default());
     *init = FileReadInitialization::Pending;
     ctx.chat.exclude_turn_from_model_context(prompt_id).await?;
-    let (bundle, _) = ctx.chat.working_replay_bundle(true).await?;
+    let (bundle, excluded) = ctx.chat.working_replay_bundle(true).await?;
+    sync_reviewed_from_bundle(ctx.bridge.reviewed_declarations(), &bundle, &excluded);
     let candidates = replay_file_reads(
         &bundle,
         &scope(ctx),
@@ -839,6 +809,11 @@ pub(crate) async fn compact_file_reads(
     if *ready == FileReadInitialization::UnconfirmedRewind {
         return Ok(());
     }
+    sync_reviewed_from_bundle(
+        ctx.bridge.reviewed_declarations(),
+        &bundle,
+        &committed.excluded_prompt_indexes,
+    );
     let entries = if *ready == FileReadInitialization::Ready {
         replay_file_reads(
             &bundle,
@@ -935,8 +910,8 @@ impl ForkReadHistory {
             let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
                 continue;
             };
-            if let Some(entry) =
-                call_key(&scope, &a.tool_calls[slot]).and_then(|key| self.committed.get(&key))
+            if let Some(entry) = observed_call_key(&scope, &a.tool_calls[slot], result)
+                .and_then(|key| self.committed.get(&key))
             {
                 retained[index] &= can_copy_fork_digests(result.display.as_ref(), &entry.digest);
             }
@@ -966,8 +941,8 @@ impl ForkReadHistory {
             }
         }
         let mut allowed = HashMap::new();
-        for (row, slot, result) in observed {
-            let (Some(&assistant_idx), Some(&result_idx)) = (rows.get(&row), rows.get(&result))
+        for (row, slot, result_row) in observed {
+            let (Some(&assistant_idx), Some(&result_idx)) = (rows.get(&row), rows.get(&result_row))
             else {
                 continue;
             };
@@ -976,12 +951,16 @@ impl ForkReadHistory {
                     .legacy_observed
                     .push((assistant_idx, slot, result_idx));
             }
-            if retained[row] && retained[result] {
+            if retained[row] && retained[result_row] {
                 let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
                     continue;
                 };
-                if let Some(entry) =
-                    call_key(&scope, &a.tool_calls[slot]).and_then(|key| inherited.get(&key))
+                let ConversationItem::ToolResult(result_item) = &self.bundle.items[result_row]
+                else {
+                    continue;
+                };
+                if let Some(entry) = observed_call_key(&scope, &a.tool_calls[slot], result_item)
+                    .and_then(|key| inherited.get(&key))
                 {
                     allowed.insert(result_idx, entry.digest);
                 }
@@ -1006,19 +985,22 @@ pub(crate) fn restrict_copied_file_reads(
             _ => None,
         })
         .flatten()
-        .filter(|c| {
-            matches!(
-                c.name.as_str(),
-                "read_file" | "write_file" | "edit_file" | "search_replace"
-            )
-        })
+        .filter(|c| effective_file_tool_call(c).is_some())
         .map(|c| c.id.clone())
         .collect();
     for &(_, index) in copied {
         let ConversationItem::ToolResult(result) = &mut child[index] else {
             continue;
         };
-        if !file_call_ids.contains(&result.tool_call_id) {
+        let is_non_builtin_result = result
+            .display
+            .as_ref()
+            .and_then(|d| d.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("mcp")
+            || tools::parse_executed_tool_metadata(result.display.as_ref())
+                .is_some_and(|meta| meta.origin != tools::ExecutedToolOrigin::Builtin);
+        if !file_call_ids.contains(&result.tool_call_id) || is_non_builtin_result {
             if let Some(fields) = result.display.as_mut().and_then(|d| d.as_object_mut()) {
                 fields.remove(FORK_DIGESTS);
             }
@@ -1052,14 +1034,30 @@ pub(crate) fn restrict_copied_file_reads(
     }
 }
 
-fn call_key(scope: &ReplayScope<'_>, call: &ToolCall) -> Option<FileReadKey> {
-    let path = match call.name.as_str() {
-        "read_file" => builtin_args::<ReadFileArgs>(call).ok()?.target_file,
-        "write_file" => builtin_args::<WriteFileArgs>(call).ok()?.path,
-        "edit_file" | "search_replace" => builtin_args::<EditFileArgs>(call).ok()?.file_path,
+fn key_from_effective_call(
+    scope: &ReplayScope<'_>,
+    effective: Option<(&'static str, serde_json::Value)>,
+) -> Option<FileReadKey> {
+    let (name, args) = effective?;
+    let path = match name {
+        "read_file" => {
+            serde_json::from_value::<ReadFileArgs>(args)
+                .ok()?
+                .target_file
+        }
+        "write_file" => serde_json::from_value::<WriteFileArgs>(args).ok()?.path,
+        "edit_file" => serde_json::from_value::<EditFileArgs>(args).ok()?.file_path,
         _ => return None,
     };
     scope.key(&path)
+}
+
+fn observed_call_key(
+    scope: &ReplayScope<'_>,
+    call: &ToolCall,
+    result: &ToolResultItem,
+) -> Option<FileReadKey> {
+    key_from_effective_call(scope, effective_observed_file_tool_call(call, result))
 }
 
 fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<FileReadKey> {
@@ -1079,13 +1077,15 @@ fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<
                     if closed.contains(&(row, slot)) {
                         continue;
                     }
-                    let path = match call.name.as_str() {
-                        "edit_file" | "search_replace" => {
-                            builtin_args::<EditFileArgs>(call).ok().map(|a| a.file_path)
-                        }
-                        "write_file" => builtin_args::<WriteFileArgs>(call).ok().map(|a| a.path),
+                    let path = effective_file_tool_call(call).and_then(|(name, args)| match name {
+                        "edit_file" => serde_json::from_value::<EditFileArgs>(args)
+                            .ok()
+                            .map(|a| a.file_path),
+                        "write_file" => serde_json::from_value::<WriteFileArgs>(args)
+                            .ok()
+                            .map(|a| a.path),
                         _ => None,
-                    };
+                    });
                     if let Some(path) = path {
                         targets.extend(scope.key(&path));
                     }
@@ -1100,15 +1100,18 @@ fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<
 pub(crate) async fn rewound_file_reads(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
+    synced_reviewed: &mut bool,
 ) -> Result<FileReadSnapshot, TurnOutcome> {
     if cancel.is_cancelled() {
         return Err(TurnOutcome::Cancelled);
     }
-    let (bundle, _) = ctx
+    let (bundle, excluded) = ctx
         .chat
         .working_replay_bundle(true)
         .await
         .map_err(|err| super::turn::persistence_outcome(&ctx.events, err))?;
+    sync_reviewed_from_bundle(ctx.bridge.reviewed_declarations(), &bundle, &excluded);
+    *synced_reviewed = true;
     rebuild_file_reads_from_history(
         ctx,
         &bundle,

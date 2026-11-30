@@ -2013,6 +2013,7 @@ fn seed_config(cwd: &Path) -> PersistedChildConfig {
         role_name: role.name,
         role_instructions: role.instructions,
         effective_tool_scope: tools::ToolScope::All,
+        tools_config: tools::ToolsConfig::default(),
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,

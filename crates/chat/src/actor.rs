@@ -2483,10 +2483,50 @@ async fn repair_and_build(
             .is_some_and(|index| matches!(items[index], ConversationItem::System(_)));
     let live_rows = crate::commands::LiveRequestRows::collect(
         selected
+            .clone()
             .enumerate()
             .filter_map(|(row, index)| Some((row + usize::from(insert), items.live_row(index)?))),
         items.budget(),
     )?;
+    let has_tool_search = selected.clone().any(|index| {
+        matches!(
+            &items[index],
+            ConversationItem::Assistant(a)
+                if a.tool_calls.iter().any(|call| call.name == "tool_search")
+        )
+    });
+    let observed_tool_search_rows = if has_tool_search {
+        let mut src_to_req = vec![None; items.len()];
+        for (row, index) in selected.enumerate() {
+            src_to_req[index] = Some(row + usize::from(insert));
+        }
+        let is_v4 = persistence.is_v4() || items.has_v4_metadata();
+        let rows: Vec<usize> = crate::identity_batch::observed_call_triples(
+            items,
+            is_v4,
+            |i| items.tool_batch(i),
+            |i| items.tool_result_binding(i),
+        )
+        .into_iter()
+        .filter_map(|(asst_src, slot, res_src)| {
+            let req_row = src_to_req[res_src]?;
+            src_to_req[asst_src]?;
+            match &items[asst_src] {
+                ConversationItem::Assistant(a)
+                    if a.tool_calls
+                        .get(slot)
+                        .is_some_and(|c| c.name == "tool_search") =>
+                {
+                    Some(req_row)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+        crate::commands::ObservedResultRows::collect(rows, items.budget())?
+    } else {
+        crate::commands::ObservedResultRows::default()
+    };
     let request = protocol::RequestBuilder::copy_model_context(
         items,
         &excluded,
@@ -2501,6 +2541,7 @@ async fn repair_and_build(
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     Ok(ChatRequest {
         live_rows,
+        observed_tool_search_rows,
         request,
         ledger: ledger.clone(),
         anchor: RequestAnchor {

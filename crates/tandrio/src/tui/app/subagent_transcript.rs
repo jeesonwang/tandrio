@@ -1302,7 +1302,7 @@ fn replay_post_persisted_mirror_events(
         .rposition(is_turn_starter_item)
         .map_or(last_aborted_start, |rel| last_aborted_start + rel);
 
-    let prepared_only_calls: HashMap<&str, &str> = items[active_turn_start..]
+    let prepared_only_calls: HashMap<&str, String> = items[active_turn_start..]
         .iter()
         .flat_map(|item| match item {
             ConversationItem::Assistant(a) => a
@@ -1312,7 +1312,10 @@ fn replay_post_persisted_mirror_events(
                     !completed_call_ids.contains(c.id.as_str())
                         && replay_call_ids.contains(c.id.as_str())
                 })
-                .map(|c| (c.id.as_str(), c.name.as_str()))
+                .map(|c| {
+                    let (effective_name, _) = tools::resolve_persisted_tool_call(c, None);
+                    (c.id.as_str(), effective_name)
+                })
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
@@ -1394,7 +1397,7 @@ fn replay_post_persisted_mirror_events(
     };
 
     transcript.replace_items_with_mirrored_reasoning(items, rows, &matched.mirrored_reasoning);
-    for (&call_id, &tool_name) in &prepared_only_calls {
+    for (&call_id, tool_name) in &prepared_only_calls {
         if TranscriptModel::is_subagent_tool_name(tool_name) {
             transcript.remove_placeholder_failed_tool(call_id);
         } else {
@@ -2307,5 +2310,47 @@ mod tests {
             })
             .collect();
         assert_eq!(assistants, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn replay_post_persisted_clears_inflight_bridged_spawn_placeholder() {
+        let items = [
+            ConversationItem::user("go"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-spawn".into(),
+                    name: "tool_call".into(),
+                    arguments: serde_json::json!({
+                        "name": "spawn_agent",
+                        "arguments": {"task_name": "worker_a", "message": "check"}
+                    })
+                    .to_string(),
+                }],
+            ),
+        ];
+        let events = [
+            SessionEvent::PromptStarted {
+                prompt_id: "p1".into(),
+                text: "go".into(),
+                skill_name: None,
+            },
+            SessionEvent::ToolCallPrepared {
+                call_id: "c-spawn".into(),
+                name: "spawn_agent".into(),
+                summary: "spawn_agent".into(),
+                display: None,
+            },
+        ];
+        let mut transcript = TranscriptModel::default();
+        replay_post_persisted_mirror_events(&mut transcript, &items, &events, &[]);
+        assert!(
+            !transcript.entries().iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Tool { name, .. } if name == "Subagent"
+            )),
+            "inflight bridged spawn_agent must not leave orphan Subagent card: {:?}",
+            transcript.entries()
+        );
     }
 }

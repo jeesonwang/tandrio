@@ -20,6 +20,7 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "load_skill",
     "todo_write",
     "ask_user",
+    "tool_search",
     "spawn_agent",
     "send_agent_message",
     "interrupt_agent",

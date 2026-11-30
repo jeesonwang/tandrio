@@ -2115,7 +2115,51 @@ impl SubagentProjection {
                 .expect("child replay")
                 .content
                 .push(hold);
-            let mut calls = HashMap::new();
+            let mut calls: HashMap<
+                &str,
+                std::collections::VecDeque<(String, protocol::ContentReservation)>,
+            > = HashMap::new();
+            let mut slot_results: HashMap<(usize, usize), &protocol::ToolResultItem> =
+                HashMap::new();
+            {
+                let mut open_slots: HashMap<&str, std::collections::VecDeque<(usize, usize)>> =
+                    HashMap::new();
+                let mut saw_result = false;
+                for (idx, item) in items.iter().enumerate() {
+                    match item {
+                        protocol::ConversationItem::User(_) if !item.is_environment_context() => {
+                            open_slots.clear();
+                            saw_result = false;
+                        }
+                        protocol::ConversationItem::TurnAborted(_) => {
+                            open_slots.clear();
+                            saw_result = false;
+                        }
+                        protocol::ConversationItem::Assistant(assistant) => {
+                            if saw_result {
+                                open_slots.clear();
+                                saw_result = false;
+                            }
+                            for (slot, call) in assistant.tool_calls.iter().enumerate() {
+                                open_slots
+                                    .entry(call.id.as_str())
+                                    .or_default()
+                                    .push_back((idx, slot));
+                            }
+                        }
+                        protocol::ConversationItem::ToolResult(result) => {
+                            saw_result = true;
+                            if let Some(pos) = open_slots
+                                .get_mut(result.tool_call_id.as_str())
+                                .and_then(|q| q.pop_front())
+                            {
+                                slot_results.insert(pos, result);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let mut tool_ordinal = 0;
             let mut converter = crate::projection::CrossProjection::with_cwd(root.cwd());
             for (index, item) in items.iter().enumerate() {
@@ -2130,7 +2174,7 @@ impl SubagentProjection {
                         if !assistant.content.is_empty() {
                             updates.push(if self.native{json!({"sessionUpdate":"session_message","messageId":format!("{}-history-{index}",child.wire),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":[{"type":"text","text":assistant.content}]})}else{json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":"completed","content":[{"type":"content","content":{"type":"text","text":assistant.content}}]})});
                         }
-                        for call in &assistant.tool_calls {
+                        for (slot, call) in assistant.tool_calls.iter().enumerate() {
                             // Keep the same funded projected ID for the declaration and result.
                             let bytes = child.wire.len().saturating_add(
                                 128 + 4 * std::mem::size_of::<(
@@ -2147,15 +2191,28 @@ impl SubagentProjection {
                                     id = ids.next_alias()?;
                                 }
                             }
-                            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_|Value::String(call.arguments.clone()))});
+                            let matched_result = slot_results.get(&(index, slot)).copied();
+                            let update = crate::history::replay_tool_call_json(
+                                &root.cwd(),
+                                &id,
+                                call,
+                                matched_result,
+                                false,
+                            );
                             updates.extend(converter.convert(&update, self.flavor, &id)?);
-                            calls.insert(call.id.as_str(), (id, hold));
+                            calls
+                                .entry(call.id.as_str())
+                                .or_default()
+                                .push_back((id, hold));
                         }
                     }
                     protocol::ConversationItem::ToolResult(result) => {
-                        if let Some((id, _)) = calls.get(result.tool_call_id.as_str()) {
+                        if let Some((id, _)) = calls
+                            .get_mut(result.tool_call_id.as_str())
+                            .and_then(|q| q.pop_front())
+                        {
                             let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":if result.ok==Some(false){"failed"}else{"completed"},"content":[{"type":"content","content":{"type":"text","text":result.content}}]});
-                            updates.extend(converter.convert(&update, self.flavor, id)?);
+                            updates.extend(converter.convert(&update, self.flavor, &id)?);
                         }
                     }
                     _ => {}

@@ -100,6 +100,8 @@ fn builtin_tool_names() -> Vec<String> {
         "list_dir",
         "read_file",
         "todo_write",
+        "tool_call",
+        "tool_search",
         "write_file",
     ]
     .into_iter()

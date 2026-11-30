@@ -1132,6 +1132,7 @@ fn print_acp_config_error(error: &crate::config::ConfigError) {
         ConfigError::BadPermissionRule(_) => "invalid permission rule",
         ConfigError::BadWritableRoot(_) => "invalid writable root",
         ConfigError::BadSubagentConfig(_) => "invalid subagent configuration",
+        ConfigError::BadToolsConfig(_) => "invalid tools configuration",
         ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => {
             "invalid model selection"
         }

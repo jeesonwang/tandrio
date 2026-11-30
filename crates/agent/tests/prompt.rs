@@ -45,6 +45,8 @@ fn tool_descriptions_stay_small() {
         definitions.iter().map(|tool| tool.name.as_str()).collect();
     let mut expected = AgentDefinition::builtin().tools;
     expected.push("ask_user".into());
+    expected.push("tool_search".into());
+    expected.push("tool_call".into());
     let expected: std::collections::BTreeSet<_> = expected.iter().map(String::as_str).collect();
     assert_eq!(names, expected);
     let joined: String = definitions.iter().map(|t| t.description.clone()).collect();
@@ -772,4 +774,133 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(edit_no_read_agent.system_prompt.contains("write_file"));
     assert!(edit_no_read_agent.system_prompt.contains("edit_file"));
     assert!(!edit_no_read_agent.system_prompt.contains("read_file"));
+}
+
+#[test]
+fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplicate() {
+    use std::collections::BTreeSet;
+    let tmp = tempfile::tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+
+    // Only when BOTH `tool_search` and `tool_call` are registered should the two-stage guidance render.
+    let with_bridge = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "tool_search".to_string(),
+            "tool_call".to_string(),
+        ]),
+        can_background_bash: false,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+    let prompt_with_bridge = agent::render_system_prompt_with_capabilities(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&with_bridge),
+    );
+    assert!(prompt_with_bridge.contains("`tool_search`"));
+    assert!(prompt_with_bridge.contains("`tool_call`"));
+    assert!(prompt_with_bridge.contains("`select:<name>`"));
+
+    // Active resident tool descriptions must live only in the provider tool schema table, never duplicated into the prompt.
+    let mvp_bridge = ToolBridge::mvp();
+    for spec in mvp_bridge.tool_definitions() {
+        assert!(
+            !prompt_with_bridge.contains(&spec.description),
+            "system prompt must not duplicate full tool description for {}",
+            spec.name
+        );
+    }
+
+    // Missing either bridge tool omits the bridge guidance line.
+    for partial in [
+        BTreeSet::from(["read_file".to_string(), "tool_search".to_string()]),
+        BTreeSet::from(["read_file".to_string(), "tool_call".to_string()]),
+        BTreeSet::from(["read_file".to_string()]),
+    ] {
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: partial,
+            can_background_bash: false,
+            max_resident_subagents: 0,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: Vec::new(),
+            available_models: Vec::new(),
+        };
+        let prompt = agent::render_system_prompt_with_capabilities(
+            tmp.path(),
+            &AgentDefinition::builtin(),
+            date,
+            Some(&caps),
+        );
+        assert!(
+            !prompt.contains("`select:<name>`"),
+            "incomplete bridge must omit tool_search + tool_call guidance: {prompt}"
+        );
+    }
+}
+
+#[test]
+fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+    let catalog = agent::RoleCatalog::builtin();
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        registered_tools: std::collections::BTreeSet::from([
+            "read_file".to_string(),
+            "tool_search".to_string(),
+            "tool_call".to_string(),
+            "spawn_agent".to_string(),
+        ]),
+        can_background_bash: true,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: catalog.roles().into_iter().cloned().collect(),
+        available_models: vec![agent::ModelOptionInfo {
+            token: "test-model".to_string(),
+            reasoning_efforts: vec![protocol::ThinkingLevel::High],
+        }],
+    };
+    let rendered = agent::render_system_prompt_with_capabilities(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&caps),
+    );
+    assert!(rendered.contains("- Available roles:"));
+    assert!(rendered.contains("- Available models:"));
+    assert!(rendered.contains("test-model"));
+    assert!(rendered.contains("# Multi-Agent Coordination"));
+    assert!(rendered.contains("explorer"));
+}
+
+#[test]
+fn agent_builder_without_capabilities_honors_explicit_tool_bridge_surface() {
+    let tmp = tempdir().unwrap();
+    let bridge = Arc::new(
+        ToolBridge::mvp()
+            .with_can_background_bash(false)
+            .with_tools_config(
+                tools::ToolsConfig::default()
+                    .with_mode(tools::ToolsLoadMode::Catalog)
+                    .with_eager(["read_file"]),
+            ),
+    );
+    let built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(bridge)
+        .build();
+    assert!(built.system_prompt.contains("`select:<name>`"));
+    assert!(built.system_prompt.contains("foreground only"));
+    assert!(!built.system_prompt.contains("block_until_ms"));
 }

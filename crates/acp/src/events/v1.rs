@@ -894,7 +894,7 @@ pub(crate) fn display_parts(
 fn kind_for_name(name: &str) -> v1::ToolKind {
     match name {
         "read_file" | "list_dir" => v1::ToolKind::Read,
-        "grep" => v1::ToolKind::Search,
+        "grep" | "tool_search" => v1::ToolKind::Search,
         "write_file" | "edit_file" | "search_replace" => v1::ToolKind::Edit,
         "bash" | "get_task_output" | "kill_task" => v1::ToolKind::Execute,
         "todo_write" => v1::ToolKind::Think,

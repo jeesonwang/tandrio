@@ -1029,10 +1029,10 @@ async fn preflight_budget_compacts_before_first_user_sample() {
             completed_compact_summary("summary"),
             completed_text("after compact"),
         ],
-        3000,
+        3600,
     )
     .await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let outcome = prompt_and_wait(&handle, "preflight", "go").await;
     assert_eq!(
         outcome,
@@ -1073,12 +1073,12 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
         ],
-        3000,
+        3600,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
     std::fs::write(cwd.join("README"), "x".repeat(8000)).unwrap();
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "two-compacts", "go").await;
     assert_eq!(
@@ -1114,12 +1114,12 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
         ],
-        3000,
+        3600,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
-    std::fs::write(cwd.join("README"), "x".repeat(1200)).unwrap();
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    std::fs::write(cwd.join("README"), "x".repeat(2600)).unwrap();
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "refill-auto", "go").await;
     assert_eq!(
@@ -1151,10 +1151,10 @@ async fn hard_preflight_without_413_when_estimate_exceeds_window() {
             completed_compact_summary("hard-preflight"),
             completed_text("after hard preflight"),
         ],
-        3000,
+        3600,
     )
     .await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "hard-preflight", "go").await;
     assert_eq!(
@@ -1180,10 +1180,10 @@ async fn fit_still_over_window_sets_sticky() {
             completed_compact_summary("blocked"),
             completed_text("should not sample"),
         ],
-        3000,
+        3600,
     )
     .await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "sticky", "go").await;
     assert!(
@@ -1206,10 +1206,10 @@ async fn auto_compact_does_not_reenter_while_still_over_threshold() {
             completed_compact_summary("summary"),
             completed_text("user completion"),
         ],
-        3000,
+        3600,
     )
     .await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let outcome = prompt_and_wait(&handle, "no-reenter", "go").await;
     assert_eq!(
@@ -1236,8 +1236,8 @@ async fn sticky_size_failure_skips_auto_on_next_prompt() {
         completed_compact_summary("rewound"),
         completed_text("p3 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3000).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3600).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
 
     let p1 = prompt_and_wait(&handle, "p1", "go").await;
@@ -1300,8 +1300,8 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
         completed_text("after size fail"),
         completed_compact_summary("manual-while-sticky"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 3000).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(sticky_scripts, 3600).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     assert_eq!(summarizer_submit_count(&probe), 2);
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
@@ -1314,10 +1314,10 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
             completed_compact_summary("should-not-auto"),
             completed_text("after restick"),
         ],
-        3000,
+        3600,
     )
     .await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     assert_eq!(compact_and_wait(&handle).await, Ok(true));
     assert_eq!(summarizer_submit_count(&probe), 1);
@@ -1344,15 +1344,15 @@ async fn set_model_clears_compact_sticky() {
         completed_compact_summary("after-set-model"),
         completed_text("p2 after compact"),
     ]);
-    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3000).await;
-    seed_user_turns_with(&chat, 5, &"x".repeat(800)).await;
+    let (handle, probe, chat) = spawn_session_with_chat_context(scripts, 3600).await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
     let mut ev = handle.subscribe().unwrap();
     let _ = prompt_and_wait(&handle, "p1", "go").await;
     let _ = recv_until_ended(&mut ev).await;
     assert_eq!(summarizer_submit_count(&probe), 2);
     handle
         .replace_routes(
-            vec![route_snapshot("grok-3", 3000, 8)],
+            vec![route_snapshot("grok-3", 3600, 8)],
             ThinkingLevel::Medium,
         )
         .await
@@ -1866,10 +1866,10 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
             completed_compact_summary("over-complete"),
             completed_text("recovered"),
         ],
-        3000,
+        3600,
     )
     .await;
-    // 5×800 already exceeds window 3000 and Hard-preflights before the usage-bearing Completed.
+    // 5×800 already exceeds window 3600 and Hard-preflights before the usage-bearing Completed.
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
     let outcome = prompt_and_wait(&handle, "over-complete", "go").await;
     assert_eq!(
@@ -1900,7 +1900,7 @@ async fn complete_conservative_over_window_keeps_valid_text() {
             completed_compact_summary("should-not-compact"),
             completed_text("resampled"),
         ],
-        3600,
+        4200,
     )
     .await;
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
@@ -2100,7 +2100,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     const TOOL_PAYLOAD: usize = 20_000;
     let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3000).await;
+        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3600).await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();

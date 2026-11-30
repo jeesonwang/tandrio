@@ -364,8 +364,11 @@ struct PreparedCall {
     approved_target: Option<std::path::PathBuf>,
     create_only: bool,
     reads: BatchFileReads,
+    reviewed: tools::ReviewedDeclarations,
     display_id: String,
     call: ToolCall,
+    effective_name: String,
+    bridged_via_tool_call: bool,
     args: serde_json::Value,
     accesses: Vec<ToolAccess>,
     summary: String,
@@ -448,9 +451,10 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
-        // Head/tail truncation drops middle todo lines, so the model text and
-        // the pane snapshot would describe different lists.
-        let content = if name == "todo_write" {
+        // Head/tail truncation drops middle todo lines or tool_search <functions> blocks,
+        // corrupting the pane snapshot and breaking reviewed declaration replay.
+        let preserve_full_text = matches!(name, "todo_write" | "tool_search");
+        let content = if preserve_full_text {
             result.prompt_text.clone()
         } else {
             truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
@@ -468,7 +472,7 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
-            content_truncated: name != "todo_write" && result.prompt_text.len() > MAX_DISPLAY_BYTES,
+            content_truncated: !preserve_full_text && result.prompt_text.len() > MAX_DISPLAY_BYTES,
             summary: result.summary,
             preview,
             preview_truncated,
@@ -503,6 +507,7 @@ struct Slot {
     lock_key: MutationLockKey,
     applied: bool,
     selected_call_matches: bool,
+    bridged: bool,
     id: String,
     display_id: String,
     binding: Option<chat::ToolResultBinding>,
@@ -516,30 +521,62 @@ struct Slot {
     finished: bool,
 }
 
+fn peek_tool_call_target(
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
+) -> Option<(String, RegisteredTool, serde_json::Value)> {
+    if call.name != "tool_call" {
+        return None;
+    }
+    let envelope = parse_tool_arguments(&call.arguments).ok()?;
+    let resolved = tools::resolve_deferred_tool_call(tools, reviewed, &envelope).ok()?;
+    Some((
+        resolved.target_name,
+        resolved.registered,
+        resolved.arguments,
+    ))
+}
+
 impl Slot {
     #[cfg(test)]
     fn pending(call: &ToolCall, tools: &tools::ToolSnapshot, display_id: String) -> Self {
-        Self::pending_with_binding(call, tools, display_id, None)
+        let reviewed = tools::ReviewedDeclarations::new();
+        Self::pending_with_binding(call, tools, &reviewed, display_id, None)
     }
 
     fn pending_with_binding(
         call: &ToolCall,
         tools: &tools::ToolSnapshot,
+        reviewed: &tools::ReviewedDeclarations,
         display_id: String,
         binding: Option<chat::ToolResultBinding>,
     ) -> Self {
+        let (bridged, name, origin, args) = if let Some((target_name, registered, inner_args)) =
+            peek_tool_call_target(call, tools, reviewed)
+        {
+            (true, target_name, Some(registered.origin), inner_args)
+        } else {
+            (
+                false,
+                call.name.clone(),
+                tools
+                    .get(&call.name)
+                    .map(|registered| registered.origin.clone()),
+                serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({})),
+            )
+        };
         Self {
             lock_key: MutationLockKey::None,
             applied: false,
             selected_call_matches: true,
+            bridged,
             id: call.id.clone(),
             display_id,
             binding,
-            name: call.name.clone(),
-            origin: tools
-                .get(&call.name)
-                .map(|registered| registered.origin.clone()),
-            args: serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({})),
+            name,
+            origin,
+            args,
             outcome: None,
             handle: None,
             lock_releaser: None,
@@ -650,7 +687,7 @@ fn mutation_lock_key(
             "edit_file" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
             "todo_write" | "load_skill" | "get_task_output" | "kill_task" | "ask_user"
             | "spawn_agent" | "send_agent_message" | "wait_agent" | "interrupt_agent"
-            | "list_agents" => MutationLockKey::None,
+            | "list_agents" | "tool_search" | "tool_call" => MutationLockKey::None,
             _ => MutationLockKey::Exclusive,
         },
     }
@@ -728,6 +765,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
     cancel: &CancellationToken,
     already_prepared: &std::collections::HashMap<String, String>,
 ) -> ToolBatch {
+    let empty_reviewed = tools::ReviewedDeclarations::new();
     for call in &calls {
         let display_id = if let Some(existing) = already_prepared.get(&call.id) {
             existing.clone()
@@ -737,7 +775,7 @@ pub async fn fail_truncated_tool_calls_with_prepared(
                     message: "tool display identity allocation failed".into(),
                 });
             };
-            if !emit_prepared(ctx, call, tools, &id) {
+            if !emit_prepared(ctx, call, tools, &empty_reviewed, &id) {
                 fail_content_budget(ctx, cancel);
                 return ToolBatch::Stop(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
@@ -767,12 +805,19 @@ pub async fn fail_truncated_tool_calls_with_prepared(
                 message: "content budget exceeded".into(),
             });
         }
+        let unbridged_meta = (call.name == "tool_call").then(|| tools::ExecutedToolMetadata {
+            version: tools::EXECUTED_TOOL_METADATA_VERSION,
+            name: "tool_call".to_string(),
+            origin: tools::ExecutedToolOrigin::Builtin,
+            bridged: false,
+        });
         if let Err(error) = push_tool_result(
             ctx,
             &call.id,
             executed.content,
             Vec::new(),
             executed.display.as_ref(),
+            unbridged_meta.as_ref(),
             None,
             ToolResultStatus {
                 exclude_file_proof: false,
@@ -808,6 +853,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
             });
         }
     }
+    let empty_reviewed = tools::ReviewedDeclarations::new();
     for (idx, call) in calls.iter().enumerate() {
         let (display_id, binding) = match batch {
             Some(batch) => {
@@ -849,7 +895,7 @@ pub async fn fail_truncated_tool_calls_with_batch(
                 }
             },
         };
-        if !emit_prepared(ctx, call, tools, &display_id) {
+        if !emit_prepared(ctx, call, tools, &empty_reviewed, &display_id) {
             fail_content_budget(ctx, cancel);
             return ToolBatch::Stop(TurnOutcome::Error {
                 message: "content budget exceeded".into(),
@@ -877,12 +923,19 @@ pub async fn fail_truncated_tool_calls_with_batch(
                 message: "content budget exceeded".into(),
             });
         }
+        let unbridged_meta = (call.name == "tool_call").then(|| tools::ExecutedToolMetadata {
+            version: tools::EXECUTED_TOOL_METADATA_VERSION,
+            name: "tool_call".to_string(),
+            origin: tools::ExecutedToolOrigin::Builtin,
+            bridged: false,
+        });
         if let Err(error) = push_tool_result(
             ctx,
             &call.id,
             executed.content,
             Vec::new(),
             executed.display.as_ref(),
+            unbridged_meta.as_ref(),
             None,
             ToolResultStatus {
                 exclude_file_proof: false,
@@ -949,7 +1002,7 @@ fn spawn_prepared_call(
     target: CompletionTarget,
     prepared: Box<PreparedCall>,
 ) -> (JoinHandle<()>, Option<FileOpLockReleaser>, bool) {
-    let mutating = is_mutating_slot(&prepared.call.name, &prepared.lock_key);
+    let mutating = is_mutating_slot(&prepared.effective_name, &prepared.lock_key);
     let pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
     let lock_releaser = (!mutating)
         .then(|| pending_lock.as_ref().map(PendingFileOpLock::releaser))
@@ -981,6 +1034,7 @@ fn spawn_prepared_call(
 
 pub struct StreamToolDispatcher {
     reads: BatchFileReads,
+    reviewed: tools::ReviewedDeclarations,
     ctx: TurnCtx,
     parent_cancel: CancellationToken,
     batch_cancel: CancellationToken,
@@ -1007,6 +1061,7 @@ impl StreamToolDispatcher {
         reads: BatchFileReads,
     ) -> Self {
         let batch_cancel = cancel.child_token();
+        let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
         let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
         let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
         let prepared_ids = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1014,6 +1069,7 @@ impl StreamToolDispatcher {
 
         let worker_ctx = ctx.clone();
         let worker_reads = reads.clone();
+        let worker_reviewed = reviewed.clone();
         let worker_cancel = batch_cancel.clone();
         let worker_tools = tools.clone();
         let worker_done_tx = done_tx.clone();
@@ -1033,25 +1089,30 @@ impl StreamToolDispatcher {
                     continue;
                 }
 
-                let display_id =
-                    match ensure_prepared(&worker_ctx, &call, &worker_tools, &worker_prepared) {
-                        Ok(id) => id,
-                        Err(_) => {
-                            if worker_ctx.events.budget_failed() || worker_cancel.is_cancelled() {
-                                halted = true;
-                                dispatched.push(EarlyDispatched {
-                                    call,
-                                    state: EarlyState::Cancelled,
-                                });
-                            } else {
-                                dispatched.push(EarlyDispatched {
-                                    call,
-                                    state: EarlyState::NotPreflighted,
-                                });
-                            }
-                            continue;
+                let display_id = match ensure_prepared(
+                    &worker_ctx,
+                    &call,
+                    &worker_tools,
+                    &worker_reviewed,
+                    &worker_prepared,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        if worker_ctx.events.budget_failed() || worker_cancel.is_cancelled() {
+                            halted = true;
+                            dispatched.push(EarlyDispatched {
+                                call,
+                                state: EarlyState::Cancelled,
+                            });
+                        } else {
+                            dispatched.push(EarlyDispatched {
+                                call,
+                                state: EarlyState::NotPreflighted,
+                            });
                         }
-                    };
+                        continue;
+                    }
+                };
 
                 let outcome = {
                     let preflight = preflight_one(
@@ -1061,6 +1122,7 @@ impl StreamToolDispatcher {
                         &worker_cancel,
                         &worker_tools,
                         &worker_reads,
+                        &worker_reviewed,
                         false,
                     );
                     tokio::pin!(preflight);
@@ -1119,6 +1181,7 @@ impl StreamToolDispatcher {
 
         Self {
             reads,
+            reviewed,
             ctx: ctx.clone(),
             parent_cancel: cancel.clone(),
             batch_cancel,
@@ -1304,18 +1367,23 @@ impl StreamToolDispatcher {
 
         let mut slots = Vec::with_capacity(reconciled.len());
         for item in &reconciled {
-            let display_id =
-                match ensure_prepared(&self.ctx, &item.call, &self.tools, &self.prepared_ids) {
-                    Ok(id) => id,
-                    Err(message) => {
-                        if message == "content budget exceeded" {
-                            fail_content_budget(&self.ctx, &self.batch_cancel);
-                        }
-                        return ToolBatch::Stop(TurnOutcome::Error {
-                            message: message.into(),
-                        });
+            let display_id = match ensure_prepared(
+                &self.ctx,
+                &item.call,
+                &self.tools,
+                &self.reviewed,
+                &self.prepared_ids,
+            ) {
+                Ok(id) => id,
+                Err(message) => {
+                    if message == "content budget exceeded" {
+                        fail_content_budget(&self.ctx, &self.batch_cancel);
                     }
-                };
+                    return ToolBatch::Stop(TurnOutcome::Error {
+                        message: message.into(),
+                    });
+                }
+            };
             let binding = batch.map(|batch| {
                 let entry = &batch.entries[item.raw];
                 chat::ToolResultBinding {
@@ -1334,7 +1402,13 @@ impl StreamToolDispatcher {
                     },
                 }
             });
-            let mut slot = Slot::pending_with_binding(&item.call, &self.tools, display_id, binding);
+            let mut slot = Slot::pending_with_binding(
+                &item.call,
+                &self.tools,
+                &self.reviewed,
+                display_id,
+                binding,
+            );
             slot.selected_call_matches = item.selected_call_matches;
             slots.push(slot);
         }
@@ -1356,6 +1430,7 @@ impl StreamToolDispatcher {
             ctx: &self.ctx,
             cancel: &self.batch_cancel,
             done_rx,
+            reviewed: &self.reviewed,
         };
 
         let end = coord
@@ -1419,6 +1494,7 @@ pub(crate) async fn execute_batch_with_reads(
     reads: BatchFileReads,
 ) -> ToolBatch {
     let cancel = &parent.child_token();
+    let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
     if let Some(batch) = batch {
         let (calls, slots) = if true {
             if batch.entries.len() != calls.len()
@@ -1468,6 +1544,7 @@ pub(crate) async fn execute_batch_with_reads(
                 slots.push(Slot::pending_with_binding(
                     &call,
                     tools,
+                    &reviewed,
                     display_id,
                     Some(binding),
                 ));
@@ -1485,9 +1562,10 @@ pub(crate) async fn execute_batch_with_reads(
             ctx,
             cancel,
             done_rx,
+            reviewed: &reviewed,
         };
         for (index, call) in calls.iter().enumerate() {
-            if !emit_prepared(ctx, call, tools, &coord.slots[index].display_id) {
+            if !emit_prepared(ctx, call, tools, &reviewed, &coord.slots[index].display_id) {
                 fail_content_budget(ctx, cancel);
                 return ToolBatch::Stop(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
@@ -1524,6 +1602,7 @@ fn ensure_prepared(
     ctx: &TurnCtx,
     call: &ToolCall,
     tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
     prepared_ids: &std::sync::Mutex<std::collections::HashMap<String, String>>,
 ) -> Result<String, &'static str> {
     let existing = prepared_ids
@@ -1547,7 +1626,7 @@ fn ensure_prepared(
             }
         })
         .unwrap_or_else(|_| (true, display_id.clone()));
-    if inserted.0 && !emit_prepared(ctx, call, tools, &inserted.1) {
+    if inserted.0 && !emit_prepared(ctx, call, tools, reviewed, &inserted.1) {
         return Err("content budget exceeded");
     }
     Ok(inserted.1)
@@ -1557,13 +1636,26 @@ fn emit_prepared(
     ctx: &TurnCtx,
     call: &ToolCall,
     tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
     display_id: &str,
 ) -> bool {
-    let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
-    let registered = tools.get(&call.name);
+    let peeked = peek_tool_call_target(call, tools, reviewed);
+    let parsed_raw = if peeked.is_none() {
+        serde_json::from_str::<serde_json::Value>(&call.arguments).ok()
+    } else {
+        None
+    };
+    let (prepared_name, registered, parsed) = match peeked {
+        Some((target_name, registered, inner_args)) => {
+            (target_name, Some(registered), Some(inner_args))
+        }
+        None => (call.name.clone(), tools.get(&call.name), parsed_raw),
+    };
     let display = match (registered.as_ref(), parsed.as_ref()) {
-        (Some(registered), Some(args)) => started_display_for(&registered.origin, &call.name, args),
-        (_, Some(args)) => started_display(&call.name, args),
+        (Some(registered), Some(args)) => {
+            started_display_for(&registered.origin, &prepared_name, args)
+        }
+        (_, Some(args)) => started_display(&prepared_name, args),
         _ => None,
     };
     let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
@@ -1572,16 +1664,15 @@ fn emit_prepared(
         skill_header_summary(&skill.name, tools::SKILL_STATUS_LOADING)
     } else {
         match &parsed {
-            Some(args) => {
-                history_summary(&ctx.cwd, &call.name, args).unwrap_or_else(|| call.name.clone())
-            }
-            None => call.name.clone(),
+            Some(args) => history_summary(&ctx.cwd, &prepared_name, args)
+                .unwrap_or_else(|| prepared_name.clone()),
+            None => prepared_name.clone(),
         }
     };
     !matches!(
         ctx.events.send(SessionEvent::ToolCallPrepared {
             call_id: display_id.to_string(),
-            name: call.name.clone(),
+            name: prepared_name,
             summary,
             display,
         }),
@@ -1608,6 +1699,7 @@ struct Coordinator<'a> {
     ctx: &'a TurnCtx,
     cancel: &'a CancellationToken,
     done_rx: mpsc::UnboundedReceiver<Completion>,
+    reviewed: &'a tools::ReviewedDeclarations,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1629,17 +1721,28 @@ impl SelectedCall {
         ctx: &TurnCtx,
         tools: &tools::ToolSnapshot,
         reads: &BatchFileReads,
+        reviewed: &tools::ReviewedDeclarations,
     ) -> Option<(MutationLockKey, Option<MutationLockKey>)> {
-        if !matches!(self.early, None | Some(EarlyState::NotPreflighted))
-            || !is_edit_tool(&self.call.name)
-        {
+        if !matches!(self.early, None | Some(EarlyState::NotPreflighted)) {
             return None;
         }
-        let tool = tools.get(&self.call.name)?;
+        let (tool, args) = if is_edit_tool(&self.call.name) {
+            let tool = tools.get(&self.call.name)?;
+            let args = parse_tool_arguments(&self.call.arguments).ok()?;
+            (tool, args)
+        } else if let Some((target_name, tool, args)) =
+            peek_tool_call_target(&self.call, tools, reviewed)
+        {
+            if !is_edit_tool(&target_name) {
+                return None;
+            }
+            (tool, args)
+        } else {
+            return None;
+        };
         if tool.origin != ToolOrigin::Builtin || !is_edit_tool(tool.tool.id()) {
             return None;
         }
-        let args = parse_tool_arguments(&self.call.arguments).ok()?;
         let logical = logical_operation(ctx, false);
         let key = mutation_lock_key(&tool, &ctx.cwd, &args, logical);
         // A split editor reads lexical aliases while disk writes lock canonical paths.
@@ -1706,7 +1809,9 @@ impl Coordinator<'_> {
         loop {
             // Early worker handles are reattached even on cancellation so the
             // coordinator harvests and releases them through the normal path.
-            let Some((key, editor)) = selected[first].edit_keys(self.ctx, tools, reads) else {
+            let Some((key, editor)) =
+                selected[first].edit_keys(self.ctx, tools, reads, self.reviewed)
+            else {
                 return pending.pop_front();
             };
             if self.cancel.is_cancelled() {
@@ -1724,13 +1829,16 @@ impl Coordinator<'_> {
             }
             for (pos, &index) in pending.iter().enumerate() {
                 let current = &mut selected[index];
-                let Some((key, editor)) = current.edit_keys(self.ctx, tools, reads) else {
+                let Some((key, editor)) = current.edit_keys(self.ctx, tools, reads, self.reviewed)
+                else {
                     break;
                 };
-                let Ok(admission) = classify_call(&current.call, self.ctx, tools, None) else {
+                let Ok(admission) =
+                    classify_call(&current.call, self.ctx, tools, self.reviewed, None)
+                else {
                     break;
                 };
-                if !admission.automatic(self.ctx, &current.call.name) {
+                if !admission.automatic(self.ctx, &admission.effective_name) {
                     break;
                 }
                 self.slots[index].lock_key = key.clone();
@@ -1787,6 +1895,7 @@ impl Coordinator<'_> {
                         self.cancel,
                         tools,
                         reads,
+                        self.reviewed,
                         current.automatic_only,
                     );
                     tokio::pin!(preflight);
@@ -1820,9 +1929,13 @@ impl Coordinator<'_> {
                     return DispatchEnd::Rejected;
                 }
                 Preflight::Run(prepared) => {
-                    let ordered_todo = prepared.call.name == "todo_write";
-                    let ask_user = prepared.call.name == "ask_user";
+                    let ordered_todo = prepared.effective_name == "todo_write";
+                    let ask_user = prepared.effective_name == "ask_user";
                     let slot = &mut self.slots[index];
+                    slot.bridged = prepared.bridged_via_tool_call;
+                    slot.name = prepared.effective_name.clone();
+                    slot.origin = Some(prepared.origin.clone());
+                    slot.args = prepared.args.clone();
                     slot.lock_key = prepared.lock_key.clone();
                     let (handle, lock_releaser, mutating) = spawn_prepared_call(
                         self.ctx,
@@ -2128,6 +2241,8 @@ pub(crate) fn evaluate_effective_policy(
 }
 
 struct CallAdmission {
+    effective_name: String,
+    bridged_via_tool_call: bool,
     registered: RegisteredTool,
     invocation: PreparedInvocation,
     args: serde_json::Value,
@@ -2160,27 +2275,69 @@ fn classify_call(
     call: &ToolCall,
     ctx: &TurnCtx,
     tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
     execution_policy: Option<SessionPolicy>,
 ) -> Result<CallAdmission, Box<ExecutedCall>> {
-    let args = parse_tool_arguments(&call.arguments).map_err(|message| {
+    let raw_args = parse_tool_arguments(&call.arguments).map_err(|message| {
         Box::new(ExecutedCall::terminal(
             &call.name,
             InvocationOutcome::Failed,
             message,
         ))
     })?;
-    let registered = tools.get(&call.name).ok_or_else(|| {
-        Box::new(ExecutedCall::terminal(
+    if call.name != "tool_call" && tools.is_deferred_and_hidden(&call.name) {
+        let mut executed = ExecutedCall::terminal(
             &call.name,
-            InvocationOutcome::Failed,
-            format!("unknown tool: {}", call.name),
-        ))
-    })?;
+            InvocationOutcome::Denied,
+            format!(
+                "[direct deferred tool call refused] Tool \"{}\" is deferred and hidden from active declarations. First call tool_search with \"select:{}\" to load its schema, then invoke it via tool_call.",
+                call.name, call.name
+            ),
+        );
+        if let Some(registered) = tools.get(&call.name) {
+            executed = executed.with_mcp_identity(&registered.origin, &raw_args, false);
+        }
+        return Err(Box::new(executed));
+    }
+    let (effective_name, registered, args, bridged_via_tool_call) = if call.name == "tool_call" {
+        let resolved =
+            tools::resolve_deferred_tool_call(tools, reviewed, &raw_args).map_err(|refusal| {
+                Box::new(ExecutedCall::terminal(
+                    &call.name,
+                    refusal.outcome,
+                    refusal.message,
+                ))
+            })?;
+        (
+            resolved.target_name,
+            resolved.registered,
+            resolved.arguments,
+            true,
+        )
+    } else {
+        let registered = tools.get(&call.name).ok_or_else(|| {
+            Box::new(ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Failed,
+                format!("unknown tool: {}", call.name),
+            ))
+        })?;
+        (call.name.clone(), registered, raw_args, false)
+    };
     let prepared = registered
         .prepare_access(&ctx.cwd, args.clone())
         .map_err(|error| {
+            let raw_msg = error.to_string();
+            let message = if bridged_via_tool_call
+                && (matches!(error, tools::PrepareError::InvalidArguments { .. })
+                    || raw_msg.starts_with("invalid arguments"))
+            {
+                tools::describe_bridged_argument_error(&effective_name, &raw_msg)
+            } else {
+                raw_msg
+            };
             Box::new(
-                ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, error.to_string())
+                ExecutedCall::terminal(&effective_name, InvocationOutcome::Failed, message)
                     .with_mcp_identity(&registered.origin, &args, false),
             )
         })?;
@@ -2191,15 +2348,15 @@ fn classify_call(
     };
     let accesses = prepared.accesses;
     let standalone_read =
-        call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
+        effective_name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
     let effective_policy =
         execution_policy.unwrap_or_else(|| operation_policy(ctx, standalone_read));
     let logical = effective_policy.policy.uses_remote_paths();
     let (evaluated, denied) =
-        evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
+        evaluate_effective_policy(&effective_policy, &effective_name, &accesses, &ctx.cwd);
     if let Some(reason) = denied {
         return Err(Box::new(
-            ExecutedCall::terminal(&call.name, InvocationOutcome::Denied, reason)
+            ExecutedCall::terminal(&effective_name, InvocationOutcome::Denied, reason)
                 .with_mcp_identity(&registered.origin, &args, false),
         ));
     }
@@ -2221,7 +2378,7 @@ fn classify_call(
             .transpose()
             .map_err(|reason| {
                 Box::new(ExecutedCall::terminal(
-                    &call.name,
+                    &effective_name,
                     InvocationOutcome::Denied,
                     reason,
                 ))
@@ -2241,7 +2398,7 @@ fn classify_call(
             &ctx.executor_session_id,
             &ctx.cwd,
             Some(ctx.executor_session_id.as_str()),
-            &call.name,
+            &effective_name,
             grant.clone(),
         );
         ctx.permission.remembered_decision(&scope)
@@ -2249,7 +2406,7 @@ fn classify_call(
     if matches!(remembered, Some(Some(PermissionDecision::Deny))) {
         return Err(Box::new(
             ExecutedCall::terminal(
-                &call.name,
+                &effective_name,
                 InvocationOutcome::Denied,
                 "permission denied: remembered rejection",
             )
@@ -2258,6 +2415,8 @@ fn classify_call(
     }
 
     Ok(CallAdmission {
+        effective_name,
+        bridged_via_tool_call,
         effective_policy,
         registered,
         invocation,
@@ -2270,6 +2429,7 @@ fn classify_call(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preflight_one(
     call: &ToolCall,
     display_id: &str,
@@ -2277,6 +2437,7 @@ async fn preflight_one(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
     reads: &BatchFileReads,
+    reviewed: &tools::ReviewedDeclarations,
     automatic_only: bool,
 ) -> Preflight {
     let published = tokio::select! {
@@ -2287,19 +2448,20 @@ async fn preflight_one(
     if !published {
         return Preflight::Cancelled;
     }
-    let admission = match classify_call(call, ctx, tools, None) {
+    let admission = match classify_call(call, ctx, tools, reviewed, None) {
         Ok(admission) => admission,
         Err(result) => return Preflight::Ready(*result),
     };
+    let effective_name = admission.effective_name.clone();
     // A later edit may already have executed. If permissions changed, retry
     // this edit in a fresh batch where a human decision can fence later calls.
-    if automatic_only && !admission.automatic(ctx, &call.name) {
-        return Preflight::Ready(changed_automatic_permission(&call.name));
+    if automatic_only && !admission.automatic(ctx, &effective_name) {
+        return Preflight::Ready(changed_automatic_permission(&effective_name));
     }
     let registered = &admission.registered;
     let args = &admission.args;
     let accesses = &admission.accesses;
-    let standalone_read = call.name == "read_file" && registered.origin == ToolOrigin::Builtin;
+    let standalone_read = effective_name == "read_file" && registered.origin == ToolOrigin::Builtin;
     let effective_policy = &admission.effective_policy;
     let logical = effective_policy.policy.uses_remote_paths();
     let tool_ctx = guarded_context(
@@ -2318,7 +2480,7 @@ async fn preflight_one(
             _ => None,
         }) else {
             return Preflight::Ready(ExecutedCall::terminal(
-                &call.name,
+                &effective_name,
                 InvocationOutcome::Failed,
                 "missing edit path argument",
             ));
@@ -2328,7 +2490,7 @@ async fn preflight_one(
         } else {
             if args.get("old_string").and_then(serde_json::Value::as_str) == Some("") {
                 return Preflight::Ready(ExecutedCall::terminal(
-                    &call.name,
+                    &effective_name,
                     InvocationOutcome::Failed,
                     "old_string must not be empty; use write_file to replace the whole file",
                 ));
@@ -2338,7 +2500,7 @@ async fn preflight_one(
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
             Ok(tools::EditPrecondition::Missing) if op == EditOpKind::EditFile => {
                 return Preflight::Ready(ExecutedCall::terminal(
-                    &call.name,
+                    &effective_name,
                     InvocationOutcome::Failed,
                     format!("failed to read {}: not found", path.display()),
                 ));
@@ -2346,8 +2508,8 @@ async fn preflight_one(
             Ok(checked) => Some(checked),
             Err(error) => {
                 return Preflight::Ready(ExecutedCall::from_result(
-                    &call.name,
-                    error.tool_result(&call.name),
+                    &effective_name,
+                    error.tool_result(&effective_name),
                     &registered.origin,
                     args,
                 ))
@@ -2361,10 +2523,10 @@ async fn preflight_one(
         permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
             .await;
     let summary = preview.summary.clone();
-    let decision = if admission.automatic(ctx, &call.name) {
+    let decision = if admission.automatic(ctx, &effective_name) {
         PermissionDecision::Allow
     } else if automatic_only {
-        return Preflight::Ready(changed_automatic_permission(&call.name));
+        return Preflight::Ready(changed_automatic_permission(&effective_name));
     } else {
         let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
             call_id: display_id.to_string(),
@@ -2373,13 +2535,15 @@ async fn preflight_one(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => PermissionDecision::Cancelled,
-            decision = ctx.permission.request_preview(&call.name, &preview, admission.grant.clone()) => {
+            decision = ctx.permission.request_preview(&effective_name, &preview, admission.grant.clone()) => {
                 if cancel.is_cancelled() { PermissionDecision::Cancelled } else { decision }
             }
         }
     };
 
     let CallAdmission {
+        effective_name,
+        bridged_via_tool_call,
         registered,
         invocation,
         args,
@@ -2395,9 +2559,12 @@ async fn preflight_one(
             approved_target,
             create_only,
             reads: reads.clone(),
+            reviewed: reviewed.clone(),
             display_id: display_id.to_string(),
             lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
             call: call.clone(),
+            effective_name,
+            bridged_via_tool_call,
             args,
             accesses,
             summary,
@@ -2414,9 +2581,12 @@ async fn preflight_one(
                 approved_target,
                 create_only,
                 reads: reads.clone(),
+                reviewed: reviewed.clone(),
                 display_id: display_id.to_string(),
                 lock_key: mutation_lock_key(&registered, &ctx.cwd, &args, logical),
                 call: call.clone(),
+                effective_name,
+                bridged_via_tool_call,
                 args,
                 accesses,
                 summary,
@@ -2426,7 +2596,7 @@ async fn preflight_one(
             }))
         }
         PermissionDecision::Deny => Preflight::Rejected {
-            tool_name: call.name.clone(),
+            tool_name: effective_name,
         },
         PermissionDecision::Cancelled => Preflight::Cancelled,
     }
@@ -2452,7 +2622,7 @@ async fn execute_prepared(
     cancel: CancellationToken,
     tools: tools::ToolSnapshot,
 ) -> ExecutedCall {
-    let name = prepared.call.name.clone();
+    let name = prepared.effective_name.clone();
     let call_id = prepared.display_id.clone();
     let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
         call_id: call_id.clone(),
@@ -2492,7 +2662,13 @@ async fn execute_prepared(
     let (effective_policy, evaluated) = if prepared.automatic_only {
         // Async preview and lock acquisition can outlive an automatic grant.
         // Use one fresh classification for authorization and exact read scopes.
-        let admission = match classify_call(&prepared.call, &ctx, &tools, create_policy) {
+        let admission = match classify_call(
+            &prepared.call,
+            &ctx,
+            &tools,
+            &prepared.reviewed,
+            create_policy,
+        ) {
             Ok(admission) => admission,
             Err(result) => return *result,
         };
@@ -2588,7 +2764,7 @@ async fn execute_prepared(
         }
     }
     let is_agent_coord_call = matches!(
-        prepared.call.name.as_str(),
+        name.as_str(),
         "spawn_agent" | "send_agent_message" | "interrupt_agent"
     );
     let _call_origin_guard = if is_agent_coord_call {
@@ -2619,6 +2795,7 @@ async fn execute_prepared(
     .with_call_id(call_id.clone())
     .with_turn_id(current_turn_id)
     .with_output_pump_slot(Some(pump_slot.clone()))
+    .with_tool_snapshot(tools.clone())
     .with_change_call(tools::FileChangeCall {
         executor_session_id: ctx.executor_session_id.clone(),
         turn_id: change_turn_id,
@@ -2697,14 +2874,20 @@ async fn execute_prepared(
     } else {
         tool_ctx
     };
-    let result = match prepared.invocation {
-        PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &prepared.call.name, args).await,
+    let mut result = match prepared.invocation {
+        PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &name, args).await,
         PreparedInvocation::Skill(skill) => {
             let result = LoadSkillTool::run_prepared(&tool_ctx, skill).await;
             drop(tool_ctx);
             result
         }
     };
+    if prepared.bridged_via_tool_call
+        && !result.ok
+        && result.prompt_text.starts_with("invalid arguments")
+    {
+        result.prompt_text = tools::describe_bridged_argument_error(&name, &result.prompt_text);
+    }
     let took_background_pump = match pump.take() {
         Some(handle) => {
             let _ = handle.await;
@@ -2712,8 +2895,8 @@ async fn execute_prepared(
         }
         None => true,
     };
-    if (prepared.call.name == "bash" && took_background_pump)
-        || pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks).is_some()
+    if (name == "bash" && took_background_pump)
+        || pump_task_id(&name, &result, &ctx.bridge.tasks).is_some()
     {
         ctx.rewind
             .mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
@@ -2771,12 +2954,30 @@ async fn persist_slots(
             _ => None,
         });
         let publication = ctx.bridge.file_read_initialization().lock().await;
+        let executed_tool = if slot.name == "tool_call" && !slot.bridged {
+            Some(tools::ExecutedToolMetadata {
+                version: tools::EXECUTED_TOOL_METADATA_VERSION,
+                name: "tool_call".to_string(),
+                origin: tools::ExecutedToolOrigin::Builtin,
+                bridged: false,
+            })
+        } else {
+            slot.origin.as_ref().and_then(|origin| {
+                (slot.bridged || ok || display.is_some()).then(|| tools::ExecutedToolMetadata {
+                    version: tools::EXECUTED_TOOL_METADATA_VERSION,
+                    name: slot.name.clone(),
+                    origin: tools::ExecutedToolOrigin::from(origin),
+                    bridged: slot.bridged,
+                })
+            })
+        };
         let visible = match push_tool_result(
             ctx,
             &slot.id,
             content.to_string(),
             images,
             display,
+            executed_tool.as_ref(),
             executed.and_then(|outcome| outcome.evidence.as_ref()),
             ToolResultStatus {
                 ok,
@@ -2802,6 +3003,13 @@ async fn persist_slots(
                 return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
             }
         };
+        if visible && !slot.bridged && slot.name == "tool_search" {
+            if let Some(result) = executed.filter(|result| result.ok) {
+                ctx.bridge
+                    .reviewed_declarations()
+                    .record_search_output(&result.content);
+            }
+        }
         if let Some(proof) = executed
             .and_then(|outcome| outcome.evidence.as_ref())
             .filter(|_| visible)
@@ -3112,6 +3320,7 @@ async fn push_tool_result(
     content: String,
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
+    executed_tool: Option<&tools::ExecutedToolMetadata>,
     evidence: Option<&FileReadEvidence>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
@@ -3124,6 +3333,10 @@ async fn push_tool_result(
     } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let mut display = display.map(serde_json::to_value).transpose()?;
+    if let Some(meta) = executed_tool {
+        display.get_or_insert_with(|| serde_json::json!({}))[tools::EXECUTED_TOOL_METADATA_KEY] =
+            serde_json::to_value(meta)?;
+    }
     if exclude_file_proof {
         // Explicitly ineligible modern rows must never use legacy argument inference.
         display.get_or_insert_with(|| serde_json::json!({}))["file_read_evidence"] =
@@ -4133,6 +4346,7 @@ pub(super) mod tests {
             ctx: &ctx,
             cancel: &cancel,
             done_rx,
+            reviewed: ctx.bridge.reviewed_declarations(),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -4196,6 +4410,7 @@ pub(super) mod tests {
             ctx: &ctx,
             cancel: &unfit_cancel,
             done_rx,
+            reviewed: ctx.bridge.reviewed_declarations(),
         };
         let started = tokio::time::Instant::now();
         unfit_coord.wait_remaining(&unfit_cancel, false).await;
@@ -4290,6 +4505,7 @@ pub(super) mod tests {
             ctx: &ctx,
             cancel: &cancel,
             done_rx,
+            reviewed: ctx.bridge.reviewed_declarations(),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -4341,6 +4557,7 @@ pub(super) mod tests {
             ctx: &ctx,
             cancel: &sync_cancel,
             done_rx,
+            reviewed: ctx.bridge.reviewed_declarations(),
         };
         sync_coord.wait_remaining(&sync_cancel, false).await;
         assert!(ctx.events.budget_failed());
@@ -5527,8 +5744,11 @@ pub(super) mod tests {
             };
             let tools = ctx.bridge.snapshot();
             let reads = super::committed_reads(&ctx);
-            let super::Preflight::Run(prepared) =
-                super::preflight_one(&call, "edit", &ctx, &cancel, &tools, &reads, true).await
+            let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
+            let super::Preflight::Run(prepared) = super::preflight_one(
+                &call, "edit", &ctx, &cancel, &tools, &reads, &reviewed, true,
+            )
+            .await
             else {
                 panic!("expected an automatic edit")
             };
@@ -6031,13 +6251,13 @@ pub(super) mod tests {
         // Iterate ToolBridge::mvp().tool_definitions() PLUS explicit companion list
         // asserting all hit explicit expected classifications rather than _ => Exclusive
         let mvp_defs = ToolBridge::mvp().tool_definitions();
-        assert_eq!(mvp_defs.len(), 10);
+        assert_eq!(mvp_defs.len(), 12);
         for def in &mvp_defs {
             let tool = snapshot.get(&def.name).unwrap();
             let key = super::mutation_lock_key(&tool, cwd, &serde_json::json!({}), false);
             match def.name.as_str() {
                 "read_file" | "list_dir" | "todo_write" | "get_task_output" | "kill_task"
-                | "ask_user" => {
+                | "ask_user" | "tool_search" | "tool_call" => {
                     assert_eq!(key, super::MutationLockKey::None);
                 }
                 "grep" => {
@@ -6655,5 +6875,66 @@ pub(super) mod tests {
         let r_wait = tool_results(&chat_wait.items().await.unwrap());
         assert!(r_wait[0].contains("permission denied"), "w1: {}", r_wait[0]);
         assert!(r_wait[1].contains("permission denied"), "w2: {}", r_wait[1]);
+    }
+
+    #[test]
+    fn tool_search_preserves_over_max_display_bytes_and_replays_review() {
+        let large_params = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "blob": { "type": "string", "description": "x".repeat(MAX_DISPLAY_BYTES + 2048) }
+            }
+        });
+        let block1 = serde_json::json!({
+            "name": "docs__first",
+            "description": "first",
+            "serverName": "docs",
+            "parameters": large_params
+        });
+        let block2 = serde_json::json!({
+            "name": "docs__last",
+            "description": "last",
+            "serverName": "docs",
+            "parameters": { "type": "object", "properties": { "n": { "type": "integer" } } }
+        });
+        let prompt_text = format!(
+            "<functions>\n<function>{}</function>\n<function>{}</function>\n</functions>",
+            tools::escape_json_tag_chars(&block1.to_string()),
+            tools::escape_json_tag_chars(&block2.to_string()),
+        );
+        assert!(prompt_text.len() > MAX_DISPLAY_BYTES);
+
+        let executed = super::ExecutedCall::from_result(
+            "tool_search",
+            tools::ToolRunResult::new(true, prompt_text.clone(), "found 2"),
+            &tools::ToolOrigin::Builtin,
+            &serde_json::json!({ "query": "select:docs__first,docs__last" }),
+        );
+        assert!(!executed.content_truncated);
+        assert_eq!(executed.content, prompt_text);
+
+        let reviewed = tools::ReviewedDeclarations::default();
+        let items = vec![
+            protocol::ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-large".into(),
+                    name: "tool_search".into(),
+                    arguments: r#"{"query":"select:docs__first,docs__last"}"#.into(),
+                }],
+            ),
+            protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
+                tool_call_id: "c-large".into(),
+                content: executed.content,
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: None,
+                control: None,
+            }),
+        ];
+        reviewed.sync_from_items(&items);
+        assert!(reviewed.get("docs__first").is_some());
+        assert!(reviewed.get("docs__last").is_some());
     }
 }

@@ -397,6 +397,10 @@ impl Tool for GrepTool {
         "grep"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "search grep ripgrep regex pattern text"
+    }
+
     fn description(&self) -> &'static str {
         "Search file contents with regular expressions (ripgrep).\n\n\
          - Full regex syntax, so escape literal special characters: `functionCall\\(`, or `interface\\{\\}` to find interface{} in Go.\n\
@@ -2151,6 +2155,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = grep
             .run(
@@ -2217,6 +2222,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = GrepTool
             .run(
@@ -2318,6 +2324,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -2379,6 +2386,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = GrepTool
             .run(
@@ -2440,6 +2448,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
 
         let result = GrepTool
@@ -2503,6 +2512,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
 
         let result = GrepTool
@@ -2584,6 +2594,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let walked = GrepTool
             .run(

@@ -59,10 +59,82 @@ impl IdenticalToolCallRun {
     }
 }
 
+pub(crate) fn effective_step_call(call: &ToolCall) -> (String, String) {
+    if call.name == "tool_call" {
+        let parsed = serde_json::from_str::<tools::ToolCallArgs>(&call.arguments)
+            .ok()
+            .or_else(|| {
+                let repaired = protocol::repaired_tool_arguments(&call.arguments)?;
+                serde_json::from_str::<tools::ToolCallArgs>(&repaired).ok()
+            });
+        if let Some(envelope) = parsed {
+            let trimmed = tools::strip_matching_quotes(envelope.name.trim()).trim();
+            let stripped = match trimmed.get(..5) {
+                Some(prefix) if prefix.eq_ignore_ascii_case("mcp__") && trimmed.len() > 5 => {
+                    let rest = &trimmed[5..];
+                    if rest.contains("__") {
+                        rest
+                    } else {
+                        trimmed
+                    }
+                }
+                _ => trimmed,
+            };
+            let normalized = if stripped.eq_ignore_ascii_case("search_replace") {
+                "edit_file".to_string()
+            } else {
+                let mut canonical = stripped.to_string();
+                for builtin in [
+                    "bash",
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "grep",
+                    "list_dir",
+                    "todo_write",
+                    "load_skill",
+                    "ask_user",
+                    "get_task_output",
+                    "kill_task",
+                    "spawn_agent",
+                    "send_agent_message",
+                    "interrupt_agent",
+                    "list_agents",
+                    "wait_agent",
+                ] {
+                    if stripped.eq_ignore_ascii_case(builtin) {
+                        canonical = builtin.to_string();
+                        break;
+                    }
+                }
+                canonical
+            };
+            if !normalized.is_empty() && !matches!(normalized.as_str(), "tool_call" | "tool_search")
+            {
+                let args_json =
+                    serde_json::to_string(&serde_json::Value::Object(envelope.arguments))
+                        .unwrap_or_else(|_| "{}".to_string());
+                return (normalized, args_json);
+            }
+        }
+    }
+    (call.name.clone(), call.arguments.clone())
+}
+
+pub(crate) fn effective_step_tool_name(calls: &[ToolCall]) -> String {
+    calls
+        .first()
+        .map(|call| effective_step_call(call).0)
+        .unwrap_or_default()
+}
+
 pub(crate) fn step_signature(calls: &[ToolCall]) -> String {
     calls
         .iter()
-        .map(|call| format!("{}\u{1f}{}", call.name, call.arguments))
+        .map(|call| {
+            let (name, args) = effective_step_call(call);
+            format!("{name}\u{1f}{args}")
+        })
         .collect::<Vec<_>>()
         .join("\u{1e}")
 }
@@ -71,10 +143,17 @@ pub(crate) fn is_true_noop_step(calls: &[ToolCall]) -> bool {
     let [call] = calls else {
         return false;
     };
-    if call.name != "bash" {
+    let (name, args_json) = effective_step_call(call);
+    if name != "bash" {
         return false;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
+    let parsed = serde_json::from_str::<serde_json::Value>(&args_json)
+        .ok()
+        .or_else(|| {
+            let repaired = protocol::repaired_tool_arguments(&args_json)?;
+            serde_json::from_str::<serde_json::Value>(&repaired).ok()
+        });
+    let Some(value) = parsed else {
         return false;
     };
     value
@@ -191,5 +270,24 @@ mod tests {
             call("bash", r#"{"command":"true"}"#),
             call("bash", r#"{"command":"true"}"#),
         ]));
+        assert!(is_true_noop_step(&[call(
+            "tool_call",
+            r#"{"name":"bash","arguments":{"command":"true"}}"#
+        )]));
+        assert!(is_true_noop_step(&[call(
+            "tool_call",
+            r#"{"name":"BASH","arguments":{"command":" TRUE "}}"#
+        )]));
+        assert!(!is_true_noop_step(&[call(
+            "tool_call",
+            r#"{"name":"bash","arguments":{"command":"echo hi"}}"#
+        )]));
+        assert_eq!(
+            super::effective_step_tool_name(&[call(
+                "tool_call",
+                r#"{"name":"bash","arguments":{"command":"true"}}"#
+            )]),
+            "bash"
+        );
     }
 }

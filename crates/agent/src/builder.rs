@@ -8,7 +8,8 @@ use crate::agent::Agent;
 use crate::config::AgentDefinition;
 use crate::prompt::{
     render_environment_context, render_remote_environment_context,
-    render_system_prompt_with_capabilities_and_agents, tandrio_user_dir,
+    render_system_prompt_with_capabilities_and_agents, render_system_prompt_with_tools_and_agents,
+    tandrio_user_dir,
 };
 use crate::roles::AgentCapabilities;
 
@@ -72,6 +73,7 @@ impl AgentBuilder {
     }
 
     pub fn build(self) -> Agent {
+        let explicit_tools = self.tools.is_some();
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
         if self.definition.agents_md {
             if let Some((paths, git_root, chain)) = self.agent_paths.clone() {
@@ -82,11 +84,7 @@ impl AgentBuilder {
         }
         let now = chrono::Local::now().date_naive();
         let effective_caps = self.capabilities.map(|mut caps| {
-            let bridge_tools: BTreeSet<String> = tools
-                .tool_definitions()
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect();
+            let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
             caps.registered_tools = caps
                 .registered_tools
                 .intersection(&bridge_tools)
@@ -97,13 +95,33 @@ impl AgentBuilder {
                 && caps.registered_tools.contains("bash");
             caps
         });
-        let system_prompt = render_system_prompt_with_capabilities_and_agents(
-            &self.cwd,
-            &self.definition,
-            now,
-            effective_caps.as_ref(),
-            self.agents_text.as_deref(),
-        );
+        let system_prompt = if let Some(caps) = effective_caps.as_ref() {
+            render_system_prompt_with_capabilities_and_agents(
+                &self.cwd,
+                &self.definition,
+                now,
+                Some(caps),
+                self.agents_text.as_deref(),
+            )
+        } else if explicit_tools {
+            let bridge_tools = tools.callable_tool_names();
+            let can_background_bash = tools.can_background_bash() && bridge_tools.contains("bash");
+            render_system_prompt_with_tools_and_agents(
+                &self.cwd,
+                &self.definition,
+                &bridge_tools,
+                can_background_bash,
+                self.agents_text.as_deref(),
+            )
+        } else {
+            render_system_prompt_with_capabilities_and_agents(
+                &self.cwd,
+                &self.definition,
+                now,
+                None,
+                self.agents_text.as_deref(),
+            )
+        };
         let environment_context = if self.remote_workspace {
             render_remote_environment_context(&self.cwd, now)
         } else {

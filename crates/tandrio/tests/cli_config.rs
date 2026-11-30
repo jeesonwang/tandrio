@@ -1173,6 +1173,7 @@ fn saved_child(
         role_name: role.name,
         role_instructions: role.instructions,
         effective_tool_scope: tools::ToolScope::All,
+        tools_config: tools::ToolsConfig::default(),
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,
@@ -2357,6 +2358,24 @@ allowed_tools = ["read_file", "search_replace"]
 }
 
 #[test]
+fn tools_config_rejects_renamed_search_replace_in_eager() {
+    let toml = r#"
+api_key = "test-key"
+
+[tools]
+eager = ["read_file", "search_replace"]
+"#;
+    let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(toml)).unwrap_err();
+    match err {
+        ConfigError::BadToolsConfig(detail) => {
+            assert!(detail.contains("search_replace"), "{detail}");
+            assert!(detail.contains("edit_file"), "{detail}");
+        }
+        other => panic!("expected BadToolsConfig, got {other:?}"),
+    }
+}
+
+#[test]
 fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
     let default_cfg = empty_cfg();
     assert_eq!(default_cfg.max_resident_subagents, 4);
@@ -2451,6 +2470,66 @@ description = "Unrestricted tools"
         assert!(
             err.to_string().contains("unknown field"),
             "expected unknown field error for {unknown_key_toml:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn tools_config_table_parses_modes_eager_and_rejects_invalid_entries() {
+    let default_cfg = empty_cfg();
+    assert_eq!(default_cfg.tools, tools::ToolsConfig::default());
+    assert_eq!(default_cfg.tools.mode, tools::ToolsLoadMode::Auto);
+    assert!(default_cfg.tools.eager.is_none());
+
+    for (mode_str, expected_mode) in [
+        ("auto", tools::ToolsLoadMode::Auto),
+        ("inline", tools::ToolsLoadMode::Inline),
+        ("catalog", tools::ToolsLoadMode::Catalog),
+    ] {
+        let toml = format!(
+            "api_key = \"test-key\"\n\n[tools]\nmode = \"{mode_str}\"\neager = [\" read_file \", \"bash\", \"read_file\"]\n"
+        );
+        let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).unwrap();
+        assert_eq!(cfg.tools.mode, expected_mode);
+        let eager = cfg.tools.eager.as_ref().expect("eager allowlist");
+        assert!(eager.contains("read_file"));
+        assert!(eager.contains("bash"));
+        assert_eq!(eager.len(), 2);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let wiring = session_wiring_from_app_config(
+            &cfg,
+            cwd.path(),
+            ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+        )
+        .unwrap();
+        assert_eq!(wiring.tools_config, cfg.tools);
+    }
+
+    let empty_eager_toml = "api_key = \"test-key\"\n\n[tools]\nmode = \"auto\"\neager = []\n";
+    let empty_eager_cfg = load_config(
+        &empty_cli(),
+        &EnvSnapshot::default(),
+        Some(empty_eager_toml),
+    )
+    .unwrap();
+    assert!(empty_eager_cfg
+        .tools
+        .eager
+        .as_ref()
+        .is_some_and(|set| set.is_empty()));
+
+    for bad_tools in [
+        "[tools]\nmode = \"bogus\"\n",
+        "[tools]\neager = [\"read_file\", \"   \"]\n",
+        "[tools]\nunknown_key = true\n",
+        "tools = \"not-a-table\"\n",
+    ] {
+        let toml = format!("api_key = \"test-key\"\n\n{bad_tools}");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadToolsConfig(_)),
+            "expected BadToolsConfig for {bad_tools:?}, got {err:?}"
         );
     }
 }

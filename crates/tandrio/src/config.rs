@@ -75,6 +75,7 @@ pub struct AppConfig {
     pub max_resident_subagents: usize,
     pub wait_bounds: WaitBounds,
     pub role_catalog: RoleCatalog,
+    pub tools: tools::ToolsConfig,
     pub(crate) subagent_origins: SubagentOrigins,
 }
 
@@ -122,6 +123,7 @@ impl PartialEq for AppConfig {
             && self.max_resident_subagents == other.max_resident_subagents
             && self.wait_bounds == other.wait_bounds
             && self.role_catalog.roles() == other.role_catalog.roles()
+            && self.tools == other.tools
             && self.subagent_origins == other.subagent_origins
     }
 }
@@ -327,6 +329,8 @@ pub enum ConfigError {
     BadWritableRoot(String),
     #[error("invalid subagent config: {0}")]
     BadSubagentConfig(String),
+    #[error("invalid tools config: {0}")]
+    BadToolsConfig(String),
     #[error("invalid TOML")]
     InvalidToml,
     #[error("unknown model: {0}")]
@@ -463,6 +467,15 @@ struct FileConfig {
     task_log_session_limit_mib: Option<u64>,
     #[serde(default)]
     subagents: Option<toml::Value>,
+    #[serde(default)]
+    tools: Option<toml::Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolsFileConfig {
+    mode: Option<String>,
+    eager: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -2975,6 +2988,7 @@ pub(crate) fn load_config_with_dir_with_policy(
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
     let (max_resident_subagents, wait_bounds, role_catalog) =
         parse_subagents_config(file.subagents)?;
+    let tools = parse_tools_config(file.tools)?;
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
 
     Ok(AppConfig {
@@ -3020,8 +3034,39 @@ pub(crate) fn load_config_with_dir_with_policy(
         max_resident_subagents,
         wait_bounds,
         role_catalog,
+        tools,
         subagent_origins,
     })
+}
+
+fn parse_tools_config(raw: Option<toml::Value>) -> Result<tools::ToolsConfig, ConfigError> {
+    let raw = match raw {
+        None => ToolsFileConfig::default(),
+        Some(value) => ToolsFileConfig::deserialize(value)
+            .map_err(|err| ConfigError::BadToolsConfig(err.to_string()))?,
+    };
+    let mode = match raw.mode.as_deref() {
+        Some(value) => tools::ToolsLoadMode::parse(value).map_err(ConfigError::BadToolsConfig)?,
+        None => tools::ToolsLoadMode::Auto,
+    };
+    if let Some(eager) = &raw.eager {
+        if eager.iter().any(|tool| tool.trim().is_empty()) {
+            return Err(ConfigError::BadToolsConfig(
+                "tools.eager contains an empty tool name".into(),
+            ));
+        }
+        if eager.iter().any(|tool| tool.trim() == "search_replace") {
+            return Err(ConfigError::BadToolsConfig(
+                "tools.eager references renamed tool 'search_replace'; use 'edit_file' instead"
+                    .into(),
+            ));
+        }
+    }
+    let mut config = tools::ToolsConfig::default().with_mode(mode);
+    if let Some(eager) = raw.eager {
+        config = config.with_eager(eager);
+    }
+    Ok(config.normalized())
 }
 
 fn parse_subagents_config(
@@ -3298,6 +3343,9 @@ pub fn print_config_error(err: &ConfigError) {
         }
         ConfigError::BadSubagentConfig(detail) => {
             eprintln!("invalid subagent config: {detail}");
+        }
+        ConfigError::BadToolsConfig(detail) => {
+            eprintln!("invalid tools config: {detail}");
         }
         ConfigError::InvalidToml => {
             eprintln!("invalid TOML");

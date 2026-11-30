@@ -314,6 +314,13 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
         );
     }
 
+    if registered_tools.contains("tool_search") && registered_tools.contains("tool_call") {
+        bullets.push(
+            "- Additional tools listed in `<deferred_tools>` are deferred from active declarations: inspect schemas first with `tool_search` (`select:<name>` or keywords), then invoke them via `tool_call`."
+                .to_string(),
+        );
+    }
+
     if bullets.is_empty() {
         String::new()
     } else {
@@ -353,16 +360,17 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: Naive
     render_system_prompt_with_agents(cwd, definition, now, None)
 }
 
-fn render_system_prompt_with_agents(
+pub(crate) fn render_system_prompt_with_tools_and_agents(
     cwd: &Path,
     definition: &AgentDefinition,
-    _now: NaiveDate,
+    registered_tools: &BTreeSet<String>,
+    can_background_bash: bool,
     agents: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
 
     if definition.prompt_mode == PromptMode::Extend {
-        parts.push(render_builtin_prompt(&default_builtin_tools(), true));
+        parts.push(render_builtin_prompt(registered_tools, can_background_bash));
     }
 
     if definition.agents_md {
@@ -370,6 +378,21 @@ fn render_system_prompt_with_agents(
     }
 
     parts.join("\n\n")
+}
+
+fn render_system_prompt_with_agents(
+    cwd: &Path,
+    definition: &AgentDefinition,
+    _now: NaiveDate,
+    agents: Option<&str>,
+) -> String {
+    render_system_prompt_with_tools_and_agents(
+        cwd,
+        definition,
+        &default_builtin_tools(),
+        true,
+        agents,
+    )
 }
 
 fn effective_registered_tools(caps: &AgentCapabilities) -> BTreeSet<String> {

@@ -17,6 +17,7 @@ mod anchored;
 mod backends;
 mod bridge;
 mod changes;
+mod deferred;
 mod dispatch;
 mod file_op_lock;
 mod file_read_state;
@@ -76,6 +77,15 @@ pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
     FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
 };
+pub use deferred::{
+    cap_external_inline_description, deferred_declaration_fingerprint, escape_json_tag_chars,
+    floor_char_boundary, parse_executed_tool_metadata, render_deferred_tools_reminder,
+    resolve_persisted_tool_call, resolve_registered_tool_name, strip_matching_quotes,
+    truncate_deferred_summary, DeferredToolSummary, ExecutedToolMetadata, ExecutedToolOrigin,
+    ReviewedDeclarations, ToolNameResolution, ToolsConfig, ToolsLoadMode,
+    EXECUTED_TOOL_METADATA_KEY, EXECUTED_TOOL_METADATA_VERSION, MAX_DEFERRED_TOOL_DESC_BYTES,
+    TOOL_DOCS_PER_TOOL_CAP_BYTES, TOOL_DOCS_TOTAL_BUDGET_BYTES, TOOL_EXTERNAL_DESC_CAP_BYTES,
+};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
     file_paths_overlap, workspace_mutations, FileOpLock, FileOpLockGuard, FileOpLockReleaser,
@@ -90,6 +100,14 @@ pub use file_read_state::{
 pub use implementations::bash::{truncate_head_tail, BashTool};
 pub use implementations::load_skill::LoadSkillTool;
 pub use implementations::todo::{TodoItem, TodoListSnapshot, TodoStatus};
+pub use implementations::tool_call::{
+    describe_bridged_argument_error, resolve_deferred_tool_call, DeferredCallRefusal,
+    ResolvedDeferredCall, ToolCallArgs, ToolCallTool, DEFERRED_TOOL_CALL_REFUSAL_PREFIX,
+};
+pub use implementations::tool_search::{
+    execute_tool_search, score_tool, tokenize, ToolSearchArgs, ToolSearchTool, DEFAULT_MAX_RESULTS,
+    HARD_MAX_RESULTS,
+};
 pub use paths::{
     canonicalize_nearest_existing, logical_workspace_path, normalize_path, resolve_path,
     workspace_display_path,

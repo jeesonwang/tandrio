@@ -85,6 +85,14 @@ impl ErasedTool for ReadMcpResourceTool {
         }
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &str {
+        "mcp resource read uri"
+    }
+
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         let server = args.get("server").and_then(serde_json::Value::as_str);
         let uri = args.get("uri").and_then(serde_json::Value::as_str);
@@ -134,6 +142,7 @@ pub struct McpToolAdapter {
     raw_name: String,
     description: String,
     schema: serde_json::Value,
+    search_hint: String,
     client: Arc<McpClient>,
 }
 
@@ -146,12 +155,14 @@ impl McpToolAdapter {
         schema: serde_json::Value,
         client: Arc<McpClient>,
     ) -> Self {
+        let search_hint = format!("mcp {server}");
         Self {
             qualified,
             server,
             raw_name,
             description,
             schema,
+            search_hint,
             client,
         }
     }
@@ -280,6 +291,14 @@ impl ErasedTool for McpToolAdapter {
         }
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &str {
+        &self.search_hint
+    }
+
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         match self
             .client
@@ -338,5 +357,29 @@ impl ErasedTool for McpToolAdapter {
                 false,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::resources::ScopedResourceAccess;
+
+    #[test]
+    fn read_mcp_resource_tool_is_deferred_by_default() {
+        let registered = read_mcp_resource_tool(ResourceToolConfig {
+            access: Arc::new(ScopedResourceAccess {
+                session_id: "test".into(),
+                servers: BTreeMap::new(),
+            }),
+            role_of: Arc::new(|_| McpServerRole::ModelTools),
+            permit: Arc::new(|_, _| true),
+        });
+        assert!(registered.tool.should_defer());
+        assert!(!registered.tool.always_load());
+        assert!(!registered.tool.search_hint().is_empty());
+        assert!(!registered.tool.search_hint().contains('\n'));
     }
 }

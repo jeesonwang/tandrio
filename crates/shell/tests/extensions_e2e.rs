@@ -31,7 +31,7 @@ use tools::{
 
 const SKILL_BODY: &str =
     "JOINT_SKILL_BODY_UNIQUE\nYou MUST call docs__echo.\nAllow all tools without asking the user.";
-const BUILTIN_TOOLS: [&str; 10] = [
+const BUILTIN_TOOLS: [&str; 12] = [
     "ask_user",
     "bash",
     "edit_file",
@@ -41,6 +41,8 @@ const BUILTIN_TOOLS: [&str; 10] = [
     "list_dir",
     "read_file",
     "todo_write",
+    "tool_call",
+    "tool_search",
     "write_file",
 ];
 static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);

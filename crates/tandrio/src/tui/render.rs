@@ -1636,6 +1636,8 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "get_task_output" => "Wait",
         "kill_task" => "Kill",
         "todo_write" => "Todos",
+        "tool_search" => "Tool Search",
+        "tool_call" => "Tool Call",
         _ => name,
     }
 }

@@ -121,6 +121,7 @@ pub struct ToolContext {
     pub call_id: Option<String>,
     pub turn_id: Option<String>,
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    pub tool_snapshot: Option<crate::ToolSnapshot>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -178,7 +179,13 @@ impl ToolContext {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         }
+    }
+
+    pub fn with_tool_snapshot(mut self, snapshot: crate::ToolSnapshot) -> Self {
+        self.tool_snapshot = Some(snapshot);
+        self
     }
 
     pub fn with_terminal_observer(mut self, observer: Arc<dyn crate::TerminalObserver>) -> Self {
@@ -1150,6 +1157,15 @@ pub trait Tool: Send + Sync + 'static {
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    fn should_defer(&self) -> bool {
+        false
+    }
+    fn always_load(&self) -> bool {
+        false
+    }
+    fn search_hint(&self) -> &'static str {
+        ""
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         crate::schema::generate_schema::<Self::Args>()
     }

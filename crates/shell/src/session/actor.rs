@@ -4463,6 +4463,7 @@ impl SessionActor {
         reload_spec.discovery_roots = discovery_roots.clone();
         reload_spec.auto_compact_threshold_percent = auto_compact_threshold_percent;
         reload_spec.max_turns = max_turns;
+        reload_spec.tools_config = self.turn_ctx.bridge.snapshot().tools_config().clone();
         reload_spec.route = PersistedRouteSettings::from_route(&route, thinking);
         Ok(ChildSessionConfig {
             cwd: self.turn_ctx.cwd.clone(),
@@ -4526,6 +4527,7 @@ impl SessionActor {
             role_name: role.name.clone(),
             role_instructions: role.instructions,
             effective_tool_scope: effective_tool_scope.clone(),
+            tools_config: self.turn_ctx.bridge.snapshot().tools_config().clone(),
             can_delegate: role.can_delegate && effective_tool_scope.allows("spawn_agent"),
             can_background_bash,
             fork_turns: tools::ForkTurns::None,
@@ -5711,7 +5713,10 @@ impl SessionActor {
                     return;
                 }
             };
-            let context = crate::skill_extension_context(&self.turn_ctx.extensions.skills());
+            let context = self
+                .turn_ctx
+                .extensions
+                .extension_context(&self.turn_ctx.bridge);
             let usage = staged.ledger.effective_input_tokens(
                 chat::estimate_items_tokens_with_extension_context(&staged.context, &context),
             );

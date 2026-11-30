@@ -1151,6 +1151,7 @@ mod tests {
             role_name: role.name.clone(),
             role_instructions: role.instructions.clone(),
             effective_tool_scope: ToolScope::All,
+            tools_config: tools::ToolsConfig::default(),
             can_delegate: true,
             can_background_bash: true,
             fork_turns: ForkTurns::All,

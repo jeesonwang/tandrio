@@ -129,6 +129,18 @@ pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) ->
                 .unwrap_or_default()
                 .to_string(),
         ),
+        "tool_search" => Some(
+            args.get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        "tool_call" => Some(
+            args.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -382,6 +394,7 @@ mod permission_preview_tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         }
     }
 

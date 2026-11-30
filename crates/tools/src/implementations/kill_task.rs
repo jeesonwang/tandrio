@@ -39,6 +39,14 @@ impl Tool for KillTaskTool {
          - Returns success if the task was killed or had already exited."
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "kill stop cancel terminate background task bash"
+    }
+
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let id = args.task_id.as_str();
         match self

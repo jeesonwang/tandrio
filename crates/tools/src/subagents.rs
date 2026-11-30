@@ -808,6 +808,10 @@ impl Tool for SpawnAgentTool {
         "spawn_agent"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "spawn create start delegate subagent child agent"
+    }
+
     fn description(&self) -> &'static str {
         "Spawn a child agent under the caller and return once its path and initial task are accepted.\n\n\
          Usage notes:\n\
@@ -869,6 +873,10 @@ impl Tool for SendAgentMessageTool {
         "send_agent_message"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "send message steer queue note subagent agent"
+    }
+
     fn description(&self) -> &'static str {
         "Send a message to an agent in this tree by canonical or relative path.\n\n\
          Usage notes:\n\
@@ -924,6 +932,14 @@ impl Tool for InterruptAgentTool {
          - Preserves the target agent's background Bash tasks."
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "interrupt cancel stop subagent agent turn"
+    }
+
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         match AgentPath::root().resolve(&args.target) {
             Ok(_) => {}
@@ -961,6 +977,14 @@ impl Tool for ListAgentsTool {
          - Returns canonical agent_name and agent_status for each resident agent."
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "list inspect status resident subagents agents"
+    }
+
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Some(prefix) = args.path_prefix.as_deref() {
             match AgentPath::root().resolve(prefix) {
@@ -993,6 +1017,10 @@ impl Tool for WaitAgentTool {
 
     fn id(&self) -> &'static str {
         "wait_agent"
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "wait poll join subagent agent completion"
     }
 
     fn description(&self) -> &'static str {

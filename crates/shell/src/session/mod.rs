@@ -581,7 +581,7 @@ impl TurnCtx {
         let Ok((items, ledger)) = self.chat.model_context_usage_snapshot().await else {
             return;
         };
-        let context = crate::skill_extension_context(&self.extensions.skills());
+        let context = self.extensions.extension_context(&self.bridge);
         let estimate = chat::estimate_items_tokens_with_extension_context(&items, &context);
         let used = ledger.effective_input_tokens(estimate);
         // The window is the sampler the session is executing on. Sending it
@@ -1184,14 +1184,22 @@ impl ExtensionOps {
         }
     }
 
+    pub fn extension_context(&self, bridge: &ToolBridge) -> String {
+        crate::build_turn_extension_context(
+            &self.skills(),
+            bridge.tool_scope().allows("load_skill"),
+            &bridge.snapshot(),
+        )
+    }
+
     pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
         let tools = bridge.snapshot();
         let skills = self.skills();
-        let extension_context = if bridge.tool_scope().allows("load_skill") {
-            crate::skill_extension_context(&skills)
-        } else {
-            String::new()
-        };
+        let extension_context = crate::build_turn_extension_context(
+            &skills,
+            bridge.tool_scope().allows("load_skill"),
+            &tools,
+        );
         crate::ExtensionTurnSnapshot {
             tools,
             skills,

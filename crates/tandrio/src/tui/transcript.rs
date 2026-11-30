@@ -921,10 +921,44 @@ impl TranscriptModel {
         let mut agents: HashMap<String, AgentHist> = HashMap::new();
         let mut seen_agent_msg_ids: HashSet<&str> = HashSet::new();
 
-        let mut results = HashMap::new();
-        for item in items {
-            if let ConversationItem::ToolResult(result) = item {
-                results.insert(result.tool_call_id.as_str(), result);
+        let mut slot_results: HashMap<(usize, usize), &ToolResultItem> = HashMap::new();
+        {
+            let mut open_slots: HashMap<&str, std::collections::VecDeque<(usize, usize)>> =
+                HashMap::new();
+            let mut saw_result = false;
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    ConversationItem::User(_) if !item.is_environment_context() => {
+                        open_slots.clear();
+                        saw_result = false;
+                    }
+                    ConversationItem::TurnAborted(_) => {
+                        open_slots.clear();
+                        saw_result = false;
+                    }
+                    ConversationItem::Assistant(assistant) => {
+                        if saw_result {
+                            open_slots.clear();
+                            saw_result = false;
+                        }
+                        for (slot, call) in assistant.tool_calls.iter().enumerate() {
+                            open_slots
+                                .entry(call.id.as_str())
+                                .or_default()
+                                .push_back((idx, slot));
+                        }
+                    }
+                    ConversationItem::ToolResult(result) => {
+                        saw_result = true;
+                        if let Some(pos) = open_slots
+                            .get_mut(result.tool_call_id.as_str())
+                            .and_then(|queue| queue.pop_front())
+                        {
+                            slot_results.insert(pos, result);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1073,27 +1107,33 @@ impl TranscriptModel {
                             live: false,
                         });
                     }
-                    for call in &assistant.tool_calls {
-                        if call.name == "todo_write" {
+                    for (slot, call) in assistant.tool_calls.iter().enumerate() {
+                        let result = slot_results.get(&(index, slot)).copied();
+                        let (effective_name, effective_arguments) =
+                            tools::resolve_persisted_tool_call(call, result);
+                        if effective_name == "todo_write" {
                             continue;
                         }
-                        if subagent_tool(&call.name).is_some() {
-                            let result = results.get(call.id.as_str()).copied();
+                        if subagent_tool(&effective_name).is_some() {
+                            let projected_call = protocol::ToolCall {
+                                id: call.id.clone(),
+                                name: effective_name,
+                                arguments: effective_arguments,
+                            };
                             self.project_history_call(
                                 &mut entries,
                                 &mut agents,
-                                call,
+                                &projected_call,
                                 result,
                                 now_local,
                             );
                             continue;
                         }
-                        let status = match results.get(call.id.as_str()) {
+                        let status = match result {
                             None => ToolStatus::Failed,
                             Some(result) => tool_status_from_result(result),
                         };
-                        let display = results
-                            .get(call.id.as_str())
+                        let display = result
                             .and_then(|result| result.display.as_ref())
                             .and_then(restore_tool_display);
                         let mut output = String::new();
@@ -1101,21 +1141,25 @@ impl TranscriptModel {
                         let mut output_base_offset = 0u64;
                         let hide_skill_body = matches!(&display, Some(ToolDisplayData::Skill(_)))
                             && status == ToolStatus::Ok;
-                        if (call.name != "read_file" || display.is_none()) && !hide_skill_body {
-                            if let Some(result) = results.get(call.id.as_str()) {
+                        if (effective_name != "read_file" || display.is_none()) && !hide_skill_body
+                        {
+                            if let Some(result) = result {
                                 output_base_offset =
                                     output_base_offset.saturating_add(append_capped_output(
                                         &mut output,
                                         &mut output_truncated,
                                         &result.content,
-                                        preserve_tool_controls(&call.name),
+                                        preserve_tool_controls(&effective_name),
                                     ));
                             }
                         }
-                        let mut summary =
-                            tool_summary_from_arguments(&self.cwd, &call.name, &call.arguments);
+                        let mut summary = tool_summary_from_arguments(
+                            &self.cwd,
+                            &effective_name,
+                            &effective_arguments,
+                        );
                         if let Some(ToolDisplayData::Mcp(mcp)) = &display {
-                            let label = match results.get(call.id.as_str()) {
+                            let label = match result {
                                 Some(result) => result.outcome.map(mcp_status_label).unwrap_or(
                                     mcp_status_label(if result.ok == Some(true) {
                                         InvocationOutcome::Succeeded
@@ -1127,7 +1171,7 @@ impl TranscriptModel {
                             };
                             summary = mcp_header_summary(&mcp.server, &mcp.tool, label);
                         } else if let Some(ToolDisplayData::Skill(skill)) = &display {
-                            let label = match results.get(call.id.as_str()) {
+                            let label = match result {
                                 Some(result) => result.outcome.map(skill_status_label).unwrap_or(
                                     if result.ok == Some(true) {
                                         ""
@@ -1139,30 +1183,36 @@ impl TranscriptModel {
                             };
                             summary = skill_header_summary(&skill.name, label);
                         }
-                        if call.name == "grep" && status == ToolStatus::Ok {
-                            if let Some(result_summary) = results
-                                .get(call.id.as_str())
-                                .and_then(|result| grep_result_summary(&result.content))
+                        if effective_name == "grep" && status == ToolStatus::Ok {
+                            if let Some(result_summary) =
+                                result.and_then(|result| grep_result_summary(&result.content))
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
-                        } else if call.name == "list_dir" && status == ToolStatus::Ok {
-                            if let Some(result_summary) = results
-                                .get(call.id.as_str())
-                                .and_then(|result| list_dir_result_summary(&result.content))
+                        } else if effective_name == "list_dir" && status == ToolStatus::Ok {
+                            if let Some(result_summary) =
+                                result.and_then(|result| list_dir_result_summary(&result.content))
+                            {
+                                append_summary_detail(&mut summary, &result_summary);
+                            }
+                        } else if effective_name == "tool_search" && status == ToolStatus::Ok {
+                            if let Some(result_summary) = result
+                                .and_then(|result| tool_search_result_summary(&result.content))
                             {
                                 append_summary_detail(&mut summary, &result_summary);
                             }
                         }
+                        let collapsed =
+                            default_collapsed(&effective_name, &display, self.run_edit_cards);
                         entries.push(TranscriptEntry::Tool {
                             id: self.alloc_id(),
                             call_id: Some(call.id.clone()),
-                            name: call.name.clone(),
+                            name: effective_name,
                             summary,
                             output,
                             output_base_offset,
                             output_truncated,
-                            collapsed: default_collapsed(&call.name, &display, self.run_edit_cards),
+                            collapsed,
                             status,
                             display,
                         });
@@ -1932,7 +1982,7 @@ impl TranscriptModel {
                 *summary = skill_header_summary(&skill.name, skill_status_label(outcome));
             } else if matches!(name, "read_file" | "list_dir") && !final_summary.is_empty() {
                 *summary = final_summary.to_string();
-            } else if name == "grep" && !final_summary.is_empty() {
+            } else if matches!(name, "grep" | "tool_search") && !final_summary.is_empty() {
                 append_summary_detail(summary, final_summary);
             }
             let preview_already_present = if preview_truncated {
@@ -2482,10 +2532,18 @@ fn readonly_tool(name: &str) -> bool {
     matches!(name, "read_file" | "list_dir" | "grep")
 }
 
+fn tool_search_result_summary(content: &str) -> Option<String> {
+    if content.starts_with("No tools found matching") {
+        return Some("No matches".to_string());
+    }
+    let count = content.matches("<function>").count();
+    (count > 0).then(|| format!("Reviewed {count} tool(s)"))
+}
+
 fn default_collapsed(name: &str, display: &Option<ToolDisplayData>, cards: RunEditCards) -> bool {
     (cards == RunEditCards::Collapsed && matches!(name, "bash" | "edit_file" | "search_replace"))
         || readonly_tool(name)
-        || name == "write_file"
+        || matches!(name, "write_file" | "tool_search")
         || matches!(
             display,
             Some(ToolDisplayData::Mcp(_)) | Some(ToolDisplayData::Skill(_))
@@ -7101,5 +7159,176 @@ mod tests {
             })
             .collect();
         assert_eq!(assistants, vec![("part 1", false), ("part 2", true)]);
+    }
+
+    #[test]
+    fn replace_items_unwraps_bridged_todo_write_and_spawn_agent() {
+        let mut t = TranscriptModel::default();
+        let items = vec![
+            ConversationItem::user("go"),
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "c-todo".into(),
+                        name: "tool_call".into(),
+                        arguments: serde_json::json!({
+                            "name": "todo_write",
+                            "arguments": {"merge": false, "todos": [{"id": "1", "content": "a", "status": "pending"}]}
+                        })
+                        .to_string(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-spawn".into(),
+                        name: "tool_call".into(),
+                        arguments: serde_json::json!({
+                            "name": "spawn_agent",
+                            "arguments": {"task_name": "worker_a", "message": "check logs"}
+                        })
+                        .to_string(),
+                    },
+                ],
+            ),
+            ConversationItem::ToolResult(ToolResultItem {
+                tool_call_id: "c-todo".into(),
+                content: "Created 1 tasks.".into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(InvocationOutcome::Succeeded),
+                display: Some(serde_json::json!({
+                    "executed_tool": {"version": 1, "name": "todo_write", "origin": "builtin", "bridged": true}
+                })),
+                control: None,
+            }),
+            ConversationItem::ToolResult(ToolResultItem {
+                tool_call_id: "c-spawn".into(),
+                content: serde_json::json!({"task_name": "worker_a", "status": "running"}).to_string(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(InvocationOutcome::Succeeded),
+                display: Some(serde_json::json!({
+                    "executed_tool": {"version": 1, "name": "spawn_agent", "origin": "builtin", "bridged": true}
+                })),
+                control: None,
+            }),
+        ];
+        t.replace_items(&items);
+        assert!(
+            !t.entries().iter().any(|entry| matches!(entry, TranscriptEntry::Tool { name, .. } if name == "tool_call" || name == "todo_write")),
+            "bridged todo_write and spawn_agent must not render generic tool cards: {:?}",
+            t.entries()
+        );
+        assert!(
+            t.entries().iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::SubagentRow { agent_id, task_line, .. }
+                    if agent_id == "/root/worker_a" && task_line.as_deref() == Some("check logs")
+            )),
+            "bridged spawn_agent must reconstruct SubagentRow: {:?}",
+            t.entries()
+        );
+    }
+
+    #[test]
+    fn refused_bridged_todo_write_empty_ids_and_tool_search_collapse_and_summary() {
+        let mut live = TranscriptModel::default();
+        live.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "s1".into(),
+                name: "tool_search".into(),
+                summary: "select:edit_file".into(),
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        live.apply_event(
+            &SessionEvent::ToolFinished {
+                call_id: "s1".into(),
+                name: "tool_search".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: "Reviewed 1 tool(s)".into(),
+                preview: "<functions><function>...</function></functions>".into(),
+                preview_truncated: false,
+                display: None,
+            },
+            now(),
+            tick(),
+        );
+        assert!(matches!(
+            &live.entries()[0],
+            TranscriptEntry::Tool {
+                name,
+                summary,
+                collapsed: true,
+                ..
+            } if name == "tool_search"
+                && summary == "select:edit_file (Reviewed 1 tool(s))"
+        ));
+        assert_eq!(crate::tui::render::tool_label("tool_search"), "Tool Search");
+        assert_eq!(crate::tui::render::tool_label("tool_call"), "Tool Call");
+
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::user("turn 1"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: String::new(),
+                    name: "tool_call".into(),
+                    arguments: serde_json::json!({
+                        "name": "todo_write",
+                        "arguments": {"merge": false, "todos": []}
+                    })
+                    .to_string(),
+                }],
+            ),
+            ConversationItem::ToolResult(ToolResultItem {
+                tool_call_id: String::new(),
+                content: "[tool_call bridge refused] Deferred tool \"todo_write\" has no verified schema review.".into(),
+                images: vec![],
+                ok: Some(false),
+                outcome: Some(InvocationOutcome::Failed),
+                display: None,
+                control: None,
+            }),
+            ConversationItem::user("turn 2"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "dup".into(),
+                    name: "tool_search".into(),
+                    arguments: r#"{"query":"select:edit_file"}"#.into(),
+                }],
+            ),
+            ConversationItem::ToolResult(ToolResultItem {
+                tool_call_id: "dup".into(),
+                content: r#"<functions><function>{"name":"edit_file","description":"edit","parameters":{"type":"object"}}</function></functions>"#.into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(InvocationOutcome::Succeeded),
+                display: None,
+                control: None,
+            }),
+        ]);
+        assert!(t.entries().iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Tool {
+                name,
+                status: ToolStatus::Failed,
+                ..
+            } if name == "tool_call"
+        )));
+        assert!(t.entries().iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Tool {
+                name,
+                summary,
+                collapsed: true,
+                status: ToolStatus::Ok,
+                ..
+            } if name == "tool_search" && summary == "select:edit_file (Reviewed 1 tool(s))"
+        )));
     }
 }

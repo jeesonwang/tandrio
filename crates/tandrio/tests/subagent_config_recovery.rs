@@ -73,6 +73,7 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
         role_name: role.name,
         role_instructions: role.instructions,
         effective_tool_scope: tools::ToolScope::All,
+        tools_config: wiring.tools_config.clone(),
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,

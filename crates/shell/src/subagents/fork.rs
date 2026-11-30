@@ -299,11 +299,7 @@ pub fn build_child_capabilities(
     bridge: &ToolBridge,
     role_catalog: &RoleCatalog,
 ) -> AgentCapabilities {
-    let registered_tools: BTreeSet<String> = bridge
-        .tool_definitions()
-        .into_iter()
-        .map(|spec| spec.name)
-        .collect();
+    let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
     let can_background_bash = config.can_background_bash
         && bridge.can_background_bash()
         && registered_tools.contains("bash");
@@ -494,7 +490,8 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
         ToolBridge::mvp().with_file_op_lock(file_op_lock)
     }
     .with_can_background_bash(effective_can_bg)
-    .with_tool_scope(effective_scope.clone());
+    .with_tool_scope(effective_scope.clone())
+    .with_tools_config(config.reload_spec.tools_config.clone());
     if let Some(interaction) = interaction {
         bridge.set_interaction(interaction);
     }
@@ -1756,6 +1753,7 @@ mod tests {
                 role_name: "default".to_string(),
                 role_instructions: String::new(),
                 effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
                 can_delegate: true,
                 can_background_bash: true,
                 fork_turns: ForkTurns::All,
@@ -2223,6 +2221,7 @@ mod tests {
                 role_name: "default".into(),
                 role_instructions: String::new(),
                 effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
                 can_delegate: true,
                 can_background_bash: true,
                 fork_turns: ForkTurns::All,

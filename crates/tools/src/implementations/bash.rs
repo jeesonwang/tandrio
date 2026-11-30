@@ -1433,6 +1433,10 @@ impl Tool for BashTool {
         "bash"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "bash shell command terminal execute run"
+    }
+
     fn description(&self) -> &'static str {
         if self.can_background_bash {
             "Run a bash command and return its output.\n\n\

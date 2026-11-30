@@ -112,6 +112,7 @@ pub(crate) fn session_wiring_with_policy(
         .with_max_resident_subagents(cfg.max_resident_subagents)
         .with_wait_bounds(cfg.wait_bounds)
         .with_role_catalog(cfg.role_catalog.clone())
+        .with_tools_config(cfg.tools.clone())
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {

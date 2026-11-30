@@ -5,7 +5,9 @@ pub mod session;
 pub mod slash_commands;
 mod subagents;
 
-pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot};
+pub use extensions::{
+    build_turn_extension_context, skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot,
+};
 pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBackends};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;

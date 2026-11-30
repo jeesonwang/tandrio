@@ -3268,3 +3268,130 @@ async fn v4_batch_unselected_duplicate_does_not_skew_replay_tool_ordinal() {
     assert_eq!(tool_calls.len(), 2, "{replayed:?}");
     assert_ne!(tool_calls[0]["toolCallId"], tool_calls[1]["toolCallId"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_history_replay_unwraps_bridged_write_file_and_keeps_unclassified_write() {
+    let home = tempfile::tempdir().unwrap();
+    let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory = std::sync::Arc::new(LegacyFactory {
+        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(|| {
+            let mut r1 = protocol::ConversationResponse::assistant("done", vec![]);
+            r1.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: r1,
+                },
+            ])])
+            .0
+        }),
+        handles: handles.clone(),
+    });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let session_path = handles.lock().unwrap()[0].session_path();
+    let close = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(close.get("result").is_some(), "{close}");
+
+    // Seed native chat items created outside ACP (e.g., CLI/TUI) with a bridged write_file whose
+    // prior existence is unknown (`kind = "update"`, `prior_existence_unknown = true`).
+    let handle = chat::ChatStateHandle::load(session_path, "sys".into())
+        .await
+        .unwrap();
+    handle
+        .push_item(protocol::ConversationItem::indexed_user("write it", 1))
+        .await
+        .unwrap();
+    handle
+        .push_item(protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "w-bridged".into(),
+                name: "tool_call".into(),
+                arguments: json!({
+                    "name": "write_file",
+                    "arguments": {"path": "foo.txt", "content": "hello\n"}
+                })
+                .to_string(),
+            }],
+        ))
+        .await
+        .unwrap();
+    let mut display_val = serde_json::to_value(tools::ToolDisplayData::Edit(tools::EditDisplay {
+        path: "foo.txt".into(),
+        kind: tools::EditKind::Update,
+        prior_existence_unknown: true,
+        additions: 1,
+        deletions: 0,
+        line_count: Some(1),
+        hunks: Vec::new(),
+        preview: Some("hello\n".into()),
+    }))
+    .unwrap();
+    display_val["executed_tool"] = json!({
+        "version": 1,
+        "name": "write_file",
+        "origin": "builtin",
+        "bridged": true
+    });
+    handle
+        .push_item(protocol::ConversationItem::ToolResult(
+            protocol::ToolResultItem {
+                tool_call_id: "w-bridged".into(),
+                content: "Wrote foo.txt".into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(display_val),
+                control: None,
+            },
+        ))
+        .await
+        .unwrap();
+    handle.shutdown_history().await.unwrap();
+
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/resume",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": [], "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let updates: Vec<_> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| f["params"]["update"].clone())
+        .collect();
+    let tc = updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "pending")
+        .expect("replayed pending tool update");
+    assert_eq!(tc["name"], "write_file", "{tc}");
+    assert_eq!(tc["kind"], "edit", "{tc}");
+    assert_eq!(tc["rawInput"]["path"], "foo.txt", "{tc}");
+    let upd = updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")
+        .expect("replayed completed tool update");
+    let serialized_upd = serde_json::to_string(upd).unwrap();
+    assert!(
+        serialized_upd.contains("Write "),
+        "bridged write_file with prior_existence_unknown must replay as Write, not diff Modify: {serialized_upd}"
+    );
+    assert!(
+        !serialized_upd.contains("\"diff\""),
+        "must not emit DiffChange::modify for unclassified write_file: {serialized_upd}"
+    );
+}

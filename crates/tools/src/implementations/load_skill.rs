@@ -68,6 +68,10 @@ impl Tool for LoadSkillTool {
         "load_skill"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "skill load instructions workflow"
+    }
+
     fn description(&self) -> &'static str {
         "Load a skill by exact catalog name and return its body.\n\
          Use this to read skill instructions into context. Loading does not execute scripts, \

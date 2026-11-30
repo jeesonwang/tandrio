@@ -266,6 +266,8 @@ pub struct PersistedChildConfig {
     pub role_instructions: String,
     #[serde(deserialize_with = "deserialize_normalized_tool_scope")]
     pub effective_tool_scope: ToolScope,
+    #[serde(default)]
+    pub tools_config: tools::ToolsConfig,
     pub can_delegate: bool,
     pub can_background_bash: bool,
     pub fork_turns: ForkTurns,
@@ -560,6 +562,7 @@ mod tests {
                     .map(str::to_string)
                     .collect(),
             ),
+            tools_config: tools::ToolsConfig::default(),
             can_delegate: false,
             can_background_bash: true,
             fork_turns: ForkTurns::All,

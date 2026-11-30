@@ -328,6 +328,10 @@ impl Tool for TodoWriteTool {
         "todo_write"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "todo checklist tasks plan progress"
+    }
+
     fn description(&self) -> &'static str {
         "Create and manage a structured task list. The user sees this list live — it is your primary way to show progress.\n\nUse for any task with 3+ steps. Skip for trivial single-step work."
     }

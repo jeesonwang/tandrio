@@ -1,11 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use protocol::ToolSpec;
 use skills::{prepare_skill_call, InvocationSource, PreparedSkillCall, SkillCatalog};
 
+use crate::deferred::{
+    plan_surface, render_deferred_tools_reminder, DeferredToolSummary, ToolSurfacePlan, ToolsConfig,
+};
 use crate::dispatch::ErasedTool;
 use crate::rules::{accesses_for, ToolAccess};
 use crate::subagents::ToolScope;
@@ -171,15 +174,89 @@ pub struct ToolSnapshot {
     pub generation: u64,
     tools: BTreeMap<String, RegisteredTool>,
     scope: ToolScope,
+    tools_config: ToolsConfig,
+    surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
 impl ToolSnapshot {
-    pub fn definitions(&self) -> Vec<ToolSpec> {
+    pub fn tools_config(&self) -> &ToolsConfig {
+        &self.tools_config
+    }
+
+    pub fn with_tools_config(&self, config: ToolsConfig) -> Self {
+        Self {
+            generation: self.generation,
+            tools: self.tools.clone(),
+            scope: self.scope.clone(),
+            tools_config: config.normalized(),
+            surface_cache: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub fn scope_allowed_tools(&self) -> impl Iterator<Item = (&str, &RegisteredTool)> {
         self.tools
             .iter()
             .filter(|(name, _)| self.scope.allows(name))
-            .map(|(_, registered)| registered.tool.definition())
-            .collect()
+            .map(|(name, registered)| (name.as_str(), registered))
+    }
+
+    pub fn is_bridge_available(&self) -> bool {
+        self.contains("tool_search") && self.contains("tool_call")
+    }
+
+    pub fn is_permission_deferred(&self, name: &str) -> bool {
+        let Some(registered) = self.get(name) else {
+            return false;
+        };
+        self.tools_config
+            .is_permission_deferred(name, registered.tool.always_load())
+    }
+
+    pub fn is_effectively_deferred(&self, name: &str) -> bool {
+        self.is_deferred_and_hidden(name)
+    }
+
+    pub(crate) fn plan_surface(&self) -> &ToolSurfacePlan {
+        self.surface_cache.get_or_init(|| plan_surface(self))
+    }
+
+    pub fn definitions(&self) -> Vec<ToolSpec> {
+        self.plan_surface().active_specs.clone()
+    }
+
+    pub fn hidden_deferred_names(&self) -> BTreeSet<String> {
+        self.plan_surface().hidden_deferred.clone()
+    }
+
+    /// Names of all tools callable in this session, either directly or via `tool_search` + `tool_call`.
+    pub fn callable_tool_names(&self) -> BTreeSet<String> {
+        if self.is_bridge_available() {
+            self.scope_allowed_tools()
+                .map(|(name, _)| name.to_string())
+                .collect()
+        } else {
+            self.definitions()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        }
+    }
+
+    pub fn full_definition(&self, name: &str) -> Option<ToolSpec> {
+        self.get(name)
+            .map(|registered| registered.tool.definition())
+    }
+
+    pub fn is_deferred_and_hidden(&self, name: &str) -> bool {
+        self.plan_surface().hidden_deferred.contains(name)
+    }
+
+    pub fn deferred_summaries(&self) -> Vec<DeferredToolSummary> {
+        self.plan_surface().deferred_summaries.clone()
+    }
+
+    pub fn render_deferred_tools_reminder(&self) -> String {
+        render_deferred_tools_reminder(self)
     }
 
     pub fn get(&self, name: &str) -> Option<RegisteredTool> {
@@ -189,7 +266,7 @@ impl ToolSnapshot {
         self.tools.get(name).cloned()
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    pub fn contains(&self, name: &str) -> bool {
         self.scope.allows(name) && self.tools.contains_key(name)
     }
 
@@ -206,6 +283,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools: self.tools.clone(),
             scope,
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -245,6 +324,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         })
     }
 
@@ -264,6 +345,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         })
     }
 
@@ -274,6 +357,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -314,6 +399,8 @@ impl ToolSnapshot {
             generation,
             tools: preserved,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         })
     }
 
@@ -333,6 +420,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         })
     }
 
@@ -348,6 +437,8 @@ impl ToolSnapshot {
             generation: self.generation,
             tools,
             scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            surface_cache: Arc::new(OnceLock::new()),
         }
     }
 }

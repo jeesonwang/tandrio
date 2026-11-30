@@ -525,6 +525,7 @@ mod tests {
             role_name: role.name,
             role_instructions: role.instructions,
             effective_tool_scope: ToolScope::All,
+            tools_config: tools::ToolsConfig::default(),
             can_delegate: true,
             can_background_bash: true,
             fork_turns: ForkTurns::All,

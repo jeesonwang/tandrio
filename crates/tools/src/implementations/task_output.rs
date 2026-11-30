@@ -167,6 +167,14 @@ impl Tool for TaskOutputTool {
          - Returns current output, status, and exit code if completed."
     }
 
+    fn should_defer(&self) -> bool {
+        true
+    }
+
+    fn search_hint(&self) -> &'static str {
+        "task output log poll wait background bash status"
+    }
+
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let ids = resolve_task_ids(&args.task_ids);
         if ids.is_empty() {

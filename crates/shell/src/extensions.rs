@@ -108,6 +108,25 @@ pub fn skill_extension_context(catalog: &SkillCatalog) -> String {
     render_skill_catalog(catalog)
 }
 
+pub fn build_turn_extension_context(
+    catalog: &SkillCatalog,
+    load_skill_allowed: bool,
+    tools: &ToolSnapshot,
+) -> String {
+    let skills = if load_skill_allowed {
+        skill_extension_context(catalog)
+    } else {
+        String::new()
+    };
+    let deferred = tools.render_deferred_tools_reminder();
+    match (skills.is_empty(), deferred.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => skills,
+        (true, false) => deferred,
+        (false, false) => format!("{skills}\n\n{deferred}"),
+    }
+}
+
 fn discover_catalog(roots: &DiscoveryRoots, config: &SkillsConfig) -> SkillCatalog {
     let run = || match discover(roots, config) {
         Ok(catalog) => catalog,

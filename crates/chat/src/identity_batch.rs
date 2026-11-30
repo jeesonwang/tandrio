@@ -102,6 +102,159 @@ pub struct ReplayHistoryBundle {
     pub tool_result_bindings: Vec<(usize, ToolResultBinding)>,
 }
 
+impl ReplayHistoryBundle {
+    /// Returns `(assistant_row, raw_slot, observed_result_row)` triples.
+    pub fn observed_calls(&self) -> Vec<(usize, usize, usize)> {
+        if !self.is_v4 {
+            return legacy_observed_calls(&self.items);
+        }
+        let batches: HashMap<usize, &ToolBatchRecord> =
+            self.tool_batches.iter().map(|(i, b)| (*i, b)).collect();
+        let bindings: HashMap<usize, &ToolResultBinding> = self
+            .tool_result_bindings
+            .iter()
+            .map(|(i, b)| (*i, b))
+            .collect();
+        observed_call_triples(
+            &self.items,
+            self.is_v4,
+            |i| batches.get(&i).copied(),
+            |i| bindings.get(&i).copied(),
+        )
+    }
+}
+
+/// Returns `(assistant_row, raw_slot, observed_result_row)` triples using V4
+/// batch/slot bindings when `is_v4`, or closed unambiguous groups in legacy history.
+pub fn observed_call_triples<'a>(
+    items: &[ConversationItem],
+    is_v4: bool,
+    batch_at: impl Fn(usize) -> Option<&'a ToolBatchRecord>,
+    binding_at: impl Fn(usize) -> Option<&'a ToolResultBinding>,
+) -> Vec<(usize, usize, usize)> {
+    if !is_v4 {
+        return legacy_observed_calls(items);
+    }
+    let mut active: Option<&ToolBatchRecord> = None;
+    let mut slots = HashMap::new();
+    let mut observed = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => {
+                active = None;
+                slots.clear();
+            }
+            ConversationItem::Assistant(_) => {
+                slots.clear();
+                active = batch_at(i).filter(|b| b.version == TOOL_BATCH_IDENTITY_VERSION);
+                if let Some(batch) = active {
+                    if batch.assistant_count > i + 1 {
+                        continue;
+                    }
+                    if let Ok(rows) = batch_assistant_indices(
+                        items,
+                        |j| batch_at(j).is_some(),
+                        i,
+                        batch.assistant_count,
+                    ) {
+                        for entry in batch.entries.iter().filter(|entry| entry.selected) {
+                            let Some(&row) = rows.get(entry.assistant_offset) else {
+                                continue;
+                            };
+                            let ConversationItem::Assistant(a) = &items[row] else {
+                                continue;
+                            };
+                            if a.tool_calls
+                                .get(entry.raw_index)
+                                .is_some_and(|c| c.id == entry.provider_call_id)
+                            {
+                                slots.insert(
+                                    (entry.assistant_offset, entry.raw_index),
+                                    (row, entry),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                let (Some(batch), Some(binding)) = (active, binding_at(i)) else {
+                    continue;
+                };
+                if binding.version != TOOL_RESULT_BINDING_VERSION
+                    || binding.batch_id != batch.batch_id
+                    || binding.provider_call_id != result.tool_call_id
+                {
+                    continue;
+                }
+                let slot = (binding.assistant_offset, binding.raw_index);
+                let Some(&(row, entry)) = slots.get(&slot) else {
+                    continue;
+                };
+                if entry.provider_call_id == binding.provider_call_id
+                    && entry.display_id.as_deref() == Some(&binding.display_id)
+                {
+                    slots.remove(&slot);
+                    if binding.source == ToolResultSource::Observed {
+                        observed.push((row, entry.raw_index, i));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    observed
+}
+
+fn legacy_observed_calls(items: &[ConversationItem]) -> Vec<(usize, usize, usize)> {
+    let mut calls = HashMap::new();
+    let mut results = Vec::new();
+    let mut ambiguous = false;
+    let mut output = Vec::new();
+    let flush = |calls: &mut HashMap<&str, (usize, usize)>,
+                 results: &mut Vec<(usize, usize, usize)>,
+                 ambiguous: &mut bool,
+                 output: &mut Vec<_>| {
+        if calls.is_empty() && !*ambiguous {
+            output.append(results);
+        }
+        calls.clear();
+        results.clear();
+        *ambiguous = false;
+    };
+    let mut saw_result = false;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            ConversationItem::User(_) | ConversationItem::TurnAborted(_) => {
+                flush(&mut calls, &mut results, &mut ambiguous, &mut output);
+                saw_result = false;
+            }
+            ConversationItem::Assistant(assistant) => {
+                if saw_result {
+                    flush(&mut calls, &mut results, &mut ambiguous, &mut output);
+                    saw_result = false;
+                }
+                for (j, call) in assistant.tool_calls.iter().enumerate() {
+                    if call.id.is_empty() || calls.insert(call.id.as_str(), (i, j)).is_some() {
+                        ambiguous = true;
+                    }
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                saw_result = true;
+                if let Some((i_call, j)) = calls.remove(result.tool_call_id.as_str()) {
+                    results.push((i_call, j, i));
+                } else {
+                    ambiguous = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut calls, &mut results, &mut ambiguous, &mut output);
+    output
+}
+
 /// Exact parent batch/binding positions projected onto a subagent's copied rows.
 #[derive(Default)]
 pub struct ForkToolHistory {

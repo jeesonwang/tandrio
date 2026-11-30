@@ -11,11 +11,14 @@ use crate::agents_md::AgentsMdTracker;
 use skills::SkillCatalog;
 
 use crate::backends::{CommandBackend, FileBackend, NativeCommandBackend};
+use crate::deferred::{ReviewedDeclarations, ToolsConfig};
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
 use crate::file_read_state::FileReadState;
 use crate::implementations::load_skill::LoadSkillTool;
 use crate::implementations::todo::{TodoItem, TodoState};
+use crate::implementations::tool_call::ToolCallTool;
+use crate::implementations::tool_search::ToolSearchTool;
 use crate::interaction::InteractionHandle;
 use crate::registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
@@ -440,7 +443,8 @@ pub enum FileReadInitialization {
 }
 
 pub struct ToolBridge {
-    registry: RwLock<ToolSnapshot>,
+    registry: Arc<RwLock<ToolSnapshot>>,
+    reviewed_declarations: ReviewedDeclarations,
     pub bash: Arc<BashRegistry>,
     pub tasks: Arc<TaskRegistry>,
     pub todos: Arc<Mutex<TodoState>>,
@@ -459,7 +463,8 @@ pub struct ToolBridge {
 impl ToolBridge {
     pub fn new() -> Self {
         Self {
-            registry: RwLock::new(ToolSnapshot::default()),
+            registry: Arc::new(RwLock::new(ToolSnapshot::default())),
+            reviewed_declarations: ReviewedDeclarations::new(),
             bash: Arc::new(BashRegistry::new()),
             tasks: Arc::new(TaskRegistry::new()),
             todos: Arc::new(Mutex::new(TodoState::default())),
@@ -513,6 +518,20 @@ impl ToolBridge {
 
     pub fn shell_state_owner(&self) -> usize {
         Arc::as_ptr(&self.shell_state) as *const () as usize
+    }
+
+    pub fn with_tools_config(self, config: ToolsConfig) -> Self {
+        self.set_tools_config(config);
+        self
+    }
+
+    pub fn set_tools_config(&self, config: ToolsConfig) {
+        let mut registry = self.registry.write().expect("tool registry");
+        *registry = registry.with_tools_config(config);
+    }
+
+    pub fn reviewed_declarations(&self) -> &ReviewedDeclarations {
+        &self.reviewed_declarations
     }
 
     pub fn with_tool_scope(self, scope: ToolScope) -> Self {
@@ -718,6 +737,10 @@ impl ToolBridge {
         b.register(crate::implementations::ask_user::AskUserTool {
             interaction: Arc::clone(&b.interaction),
         });
+        let registry = Arc::downgrade(&b.registry);
+        let reviewed = b.reviewed_declarations.clone();
+        b.register(ToolSearchTool::new(registry, reviewed));
+        b.register(ToolCallTool);
         b
     }
 
@@ -793,6 +816,13 @@ impl ToolBridge {
 
     pub fn tool_definitions(&self) -> Vec<ToolSpec> {
         self.registry.read().expect("tool registry").definitions()
+    }
+
+    pub fn callable_tool_names(&self) -> std::collections::BTreeSet<String> {
+        self.registry
+            .read()
+            .expect("tool registry")
+            .callable_tool_names()
     }
 
     pub fn contains(&self, name: &str) -> bool {

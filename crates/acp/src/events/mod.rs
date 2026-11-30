@@ -13,6 +13,17 @@ pub(crate) use v1::v1_retained_growth;
 pub(crate) use v2::is_terminal_tool;
 pub(crate) use v2::retained_growth;
 
+pub(crate) fn kind_str_for_name(name: &str) -> &'static str {
+    match name {
+        "read_file" | "list_dir" => "read",
+        "grep" | "tool_search" => "search",
+        "write_file" | "edit_file" | "search_replace" => "edit",
+        "bash" | "get_task_output" | "kill_task" => "execute",
+        "todo_write" => "think",
+        _ => "other",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayStage {
     Preview,

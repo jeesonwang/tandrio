@@ -92,6 +92,7 @@ pub struct SessionWiring {
     pub wait_bounds: WaitBounds,
     pub role_catalog: RoleCatalog,
     pub tool_scope: ToolScope,
+    pub tools_config: tools::ToolsConfig,
     pub can_background_bash: bool,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
@@ -147,6 +148,7 @@ impl SessionWiring {
             wait_bounds: WaitBounds::default(),
             role_catalog: RoleCatalog::builtin(),
             tool_scope: ToolScope::All,
+            tools_config: tools::ToolsConfig::default(),
             can_background_bash: true,
             file_op_lock: None,
             child_config_resolver: None,
@@ -210,6 +212,11 @@ impl SessionWiring {
 
     pub fn backends(&self) -> Option<&ToolBackends> {
         self.backends.as_ref()
+    }
+
+    pub fn with_tools_config(mut self, tools_config: tools::ToolsConfig) -> Self {
+        self.tools_config = tools_config;
+        self
     }
 
     pub fn workspace(&self) -> Option<&WorkspaceIdentity> {
@@ -460,7 +467,8 @@ fn build_agent_and_bridge(
         bridge
     }
     .with_can_background_bash(effective_can_bg)
-    .with_tool_scope(effective_scope.clone());
+    .with_tool_scope(effective_scope.clone())
+    .with_tools_config(wiring.tools_config.clone());
     if let Some(interaction) = wiring.interaction.clone() {
         bridge.set_interaction(interaction);
     }
@@ -473,11 +481,7 @@ fn build_agent_and_bridge(
         }
     }
     let bridge = Arc::new(bridge);
-    let registered_tools: BTreeSet<String> = bridge
-        .tool_definitions()
-        .into_iter()
-        .map(|spec| spec.name)
-        .collect();
+    let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
     let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
     let fallback_route = wiring
         .active_route

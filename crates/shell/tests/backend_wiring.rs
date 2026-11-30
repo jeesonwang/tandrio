@@ -854,6 +854,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         role_name: role.name.clone(),
         role_instructions: role.instructions.clone(),
         effective_tool_scope: ToolScope::All,
+        tools_config: tools::ToolsConfig::default(),
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: ForkTurns::None,

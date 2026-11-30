@@ -54,6 +54,10 @@ impl Tool for ReadFileTool {
         "read_file"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "read view cat file contents lines"
+    }
+
     fn description(&self) -> &'static str {
         "Read a file.\n\n\
          Usage:\n\
@@ -392,6 +396,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let read = ReadFileTool
             .run(
@@ -459,6 +464,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -572,6 +578,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -619,6 +626,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -701,6 +709,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = GrepTool
             .run(
@@ -775,6 +784,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = ReadFileTool
             .run(
@@ -836,6 +846,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -902,6 +913,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = ReadFileTool
             .run(

@@ -55,6 +55,24 @@ impl Default for SessionTaskCoordinator {
     }
 }
 
+fn is_task_observation_call(call: &protocol::ToolCall) -> bool {
+    if matches!(call.name.as_str(), "get_task_output" | "kill_task") {
+        return true;
+    }
+    if call.name != "tool_call" {
+        return false;
+    }
+    let parsed = serde_json::from_str::<tools::ToolCallArgs>(&call.arguments).or_else(|err| {
+        let repaired = protocol::repaired_tool_arguments(&call.arguments).ok_or(err)?;
+        serde_json::from_str(&repaired)
+    });
+    let Ok(envelope) = parsed else {
+        return false;
+    };
+    let trimmed = tools::strip_matching_quotes(envelope.name.trim()).trim();
+    trimmed.eq_ignore_ascii_case("get_task_output") || trimmed.eq_ignore_ascii_case("kill_task")
+}
+
 impl SessionTaskCoordinator {
     pub fn new() -> Self {
         Self {
@@ -76,7 +94,9 @@ impl SessionTaskCoordinator {
         let mut prompt_index = None;
         let mut call_turns = HashMap::new();
         let mut synthetic_calls = HashMap::new();
-        let mut calls = HashMap::new();
+        let mut calls: HashMap<&str, std::collections::VecDeque<&protocol::ToolCall>> =
+            HashMap::new();
+        let mut saw_result = false;
         let mut proofs: HashMap<String, DeliveryProof> = HashMap::new();
         let mut synthetic_wake = false;
         for item in items {
@@ -84,12 +104,26 @@ impl SessionTaskCoordinator {
                 protocol::ConversationItem::User(user) if user.prompt_index.is_some() => {
                     prompt_index = user.prompt_index;
                     synthetic_wake = false;
+                    calls.clear();
+                    saw_result = false;
+                }
+                protocol::ConversationItem::User(_) if !item.is_environment_context() => {
+                    calls.clear();
+                    saw_result = false;
+                }
+                protocol::ConversationItem::TurnAborted(_) => {
+                    calls.clear();
+                    saw_result = false;
                 }
                 protocol::ConversationItem::Assistant(assistant) => {
+                    if saw_result {
+                        calls.clear();
+                        saw_result = false;
+                    }
                     for call in &assistant.tool_calls {
                         call_turns.insert(call.id.clone(), prompt_index);
                         synthetic_calls.insert(call.id.clone(), synthetic_wake);
-                        calls.insert(call.id.clone(), call.clone());
+                        calls.entry(call.id.as_str()).or_default().push_back(call);
                     }
                 }
                 protocol::ConversationItem::BackendToolCall(call) => {
@@ -109,10 +143,27 @@ impl SessionTaskCoordinator {
                     }
                 }
                 protocol::ConversationItem::ToolResult(result) if result.ok != Some(false) => {
-                    let Some(call) = calls.get(&result.tool_call_id) else {
-                        continue;
+                    saw_result = true;
+                    let matched_call = calls
+                        .get_mut(result.tool_call_id.as_str())
+                        .and_then(|queue| queue.pop_front());
+                    let is_task_obs = if let Some(meta) =
+                        tools::parse_executed_tool_metadata(result.display.as_ref())
+                    {
+                        meta.origin == tools::ExecutedToolOrigin::Builtin
+                            && matches!(meta.name.as_str(), "get_task_output" | "kill_task")
+                    } else if result
+                        .display
+                        .as_ref()
+                        .and_then(|d| d.get("type"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("mcp")
+                    {
+                        false
+                    } else {
+                        matched_call.is_some_and(is_task_observation_call)
                     };
-                    if call.name != "get_task_output" && call.name != "kill_task" {
+                    if !is_task_obs {
                         continue;
                     }
                     let Some(display) = result.display.as_ref().and_then(|d| {
@@ -1183,6 +1234,130 @@ mod tests {
         );
         assert_eq!(c.pending_count(), 0);
         assert_eq!(registry.undelivered_count(), 0);
+    }
+
+    #[test]
+    fn restore_from_history_recognizes_bridged_casefolded_and_empty_id_task_observation_and_rejects_mcp(
+    ) {
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(
+            tools::TaskLogConfig::default(),
+        ));
+        let id_bridged = "t-bridged".to_string();
+        let mut snap_bridged = dummy_snapshot(&id_bridged, TerminationReason::Exited(0));
+        snap_bridged.needs_model_delivery = true;
+        let id_mcp = "t-mcp".to_string();
+        let mut snap_mcp = dummy_snapshot(&id_mcp, TerminationReason::Exited(0));
+        snap_mcp.needs_model_delivery = true;
+        store.register_task(&id_bridged, Some(snap_bridged.clone()));
+        store.register_task(&id_mcp, Some(snap_mcp.clone()));
+        let registry = TaskRegistry::new().with_log_store(store);
+
+        let make_task_display = |tid: &str| {
+            let mut val = serde_json::to_value(tools::ToolDisplayData::Task(tools::TaskDisplay {
+                tasks: vec![tools::TaskItem {
+                    id: tid.to_string(),
+                    status: tools::ToolDisplayStatus::Completed { exit_code: Some(0) },
+                    output: String::new(),
+                    output_truncated: false,
+                }],
+            }))
+            .unwrap();
+            val["executed_tool"] = serde_json::json!({
+                "version": 1,
+                "name": "get_task_output",
+                "origin": "builtin",
+                "bridged": true
+            });
+            val
+        };
+
+        let history = vec![
+            protocol::ConversationItem::indexed_user("check", 1),
+            protocol::ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: String::new(),
+                        name: "tool_call".into(),
+                        arguments: serde_json::json!({
+                            "name": "GET_TASK_OUTPUT",
+                            "arguments": {"task_id": id_bridged}
+                        })
+                        .to_string(),
+                    },
+                    protocol::ToolCall {
+                        id: String::new(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"echo sibling"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "mcp-1".into(),
+                        name: "tool_call".into(),
+                        arguments: serde_json::json!({
+                            "name": "mcp__get_task_output",
+                            "arguments": {"task_id": id_mcp}
+                        })
+                        .to_string(),
+                    },
+                ],
+            ),
+            protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
+                tool_call_id: String::new(),
+                content: format!("=== {id_bridged} ==="),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(make_task_display(&id_bridged)),
+                control: None,
+            }),
+            protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
+                tool_call_id: String::new(),
+                content: "sibling".into(),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: None,
+                control: None,
+            }),
+            protocol::ConversationItem::ToolResult(protocol::ToolResultItem {
+                tool_call_id: "mcp-1".into(),
+                content: format!("=== {id_mcp} ==="),
+                images: vec![],
+                ok: Some(true),
+                outcome: Some(protocol::InvocationOutcome::Succeeded),
+                display: Some(serde_json::json!({
+                    "type": "mcp",
+                    "data": {
+                        "version": tools::TOOL_DISPLAY_VERSION,
+                        "server": "mcp",
+                        "tool": "get_task_output",
+                        "arguments_preview": "{}",
+                        "arguments_truncated": false,
+                        "result_preview": "ok",
+                        "result_truncated": false,
+                        "result_unknown": false
+                    },
+                    "executed_tool": {
+                        "version": 1,
+                        "name": "mcp__get_task_output",
+                        "origin": "mcp",
+                        "bridged": true
+                    }
+                })),
+                control: None,
+            }),
+        ];
+
+        let mut c = SessionTaskCoordinator::new();
+        c.restore_from_history(&[snap_bridged, snap_mcp], &history, &registry);
+        assert!(matches!(
+            c.get_task(&id_bridged).unwrap().delivery,
+            DeliveryState::Delivered { .. }
+        ));
+        assert_eq!(
+            c.get_task(&id_mcp).unwrap().delivery,
+            DeliveryState::Pending
+        );
     }
 }
 

@@ -27,7 +27,8 @@ use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
 use super::mentions::{attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult};
 use super::stationarity::{
-    is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
+    effective_step_tool_name, is_true_noop_step, stationarity_nudge, step_signature,
+    IdenticalToolCallRun,
 };
 use super::tool_calls::{
     execute_batch_with_reads, fail_truncated_tool_calls_with_batch,
@@ -153,7 +154,7 @@ async fn persist_sample_response(
     } else {
         None
     };
-    let extension = crate::skill_extension_context(&ctx.extensions.skills());
+    let extension = ctx.extensions.extension_context(&ctx.bridge);
     let committed = ctx
         .chat
         .commit_sample_with_batch_policy(
@@ -951,6 +952,18 @@ pub(crate) async fn process_conversation_turn(
             chat_request.live_rows.as_slice(),
             attachment_row.map(|row| (row, attached.reads.as_slice())),
         );
+        let observed_search_results: Vec<&protocol::ToolResultItem> = chat_request
+            .observed_tool_search_rows
+            .as_slice()
+            .iter()
+            .filter_map(|&row| match req.items.get(row) {
+                Some(ConversationItem::ToolResult(result)) => Some(result),
+                _ => None,
+            })
+            .collect();
+        ctx.bridge
+            .reviewed_declarations()
+            .sync_from_tool_search_results(observed_search_results);
         let (token_estimate, images_omitted) =
             match budget_filtered_request(&mut req, ctx.accepts_images) {
                 Ok(estimate) => estimate,
@@ -1409,12 +1422,9 @@ pub(crate) async fn process_conversation_turn(
         paused_turn_continuations = 0;
         last_paused_text = None;
 
-        let step_tool_name = tool_calls
-            .first()
-            .map(|call| call.name.as_str())
-            .unwrap_or_default();
+        let step_tool_name = effective_step_tool_name(&tool_calls);
         let is_true_noop = is_true_noop_step(&tool_calls);
-        identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
+        identical_tool_calls.observe(&step_signature(&tool_calls), &step_tool_name, is_true_noop);
 
         // A background Bash process can emit while any tool batch runs (for
         // example get_task_output). Prepay before the batch and publish only
@@ -2917,7 +2927,7 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                3000,
+                3600,
                 8,
             );
             let handle = AgentHost::new_session_with_handles(
@@ -2949,7 +2959,7 @@ mod tests {
                 None
             );
 
-            seed_user_turns(&chat, 5, &"x".repeat(800)).await;
+            seed_user_turns(&chat, 5, &"x".repeat(1000)).await;
 
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {

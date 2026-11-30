@@ -187,14 +187,28 @@ async fn commit_rewind(
         RewindHistory::Original => {}
         RewindHistory::Unconfirmed => {
             ctx.bridge.file_reads().replace(Default::default());
+            ctx.bridge.reviewed_declarations().clear();
             *init = tools::FileReadInitialization::UnconfirmedRewind;
         }
         RewindHistory::Committed => {
             ctx.bridge.file_reads().replace(Default::default());
+            ctx.bridge.reviewed_declarations().clear();
             *init = tools::FileReadInitialization::Pending;
-            if let Ok(restored) = super::file_read_history::rewound_file_reads(ctx, cancel).await {
-                ctx.bridge.file_reads().replace(restored);
-                *init = tools::FileReadInitialization::Ready;
+            let mut synced_reviewed = false;
+            match super::file_read_history::rewound_file_reads(ctx, cancel, &mut synced_reviewed)
+                .await
+            {
+                Ok(restored) => {
+                    ctx.bridge.file_reads().replace(restored);
+                    *init = tools::FileReadInitialization::Ready;
+                }
+                Err(_) => {
+                    if !synced_reviewed {
+                        ctx.bridge
+                            .reviewed_declarations()
+                            .sync_from_items(surviving_items);
+                    }
+                }
             }
         }
     }

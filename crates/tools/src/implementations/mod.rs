@@ -8,4 +8,6 @@ pub mod load_skill;
 pub mod read_file;
 pub mod task_output;
 pub mod todo;
+pub mod tool_call;
+pub mod tool_search;
 pub mod write_file;

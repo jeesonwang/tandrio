@@ -68,6 +68,10 @@ impl Tool for EditFileTool {
         "edit_file"
     }
 
+    fn search_hint(&self) -> &'static str {
+        "edit modify replace patch file"
+    }
+
     fn description(&self) -> &'static str {
         "Edit a file by exact string matching and replacement.\n\n\
          - Read the current file with read_file before editing. Read it again if another writer changes it.\n\
@@ -485,6 +489,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let result = EditFileTool
             .run(
@@ -561,6 +566,7 @@ mod tests {
             call_id: None,
             turn_id: None,
             output_pump_slot: None,
+            tool_snapshot: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

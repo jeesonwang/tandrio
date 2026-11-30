@@ -7,6 +7,15 @@ use crate::tool::{Tool, ToolContext, ToolRunResult};
 pub trait ErasedTool: Send + Sync + 'static {
     fn id(&self) -> &str;
     fn definition(&self) -> ToolSpec;
+    fn should_defer(&self) -> bool {
+        false
+    }
+    fn always_load(&self) -> bool {
+        false
+    }
+    fn search_hint(&self) -> &str {
+        ""
+    }
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult;
 }
 
@@ -24,6 +33,18 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
             description: self.0.description().to_string(),
             parameters: self.0.parameters_schema(),
         }
+    }
+
+    fn should_defer(&self) -> bool {
+        self.0.should_defer()
+    }
+
+    fn always_load(&self) -> bool {
+        self.0.always_load()
+    }
+
+    fn search_hint(&self) -> &str {
+        self.0.search_hint()
     }
 
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
