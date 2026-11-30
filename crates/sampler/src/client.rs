@@ -128,12 +128,12 @@ mod tests {
     #[test]
     fn appends_path_to_base_url() {
         assert_eq!(
-            endpoint_url("https://api.x.ai/v1", "/chat/completions", &[]).unwrap(),
-            "https://api.x.ai/v1/chat/completions"
+            endpoint_url("https://api.openai.com/v1", "/chat/completions", &[]).unwrap(),
+            "https://api.openai.com/v1/chat/completions"
         );
         assert_eq!(
-            endpoint_url("https://api.x.ai/v1/", "/chat/completions", &[]).unwrap(),
-            "https://api.x.ai/v1/chat/completions"
+            endpoint_url("https://api.openai.com/v1/", "/chat/completions", &[]).unwrap(),
+            "https://api.openai.com/v1/chat/completions"
         );
         assert_eq!(
             endpoint_url("http://192.168.1.107:7225", "/v1/models", &[]).unwrap(),

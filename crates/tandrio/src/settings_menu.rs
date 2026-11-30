@@ -264,8 +264,8 @@ mod tests {
             permission_bypass: false,
             permission_accept_edits: false,
             follow_up: FollowUpBehavior::Queue,
-            startup_model: "grok-4".into(),
-            startup_choices: vec!["grok-4".into(), "grok-3".into()],
+            startup_model: "gpt-5".into(),
+            startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],
             threshold: 85,
             run_edit: RunEditCards::Expanded,
             show_timestamps: ShowTimestamps::On,
@@ -281,7 +281,7 @@ mod tests {
         snap = cycle(&snap, SettingId::FollowUp);
         assert_eq!(snap.follow_up, FollowUpBehavior::Steer);
         snap = cycle(&snap, SettingId::StartupModel);
-        assert_eq!(snap.startup_model, "grok-3");
+        assert_eq!(snap.startup_model, "gpt-5-mini");
         snap = cycle(&snap, SettingId::Threshold);
         assert_eq!(snap.threshold, 90);
         snap = cycle(&snap, SettingId::RunEdit);
@@ -304,8 +304,8 @@ mod tests {
 
     #[test]
     fn settings_startup_choices_keep_unknown_file_model_first() {
-        let choices = startup_choices("custom", &["grok-4".into(), "grok-3".into()]);
-        assert_eq!(choices, vec!["custom", "grok-4", "grok-3"]);
+        let choices = startup_choices("custom", &["gpt-5".into(), "gpt-5-mini".into()]);
+        assert_eq!(choices, vec!["custom", "gpt-5", "gpt-5-mini"]);
     }
 
     #[test]
@@ -313,61 +313,61 @@ mod tests {
         let catalog = ProviderCatalog {
             providers: vec![
                 startup_provider("default", "other"),
-                startup_provider("xai", "grok-4"),
+                startup_provider("openai", "gpt-5"),
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, writes) = startup_selection("grok-4", None, &catalog);
-        assert_eq!(selected, "grok-4 [xai]");
+        let (selected, labels, writes) = startup_selection("gpt-5", None, &catalog);
+        assert_eq!(selected, "gpt-5 [openai]");
         assert!(
-            !labels.iter().any(|label| label == "grok-4"),
+            !labels.iter().any(|label| label == "gpt-5"),
             "unique bare id must not be inserted as a missing row: {labels:?}"
         );
         let index = labels
             .iter()
-            .position(|label| label == "grok-4 [xai]")
+            .position(|label| label == "gpt-5 [openai]")
             .expect("qualified row");
-        assert_eq!(writes[index].provider.as_deref(), Some("xai"));
-        assert_eq!(writes[index].model_id, "grok-4");
+        assert_eq!(writes[index].provider.as_deref(), Some("openai"));
+        assert_eq!(writes[index].model_id, "gpt-5");
         assert!(!writes[index].clear_provider);
 
         let ambiguous = ProviderCatalog {
             providers: vec![
-                startup_provider("xai", "grok-4"),
-                startup_provider("openai", "grok-4"),
+                startup_provider("anthropic", "gpt-5"),
+                startup_provider("openai", "gpt-5"),
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, _) = startup_selection("grok-4", None, &ambiguous);
-        assert_eq!(selected, "grok-4");
-        assert_eq!(labels[0], "grok-4");
+        let (selected, labels, _) = startup_selection("gpt-5", None, &ambiguous);
+        assert_eq!(selected, "gpt-5");
+        assert_eq!(labels[0], "gpt-5");
     }
 
     #[test]
     fn startup_model_file_provider_missing_pair_stays_ahead_of_unique_bare_id() {
         let catalog = ProviderCatalog {
             providers: vec![
-                startup_provider("xai", "other"),
-                startup_provider("openai", "grok-4"),
+                startup_provider("anthropic", "other"),
+                startup_provider("openai", "gpt-5"),
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, writes) = startup_selection("grok-4", Some("xai"), &catalog);
-        assert_eq!(selected, "grok-4 [xai]");
-        assert_eq!(labels[0], "grok-4 [xai]");
-        assert_eq!(writes[0].provider.as_deref(), Some("xai"));
-        assert_eq!(writes[0].model_id, "grok-4");
+        let (selected, labels, writes) = startup_selection("gpt-5", Some("anthropic"), &catalog);
+        assert_eq!(selected, "gpt-5 [anthropic]");
+        assert_eq!(labels[0], "gpt-5 [anthropic]");
+        assert_eq!(writes[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(writes[0].model_id, "gpt-5");
         assert!(!writes[0].clear_provider);
-        assert_ne!(selected, "grok-4 [openai]");
+        assert_ne!(selected, "gpt-5 [openai]");
     }
 
     fn startup_provider(route: &str, model_id: &str) -> crate::config::ProviderDefinition {

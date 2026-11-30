@@ -20,7 +20,7 @@ fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 use tokio::time::timeout;
@@ -191,7 +191,7 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
@@ -212,7 +212,7 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
             provider_scope: derive_provider_scope(
                 ApiBackend::ChatCompletions,
                 None,
-                "grok-4",
+                "gpt-5",
                 "https://example.invalid/v1",
             )
             .unwrap(),

@@ -47,7 +47,7 @@ fn wiring_from_toml(file: Option<&str>, cwd: &Path) -> shell::SessionWiring {
     session_wiring_from_app_config(
         &cfg,
         cwd,
-        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "gpt-5"),
     )
     .unwrap()
 }

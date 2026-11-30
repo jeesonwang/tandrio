@@ -33,7 +33,7 @@ fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 
@@ -1352,13 +1352,13 @@ async fn set_model_clears_compact_sticky() {
     assert_eq!(summarizer_submit_count(&probe), 2);
     handle
         .replace_routes(
-            vec![route_snapshot("grok-3", 3600, 8)],
+            vec![route_snapshot("gpt-5-mini", 3600, 8)],
             ThinkingLevel::Medium,
         )
         .await
         .expect("replace routes");
     handle
-        .set_route("switched".into(), "grok-3".into())
+        .set_route("switched".into(), "gpt-5-mini".into())
         .await
         .expect("idle set_route");
     while ev.try_recv().is_ok() {}
@@ -4826,7 +4826,7 @@ async fn set_model_updates_next_prompt_model_id() {
     let (h, probe, _) = spawn_session(vec![completed_text("ok")]).await;
     h.replace_routes(
         vec![route_snapshot(
-            "grok-3",
+            "gpt-5-mini",
             sampler::DEFAULT_CONTEXT_WINDOW,
             sampler::DEFAULT_MAX_COMPLETION_TOKENS,
         )],
@@ -4834,7 +4834,7 @@ async fn set_model_updates_next_prompt_model_id() {
     )
     .await
     .expect("replace routes");
-    h.set_route("switched".into(), "grok-3".into())
+    h.set_route("switched".into(), "gpt-5-mini".into())
         .await
         .expect("idle set_route");
     let outcome = prompt_and_wait(&h, "p-model", "hi").await;
@@ -4846,12 +4846,12 @@ async fn set_model_updates_next_prompt_model_id() {
     );
     let requests = probe.captured_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].model, "grok-3");
-    assert_eq!(requests[0].provider_scope.model, "grok-3");
+    assert_eq!(requests[0].model, "gpt-5-mini");
+    assert_eq!(requests[0].provider_scope.model, "gpt-5-mini");
     let expected = sampler::derive_provider_scope(
         ApiBackend::ChatCompletions,
         None,
-        "grok-3",
+        "gpt-5-mini",
         "https://example.invalid/v1",
     )
     .unwrap();
@@ -4891,7 +4891,7 @@ async fn set_model_returns_busy_while_turn_is_running() {
         .await
         .expect("turn should start");
     assert_eq!(
-        h.set_model("grok-3".into(), None, None).await,
+        h.set_model("gpt-5-mini".into(), None, None).await,
         Err("busy".into())
     );
     release.notify_one();
@@ -4900,7 +4900,7 @@ async fn set_model_returns_busy_while_turn_is_running() {
         .expect("prompt oneshot timed out")
         .unwrap();
     assert_eq!(
-        h.set_model("grok-3".into(), None, None).await,
+        h.set_model("gpt-5-mini".into(), None, None).await,
         Err("unknown model".into())
     );
     let outcome = prompt_and_wait(&h, "p-after", "again").await;
@@ -4914,7 +4914,7 @@ async fn set_model_returns_busy_while_turn_is_running() {
     assert_eq!(requests.len(), 2);
     assert!(requests
         .iter()
-        .all(|request| request.model == "grok-4" && request.provider_scope.model == "grok-4"));
+        .all(|request| request.model == "gpt-5" && request.provider_scope.model == "gpt-5"));
 }
 
 fn route_snapshot(model: &str, context_window: u64, max_completion_tokens: u32) -> RouteSnapshot {
@@ -5102,7 +5102,7 @@ fn oversized_provider_state_completed() -> SamplingEvent {
         request_id: String::new(),
         response: ConversationResponse::with_items(vec![ConversationItem::Reasoning(
             ReasoningItem {
-                scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+                scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
                 text: Some("visible".into()),
                 encrypted: Some("x".repeat(MAX_PROVIDER_ITEM_BYTES + 1)),
                 id: Some("r-oversize".into()),
@@ -9438,7 +9438,7 @@ async fn pause_turn_preserves_last_paused_text_only_when_terminal_has_no_text() 
     // Subcase A: Sample 1 PauseTurn("First answer.") -> Sample 2 Stop([Reasoning("done")])
     let mut reasoning_stop =
         ConversationResponse::with_items(vec![ConversationItem::Reasoning(ReasoningItem {
-            scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
             text: Some("done".into()),
             encrypted: None,
             id: Some("r1".into()),

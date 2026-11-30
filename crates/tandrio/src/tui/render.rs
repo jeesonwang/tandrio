@@ -3266,13 +3266,13 @@ mod tests {
 
     #[test]
     fn footer_model_label_qualifies_two_providers_and_keeps_implicit_bare() {
-        assert_eq!(model_footer_label("xai", "grok-4.7", false), "xai/grok-4.7");
-        assert_eq!(model_footer_label("default", "grok-4", true), "grok-4");
+        assert_eq!(model_footer_label("openai", "gpt-5.1", false), "openai/gpt-5.1");
+        assert_eq!(model_footer_label("default", "gpt-5", true), "gpt-5");
         assert_eq!(
             model_status_label("instruct_model", "xisoft", 1),
             "instruct_model"
         );
-        assert_eq!(model_status_label("grok-4.7", "xai", 2), "(xai) grok-4.7");
+        assert_eq!(model_status_label("gpt-5.1", "openai", 2), "(openai) gpt-5.1");
     }
 
     #[test]
@@ -3290,10 +3290,10 @@ mod tests {
             "instruct_model"
         );
         assert_eq!(
-            footer_model_segment("Qwen/Qwen3-32B", "xai", 2, 80),
-            "(xai) Qwen/Qwen3-32B"
+            footer_model_segment("Qwen/Qwen3-32B", "openai", 2, 80),
+            "(openai) Qwen/Qwen3-32B"
         );
-        assert_eq!(footer_model_segment("grok-4", "", 2, 80), "grok-4");
+        assert_eq!(footer_model_segment("gpt-5", "", 2, 80), "gpt-5");
     }
 
     fn rgb(color: (u8, u8, u8)) -> ratatui::style::Color {

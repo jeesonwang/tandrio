@@ -202,7 +202,7 @@ fn spawn_session(
     let wiring = SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
     .with_mcp_servers(mcp_servers)
     .with_tools_config(tools_config);
@@ -972,7 +972,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
     let route = shell::RouteSnapshot {
         route_name: "default".into(),
-        model_id: "grok-4".into(),
+        model_id: "gpt-5".into(),
         endpoint: sampler::EndpointUpdate {
             base_url: "https://example.invalid/v1".into(),
             api_key: None,
@@ -980,7 +980,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             context_window: 128_000,
             max_completion_tokens: 4096,
             context_window_overridden: true,
@@ -1001,7 +1001,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     let sampler_config = sampler::SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: protocol::AuthScheme::Bearer,
         headers: Vec::new(),
@@ -1019,12 +1019,12 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
         parallel_tool_calls: None,
         parallel_tool_calls_overridden: false,
         generation: 0,
-        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
     };
     let wiring = SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
     .with_active_route(route)
     .with_child_config_resolver(Arc::new(DummyResolver))
@@ -1061,7 +1061,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     assert!(sys.contains("- Available roles:"), "{sys}");
     assert!(sys.contains("- Available models:"), "{sys}");
     assert!(sys.contains("# Multi-Agent Coordination"), "{sys}");
-    assert!(sys.contains("grok-4"), "{sys}");
+    assert!(sys.contains("gpt-5"), "{sys}");
     assert!(sys.contains("- \"spawn_agent\":"), "{sys}");
 
     handle.shutdown().await.unwrap();
@@ -1120,7 +1120,7 @@ async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         ))
         .with_tool_scope(explorer.tool_scope())
         .with_tools_config(cfg);

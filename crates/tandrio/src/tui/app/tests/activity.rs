@@ -2364,7 +2364,7 @@ async fn clipboard_and_tool_share_session_image_store() {
         shell::SessionWiring::new(protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     let tool_store = handle.image_store().expect("tool store");

@@ -15,6 +15,7 @@ use crate::config::{
     available_provider_count, catalog_is_implicit_only, load_process_catalog, resolve_model_token,
     write_model_thinking_level, write_skills_disabled, ConfigWriteError, FollowUpBehavior,
     ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
+    DEFAULT_BASE_URL,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -295,7 +296,7 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
         providers: vec![ProviderDefinition {
             route_name: "default".into(),
             api: ApiBackend::ChatCompletions,
-            base_url: "https://api.x.ai/v1".into(),
+            base_url: DEFAULT_BASE_URL.into(),
             auth: AuthScheme::None,
             api_key: None,
             headers: Vec::new(),

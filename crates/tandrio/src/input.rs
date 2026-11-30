@@ -234,11 +234,11 @@ mod tests {
             ParsedInput::Slash(SlashCommand::Model { id: None })
         ));
         assert!(matches!(
-            parse_input("/model grok-3"),
-            ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+            parse_input("/model gpt-5-mini"),
+            ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "gpt-5-mini"
         ));
         assert!(matches!(
-            parse_input("/model grok-3 extra"),
+            parse_input("/model gpt-5-mini extra"),
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/model",
                 usage: "/model [provider/id]"

@@ -30,7 +30,7 @@ fn cc_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 

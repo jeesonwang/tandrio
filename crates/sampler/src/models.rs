@@ -395,18 +395,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_grok_build_style_model_card() {
+    fn parses_camel_case_model_card() {
         let body = json!({
             "data": [{
                 "id": "catalog-entry-1",
-                "model": "grok-4",
+                "model": "gpt-5",
                 "contextWindow": 256000,
                 "maxCompletionTokens": 16384
             }]
         });
 
         assert_eq!(
-            parse_model_capabilities(&body, "grok-4"),
+            parse_model_capabilities(&body, "gpt-5"),
             Some(ModelCapabilities {
                 context_window: Some(256_000),
                 max_completion_tokens: Some(16_384),

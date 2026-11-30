@@ -36,7 +36,7 @@ fn base_items(args: &str) -> Vec<ConversationItem> {
 #[test]
 fn encode_matches_fixture() {
     let req = make_req(
-        "grok-4",
+        "gpt-5",
         base_items(r#"{"target_file":"a.rs"}"#),
         vec![ToolSpec {
             name: "read_file".into(),
@@ -57,7 +57,7 @@ fn encode_matches_fixture() {
 #[test]
 fn consecutive_tool_results_become_one_user_message() {
     let req = make_req(
-        "grok-4",
+        "gpt-5",
         vec![
             ConversationItem::assistant(
                 "",
@@ -111,7 +111,7 @@ fn illegal_arguments_become_empty_object_and_no_thinking() {
 #[test]
 fn system_reminder_encodes_as_wrapped_user() {
     let req = make_req(
-        "grok-4",
+        "gpt-5",
         vec![
             ConversationItem::system("sys"),
             ConversationItem::system_reminder("stop looping"),
@@ -132,7 +132,7 @@ fn system_reminder_encodes_as_wrapped_user() {
 #[test]
 fn prompt_cache_key_is_never_forwarded() {
     let got = encode_messages(
-        &make_req("grok-4", base_items("{}"), vec![]).with_prompt_cache_key("session-abc"),
+        &make_req("gpt-5", base_items("{}"), vec![]).with_prompt_cache_key("session-abc"),
     )
     .unwrap();
     assert!(got.get("prompt_cache_key").is_none());
@@ -141,7 +141,7 @@ fn prompt_cache_key_is_never_forwarded() {
 #[test]
 fn cache_control_marks_system_last_tool_and_conversation() {
     let req = make_req(
-        "grok-4",
+        "gpt-5",
         base_items(r#"{"target_file":"a.rs"}"#),
         vec![
             ToolSpec {
@@ -729,7 +729,7 @@ fn tool_spec() -> ToolSpec {
 #[test]
 fn tool_choice_none_encodes_as_type_none_object_when_tools_present() {
     let mut req = make_req(
-        "grok-4",
+        "gpt-5",
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -741,7 +741,7 @@ fn tool_choice_none_encodes_as_type_none_object_when_tools_present() {
 #[test]
 fn tool_choice_omitted_for_auto_or_empty_tools() {
     let auto = make_req(
-        "grok-4",
+        "gpt-5",
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -749,7 +749,7 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
     let body = encode_messages(&auto).unwrap();
     assert!(body.get("tool_choice").is_none());
 
-    let mut empty_tools = make_req("grok-4", vec![ConversationItem::user("hi")], vec![]);
+    let mut empty_tools = make_req("gpt-5", vec![ConversationItem::user("hi")], vec![]);
     empty_tools.tool_choice = ToolChoice::None;
     let body = encode_messages(&empty_tools).unwrap();
     assert!(body.get("tool_choice").is_none());

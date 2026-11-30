@@ -872,7 +872,7 @@ fn status_overlay_is_modal() {
 #[test]
 fn model_overlay_current_row_prefix() {
     let overlay = sample_model_overlay();
-    assert_eq!(overlay.current, "grok-4");
+    assert_eq!(overlay.current, "gpt-5");
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: overlay.current,
@@ -880,11 +880,11 @@ fn model_overlay_current_row_prefix() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Model"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "› grok-4"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "Grok 4"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "grok-3"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "› gpt-5"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "GPT-5"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "gpt-5-mini"), "{}", v.test_backend());
     assert!(
-        !buffer_has(&v, "› grok-3"),
+        !buffer_has(&v, "› gpt-5-mini"),
         "only the current model gets the › prefix\n{}",
         v.test_backend()
     );
@@ -1016,7 +1016,7 @@ fn model_overlay_enter_on_other_emits_model_id() {
     );
     assert!(matches!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(ref line)) if line == "/model grok-3"
+        Some(InputEvent::Line(ref line)) if line == "/model gpt-5-mini"
     ));
     assert!(
         v.overlays.model.is_some(),
@@ -1388,7 +1388,7 @@ fn delete_other_row_keeps_edit_session() {
 #[test]
 fn footer_shows_overlay_hints() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_model("grok-4");
+    v.set_model("gpt-5");
     v.set_permission_ask(Some(("bash", "echo")));
     let _ = v.draw();
     assert!(
@@ -1403,7 +1403,7 @@ fn footer_shows_overlay_hints() {
     v.handle_crossterm(key('/'));
     let _ = v.draw();
     assert!(
-        buffer_row(&v, footer_row(&v)).trim().is_empty() && buffer_has(&v, "grok-4"),
+        buffer_row(&v, footer_row(&v)).trim().is_empty() && buffer_has(&v, "gpt-5"),
         "{}",
         v.test_backend()
     );

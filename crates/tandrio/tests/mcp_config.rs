@@ -63,7 +63,7 @@ fn unused_sampler_config() -> SamplerConfig {
     SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
@@ -84,7 +84,7 @@ fn unused_sampler_config() -> SamplerConfig {
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
-            "grok-4",
+            "gpt-5",
             "https://example.invalid/v1",
         )
         .unwrap(),
@@ -146,7 +146,7 @@ fn wiring_from_toml(file: &str, cwd: &Path) -> SessionWiring {
     session_wiring_from_app_config(
         &cfg,
         cwd,
-        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "gpt-5"),
     )
     .unwrap()
 }
@@ -310,7 +310,7 @@ async fn no_config_status_is_empty_and_spawn_count_is_zero() {
     let wiring = session_wiring_from_app_config(
         &load_config(&empty_cli(), &key_env(), None).unwrap(),
         &cwd,
-        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "gpt-5"),
     )
     .unwrap();
     assert!(wiring.mcp_servers.is_empty());

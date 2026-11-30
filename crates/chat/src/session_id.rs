@@ -231,7 +231,7 @@ mod tests {
         assert!(super::list_session_paths(home.path()).unwrap().is_empty());
     }
     #[test]
-    fn format_time_ago_uses_grok_buckets() {
+    fn format_time_ago_uses_expected_buckets() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         assert_eq!(
             format_time_ago(now + Duration::from_secs(5), now),

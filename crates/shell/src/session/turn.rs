@@ -2281,7 +2281,7 @@ mod tests {
     }
 
     fn test_wiring() -> SessionWiring {
-        SessionWiring::new(scope(ApiBackend::ChatCompletions, "test", "grok-4"))
+        SessionWiring::new(scope(ApiBackend::ChatCompletions, "test", "gpt-5"))
     }
 
     fn completed_text(text: &str) -> ScriptedResponse {
@@ -3457,7 +3457,7 @@ mod tests {
             bridge,
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events,
             max_turns: Some(100),
@@ -3672,7 +3672,7 @@ mod tests {
             bridge: bridge2,
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir2.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx2,
             max_turns: Some(100),
@@ -3822,7 +3822,7 @@ mod tests {
             bridge: bridge3,
             permission: Arc::new(AtomicPermission::allow_all()),
             cwd: dir3.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx3,
             max_turns: Some(100),
@@ -3950,7 +3950,7 @@ mod tests {
             bridge: Arc::new(tools::ToolBridge::mvp()),
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx,
             max_turns: Some(100),
@@ -4283,7 +4283,7 @@ mod tests {
                 bridge: Arc::new(tools::ToolBridge::mvp()),
                 permission: Arc::new(AtomicPermission::allow_all()),
                 cwd: dir.path().to_path_buf(),
-                provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+                provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
                 policy: tools::SessionPolicy::default(),
                 events,
                 max_turns: Some(max_turns),
@@ -4465,7 +4465,7 @@ mod tests {
             bridge: Arc::new(tools::ToolBridge::mvp()),
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx,
             max_turns: Some(100),
@@ -4727,7 +4727,7 @@ mod tests {
             bridge: Arc::new(tools::ToolBridge::mvp()),
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx,
             max_turns: Some(100),
@@ -4863,7 +4863,7 @@ mod tests {
             bridge: Arc::new(tools::ToolBridge::mvp()),
             permission: Arc::new(AtomicPermission::deny_by_default()),
             cwd: dir.path().to_path_buf(),
-            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
             policy: tools::SessionPolicy::default(),
             events: ev_tx,
             max_turns: Some(100),

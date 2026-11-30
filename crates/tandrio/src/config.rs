@@ -26,8 +26,8 @@ use shell::{
 
 use crate::cli::Cli;
 
-const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
-const DEFAULT_MODEL: &str = "grok-4";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub(crate) const DEFAULT_MODEL: &str = "gpt-5";
 const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider default";
 
 #[derive(Debug, Clone)]
@@ -3356,9 +3356,9 @@ pub fn print_config_error(err: &ConfigError) {
     eprintln!("Example ~/.tandrio/config.toml:");
     eprintln!();
     eprintln!("    api = \"chat_completions\"");
-    eprintln!("    base_url = \"https://api.x.ai/v1\"");
+    eprintln!("    base_url = \"https://api.openai.com/v1\"");
     eprintln!("    api_key = \"...\"");
-    eprintln!("    model = \"grok-4\"");
+    eprintln!("    model = \"gpt-5\"");
     eprintln!("    context_window = 256000");
     eprintln!("    max_completion_tokens = 8192");
     eprintln!("    auto_compact_threshold_percent = 85");
@@ -3764,7 +3764,7 @@ task_log_session_limit_mib = 100
         let wiring = crate::session_wiring_from_app_config(
             &app_cfg,
             Path::new("/tmp"),
-            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .expect("session_wiring");
         assert!(!wiring.background_task_auto_wake);
@@ -3783,10 +3783,10 @@ task_log_session_limit_mib = 100
     fn write_follow_up_behavior_roundtrip_preserves_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+        std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
         write_follow_up_behavior(&path, FollowUpBehavior::Steer).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("model = \"grok-4\""));
+        assert!(text.contains("model = \"gpt-5\""));
         assert!(text.contains("follow_up_behavior = \"steer\""));
         write_follow_up_behavior(&path, FollowUpBehavior::Queue).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -3901,38 +3901,38 @@ high = "high"
         std::fs::write(
             &path,
             r#"
-model = "grok-4"
+model = "gpt-5"
 api_key = "k"
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = true
 thinking_level = "low"
 thinking_level_map = { low = "low", high = "high" }
 
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 reasoning = true
 thinking_level = "medium"
 thinking_level_map = { medium = "medium", high = "high" }
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "named"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = true
 thinking_level = "low"
 thinking_level_map = { low = "low", high = "high" }
 "#,
         )
         .unwrap();
-        write_model_thinking_level(&path, "default", "grok-4", protocol::ThinkingLevel::High)
+        write_model_thinking_level(&path, "default", "gpt-5", protocol::ThinkingLevel::High)
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let catalog = load_provider_catalog(Some(&text), "grok-4").unwrap();
+        let catalog = load_provider_catalog(Some(&text), "gpt-5").unwrap();
         let implicit = catalog
             .providers
             .iter()
@@ -3942,7 +3942,7 @@ thinking_level_map = { low = "low", high = "high" }
             implicit
                 .models
                 .iter()
-                .find(|model| model.id == "grok-4")
+                .find(|model| model.id == "gpt-5")
                 .unwrap()
                 .startup_thinking,
             Some(protocol::ThinkingLevel::High)
@@ -3951,7 +3951,7 @@ thinking_level_map = { low = "low", high = "high" }
             implicit
                 .models
                 .iter()
-                .find(|model| model.id == "grok-3")
+                .find(|model| model.id == "gpt-5-mini")
                 .unwrap()
                 .startup_thinking,
             Some(protocol::ThinkingLevel::Medium)
@@ -3959,7 +3959,7 @@ thinking_level_map = { low = "low", high = "high" }
         let named = catalog
             .providers
             .iter()
-            .find(|provider| provider.route_name == "xai")
+            .find(|provider| provider.route_name == "openai")
             .unwrap();
         assert_eq!(
             named.models[0].startup_thinking,
@@ -4085,10 +4085,10 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
     fn write_model_thinking_level_missing_row_leaves_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let original = "model = \"grok-4\"\n";
+        let original = "model = \"gpt-5\"\n";
         std::fs::write(&path, original).unwrap();
         let err =
-            write_model_thinking_level(&path, "default", "grok-4", protocol::ThinkingLevel::High)
+            write_model_thinking_level(&path, "default", "gpt-5", protocol::ThinkingLevel::High)
                 .unwrap_err();
         assert_eq!(err, ConfigWriteError::ModelNotInConfig);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -4114,21 +4114,21 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
         let cfg = load_config(
             &cli,
             &env,
-            Some("model = \"grok-4\"\nfollow_up_behavior = true\n"),
+            Some("model = \"gpt-5\"\nfollow_up_behavior = true\n"),
         )
         .expect("boolean follow_up_behavior must not fail config load");
         assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
         let cfg = load_config(
             &cli,
             &env,
-            Some("model = \"grok-4\"\nfollow_up_behavior = 1\n"),
+            Some("model = \"gpt-5\"\nfollow_up_behavior = 1\n"),
         )
         .expect("integer follow_up_behavior must not fail config load");
         assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
         let cfg = load_config(
             &cli,
             &env,
-            Some("model = \"grok-4\"\nfollow_up_behavior = \"steer\"\n"),
+            Some("model = \"gpt-5\"\nfollow_up_behavior = \"steer\"\n"),
         )
         .unwrap();
         assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
@@ -4198,12 +4198,12 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "model = \"grok-4\"\napi_key = \"secret\"\n").unwrap();
+        std::fs::write(&path, "model = \"gpt-5\"\napi_key = \"secret\"\n").unwrap();
         write_top_level_string(&path, "theme", "terminal").unwrap();
         write_top_level_string(&path, "run_edit_cards", "collapsed").unwrap();
         write_top_level_u8(&path, "auto_compact_threshold_percent", 90).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("model = \"grok-4\""));
+        assert!(text.contains("model = \"gpt-5\""));
         assert!(text.contains("api_key = \"secret\""));
         assert!(text.contains("theme = \"terminal\""));
         assert!(text.contains("run_edit_cards = \"collapsed\""));
@@ -4216,12 +4216,12 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
     fn settings_read_startup_model_defaults_and_rejects_bad_toml() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
-        assert_eq!(read_startup_model(&missing).unwrap(), "grok-4");
+        assert_eq!(read_startup_model(&missing).unwrap(), "gpt-5");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "api_key = \"x\"\n").unwrap();
-        assert_eq!(read_startup_model(&path).unwrap(), "grok-4");
-        std::fs::write(&path, "model = \"grok-3\"\n").unwrap();
-        assert_eq!(read_startup_model(&path).unwrap(), "grok-3");
+        assert_eq!(read_startup_model(&path).unwrap(), "gpt-5");
+        std::fs::write(&path, "model = \"gpt-5-mini\"\n").unwrap();
+        assert_eq!(read_startup_model(&path).unwrap(), "gpt-5-mini");
         std::fs::write(&path, "model = [\n").unwrap();
         assert_eq!(
             read_startup_model(&path),
@@ -4230,22 +4230,22 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
     }
 
     fn expect_catalog(text: &str) -> ProviderCatalog {
-        load_provider_catalog(Some(text), "grok-4").expect("provider catalog")
+        load_provider_catalog(Some(text), "gpt-5").expect("provider catalog")
     }
 
     #[test]
     fn provider_catalog_without_models_array_synthesizes_startup_model() {
-        let catalog = load_provider_catalog(Some("auth_scheme = \"none\"\n"), "grok-4.7").unwrap();
+        let catalog = load_provider_catalog(Some("auth_scheme = \"none\"\n"), "gpt-5.1").unwrap();
         assert_eq!(catalog.providers.len(), 1);
         let provider = &catalog.providers[0];
         assert_eq!(provider.route_name, "default");
         assert_eq!(provider.api, ApiBackend::ChatCompletions);
-        assert_eq!(provider.base_url, "https://api.x.ai/v1");
+        assert_eq!(provider.base_url, "https://api.openai.com/v1");
         assert_eq!(provider.auth, AuthScheme::None);
         assert_eq!(provider.models.len(), 1);
         let model = &provider.models[0];
-        assert_eq!(model.id, "grok-4.7");
-        assert_eq!(model.name, "grok-4.7");
+        assert_eq!(model.id, "gpt-5.1");
+        assert_eq!(model.name, "gpt-5.1");
         assert!(model.context_window.is_none());
         assert!(model.max_completion_tokens.is_none());
         assert!(model.accepts_images);
@@ -4263,17 +4263,17 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
     fn provider_catalog_selection_keys_do_not_synthesize_default() {
         let catalog = expect_catalog(
             r#"
-provider = "xai"
-model = "grok-4"
+provider = "openai"
+model = "gpt-5"
 default_thinking_level = "low"
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "named"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         assert_eq!(
@@ -4282,7 +4282,7 @@ id = "grok-4"
                 .iter()
                 .map(|provider| provider.route_name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["xai"]
+            vec!["openai"]
         );
         assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Low);
         assert!(catalog.warnings.is_empty());
@@ -4297,12 +4297,12 @@ base_url = "https://top.example/v1"
 api_key = "top-key"
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "named"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
             "startup-model",
@@ -4316,7 +4316,7 @@ id = "grok-4"
         assert_eq!(catalog.providers[0].models[0].id, "startup-model");
         assert!(catalog.providers[0].models[0].accepts_images);
         assert!(!catalog.providers[0].models[0].reasoning);
-        assert_eq!(catalog.providers[1].route_name, "xai");
+        assert_eq!(catalog.providers[1].route_name, "openai");
         assert_eq!(catalog.providers[1].api_key.as_deref(), Some("named"));
     }
 
@@ -4326,7 +4326,7 @@ id = "grok-4"
             r#"
 [[providers]]
 id = "default"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "nope"
 
 [[providers.models]]
@@ -4345,19 +4345,19 @@ id = "hidden"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = true
 "#,
         );
         assert!(catalog
             .providers
             .iter()
-            .all(|provider| provider.models.iter().all(|model| model.id != "grok-4")));
+            .all(|provider| provider.models.iter().all(|model| model.id != "gpt-5")));
         assert!(catalog
             .warnings
             .iter()
@@ -4369,12 +4369,12 @@ reasoning = true
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         assert_eq!(catalog.providers.len(), 1);
@@ -4424,14 +4424,14 @@ id = "grok-4"
                 Some(
                     r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
                 ),
-                "grok-4",
+                "gpt-5",
             )
             .unwrap()
         });
@@ -4451,7 +4451,7 @@ id = "grok-4"
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[[providers]]\nid = \"xai\"\napi_key = \"secret\"\n").unwrap();
+        std::fs::write(&path, "[[providers]]\nid = \"openai\"\napi_key = \"secret\"\n").unwrap();
         write_top_level_string(&path, "theme", "terminal").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("theme = \"terminal\""));
@@ -4463,7 +4463,7 @@ id = "grok-4"
     #[test]
     fn provider_catalog_tandrio_api_key_fills_implicit_default() {
         let catalog = with_provider_catalog_env("TANDRIO_API_KEY", "env-secret", || {
-            load_provider_catalog(None, "grok-4").unwrap()
+            load_provider_catalog(None, "gpt-5").unwrap()
         });
         assert_eq!(catalog.providers.len(), 1);
         assert_eq!(catalog.providers[0].route_name, "default");
@@ -4476,13 +4476,13 @@ id = "grok-4"
             expect_catalog(
                 r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "inline"
 api_key_env = "TANDRIO_TEST_PROVIDER_KEY"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             )
         });
@@ -4494,15 +4494,15 @@ id = "grok-4"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://first.example/v1"
 api_key = "first"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://second.example/v1"
 api_key = "second"
 
@@ -4514,7 +4514,7 @@ id = "other"
         assert_eq!(catalog.providers[0].base_url, "https://first.example/v1");
         assert_eq!(
             catalog.warnings,
-            vec!["duplicate provider id: xai".to_string()]
+            vec!["duplicate provider id: openai".to_string()]
         );
     }
 
@@ -4523,17 +4523,17 @@ id = "other"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 name = "First"
 context_window = 10
 
 [[providers.models]]
-id = " grok-4 "
+id = " gpt-5 "
 name = "Second"
 "#,
         );
@@ -4542,7 +4542,7 @@ name = "Second"
         assert!(catalog.providers[0].models[0].context_window.is_none());
         assert_eq!(
             catalog.warnings,
-            vec!["duplicate model id: xai/grok-4".to_string()]
+            vec!["duplicate model id: openai/gpt-5".to_string()]
         );
     }
 
@@ -4551,12 +4551,12 @@ name = "Second"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["audio", "image", "text"]
 reasoning = true
 thinking_level = "HIGH"
@@ -4596,13 +4596,13 @@ thinking_level_map = { low = "l", turbo = "t", high = "h" }
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
-name = "Grok 4"
+id = "gpt-5"
+name = "GPT-5"
 reasoning = true
 thinking_level = "high"
 
@@ -4614,7 +4614,7 @@ xhigh = "xhigh"
 "#,
         );
         let model = &catalog.providers[0].models[0];
-        assert_eq!(model.name, "Grok 4");
+        assert_eq!(model.name, "GPT-5");
         assert!(model.reasoning);
         assert_eq!(model.startup_thinking, Some(protocol::ThinkingLevel::High));
         assert_eq!(model.thinking_map.len(), 4);
@@ -4626,12 +4626,12 @@ xhigh = "xhigh"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = true
 thinking_level_map = { low = "l", high = "" }
 "#,
@@ -4651,12 +4651,12 @@ thinking_level_map = { low = "l", high = "" }
 default_thinking_level = "max"
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = true
 thinking_level = "max"
 thinking_level_map = { low = "l", high = "h" }
@@ -4697,12 +4697,12 @@ auth_scheme = "none"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 reasoning = false
 thinking_level = "high"
 thinking_level_map = { high = "h" }
@@ -4720,7 +4720,7 @@ thinking_level_map = { high = "h" }
 
     #[test]
     fn provider_catalog_invalid_toml_fails_file() {
-        let err = load_provider_catalog(Some("[[providers]\n"), "grok-4").unwrap_err();
+        let err = load_provider_catalog(Some("[[providers]\n"), "gpt-5").unwrap_err();
         assert_eq!(err, ConfigError::InvalidToml);
     }
 
@@ -4746,7 +4746,7 @@ base_url = "https://ok.example/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         let bad = catalog
@@ -4776,7 +4776,7 @@ id = ""
 
 [[providers]]
 id = "a/b"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
@@ -4784,7 +4784,7 @@ id = "m"
 
 [[providers]]
 id = "has space"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
@@ -4793,7 +4793,7 @@ id = "m"
 [[providers]]
 id = "bad-api"
 api = "nope"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
@@ -4809,14 +4809,14 @@ id = "m"
 
 [[providers]]
 id = "no-key"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 
 [[providers.models]]
 id = "m"
 
 [[providers]]
 id = "bad-header"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 env_http_headers = { "x-token" = "TANDRIO_TEST_PROVIDER_MISSING_HEADER" }
 
@@ -4837,11 +4837,11 @@ input = ["image"]
 
 [[providers]]
 id = "ok"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         assert_eq!(
@@ -4893,9 +4893,9 @@ id = "grok-4"
         let catalog = expect_catalog(
             r#"
 [[providers]]
-id = "xai"
+id = "openai"
 api = "nope"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
@@ -4916,7 +4916,7 @@ id = "m"
 auth_scheme = "none"
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 
 [[models]]
 id = "text-only"
@@ -4935,17 +4935,17 @@ context_window = 1000
 auth_scheme = "none"
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "k"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         assert_eq!(catalog.providers[0].route_name, "default");
         assert!(catalog.providers[0].models[0].context_window.is_none());
-        assert_eq!(catalog.providers[1].route_name, "xai");
+        assert_eq!(catalog.providers[1].route_name, "openai");
     }
 
     #[test]
@@ -4994,19 +4994,19 @@ thinking_level_map = { low = "L", high = "H" }
             Some(
                 r#"
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["text"]
 "#,
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.route_name, "openai");
+        assert_eq!(cfg.model, "gpt-5");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
         assert!(!cfg.accepts_images);
 
@@ -5023,12 +5023,12 @@ id = "top-model"
 input = ["text"]
 
 [[providers]]
-id = "xai"
-base_url = "https://api.x.ai/v1"
+id = "openai"
+base_url = "https://api.openai.com/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["image"]
 reasoning = true
 thinking_level = "max"
@@ -5053,7 +5053,7 @@ thinking_level_map = { max = "max" }
             .catalog
             .providers
             .iter()
-            .any(|provider| provider.route_name == "xai"));
+            .any(|provider| provider.route_name == "openai"));
         let implicit = cfg
             .catalog
             .providers
@@ -5171,24 +5171,24 @@ thinking_level_map = { max = "max" }
             Some(
                 r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["text"]
 "#,
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.route_name, "openai");
+        assert_eq!(cfg.model, "gpt-5");
         assert_eq!(cfg.base_url, "https://named.example/v1");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
         assert!(!cfg.accepts_images);
         assert!(cfg.endpoint_override_notice.is_none());
-        assert_ne!(cfg.base_url, "https://api.x.ai/v1");
+        assert_ne!(cfg.base_url, "https://api.openai.com/v1");
     }
 
     #[test]
@@ -5198,10 +5198,10 @@ input = ["text"]
             &EnvSnapshot::default(),
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 
 [[providers]]
-id = "xai"
+id = "openai"
 api = "messages"
 base_url = "https://named.example/v1"
 api_key = "named-key"
@@ -5214,7 +5214,7 @@ models_inherit_request_config = true
 include_stream_options = false
 
 [[providers.models]]
-id = "grok-named"
+id = "gpt-named"
 input = ["text"]
 context_window = 1111
 max_completion_tokens = 222
@@ -5225,12 +5225,12 @@ thinking_level_map = { low = "L", high = "H" }
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.api, ApiBackend::Messages);
         assert_eq!(cfg.auth, AuthScheme::Bearer);
         assert_eq!(cfg.base_url, "https://named.example/v1");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
-        assert_eq!(cfg.model, "grok-named");
+        assert_eq!(cfg.model, "gpt-named");
         assert_eq!(
             cfg.headers,
             vec![("x-tenant".to_string(), "acme".to_string())]
@@ -5285,7 +5285,7 @@ thinking_level = "low"
 thinking_level_map = { low = "L" }
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5314,7 +5314,7 @@ id = "named-model"
             .catalog
             .providers
             .iter()
-            .any(|provider| provider.route_name == "xai"));
+            .any(|provider| provider.route_name == "openai"));
     }
 
     #[test]
@@ -5328,7 +5328,7 @@ base_url = "https://gone.example/v1"
 id = "m"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5353,12 +5353,12 @@ base_url = "https://gone.example/v1"
 id = "m"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#;
         let err = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap_err();
         assert_eq!(err.to_string(), "unknown model: gone");
@@ -5372,54 +5372,54 @@ id = "grok-4"
             Some(
                 r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
         )
         .unwrap_err();
         assert!(matches!(err, ConfigError::MissingApiKey), "{err}");
-        assert!(!err.to_string().contains("api.x.ai"));
+        assert!(!err.to_string().contains("api.openai.com"));
     }
 
     #[test]
     fn resolve_model_token_named_windows_ignore_top_level() {
         let file = r#"
-provider = "xai"
+provider = "openai"
 context_window = 99999
 max_completion_tokens = 111
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 context_window = 3333
 "#;
         let cfg = load_config(&settings_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.context_window, 3333);
         assert!(cfg.context_window_overridden);
         assert_eq!(cfg.max_completion_tokens, DEFAULT_MAX_COMPLETION_TOKENS);
         assert!(!cfg.max_completion_tokens_overridden);
 
         let file = r#"
-provider = "xai"
+provider = "openai"
 context_window = 99999
 max_completion_tokens = 111
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#;
         let cfg = load_config(&settings_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
         assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
@@ -5445,10 +5445,10 @@ context_window = 4242
 max_completion_tokens = 100
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 context_window = 50
 
 [[providers]]
@@ -5466,17 +5466,17 @@ id = "plain"
             .iter()
             .find(|provider| provider.route_name == "default")
             .unwrap();
-        let grok4 = implicit
+        let gpt5 = implicit
             .models
             .iter()
-            .find(|model| model.id == "grok-4")
+            .find(|model| model.id == "gpt-5")
             .unwrap();
         let named = catalog
             .providers
             .iter()
             .find(|provider| provider.route_name == "named")
             .unwrap();
-        assert!(grok4.context_window.is_none());
+        assert!(gpt5.context_window.is_none());
         assert!(named.models[0].context_window.is_none());
         assert_eq!(catalog.implicit_context_window, Some(4242));
         assert_eq!(catalog.implicit_max_completion_tokens, Some(100));
@@ -5494,8 +5494,8 @@ id = "plain"
                 route.endpoint.max_completion_tokens_overridden,
             )
         };
-        assert_eq!(window("default", "grok-4"), (4242, true, 100, true));
-        assert_eq!(window("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(window("default", "gpt-5"), (4242, true, 100, true));
+        assert_eq!(window("default", "gpt-5-mini"), (50, true, 100, true));
         assert_eq!(
             window("named", "plain"),
             (
@@ -5513,7 +5513,7 @@ id = "plain"
         let wiring = crate::session_wiring_from_app_config(
             &cfg,
             dir.path(),
-            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .unwrap();
         let startup = |route_name: &str, model_id: &str| {
@@ -5529,8 +5529,8 @@ id = "plain"
                 route.endpoint.max_completion_tokens_overridden,
             )
         };
-        assert_eq!(startup("default", "grok-4"), (7, true, 100, true));
-        assert_eq!(startup("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(startup("default", "gpt-5"), (7, true, 100, true));
+        assert_eq!(startup("default", "gpt-5-mini"), (50, true, 100, true));
         assert_eq!(
             startup("named", "plain"),
             (
@@ -5549,7 +5549,7 @@ context_window = 0
 max_completion_tokens = 0
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
             &settings_cli(),
@@ -5578,11 +5578,11 @@ id = "grok-4"
             &EnvSnapshot::default(),
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 default_thinking_level = "medium"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5600,7 +5600,7 @@ thinking_level_map = { low = "L" }
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.model, "thinker");
         assert_eq!(cfg.thinking_level, Some(ThinkingLevel::High));
         assert_eq!(
@@ -5618,11 +5618,11 @@ thinking_level_map = { low = "L" }
             &EnvSnapshot::default(),
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 default_thinking_level = "high"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5635,7 +5635,7 @@ thinking_level_map = { high = "H" }
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.model, "plain");
         assert!(!cfg.reasoning);
         assert!(cfg.thinking_level.is_none());
@@ -5649,12 +5649,12 @@ thinking_level_map = { high = "H" }
             &EnvSnapshot::default(),
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 model = "Qwen/Qwen3-32B"
 
 [[providers]]
-id = "xai"
-base_url = "https://xai.example/v1"
+id = "openai"
+base_url = "https://openai.example/v1"
 api_key = "x"
 
 [[providers.models]]
@@ -5671,24 +5671,24 @@ id = "Qwen3-32B"
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.model, "Qwen/Qwen3-32B");
-        assert_eq!(cfg.base_url, "https://xai.example/v1");
+        assert_eq!(cfg.base_url, "https://openai.example/v1");
     }
 
     #[test]
     fn resolve_model_token_cli_and_env_model_override_file_keys() {
         let file = r#"
-provider = "xai"
-model = "grok-4"
+provider = "openai"
+model = "gpt-5"
 
 [[providers]]
-id = "xai"
-base_url = "https://xai.example/v1"
+id = "openai"
+base_url = "https://openai.example/v1"
 api_key = "x"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 
 [[providers]]
 id = "Qwen"
@@ -5756,14 +5756,14 @@ id = "shared"
             Some(
                 r#"
 auth_scheme = "none"
-model = "default/grok-custom"
+model = "default/gpt-custom"
 "#,
             ),
         )
         .unwrap();
-        assert_eq!(cfg.model, "grok-custom");
+        assert_eq!(cfg.model, "gpt-custom");
         assert_eq!(cfg.route_name, "default");
-        assert_eq!(cfg.catalog.providers[0].models[0].id, "grok-custom");
+        assert_eq!(cfg.catalog.providers[0].models[0].id, "gpt-custom");
 
         let cfg = load_config(
             &settings_cli(),
@@ -5809,11 +5809,11 @@ id = "Qwen3-32B"
 api_key = "file-key"
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["text"]
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5824,7 +5824,7 @@ id = "from-named"
         )
         .unwrap();
         assert_eq!(cfg.route_name, "default");
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.model, "gpt-5");
         assert!(!cfg.accepts_images);
         assert_eq!(cfg.api_key.as_deref(), Some("file-key"));
         assert_ne!(cfg.base_url, "https://named.example/v1");
@@ -5841,7 +5841,7 @@ id = "from-default"
 input = ["text"]
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5852,11 +5852,11 @@ id = "from-named"
         )
         .unwrap();
         assert_eq!(cfg.route_name, "default");
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.model, "gpt-5");
         assert!(cfg.accepts_images);
         assert!(cfg.catalog.providers.iter().any(|provider| {
             provider.route_name == "default"
-                && provider.models.iter().all(|model| model.id != "grok-4")
+                && provider.models.iter().all(|model| model.id != "gpt-5")
                 && provider
                     .models
                     .iter()
@@ -5872,7 +5872,7 @@ id = "from-named"
             Some(
                 r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
@@ -5893,7 +5893,7 @@ id = "other-model"
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.model, "first");
         assert_eq!(cfg.base_url, "https://named.example/v1");
     }
@@ -5916,12 +5916,12 @@ model = "top"
 id = "top"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
         )
@@ -5933,7 +5933,7 @@ id = "grok-4"
             .catalog
             .providers
             .iter()
-            .find(|provider| provider.route_name == "xai")
+            .find(|provider| provider.route_name == "openai")
             .unwrap();
         assert_eq!(named.api_key.as_deref(), Some("named-key"));
         assert!(cfg.endpoint_override_notice.is_none());
@@ -5950,20 +5950,20 @@ id = "grok-4"
             &env,
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
         assert!(cfg
             .catalog
@@ -5985,27 +5985,27 @@ id = "grok-4"
             &env,
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
             ),
         )
         .unwrap();
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.base_url, "https://named.example/v1");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
         let named = cfg
             .catalog
             .providers
             .iter()
-            .find(|provider| provider.route_name == "xai")
+            .find(|provider| provider.route_name == "openai")
             .unwrap();
         assert_eq!(named.base_url, "https://named.example/v1");
         let implicit = cfg
@@ -6036,15 +6036,15 @@ id = "grok-4"
             &env,
             Some(
                 r#"
-provider = "xai"
+provider = "openai"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 input = ["text"]
 "#,
             ),
@@ -6054,7 +6054,7 @@ input = ["text"]
             .catalog
             .providers
             .iter()
-            .find(|provider| provider.route_name == "xai")
+            .find(|provider| provider.route_name == "openai")
             .unwrap();
         assert_eq!(named.base_url, "https://named.example/v1");
         assert_eq!(named.api, ApiBackend::ChatCompletions);
@@ -6067,11 +6067,11 @@ input = ["text"]
             .unwrap();
         assert_eq!(implicit.base_url, "https://override.example/v1");
         assert_eq!(implicit.api, ApiBackend::Messages);
-        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.base_url, "https://named.example/v1");
         assert_eq!(cfg.api, ApiBackend::ChatCompletions);
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
-        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.model, "gpt-5");
         assert!(!cfg.accepts_images);
         assert_eq!(
             cfg.endpoint_override_notice,
@@ -6092,18 +6092,18 @@ base_url = "https://file.example/v1"
 api_key = "file-key"
 
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#;
         let catalog = load_process_catalog(Some(text), &cli, &env).unwrap();
         let implicit = catalog
@@ -6118,11 +6118,11 @@ id = "grok-4"
             .iter()
             .map(|model| model.id.as_str())
             .collect();
-        assert_eq!(ids, ["grok-4", "grok-3"]);
+        assert_eq!(ids, ["gpt-5", "gpt-5-mini"]);
         let named = catalog
             .providers
             .iter()
-            .find(|provider| provider.route_name == "xai")
+            .find(|provider| provider.route_name == "openai")
             .unwrap();
         assert_eq!(named.base_url, "https://named.example/v1");
         assert_eq!(named.api_key.as_deref(), Some("named-key"));
@@ -6183,7 +6183,7 @@ id = "grok-4"
             Some(
                 r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "k"
 env_http_headers = { "x-token" = "TANDRIO_TEST_UNSET_ROUTE_HEADER" }

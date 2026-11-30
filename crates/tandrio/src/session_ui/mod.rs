@@ -1179,7 +1179,7 @@ mod tests {
             providers: vec![ProviderDefinition {
                 route_name: "default".into(),
                 api: ApiBackend::ChatCompletions,
-                base_url: "https://api.x.ai/v1".into(),
+                base_url: "https://api.openai.com/v1".into(),
                 auth: AuthScheme::None,
                 api_key: None,
                 headers: Vec::new(),
@@ -1213,7 +1213,7 @@ mod tests {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         ));
         RouteMemory::from_wiring(&wiring, &unused_sampler_config())
     }
@@ -1264,19 +1264,19 @@ mod tests {
             home.path(),
             r#"
 api_key = "test-key"
-model = "grok-4"
+model = "gpt-5"
 "#,
         );
-        let mut catalog = fallback_catalog("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
         );
-        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
+        assert_eq!(catalog_model_ids(&catalog), ["gpt-5"]);
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
 
         std::fs::write(
@@ -1284,23 +1284,23 @@ model = "grok-4"
             r#"
 api_key = "test-key"
 [[models]]
-id = "grok-4"
-name = "Grok 4"
+id = "gpt-5"
+name = "GPT-5"
 
 [[models]]
-id = "grok-3"
-name = "Grok 3"
+id = "gpt-5-mini"
+name = "GPT-5 Mini"
 "#,
         )
         .unwrap();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
         );
-        assert_eq!(catalog_model_ids(&catalog), ["grok-4", "grok-3"]);
+        assert_eq!(catalog_model_ids(&catalog), ["gpt-5", "gpt-5-mini"]);
         assert!(
             view.toasts.is_empty(),
             "successful reload without duplicates must not toast: {:?}",
@@ -1363,8 +1363,8 @@ name = "Grok 3"
     #[tokio::test]
     async fn model_unknown_id_toasts_unknown_model() {
         let (handle, _cmd_rx) = dummy_session_handle();
-        let mut catalog = fallback_catalog("grok-4");
-        let mut status = sample_status("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut status = sample_status("gpt-5");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
@@ -1383,7 +1383,7 @@ name = "Grok 3"
         )
         .await;
         assert_eq!(view.toasts, vec!["unknown model".to_string()]);
-        assert_eq!(status.model, "grok-4");
+        assert_eq!(status.model, "gpt-5");
         assert!(view.model.is_none());
     }
 
@@ -1391,10 +1391,10 @@ name = "Grok 3"
     async fn model_busy_toasts_busy() {
         let (handle, _cmd_rx) = dummy_session_handle();
         let mut catalog = provider_catalog(vec![
-            bare_model("grok-4", "grok-4", None, None),
-            bare_model("grok-3", "grok-3", None, None),
+            bare_model("gpt-5", "gpt-5", None, None),
+            bare_model("gpt-5-mini", "gpt-5-mini", None, None),
         ]);
-        let mut status = sample_status("grok-4");
+        let mut status = sample_status("gpt-5");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView {
@@ -1404,7 +1404,7 @@ name = "Grok 3"
         };
         handle_model_command(
             &handle,
-            Some("grok-3".into()),
+            Some("gpt-5-mini".into()),
             &queue,
             &None,
             &None,
@@ -1417,7 +1417,7 @@ name = "Grok 3"
         )
         .await;
         assert_eq!(view.toasts, vec!["busy".to_string()]);
-        assert_eq!(status.model, "grok-4");
+        assert_eq!(status.model, "gpt-5");
         assert!(view.model.is_none());
     }
 
@@ -1425,16 +1425,16 @@ name = "Grok 3"
     fn model_missing_catalog_is_current_only_no_toast() {
         let home = tempfile::tempdir().unwrap();
         let path = crate::config::config_path(home.path());
-        let mut catalog = fallback_catalog("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
         );
-        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
+        assert_eq!(catalog_model_ids(&catalog), ["gpt-5"]);
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
     }
 
@@ -1446,16 +1446,16 @@ name = "Grok 3"
             r#"
 api_key = "test-key"
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 "#,
         );
         let mut catalog = fallback_catalog("placeholder");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
@@ -1466,7 +1466,7 @@ id = "grok-3"
         let mut view = ModelProbe::hosted();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
@@ -1487,26 +1487,26 @@ id = "grok-3"
             r#"
 api_key = "test-key"
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 [[models]]
-id = "grok-4"
-name = "Grok 4 last"
+id = "gpt-5"
+name = "GPT-5 last"
 "#,
         );
-        let mut catalog = fallback_catalog("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(
             Some(path.as_path()),
-            "grok-4",
+            "gpt-5",
             &mut catalog,
             &crate::config::ProcessEndpointInputs::default(),
             &mut view,
         );
-        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
-        assert_eq!(catalog.providers[0].models[0].name, "Grok 4 last");
+        assert_eq!(catalog_model_ids(&catalog), ["gpt-5"]);
+        assert_eq!(catalog.providers[0].models[0].name, "GPT-5 last");
         assert_eq!(
             view.toasts,
-            vec!["duplicate model id: default/grok-4".to_string()]
+            vec!["duplicate model id: default/gpt-5".to_string()]
         );
     }
 
@@ -1527,12 +1527,12 @@ name = "Grok 4 last"
         assert_eq!(entries[0].provider, "xisoft");
         assert_eq!(entries[0].name, "Qwen3.6 35B A3B");
 
-        let implicit = provider_catalog(vec![bare_model("grok-4", "Grok 4", None, None)]);
-        let (current, entries) = model_overlay_from(&implicit, "default", "grok-4");
-        assert_eq!(current, "grok-4");
-        assert_eq!(entries[0].model_id, "grok-4");
+        let implicit = provider_catalog(vec![bare_model("gpt-5", "GPT-5", None, None)]);
+        let (current, entries) = model_overlay_from(&implicit, "default", "gpt-5");
+        assert_eq!(current, "gpt-5");
+        assert_eq!(entries[0].model_id, "gpt-5");
         assert!(entries[0].provider.is_empty());
-        assert_eq!(entries[0].name, "Grok 4");
+        assert_eq!(entries[0].name, "GPT-5");
     }
 
     #[tokio::test]
@@ -1647,23 +1647,23 @@ name = "Grok 4 last"
                 } = cmd
                 {
                     assert_eq!(route_name, "default");
-                    assert_eq!(model_id, "grok-3");
+                    assert_eq!(model_id, "gpt-5-mini");
                     let _ = respond_to.send(Ok(()));
                 }
             }
         });
         let mut catalog = provider_catalog(vec![
-            bare_model("grok-4", "Grok 4", Some(256_000), Some(8192)),
-            bare_model("grok-3", "Grok 3", Some(128_000), Some(4096)),
+            bare_model("gpt-5", "GPT-5", Some(256_000), Some(8192)),
+            bare_model("gpt-5-mini", "GPT-5 Mini", Some(128_000), Some(4096)),
         ]);
-        let mut status = sample_status("grok-4");
+        let mut status = sample_status("gpt-5");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
-        view.overlay = Some(model_overlay_from(&catalog, "default", "grok-4"));
+        view.overlay = Some(model_overlay_from(&catalog, "default", "gpt-5"));
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
-            Some("grok-3".into()),
+            Some("gpt-5-mini".into()),
             &queue,
             &None,
             &None,
@@ -1675,9 +1675,9 @@ name = "Grok 4 last"
             &mut view,
         )
         .await;
-        assert_eq!(status.model, "grok-3");
+        assert_eq!(status.model, "gpt-5-mini");
         assert_eq!(status.context_window, 128_000);
-        assert_eq!(view.model.as_deref(), Some("grok-3"));
+        assert_eq!(view.model.as_deref(), Some("gpt-5-mini"));
         assert_eq!(view.context_window, Some(128_000));
         assert!(view.overlay.is_none(), "successful switch closes the card");
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
@@ -1694,21 +1694,21 @@ name = "Grok 4 last"
             }
         });
         let mut catalog = provider_catalog(vec![
-            bare_model("grok-4", "grok-4", Some(50_000), Some(1000)),
-            bare_model("grok-3", "grok-3", Some(40_000), Some(900)),
+            bare_model("gpt-5", "gpt-5", Some(50_000), Some(1000)),
+            bare_model("gpt-5-mini", "gpt-5-mini", Some(40_000), Some(900)),
         ]);
-        let current = windowed_route("grok-4", 111_000, 2222);
-        let other = windowed_route("grok-3", 77_000, 3333);
+        let current = windowed_route("gpt-5", 111_000, 2222);
+        let other = windowed_route("gpt-5-mini", 77_000, 3333);
         let mut memory = bare_route_memory();
         memory.set_routes(vec![current, other], protocol::ThinkingLevel::Medium);
-        let mut status = sample_status("grok-4");
+        let mut status = sample_status("gpt-5");
         status.context_window = 1;
         status.max_completion_tokens = 1;
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
-            Some("grok-4".into()),
+            Some("gpt-5".into()),
             &queue,
             &None,
             &None,
@@ -1723,11 +1723,11 @@ name = "Grok 4 last"
         assert_eq!(status.context_window, 111_000);
         assert_eq!(status.max_completion_tokens, 2222);
         assert_eq!(view.context_window, Some(111_000));
-        assert_eq!(status.model, "grok-4");
+        assert_eq!(status.model, "gpt-5");
 
         handle_model_command(
             &handle,
-            Some("grok-3".into()),
+            Some("gpt-5-mini".into()),
             &queue,
             &None,
             &None,
@@ -1755,25 +1755,25 @@ name = "Grok 4 last"
                 }
             }
         });
-        let mut current = windowed_route("grok-4", 111_000, 2222);
+        let mut current = windowed_route("gpt-5", 111_000, 2222);
         current.reasoning = true;
         current
             .thinking_map
             .insert(ThinkingLevel::Low, "low-wire".into());
         let mut memory = bare_route_memory();
         memory.set_routes(vec![current], ThinkingLevel::Medium);
-        let mut status = sample_status("grok-4");
+        let mut status = sample_status("gpt-5");
         status.reasoning = true;
         status.thinking = Some(ThinkingLevel::Medium);
         status
             .thinking_map
             .insert(ThinkingLevel::Medium, "med-wire".into());
-        let mut catalog = provider_catalog(vec![bare_model("grok-4", "grok-4", None, None)]);
+        let mut catalog = provider_catalog(vec![bare_model("gpt-5", "gpt-5", None, None)]);
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
-            Some("grok-4".into()),
+            Some("gpt-5".into()),
             &queue,
             &None,
             &None,
@@ -1790,13 +1790,13 @@ name = "Grok 4 last"
         assert!(!status.thinking_map.contains_key(&ThinkingLevel::Medium));
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
 
-        let mut off = windowed_route("grok-4", 111_000, 2222);
+        let mut off = windowed_route("gpt-5", 111_000, 2222);
         off.endpoint.base_url = "https://other.example/v1".into();
         off.reasoning = false;
         memory.set_routes(vec![off], ThinkingLevel::Medium);
         handle_model_command(
             &handle,
-            Some("grok-4".into()),
+            Some("gpt-5".into()),
             &queue,
             &None,
             &None,
@@ -1811,7 +1811,7 @@ name = "Grok 4 last"
         assert_eq!(status.thinking, None);
         assert!(!status.reasoning);
 
-        let mut map_only = windowed_route("grok-4", 111_000, 2222);
+        let mut map_only = windowed_route("gpt-5", 111_000, 2222);
         map_only.endpoint.base_url = "https://other.example/v1".into();
         map_only.reasoning = true;
         map_only
@@ -1834,7 +1834,7 @@ name = "Grok 4 last"
             .insert(ThinkingLevel::Low, "low-wire".into());
         handle_model_command(
             &handle,
-            Some("grok-4".into()),
+            Some("gpt-5".into()),
             &queue,
             &None,
             &None,
@@ -1865,9 +1865,9 @@ name = "Grok 4 last"
             r#"
 api_key = "test-key"
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 context_window = 9000
 "#,
         );
@@ -1886,10 +1886,10 @@ context_window = 9000
             }
         });
         let mut memory = bare_route_memory();
-        memory.startup = windowed_route("grok-4", 111_000, 2222);
+        memory.startup = windowed_route("gpt-5", 111_000, 2222);
         memory.endpoint_inputs.cli_context_window = Some(111_000);
-        let mut catalog = fallback_catalog("grok-4");
-        let mut status = sample_status("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut status = sample_status("gpt-5");
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
         handle_model_command(
@@ -1907,22 +1907,22 @@ context_window = 9000
         )
         .await;
         let routes = seen.lock().expect("routes").clone();
-        let grok4 = routes
+        let gpt5 = routes
             .iter()
-            .find(|route| route.model_id == "grok-4")
+            .find(|route| route.model_id == "gpt-5")
             .expect("startup model");
-        let grok3 = routes
+        let gpt5_mini = routes
             .iter()
-            .find(|route| route.model_id == "grok-3")
+            .find(|route| route.model_id == "gpt-5-mini")
             .expect("other model");
-        assert_eq!(grok4.endpoint.context_window, 111_000);
-        assert!(grok4.endpoint.context_window_overridden);
-        assert_eq!(grok4.endpoint.max_completion_tokens, 8_192);
-        assert!(!grok4.endpoint.max_completion_tokens_overridden);
-        assert_eq!(grok3.endpoint.context_window, 9_000);
-        assert!(grok3.endpoint.context_window_overridden);
-        assert_eq!(grok3.endpoint.max_completion_tokens, 8_192);
-        assert!(!grok3.endpoint.max_completion_tokens_overridden);
+        assert_eq!(gpt5.endpoint.context_window, 111_000);
+        assert!(gpt5.endpoint.context_window_overridden);
+        assert_eq!(gpt5.endpoint.max_completion_tokens, 8_192);
+        assert!(!gpt5.endpoint.max_completion_tokens_overridden);
+        assert_eq!(gpt5_mini.endpoint.context_window, 9_000);
+        assert!(gpt5_mini.endpoint.context_window_overridden);
+        assert_eq!(gpt5_mini.endpoint.max_completion_tokens, 8_192);
+        assert!(!gpt5_mini.endpoint.max_completion_tokens_overridden);
         assert_eq!(memory.routes().len(), routes.len());
     }
 
@@ -1935,17 +1935,17 @@ context_window = 9000
 api_key = "file-key"
 base_url = "https://file.example/v1"
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
         );
         let (handle, mut cmd_rx) = dummy_session_handle();
@@ -1963,10 +1963,10 @@ id = "grok-4"
             }
         });
         let mut memory = bare_route_memory();
-        memory.startup = windowed_route("grok-4", 111_000, 2222);
+        memory.startup = windowed_route("gpt-5", 111_000, 2222);
         memory.endpoint_inputs.base_url = Some("https://override.example/v1".into());
-        let mut catalog = fallback_catalog("grok-4");
-        let mut status = sample_status("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut status = sample_status("gpt-5");
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
         handle_model_command(
@@ -1993,12 +1993,12 @@ id = "grok-4"
                 .base_url
                 .clone()
         };
-        assert_eq!(url_of("default", "grok-4"), "https://override.example/v1");
-        assert_eq!(url_of("default", "grok-3"), "https://override.example/v1");
-        assert_eq!(url_of("xai", "grok-4"), "https://named.example/v1");
+        assert_eq!(url_of("default", "gpt-5"), "https://override.example/v1");
+        assert_eq!(url_of("default", "gpt-5-mini"), "https://override.example/v1");
+        assert_eq!(url_of("openai", "gpt-5"), "https://named.example/v1");
         let startup = routes
             .iter()
-            .find(|route| route.route_name == "default" && route.model_id == "grok-4")
+            .find(|route| route.route_name == "default" && route.model_id == "gpt-5")
             .expect("startup model");
         assert_eq!(startup.endpoint.context_window, 256_000);
         assert!(!startup.endpoint.context_window_overridden);
@@ -2257,9 +2257,9 @@ thinking_level_map = { low = "low", high = "high" }
             r#"
 api_key = "test-key"
 [[models]]
-id = "grok-4"
+id = "gpt-5"
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 "#,
         );
         let (handle, cmd_rx) = dummy_session_handle();
@@ -2271,8 +2271,8 @@ id = "grok-3"
                 }
             }
         });
-        let mut catalog = fallback_catalog("grok-4");
-        let mut status = sample_status("grok-4");
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut status = sample_status("gpt-5");
         let mut memory = bare_route_memory();
         let mut view = ModelProbe::null();
         let queue = PromptQueueView::default();
@@ -2300,14 +2300,14 @@ id = "grok-3"
         assert!(
             view.systems[..name_at]
                 .iter()
-                .any(|line| line.contains("› grok-4")),
+                .any(|line| line.contains("› gpt-5")),
             "{:?}",
             view.systems
         );
         assert!(
             view.systems[..name_at]
                 .iter()
-                .any(|line| line.contains("grok-3")),
+                .any(|line| line.contains("gpt-5-mini")),
             "{:?}",
             view.systems
         );
@@ -2504,7 +2504,7 @@ id = "grok-3"
     #[test]
     fn status_overlay_formats_used_tokens_and_always_approve() {
         let overlay = status_overlay_from(
-            "grok-4",
+            "gpt-5",
             "high",
             "text, image",
             8192,
@@ -2530,7 +2530,7 @@ id = "grok-3"
         assert!(!blob.contains("secret"), "{blob}");
 
         let defaulted = status_overlay_from(
-            "grok-4",
+            "gpt-5",
             "unsupported",
             "text",
             4096,
@@ -2579,7 +2579,7 @@ id = "grok-3"
     #[test]
     fn status_overlay_includes_thinking_input_and_max_output() {
         let rows = status_overlay_from(
-            "xai/grok-4.7",
+            "openai/gpt-5.1",
             "high",
             "text, image",
             8192,
@@ -2611,7 +2611,7 @@ id = "grok-3"
                 "endpoint",
             ]
         );
-        assert_eq!(rows[0].1, "xai/grok-4.7");
+        assert_eq!(rows[0].1, "openai/gpt-5.1");
         assert_eq!(rows[1].1, "high");
         assert_eq!(rows[2].1, "text, image");
         assert_eq!(rows[3].1, "8192");
@@ -2624,7 +2624,7 @@ id = "grok-3"
         assert!(!blob.contains("secret"), "{blob}");
 
         let text_only = status_overlay_from(
-            "grok-4",
+            "gpt-5",
             "unsupported",
             "text",
             4096,
@@ -2760,7 +2760,7 @@ id = "grok-3"
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
@@ -2781,7 +2781,7 @@ id = "grok-3"
             provider_scope: derive_provider_scope(
                 ApiBackend::ChatCompletions,
                 None,
-                "grok-4",
+                "gpt-5",
                 "https://example.invalid/v1",
             )
             .unwrap(),
@@ -2806,7 +2806,7 @@ id = "grok-3"
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "caller-scope",
-            "grok-4",
+            "gpt-5",
         ))
         .with_policy(policy)
     }

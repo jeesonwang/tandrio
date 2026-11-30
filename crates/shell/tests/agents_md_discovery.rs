@@ -26,7 +26,7 @@ fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 
@@ -375,7 +375,7 @@ async fn multi_tool_batch_keeps_tool_results_contiguous_before_agents_md_reminde
     );
 
     let encoded = encode_chat_completions(&ConversationRequest::new(
-        ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         items.to_vec(),
         vec![],
     ))

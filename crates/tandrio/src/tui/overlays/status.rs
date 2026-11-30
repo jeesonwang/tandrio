@@ -126,20 +126,20 @@ mod tests {
 
     #[test]
     fn model_row_drops_provider_when_the_value_column_is_narrow() {
-        let wide = line_text(&row("model", "(xai) grok-4.7", 40));
-        assert!(wide.contains("(xai)"), "{wide}");
-        let fitted = line_text(&row("model", "(xai) grok-4", 16));
-        assert!(fitted.contains("grok-4"), "{fitted}");
+        let wide = line_text(&row("model", "(openai) gpt-5.1", 40));
+        assert!(wide.contains("(openai)"), "{wide}");
+        let fitted = line_text(&row("model", "(openai) gpt-5", 16));
+        assert!(fitted.contains("gpt-5"), "{fitted}");
         assert!(
-            !fitted.contains("(xai)"),
+            !fitted.contains("(openai)"),
             "a narrow model row falls back to the bare id: {fitted}"
         );
-        let narrow = line_text(&row("model", "(xai) grok-4.7", 12));
+        let narrow = line_text(&row("model", "(openai) gpt-5.1", 12));
         assert!(
-            !narrow.contains("(xai)"),
+            !narrow.contains("(openai)"),
             "a narrower model row still drops the provider: {narrow}"
         );
-        let other = line_text(&row("endpoint", "(xai) grok-4.7", 40));
-        assert!(other.contains("(xai)"), "{other}");
+        let other = line_text(&row("endpoint", "(openai) gpt-5.1", 40));
+        assert!(other.contains("(openai)"), "{other}");
     }
 }

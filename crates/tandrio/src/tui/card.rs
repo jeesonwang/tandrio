@@ -1834,7 +1834,7 @@ mod tests {
         };
         assert_eq!(
             wide.input.y, above_input,
-            "status sits on the input top border like Grok, not a blank row"
+            "status sits directly on the input top border, not separated by a blank row"
         );
         let short = allocate_screen(req(20, 6));
         let first = [short.transcript, short.input, short.footer]

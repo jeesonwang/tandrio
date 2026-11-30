@@ -327,7 +327,7 @@ async fn turn_ctx(
         chat: chat.clone(),
         bridge,
         permission,
-        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         policy,
         events,
         max_turns: None,

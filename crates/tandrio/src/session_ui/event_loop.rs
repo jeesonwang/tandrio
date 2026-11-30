@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{
     read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps,
-    ThemePreference,
+    ThemePreference, DEFAULT_MODEL,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
@@ -238,8 +238,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     let skills_cache = handle.skills_status();
     let catalog = provider_catalog.unwrap_or_else(|| current_only_catalog(&sampler.model));
     let startup_model = match config_path.as_deref() {
-        Some(path) => read_startup_model(path).unwrap_or_else(|_| "grok-4".into()),
-        None => "grok-4".into(),
+        Some(path) => read_startup_model(path).unwrap_or_else(|_| DEFAULT_MODEL.into()),
+        None => DEFAULT_MODEL.into(),
     };
     let mut rt = SessionRuntime {
         handle,

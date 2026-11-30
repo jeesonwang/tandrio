@@ -19,7 +19,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
     SamplerConfig {
         base_url: server.uri(),
         api_key: Some("test-key".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::Responses,
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
@@ -37,14 +37,14 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
-        provider_scope: derive_provider_scope(ApiBackend::Responses, None, "grok-4", &server.uri())
+        provider_scope: derive_provider_scope(ApiBackend::Responses, None, "gpt-5", &server.uri())
             .unwrap(),
     }
 }
 
 fn req() -> ConversationRequest {
     ConversationRequest::new(
-        ProviderScope::new(ApiBackend::Responses, "test", "grok-4"),
+        ProviderScope::new(ApiBackend::Responses, "test", "gpt-5"),
         vec![protocol::ConversationItem::user("hi")],
         vec![],
     )

@@ -109,7 +109,7 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     Kit {
@@ -460,7 +460,7 @@ async fn session_route_compensating_append_failure_skips_submit() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     handle
@@ -541,7 +541,7 @@ async fn session_route_blocked_same_route_realigns_sampling() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     handle
@@ -1202,7 +1202,7 @@ async fn session_route_effort_align_clears_sampling_blocked() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     handle
@@ -1694,7 +1694,7 @@ async fn session_route_blocked_queue_completes_both_without_sampling() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     let mut events = handle.subscribe().unwrap();

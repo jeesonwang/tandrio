@@ -450,19 +450,19 @@ fn load_model_catalog_reads_entries_and_last_duplicate_wins() {
 model = "startup-model"
 
 [[models]]
-id = "grok-4"
-name = "Grok 4"
+id = "gpt-5"
+name = "GPT-5"
 context_window = 256000
 max_completion_tokens = 8192
 
 [[models]]
-id = "grok-3"
+id = "gpt-5-mini"
 context_window = 128000
 max_completion_tokens = 4096
 
 [[models]]
-id = " grok-4 "
-name = "Grok 4 last"
+id = " gpt-5 "
+name = "GPT-5 last"
 "#,
     )
     .unwrap();
@@ -472,15 +472,15 @@ name = "Grok 4 last"
         loaded.entries,
         vec![
             ModelCatalogEntry {
-                id: "grok-4".into(),
-                name: "Grok 4 last".into(),
+                id: "gpt-5".into(),
+                name: "GPT-5 last".into(),
                 context_window: None,
                 max_completion_tokens: None,
                 parallel_tool_calls: None,
             },
             ModelCatalogEntry {
-                id: "grok-3".into(),
-                name: "grok-3".into(),
+                id: "gpt-5-mini".into(),
+                name: "gpt-5-mini".into(),
                 context_window: Some(128000),
                 max_completion_tokens: Some(4096),
                 parallel_tool_calls: None,
@@ -489,7 +489,7 @@ name = "Grok 4 last"
     );
     assert_eq!(
         loaded.warnings,
-        vec!["duplicate model id: grok-4".to_string()]
+        vec!["duplicate model id: gpt-5".to_string()]
     );
 
     let cfg = load_config(
@@ -505,12 +505,12 @@ name = "Grok 4 last"
 fn load_model_catalog_missing_file_returns_current_model() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing.toml");
-    let loaded = load_model_catalog(&path, "grok-4").unwrap();
+    let loaded = load_model_catalog(&path, "gpt-5").unwrap();
     assert_eq!(
         loaded.entries,
         vec![ModelCatalogEntry {
-            id: "grok-4".into(),
-            name: "grok-4".into(),
+            id: "gpt-5".into(),
+            name: "gpt-5".into(),
             context_window: None,
             max_completion_tokens: None,
             parallel_tool_calls: None,
@@ -524,7 +524,7 @@ fn load_model_catalog_invalid_toml_is_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "[[[ not toml").unwrap();
-    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    let err = load_model_catalog(&path, "gpt-5").unwrap_err();
     assert_eq!(err, "invalid TOML");
 }
 
@@ -543,7 +543,7 @@ id = ""
 "#,
     )
     .unwrap();
-    let err = load_model_catalog(&path, "grok-4").unwrap_err();
+    let err = load_model_catalog(&path, "gpt-5").unwrap_err();
     assert_eq!(err, "no valid model ids");
 }
 
@@ -715,7 +715,7 @@ fn unused_sampler_config() -> SamplerConfig {
     SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
@@ -736,7 +736,7 @@ fn unused_sampler_config() -> SamplerConfig {
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
-            "grok-4",
+            "gpt-5",
             "https://example.invalid/v1",
         )
         .unwrap(),
@@ -752,7 +752,7 @@ fn empty_config_wiring(cwd: &Path) -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "caller-scope",
-        "grok-4",
+        "gpt-5",
     ))
     .with_policy(policy)
 }
@@ -2359,7 +2359,7 @@ wait_max_ms = 60000
 description = "Security auditor"
 instructions = "Check invariants."
 allowed_tools = ["read_file", "bash"]
-default_model = "grok-4"
+default_model = "gpt-5"
 default_reasoning_effort = "high"
 can_delegate = true
 
@@ -2381,7 +2381,7 @@ description = "Unrestricted tools"
         }
     );
     let auditor = cfg.role_catalog.get("auditor").unwrap();
-    assert_eq!(auditor.default_model.as_deref(), Some("grok-4"));
+    assert_eq!(auditor.default_model.as_deref(), Some("gpt-5"));
     assert_eq!(
         auditor.default_reasoning_effort,
         Some(protocol::ThinkingLevel::High)

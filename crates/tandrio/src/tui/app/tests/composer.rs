@@ -1100,7 +1100,7 @@ fn focused_click_composer_unfocuses() {
 #[test]
 fn slash_completion_has_no_action_hints() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_model("grok-4");
+    v.set_model("gpt-5");
     v.handle_crossterm(key('/'));
     let _ = v.draw();
     assert!(v.slash_card_open());
@@ -1114,7 +1114,7 @@ fn slash_completion_has_no_action_hints() {
 #[test]
 fn mention_footer_says_enter_inserts() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_model("grok-4");
+    v.set_model("gpt-5");
     v.stub_mention_listing(vec!["src/a.rs".into()], false);
     type_chars(&mut v, "@a");
     let _ = v.draw();

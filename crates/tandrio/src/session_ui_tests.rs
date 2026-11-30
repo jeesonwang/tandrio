@@ -44,7 +44,7 @@ fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -54,7 +54,7 @@ fn test_sampler_config() -> SamplerConfig {
     SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
@@ -75,7 +75,7 @@ fn test_sampler_config() -> SamplerConfig {
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
-            "grok-4",
+            "gpt-5",
             "https://example.invalid/v1",
         )
         .unwrap(),
@@ -468,9 +468,9 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         pending_line: None,
         replace_phase: None,
         status: StatusSnapshot {
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             route_name: "default".into(),
-            model_id: "grok-4".into(),
+            model_id: "gpt-5".into(),
             reasoning: false,
             thinking: None,
             thinking_map: std::collections::BTreeMap::new(),
@@ -492,8 +492,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         running_key: None,
         echoed: HashSet::new(),
         reported_completed_tasks: HashSet::new(),
-        startup_model: "grok-4".into(),
-        startup_choices: vec!["grok-4".into()],
+        startup_model: "gpt-5".into(),
+        startup_choices: vec!["gpt-5".into()],
         startup_writes: Vec::new(),
         images_omitted_noted: false,
         theme: ThemePreference::Oscura,
@@ -510,8 +510,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
 fn runtime_at(path: &std::path::Path) -> SessionRuntime {
     let mut rt = test_runtime();
     rt.config_path = Some(path.to_path_buf());
-    rt.startup_model = "grok-4".into();
-    rt.startup_choices = vec!["grok-4".into()];
+    rt.startup_model = "gpt-5".into();
+    rt.startup_choices = vec!["gpt-5".into()];
     rt.theme = ThemePreference::Oscura;
     rt.run_edit = RunEditCards::Expanded;
     rt.live_auto_compact_threshold = Arc::new(AtomicU8::new(85));
@@ -1094,11 +1094,11 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::Model { id: None })
     ));
     assert!(matches!(
-        parse_input("/model grok-3"),
-        ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+        parse_input("/model gpt-5-mini"),
+        ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "gpt-5-mini"
     ));
     assert!(matches!(
-        parse_input("/model grok-3 extra"),
+        parse_input("/model gpt-5-mini extra"),
         ParsedInput::Slash(SlashCommand::InvalidUsage {
             command: "/model",
             usage: "/model [provider/id]"
@@ -3020,7 +3020,7 @@ async fn rewind_suffix_stays_busy_like_bare_rewind() {
 async fn steer_slash_writes_config_and_toasts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
 
     let mut rt = test_runtime();
     rt.config_path = Some(path.clone());
@@ -3050,7 +3050,7 @@ async fn steer_slash_writes_config_and_toasts() {
     );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "model = \"grok-4\"\n"
+        "model = \"gpt-5\"\n"
     );
 
     rt.handle_line("/steer".into(), &mut view).await;
@@ -3060,7 +3060,7 @@ async fn steer_slash_writes_config_and_toasts() {
         ["steer on · inject follow-ups mid-turn"]
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("model = \"grok-4\""), "{text}");
+    assert!(text.contains("model = \"gpt-5\""), "{text}");
     assert!(text.contains("follow_up_behavior = \"steer\""), "{text}");
 
     rt.handle_line("/steer".into(), &mut view).await;
@@ -8285,12 +8285,12 @@ fn settings_process_catalog_includes_override_provider() {
         &path,
         r#"
 [[providers]]
-id = "xai"
+id = "openai"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 
 [[providers.models]]
-id = "grok-4"
+id = "gpt-5"
 "#,
     )
     .unwrap();
@@ -8300,9 +8300,9 @@ id = "grok-4"
     rt.status.model = "session-model".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert!(rt.startup_choices.iter().any(|id| id == "grok-4 [default]"));
-    assert!(rt.startup_choices.iter().any(|id| id == "grok-4 [xai]"));
-    assert_eq!(rt.startup_model, "grok-4");
+    assert!(rt.startup_choices.iter().any(|id| id == "gpt-5 [default]"));
+    assert!(rt.startup_choices.iter().any(|id| id == "gpt-5 [openai]"));
+    assert_eq!(rt.startup_model, "gpt-5");
     assert_eq!(rt.status.model, "session-model");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("override"));
 }
@@ -8311,18 +8311,18 @@ id = "grok-4"
 fn settings_process_catalog_uses_startup_model_override() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "api_key = \"file-key\"\nmodel = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "api_key = \"file-key\"\nmodel = \"gpt-5\"\n").unwrap();
     let mut rt = runtime_at(path.as_path());
-    rt.route_memory.endpoint_inputs.model = Some("grok-3".into());
+    rt.route_memory.endpoint_inputs.model = Some("gpt-5-mini".into());
     rt.status.model = "session-model".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert_eq!(rt.startup_choices, vec!["grok-4", "grok-3"]);
-    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.startup_choices, vec!["gpt-5", "gpt-5-mini"]);
+    assert_eq!(rt.startup_model, "gpt-5");
     assert_eq!(rt.status.model, "session-model");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "api_key = \"file-key\"\nmodel = \"grok-4\"\n"
+        "api_key = \"file-key\"\nmodel = \"gpt-5\"\n"
     );
 }
 
@@ -8330,13 +8330,13 @@ fn settings_process_catalog_uses_startup_model_override() {
 fn settings_null_view_does_not_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "model = \"grok-4\"\n"
+        "model = \"gpt-5\"\n"
     );
     let systems = view.systems.lock().expect("systems");
     assert!(systems.iter().any(|line| line == "settings require a TUI"));
@@ -8346,7 +8346,7 @@ fn settings_null_view_does_not_write() {
 fn settings_permission_cycle_is_exclusive_and_session_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
@@ -8364,7 +8364,7 @@ fn settings_permission_cycle_is_exclusive_and_session_only() {
 fn settings_follow_up_persists_and_updates_live_route() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
     let mut rt = runtime_at(path.as_path());
     rt.running_key = Some(TurnKey {
         prompt_id: "prior".into(),
@@ -8388,7 +8388,7 @@ fn settings_implicit_only_startup_model_removes_provider_key() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "provider = \"xai\"\nmodel = \"grok-4\"\napi_key = \"test-key\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n",
+        "provider = \"openai\"\nmodel = \"gpt-5\"\napi_key = \"test-key\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -8399,7 +8399,7 @@ fn settings_implicit_only_startup_model_removes_provider_key() {
     assert_eq!(rt.status.model, "session-model");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
-        text.contains("model = \"grok-3\""),
+        text.contains("model = \"gpt-5-mini\""),
         "cycle must write the next bare model: {text}"
     );
     assert!(
@@ -8414,19 +8414,19 @@ fn settings_startup_model_writes_file_and_leaves_session_model() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n",
+        "model = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
     rt.status.model = "session-model".into();
-    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
+    rt.startup_choices = vec!["gpt-5".into(), "gpt-5-mini".into()];
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
-    assert_eq!(rt.startup_model, "grok-3");
+    assert_eq!(rt.startup_model, "gpt-5-mini");
     assert_eq!(rt.status.model, "session-model");
     assert!(std::fs::read_to_string(&path)
         .unwrap()
-        .contains("model = \"grok-3\""));
+        .contains("model = \"gpt-5-mini\""));
 }
 
 #[test]
@@ -8435,7 +8435,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "api_key = \"test-key\"\nmodel = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
+        "api_key = \"test-key\"\nmodel = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -8446,7 +8446,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "duplicate model id: default/grok-4"),
+            .any(|text| text == "duplicate model id: default/gpt-5"),
         "{texts:?}"
     );
 }
@@ -8492,7 +8492,7 @@ fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n\n[[models]]\nid = 1\n",
+        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n\n[[models]]\nid = 1\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -8501,13 +8501,13 @@ fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     assert_eq!(rt.startup_model, "custom");
     assert_eq!(
         rt.startup_choices,
-        vec!["custom".to_string(), "grok-4".into(), "grok-3".into()]
+        vec!["custom".to_string(), "gpt-5".into(), "gpt-5-mini".into()]
     );
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
-    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.startup_model, "gpt-5");
     assert!(std::fs::read_to_string(&path)
         .unwrap()
-        .contains("model = \"grok-4\""));
+        .contains("model = \"gpt-5\""));
 }
 
 fn user_image_paths(items: &[ConversationItem]) -> Vec<Vec<String>> {
@@ -8729,7 +8729,7 @@ async fn session_ui_chip_compact_is_a_prompt() {
 fn settings_timestamps_cycle_writes_off_then_on() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
@@ -8740,7 +8740,7 @@ fn settings_timestamps_cycle_writes_off_then_on() {
     assert_eq!(rt.show_timestamps, ShowTimestamps::On);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("show_timestamps = \"on\""), "{text}");
-    assert!(text.contains("model = \"grok-4\""), "{text}");
+    assert!(text.contains("model = \"gpt-5\""), "{text}");
 }
 
 #[test]
@@ -8762,7 +8762,7 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     assert_eq!(rt.run_edit, RunEditCards::Expanded);
     assert_eq!(rt.show_timestamps, ShowTimestamps::On);
     assert_eq!(rt.theme, ThemePreference::Oscura);
-    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.startup_model, "gpt-5");
     let texts = view.toasts.lock().expect("toasts");
     assert_eq!(
         texts
@@ -9411,7 +9411,7 @@ async fn opening_tasks_surfaces_actor_failure_instead_of_empty_list() {
 fn test_active_route() -> shell::RouteSnapshot {
     shell::RouteSnapshot {
         route_name: "test".into(),
-        model_id: "grok-4".into(),
+        model_id: "gpt-5".into(),
         endpoint: sampler::EndpointUpdate {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
@@ -9419,7 +9419,7 @@ fn test_active_route() -> shell::RouteSnapshot {
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             query_params: Vec::new(),
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             context_window: 256_000,
             max_completion_tokens: 8_192,
             context_window_overridden: true,

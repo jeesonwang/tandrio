@@ -11,7 +11,7 @@ fn raw(json: &str) -> ProviderRawItem {
 
 fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
     ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         vec![
             ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
@@ -68,7 +68,7 @@ fn illegal_arguments_become_empty_object() {
 #[test]
 fn system_reminder_encodes_as_wrapped_user() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         vec![
             ConversationItem::system("sys"),
             ConversationItem::system_reminder("stop looping"),
@@ -238,7 +238,7 @@ fn tool_spec() -> ToolSpec {
 #[test]
 fn tool_choice_none_encodes_as_string_none_when_tools_present() {
     let mut req = ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -250,7 +250,7 @@ fn tool_choice_none_encodes_as_string_none_when_tools_present() {
 #[test]
 fn tool_choice_omitted_for_auto_or_empty_tools() {
     let auto = ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -259,7 +259,7 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
     assert!(body.get("tool_choice").is_none());
 
     let mut empty_tools = ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![],
     );
@@ -294,7 +294,7 @@ fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem
 
 fn responses_req(items: Vec<ConversationItem>) -> ConversationRequest {
     ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "grok-4"),
+        scope(ApiBackend::Responses, "test", "gpt-5"),
         items,
         vec![],
     )

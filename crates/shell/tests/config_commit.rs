@@ -102,7 +102,7 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     Kit {
@@ -566,7 +566,7 @@ async fn paused_configuration_writer_does_not_block_cancel_control() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     handle
@@ -627,7 +627,7 @@ async fn durable_permission_and_threshold_restore_on_new_actor() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     let state = resumed.config_snapshot().await.unwrap();
@@ -745,7 +745,7 @@ async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         )),
     );
     handle
@@ -910,7 +910,7 @@ async fn config_notification_is_funded_before_the_permission_side_effect() {
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         ))
         .with_delivery_policy(shell::EventDeliveryPolicy::ReliablePrepared(
             budget.clone(),

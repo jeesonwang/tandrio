@@ -546,7 +546,7 @@ fn unknown_execution_fields_are_diagnosed() {
     fs::create_dir_all(&skill_dir).unwrap();
     fs::write(
         skill_dir.join("SKILL.md"),
-        "---\nname: review\ndescription: ok\nallowed-tools: [bash]\nmodel: grok\neffort: high\ncontext: fork\nagent: helper\nhooks: {}\npaths: [src]\ncolor: blue\n---\nBody.\n",
+        "---\nname: review\ndescription: ok\nallowed-tools: [bash]\nmodel: gpt-5\neffort: high\ncontext: fork\nagent: helper\nhooks: {}\npaths: [src]\ncolor: blue\n---\nBody.\n",
     )
     .unwrap();
     let catalog = discover(

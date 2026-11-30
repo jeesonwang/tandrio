@@ -701,7 +701,7 @@ impl InputBox {
             end: chip_end,
         });
         self.elements.sort_by_key(|e| e.start);
-        // Trailing space is plain text, matching Grok Tab/Enter accept.
+        // Trailing space is plain text after Tab/Enter accept.
         self.buffer.insert(chip_end, ' ');
         self.shift_insert(chip_end, 1);
         self.cursor = chip_end + 1;

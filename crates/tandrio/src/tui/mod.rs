@@ -156,7 +156,7 @@ mod tests {
         let mut v = NullView::default();
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-                lines: vec![("model".into(), "grok-4".into())],
+                lines: vec![("model".into(), "gpt-5".into())],
             })),
             OverlayAck::Unhosted
         );
@@ -169,12 +169,12 @@ mod tests {
         let mut v = NullView::default();
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Model {
-                current: "grok-4".into(),
+                current: "gpt-5".into(),
                 entries: vec![crate::ui::ModelPickerEntry {
-                    token: "grok-4".into(),
-                    model_id: "grok-4".into(),
+                    token: "gpt-5".into(),
+                    model_id: "gpt-5".into(),
                     provider: String::new(),
-                    name: "grok-4".into(),
+                    name: "gpt-5".into(),
                 }],
             })),
             OverlayAck::Unhosted

@@ -2,7 +2,7 @@ use chat::{estimate_items_tokens, ChatStateHandle};
 use protocol::{ApiBackend, ConversationItem, ProviderScope, TokenUsage, UsageCompleteness};
 
 fn scope() -> ProviderScope {
-    ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok")
+    ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5")
 }
 
 fn system_content(item: &ConversationItem) -> &str {

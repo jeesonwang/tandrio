@@ -1843,7 +1843,7 @@ mod tests {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         ))
         .with_subagents(false);
         let built = build_agent_and_bridge(
@@ -1871,13 +1871,13 @@ mod tests {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "caller-scope",
-            "grok-4",
+            "gpt-5",
         ))
         .with_policy(policy);
         let sampler = unused_sampler(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "overlay-scope",
-            "grok-4",
+            "gpt-5",
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
@@ -1905,7 +1905,7 @@ mod tests {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "caller-scope",
-            "grok-4",
+            "gpt-5",
         ))
         .with_subagents(false)
         .with_tool_scope(scope)
@@ -1953,7 +1953,7 @@ mod tests {
         let sampler = unused_sampler(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "caller-scope",
-            "grok-4",
+            "gpt-5",
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
@@ -1994,7 +1994,7 @@ mod tests {
         let wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "caller-scope",
-            "grok-4",
+            "gpt-5",
         ))
         .with_max_resident_subagents(0);
         let slot = AgentControlSlot::new();

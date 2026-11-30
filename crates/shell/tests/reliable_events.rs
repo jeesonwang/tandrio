@@ -160,7 +160,7 @@ fn test_wiring(budget: Arc<ContentBudget>) -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
     .with_delivery_policy(EventDeliveryPolicy::Reliable(budget))
 }

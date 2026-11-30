@@ -50,9 +50,9 @@ pub struct Palette {
     pub border_focus: (u8, u8, u8),
     /// Auxiliary tool rails, muted violet `#5B4D82`.
     pub border_muted: (u8, u8, u8),
-    /// Collapsed unselected tool titles. Grok Oscura Midnight `gray` `#81868F`.
+    /// Collapsed unselected tool titles. Oscura Midnight `gray` `#81868F`.
     pub muted: (u8, u8, u8),
-    /// Overlay list scrollbar thumb. Grok command dropdown `gray_dim` `#5E646C`.
+    /// Overlay list scrollbar thumb. Command dropdown `gray_dim` `#5E646C`.
     pub scrollbar_thumb: (u8, u8, u8),
     /// Expanded tool output; shares the secondary text color by default.
     pub tool_output: (u8, u8, u8),
@@ -74,9 +74,9 @@ pub struct Palette {
     pub accent_primary: (u8, u8, u8),
     /// Tool `ok` `#7EE787`. Status line still uses this mint green.
     pub ok: (u8, u8, u8),
-    /// Grok Oscura Midnight success accent `#50B48C` (softened teal). Bash Ok diamond.
+    /// Oscura Midnight success accent `#50B48C` (softened teal). Bash Ok diamond.
     pub accent_success: (u8, u8, u8),
-    /// Grok Oscura Midnight error accent `#DC5A64` (muted rose-red). Bash Failed diamond.
+    /// Oscura Midnight error accent `#DC5A64` (muted rose-red). Bash Failed diamond.
     pub accent_error: (u8, u8, u8),
     /// Blend target for collapsed unselected bash diamonds. Oscura `bg_base` `#030304`.
     pub accent_blend_bg: (u8, u8, u8),

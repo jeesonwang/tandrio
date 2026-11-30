@@ -9,9 +9,9 @@ The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in
 ```toml
 # ~/.tandrio/config.toml
 api = "chat_completions"          # or "responses" / "messages"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "..."
-model = "grok-4"
+model = "gpt-5"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
@@ -32,23 +32,23 @@ auto_compact_threshold_percent = 85
 
 # Implicit provider's /model list when this file has no [[providers]] (not {base_url}/models). Startup still uses top-level `model`.
 # [[models]]
-# id = "grok-4"
-# name = "Grok 4"                   # optional; defaults to id
+# id = "gpt-5"
+# name = "GPT-5"                    # optional; defaults to id
 # # context_window = 256000         # optional; overrides discovery when switching
 # # max_completion_tokens = 8192
 # [[models]]
-# id = "grok-3"
-# name = "Grok 3"
+# id = "gpt-5-mini"
+# name = "GPT-5 Mini"
 
 # Named providers. A file with no [[providers]] stays the implicit provider above.
 # [[providers]]
-# id = "xai"
+# id = "openai"
 # api = "chat_completions"         # or "responses" / "messages"
-# base_url = "https://api.x.ai/v1"
+# base_url = "https://api.openai.com/v1"
 # api_key = "..."
 # [[providers.models]]
-# id = "grok-4"
-# name = "Grok 4"                   # optional; defaults to id
+# id = "gpt-5"
+# name = "GPT-5"                    # optional; defaults to id
 # input = ["text", "image"]
 # reasoning = true                  # thinking_level_map applies only when true
 # [providers.models.thinking_level_map]
@@ -104,8 +104,8 @@ auto_compact_threshold_percent = 85
 | Env | Default |
 | --- | --- |
 | `TANDRIO_API_KEY` | (required unless `auth_scheme = "none"`) |
-| `TANDRIO_BASE_URL` | `https://api.x.ai/v1` |
-| `TANDRIO_MODEL` | `grok-4` |
+| `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
+| `TANDRIO_MODEL` | `gpt-5` |
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
@@ -113,7 +113,7 @@ auto_compact_threshold_percent = 85
 
 Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
 
-`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
+`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes camelCase/snake_case `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
 
 A file without `[[providers]]` is still the implicit provider: the top-level connection keys and `[[models]]` belong to that one provider. `[[providers]]` adds named providers; each repeats those connection fields and lists models under `[[providers.models]]`. A named provider's key is its own `api_key`, or `api_key_env` when `api_key` is omitted. `TANDRIO_API_KEY` still applies only to the implicit provider. The `/model` picker is that file, not filled from `{base_url}/models`. Missing `[[models]]` on the implicit provider leaves a one-row list of the current session model. `/model` changes this session only and does not write the file. `/effort` changes this session and writes the chosen level to that model's `thinking_level`, so the next launch starts there. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise `model_discovery` may still fill the **selected** model.
 

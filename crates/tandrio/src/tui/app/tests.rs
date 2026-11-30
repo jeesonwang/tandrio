@@ -587,7 +587,7 @@ fn seed_clickable_bash(v: &mut TuiView) {
 
 fn sample_status_lines() -> Vec<(String, String)> {
     vec![
-        ("model".into(), "grok-4".into()),
+        ("model".into(), "gpt-5".into()),
         ("permission".into(), "default".into()),
         (
             "tokens".into(),
@@ -615,10 +615,10 @@ fn model_picker_entry(id: &str, name: &str) -> ModelPickerEntry {
 
 fn sample_model_overlay() -> SampleModel {
     SampleModel {
-        current: "grok-4".into(),
+        current: "gpt-5".into(),
         entries: vec![
-            model_picker_entry("grok-4", "Grok 4"),
-            model_picker_entry("grok-3", "grok-3"),
+            model_picker_entry("gpt-5", "GPT-5"),
+            model_picker_entry("gpt-5-mini", "gpt-5-mini"),
         ],
     }
 }

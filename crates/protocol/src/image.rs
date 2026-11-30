@@ -224,7 +224,7 @@ pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
 ///
 /// Clipboard paste stores this result so the chip can appear immediately.
 /// A 3024-wide screenshot takes several seconds to decode and scale; Command+V
-/// never does that work, and neither do Grok or Codex before the image shows.
+/// never does that work, and the UI avoids doing it before the image shows.
 /// [`fit_image`] still runs when a request is built.
 pub fn accept_encoded_image(input: &[u8]) -> Result<FittedImage, &'static str> {
     if input.len() > MAX_RAW_IMAGE_BYTES {

@@ -200,7 +200,7 @@ fn default_and_cap() {
 }
 
 #[test]
-fn args_accept_string_timeout_like_grok_models() {
+fn args_accept_string_timeout() {
     let args: BashArgs = serde_json::from_value(serde_json::json!({
         "command": "true",
         "timeout": "120000"
@@ -1112,7 +1112,7 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
 }
 
 #[tokio::test]
-async fn get_task_output_accepts_grok_build_aliases() {
+async fn get_task_output_accepts_parameter_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
     let started = bridge

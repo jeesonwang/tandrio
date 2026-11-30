@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tools::{AtomicPermission, ToolBridge, ToolContext};
 
 fn test_scope() -> ProviderScope {
-    ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4")
+    ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5")
 }
 
 fn write_skill(dir: &Path, name: &str, description: &str, body: &str) -> PathBuf {

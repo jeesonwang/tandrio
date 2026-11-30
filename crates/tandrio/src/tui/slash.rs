@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn command_descriptions_follow_grok_build_style_without_renaming_commands() {
+    fn command_descriptions_match_expected_copy_without_renaming_commands() {
         let rows: Vec<_> = slash_commands()
             .iter()
             .map(|entry| (entry.command, entry.help, entry.tab, entry.ghost))

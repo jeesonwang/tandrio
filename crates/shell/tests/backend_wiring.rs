@@ -476,7 +476,7 @@ fn sampler_config() -> sampler::SamplerConfig {
     sampler::SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: protocol::ApiBackend::ChatCompletions,
         auth_scheme: protocol::AuthScheme::Bearer,
         headers: Vec::new(),
@@ -497,7 +497,7 @@ fn sampler_config() -> sampler::SamplerConfig {
         provider_scope: protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
             "test",
-            "grok-4",
+            "gpt-5",
         ),
     }
 }
@@ -506,7 +506,7 @@ fn wiring() -> SessionWiring {
     SessionWiring::new(protocol::ProviderScope::new(
         protocol::ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
     .with_policy(SessionPolicy::default())
 }

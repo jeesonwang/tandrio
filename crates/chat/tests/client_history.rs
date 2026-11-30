@@ -219,7 +219,7 @@ async fn accepted_only_after_durable_user() {
         .unwrap()
         .contains("not-a-system-instruction"));
     let encoded = protocol::encode_chat_completions(&ConversationRequest::new(
-        ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         items.to_vec(),
         Vec::new(),
     ))
@@ -640,7 +640,7 @@ async fn provider_encodings_omit_client_message_meta() {
         history_epoch: 7,
     });
     let request = ConversationRequest::new(
-        ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![ConversationItem::User(user)],
         Vec::new(),
     );
@@ -1324,7 +1324,7 @@ async fn sample_commit_keeps_unparsed_terminated_line() {
     let built = loaded
         .build_request(
             Vec::new(),
-            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .await
         .unwrap();

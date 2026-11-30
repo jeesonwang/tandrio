@@ -107,16 +107,16 @@ tandrio --resume                          # 恢复当前目录最近的会话
 
 ```toml
 api = "chat_completions"          # 或 "responses" / "messages"
-base_url = "https://api.x.ai/v1"
+base_url = "https://api.openai.com/v1"
 api_key = "..."
-model = "grok-4"
+model = "gpt-5"
 ```
 
 | 环境变量 | 默认值 |
 | --- | --- |
 | `TANDRIO_API_KEY` | (必填,除非 `auth_scheme = "none"`) |
-| `TANDRIO_BASE_URL` | `https://api.x.ai/v1` |
-| `TANDRIO_MODEL` | `grok-4` |
+| `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
+| `TANDRIO_MODEL` | `gpt-5` |
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |

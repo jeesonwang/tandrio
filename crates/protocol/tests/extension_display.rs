@@ -126,7 +126,7 @@ fn unknown_display_value_still_loads_as_raw_json() {
 #[test]
 fn provider_encoders_do_not_leak_extension_fields() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::User(UserItem {
                 client_message: None,

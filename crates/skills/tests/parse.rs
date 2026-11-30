@@ -205,7 +205,7 @@ fn description_is_capped_at_512_unicode_chars() {
 }
 
 #[test]
-fn normalize_skill_name_matches_grok() {
+fn normalize_skill_name_normalizes_separators_and_case() {
     assert_eq!(normalize_skill_name("Presentations"), "presentations");
     assert_eq!(normalize_skill_name("my cool skill"), "my-cool-skill");
     assert_eq!(normalize_skill_name("My  Cool  Skill"), "my-cool-skill");

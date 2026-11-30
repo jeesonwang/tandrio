@@ -1,5 +1,5 @@
 {
-  "model": "grok-4",
+  "model": "gpt-5",
   "stream": true,
   "max_tokens": 8192,
   "system": [

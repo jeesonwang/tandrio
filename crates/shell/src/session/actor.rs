@@ -9122,7 +9122,7 @@ mod tests {
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
                 "test",
-                "grok-4",
+                "gpt-5",
             ),
             policy: tools::SessionPolicy::default(),
             events: event_tx,
@@ -9383,7 +9383,7 @@ mod tests {
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
                 "test",
-                "grok-4",
+                "gpt-5",
             ),
             policy: tools::SessionPolicy::default(),
             events: event_tx,
@@ -9513,7 +9513,7 @@ mod tests {
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
                 "test",
-                "grok-4",
+                "gpt-5",
             ),
             policy: tools::SessionPolicy::default(),
             events: event_tx,
@@ -9697,7 +9697,7 @@ mod tests {
             provider_scope: protocol::ProviderScope::new(
                 protocol::ApiBackend::ChatCompletions,
                 route_name,
-                "grok-4",
+                "gpt-5",
             ),
             policy: tools::SessionPolicy::default(),
             events: event_tx,

@@ -33,7 +33,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
     SamplerConfig {
         base_url: server.uri(),
         api_key: Some("test-key".into()),
-        model: "grok-4".into(),
+        model: "gpt-5".into(),
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
@@ -54,7 +54,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
-            "grok-4",
+            "gpt-5",
             &server.uri(),
         )
         .unwrap(),
@@ -63,7 +63,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
 
 fn req() -> ConversationRequest {
     ConversationRequest::new(
-        ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![protocol::ConversationItem::user("hi")],
         vec![],
     )
@@ -222,8 +222,8 @@ async fn preserves_usage_and_stop_reason_while_ignoring_provider_headers() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .insert_header("x-grok-context-window", "131072")
-                .insert_header("x-grok-max-completion-tokens", "4096")
+                .insert_header("x-model-context-window", "131072")
+                .insert_header("x-model-max-completion-tokens", "4096")
                 .set_body_string(body),
         )
         .mount(&server)
@@ -595,7 +595,7 @@ fn chat_end_finish_reason_is_stop_and_null_is_ignored() {
     let mut acc = ChatCompletionsAccumulator::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ));
     let end = serde_json::json!({
         "choices": [{"delta": {"content": "hi"}, "finish_reason": "end"}]
@@ -607,7 +607,7 @@ fn chat_end_finish_reason_is_stop_and_null_is_ignored() {
     let mut blank = ChatCompletionsAccumulator::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ));
     let empty = serde_json::json!({
         "choices": [{"delta": {}, "finish_reason": ""}]
@@ -621,7 +621,7 @@ fn chat_end_finish_reason_is_stop_and_null_is_ignored() {
     let mut missing = ChatCompletionsAccumulator::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ));
     let null_reason = serde_json::json!({
         "choices": [{"delta": {"content": "hi"}, "finish_reason": null}]
@@ -1258,12 +1258,12 @@ async fn cancel_aborts_hanging_request() {
 #[test]
 fn endpoint_url_does_not_duplicate_v1() {
     assert_eq!(
-        sampler::endpoint_url("https://api.x.ai/v1", "/chat/completions", &[]).unwrap(),
-        "https://api.x.ai/v1/chat/completions"
+        sampler::endpoint_url("https://api.openai.com/v1", "/chat/completions", &[]).unwrap(),
+        "https://api.openai.com/v1/chat/completions"
     );
     assert_eq!(
-        sampler::endpoint_url("https://api.x.ai/v1/", "/chat/completions", &[]).unwrap(),
-        "https://api.x.ai/v1/chat/completions"
+        sampler::endpoint_url("https://api.openai.com/v1/", "/chat/completions", &[]).unwrap(),
+        "https://api.openai.com/v1/chat/completions"
     );
 }
 
@@ -1306,7 +1306,7 @@ async fn unauthenticated_request_carries_headers_query_and_omits_optional_fields
 }
 
 fn chat_scope() -> ProviderScope {
-    ProviderScope::new(ApiBackend::ChatCompletions, "xai", "grok-4")
+    ProviderScope::new(ApiBackend::ChatCompletions, "openai", "gpt-5")
 }
 
 #[test]

@@ -266,7 +266,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
     let req = chat
         .build_request(
             Vec::new(),
-            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .await
         .unwrap()
@@ -424,12 +424,12 @@ async fn build_request_order_is_system_then_history() {
     let req = chat
         .build_request(
             tools.clone(),
-            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok"),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .await
         .unwrap()
         .request;
-    assert_eq!(req.model, "grok");
+    assert_eq!(req.model, "gpt-5");
     assert_eq!(req.prompt_cache_key.as_deref(), Some("s"));
     assert_eq!(req.tools, tools);
     assert_eq!(req.items.len(), 4);

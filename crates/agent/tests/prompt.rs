@@ -95,7 +95,7 @@ fn agents_md_walks_to_git_root_root_to_leaf() {
 }
 
 #[test]
-fn agents_md_ignores_claude_md_and_home_grok() {
+fn agents_md_ignores_claude_md_and_other_agent_rules() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("root");
     let pkg = root.join("pkg");
@@ -105,8 +105,8 @@ fn agents_md_ignores_claude_md_and_home_grok() {
     write(&root.join("AGENT.md"), "agent-md-must-not-appear");
     write(&root.join("Claude.md"), "unique-claude-md-token");
     write(
-        &root.join(".grok").join("rules").join("x.md"),
-        "unique-grok-rules-token",
+        &root.join(".cursor").join("rules").join("x.md"),
+        "unique-other-rules-token",
     );
     write(&pkg.join("AGENTS.md"), "keep-leaf");
 
@@ -114,7 +114,7 @@ fn agents_md_ignores_claude_md_and_home_grok() {
     assert!(text.contains("keep-agents"));
     assert!(text.contains("keep-leaf"));
     assert!(!text.contains("unique-claude-md-token"));
-    assert!(!text.contains("unique-grok-rules-token"));
+    assert!(!text.contains("unique-other-rules-token"));
     assert!(!text.contains("agent-md-must-not-appear"));
 }
 

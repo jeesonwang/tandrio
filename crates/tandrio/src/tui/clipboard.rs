@@ -12,7 +12,7 @@ pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Image paste budget. Text copy stays at [`COPY_TIMEOUT`].
 ///
-/// Grok waits 10s for a pasteboard probe. Codex does not time the read out.
+/// Allow up to 10s for a pasteboard probe before timing out.
 pub(crate) const IMAGE_PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn image_read_timeout() -> Duration {
@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn image_paste_budget_matches_grok_probe() {
+    fn image_paste_budget_exceeds_copy_timeout() {
         assert_eq!(IMAGE_PASTE_TIMEOUT, Duration::from_secs(10));
         assert!(IMAGE_PASTE_TIMEOUT > COPY_TIMEOUT);
     }

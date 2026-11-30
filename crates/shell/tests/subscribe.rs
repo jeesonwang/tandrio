@@ -20,7 +20,7 @@ fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
-        "grok-4",
+        "gpt-5",
     ))
 }
 
@@ -229,7 +229,7 @@ async fn new_session_reports_resume_open_error() {
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
-            model: "grok-4".into(),
+            model: "gpt-5".into(),
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
@@ -250,7 +250,7 @@ async fn new_session_reports_resume_open_error() {
             provider_scope: derive_provider_scope(
                 ApiBackend::ChatCompletions,
                 None,
-                "grok-4",
+                "gpt-5",
                 "https://example.invalid/v1",
             )
             .unwrap(),

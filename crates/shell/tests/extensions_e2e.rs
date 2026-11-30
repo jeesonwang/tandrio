@@ -153,7 +153,7 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 
 fn scope(backend: ApiBackend) -> ProviderScope {
     match backend {
-        ApiBackend::ChatCompletions => ProviderScope::new(backend, "test", "grok-4"),
+        ApiBackend::ChatCompletions => ProviderScope::new(backend, "test", "gpt-5"),
         ApiBackend::Responses => ProviderScope::new(backend, "openai", "gpt-test"),
         ApiBackend::Messages => ProviderScope::new(backend, "anthropic", "claude-test"),
     }

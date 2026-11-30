@@ -13,7 +13,7 @@ fn raw(json: &str) -> ProviderRawItem {
 
 fn sample_req(arguments: &str) -> ConversationRequest {
     ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
@@ -81,7 +81,7 @@ fn illegal_arguments_become_empty_object_on_the_wire() {
 #[test]
 fn system_reminder_encodes_as_wrapped_user() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::system("sys"),
             ConversationItem::system_reminder("stop looping"),
@@ -100,7 +100,7 @@ fn environment_context_encodes_as_bare_user_not_system_reminder() {
     let env =
         format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::system("sys"),
             ConversationItem::user(env.clone()),
@@ -151,7 +151,7 @@ fn prompt_cache_key_is_never_forwarded() {
 #[test]
 fn empty_tools_are_omitted() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![],
     );
@@ -165,7 +165,7 @@ fn empty_tools_are_omitted() {
 #[test]
 fn session_meta_in_the_middle_is_not_encoded() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::system("sys"),
             ConversationItem::user("hi"),
@@ -308,7 +308,7 @@ fn tool_spec() -> ToolSpec {
 #[test]
 fn tool_choice_none_encodes_as_string_none_when_tools_present() {
     let mut req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -320,7 +320,7 @@ fn tool_choice_none_encodes_as_string_none_when_tools_present() {
 #[test]
 fn tool_choice_omitted_for_auto_or_empty_tools() {
     let auto = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![tool_spec()],
     );
@@ -329,7 +329,7 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
     assert!(body.get("tool_choice").is_none());
 
     let mut empty_tools = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![ConversationItem::user("hi")],
         vec![],
     );
@@ -368,7 +368,7 @@ fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem
 
 fn chat_req(items: Vec<ConversationItem>) -> ConversationRequest {
     ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         items,
         vec![],
     )
@@ -694,7 +694,7 @@ fn reasoning_effort() {
 #[test]
 fn packed_responses_tool_id_uses_the_call_id_on_the_chat_wire() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::assistant(
                 "",
@@ -731,7 +731,7 @@ fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
 #[test]
 fn assistant_phase_is_ignored_in_chat_completions_wire_encoding() {
     let req = ConversationRequest::new(
-        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
         vec![
             ConversationItem::user("go"),
             ConversationItem::assistant_with_phase(
