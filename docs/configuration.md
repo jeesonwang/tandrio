@@ -1,0 +1,128 @@
+# Configuration
+
+General configuration priority is **CLI flags > `TANDRIO_*` env > `~/.tandrio/config.toml` > built-in defaults**. For `context_window` and `max_completion_tokens`, when none of the first three layers sets a value, Tandrio first attempts discovery from `{base_url}/models` and then falls back to the built-in default.
+
+`/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `TANDRIO_*` still win on the next launch.
+
+The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
+
+```toml
+# ~/.tandrio/config.toml
+api = "chat_completions"          # or "responses" / "messages"
+base_url = "https://api.x.ai/v1"
+api_key = "..."
+model = "grok-4"
+context_window = 256000
+max_completion_tokens = 8192
+auto_compact_threshold_percent = 85
+
+# theme = "oscura"                 # or "terminal"
+# run_edit_cards = "expanded"      # or "collapsed"; bash and edit_file only
+# show_timestamps = "on"           # or "off"; one clock on each user message
+
+# Optional provider compatibility fields
+# auth_scheme = "bearer"          # "bearer" / "x_api_key" / "none"; default follows api
+# extra_headers = { "anthropic-version" = "2023-06-01" }
+# env_http_headers = { "x-tenant-token" = "TENANT_TOKEN" }   # header name -> env var name
+# query_params = { "api-version" = "2024-05-01" }            # merged into every endpoint URL
+# model_discovery = true          # set false to skip {base_url}/models entirely
+# models_url = "https://catalog.example/v1/models"           # separate catalog endpoint
+# models_inherit_request_config = false                       # trust cross-origin catalog with inference credentials
+# include_stream_options = true   # set false for servers rejecting stream_options
+
+# Implicit provider's /model list when this file has no [[providers]] (not {base_url}/models). Startup still uses top-level `model`.
+# [[models]]
+# id = "grok-4"
+# name = "Grok 4"                   # optional; defaults to id
+# # context_window = 256000         # optional; overrides discovery when switching
+# # max_completion_tokens = 8192
+# [[models]]
+# id = "grok-3"
+# name = "Grok 3"
+
+# Named providers. A file with no [[providers]] stays the implicit provider above.
+# [[providers]]
+# id = "xai"
+# api = "chat_completions"         # or "responses" / "messages"
+# base_url = "https://api.x.ai/v1"
+# api_key = "..."
+# [[providers.models]]
+# id = "grok-4"
+# name = "Grok 4"                   # optional; defaults to id
+# input = ["text", "image"]
+# reasoning = true                  # thinking_level_map applies only when true
+# [providers.models.thinking_level_map]
+# low = "low"
+# medium = "medium"
+# high = "high"
+
+# Default: sensitive read/edit deny ON, write boundary ON, bash unrestricted (no OS sandbox).
+# [[permission.rules]]
+# action = "deny"          # default if omitted; tool = "read" with no pattern denies every read
+# tool = "bash"            # any / bash / edit / read / mcp
+# pattern = "rm *"
+# [[permission.rules]]
+# tool = "mcp"
+# pattern = "docs__search"
+# action = "allow"
+# [permission]
+# disable_default_deny = false
+# [workspace]
+# writable_roots = ["/tmp/extra"]
+# enforce_boundary = true
+# bash_requires_sandbox = false  # true denies all bash when no OS sandbox exists, including --bypass
+
+# MCP servers are personal-config only (not repo .mcp.json). Each server must set command or url, not both.
+# Invalid servers are skipped with a diagnostic; valid neighbors still start.
+# [mcp_servers.files]
+# command = "node"
+# args = ["/absolute/path/server.js"]
+# cwd = "/absolute/path/workspace"   # relative cwd is resolved from the config file directory
+# enabled = true                     # default true
+# startup_timeout_sec = 10           # 1..=3600; default 10
+# tool_timeout_sec = 60              # 1..=3600; default 60
+# env = { MODE = "readonly" }
+# env_vars = ["FILES_TOKEN"]         # taken from the host environment; missing is that server's error
+# [mcp_servers.docs]
+# url = "https://mcp.example.com/mcp"
+# bearer_token_env_var = "DOCS_TOKEN"
+# headers = { "X-Tenant" = "example" }
+
+# [skills]
+# enabled = true
+# paths = ["~/team-skills"]
+# ignore = ["/absolute/path/team-skills/legacy"]
+# disabled = ["deploy"]
+```
+
+| Env | Default |
+| --- | --- |
+| `TANDRIO_API_KEY` | (required unless `auth_scheme = "none"`) |
+| `TANDRIO_BASE_URL` | `https://api.x.ai/v1` |
+| `TANDRIO_MODEL` | `grok-4` |
+| `TANDRIO_CONTEXT_WINDOW` | `256000` |
+| `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
+| `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
+| `TANDRIO_HOME` | `~/.tandrio` (user skills live in `$TANDRIO_HOME/skills`) |
+
+Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `extra_headers = { "anthropic-version" = "2023-06-01" }`. Configured headers replace generated auth headers with the same case-insensitive name; `env_http_headers` also replaces a same-name `extra_headers` entry. Its value names an environment variable resolved at startup, and a missing variable is a config error. Configured query params override same-name keys already present in `base_url`.
+
+`context_window` is the local budget for the model's combined input and output length. Discovery matches the configured `model` in an OpenAI-compatible model catalog and recognizes grok-build-style `contextWindow` / `context_window`, vLLM's `max_model_len`, and corresponding maximum-output fields. Set `model_discovery = false` to skip the catalog entirely, or `models_url` to point discovery at a catalog served from a different address than the inference `base_url`. Same-origin catalogs inherit inference auth, headers, and query params. Cross-origin catalogs do not receive them by default; set `models_inherit_request_config = true` only when that catalog is trusted. Query params embedded directly in `models_url` are always retained. Session creation does not wait for discovery; the sampler resolves the catalog before processing its first queued request while still handling cancellation immediately. An unavailable catalog, missing model, or missing capability fields falls back silently; explicit configuration always wins over discovery. For every request, the configured or discovered completion limit is also capped to the estimated remaining context, with safety room for provider chat templates. A context-overflow error triggers one history-compaction attempt, but inference response headers and error text never mutate model capabilities. Output-side token truncation is reported separately and does not trigger history compaction.
+
+A file without `[[providers]]` is still the implicit provider: the top-level connection keys and `[[models]]` belong to that one provider. `[[providers]]` adds named providers; each repeats those connection fields and lists models under `[[providers.models]]`. A named provider's key is its own `api_key`, or `api_key_env` when `api_key` is omitted. `TANDRIO_API_KEY` still applies only to the implicit provider. The `/model` picker is that file, not filled from `{base_url}/models`. Missing `[[models]]` on the implicit provider leaves a one-row list of the current session model. `/model` changes this session only and does not write the file. `/effort` changes this session and writes the chosen level to that model's `thinking_level`, so the next launch starts there. Optional per-entry `context_window` / `max_completion_tokens` apply on switch as user overrides; otherwise `model_discovery` may still fill the **selected** model.
+
+Sessions are JSONL files:
+
+```text
+~/.tandrio/sessions/<cwd-sha256-16hex>/<uuidv7>.jsonl
+```
+
+`--resume` picks the newest file in that directory that has a user turn (mtime, then filename); `--resume <id>` selects by exact stem or unique prefix, including an empty file. Loading replaces the first `System` item with the currently rendered prompt (cwd, date, `AGENTS.md` may have changed). Headless with the latest session: `tandrio --resume -p "..."`. In a session, `/resume` lists saved sessions for this cwd that have a user turn (title from the last `/rename`, else the first user line; detail is relative mtime). Sessions can expand with ←/→ to show details. Leftover empty "Untitled" files stay on disk but are hidden. Type in the overlay to filter titles; `d` then `y` deletes the selected listed session and its sidecars. A new session that never received a user turn is deleted when you `/resume` another session or exit. `/new`/`/clear` on that empty session reuse the current file instead of creating a second one. Rewind sidecars (`*.jsonl.rewind_points`) are not sessions.
+
+JSONL conversation files keep header 1 or 2 until the first route, then the file is atomically rewritten with header 3. The usage meta sidecar stays at schema 2. A header greater than 3 is rejected and the file is left untouched.
+
+Token usage: only a **Complete** provider usage report establishes an authoritative context baseline. **Partial** or **Missing** (including all-zero Complete) falls back to the local estimate. After `/compact`, a Complete baseline is scaled and kept (`Some`); rewind reseeds from the remaining items and drops the baseline.
+
+Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
+
+`/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
