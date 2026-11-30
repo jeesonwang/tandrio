@@ -348,6 +348,16 @@ impl BashRegistry {
     pub fn register(&self, pgid: i32) {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let mut entries = self.entries.lock().expect("bash registry");
+        entries.retain(|entry| {
+            !matches!(
+                entry,
+                ForegroundBashEntry::Spawned {
+                    call_id,
+                    pgid: existing,
+                    ..
+                } if call_id.is_empty() && *existing == pgid
+            )
+        });
         entries.push(ForegroundBashEntry::Spawned {
             call_id: String::new(),
             pgid,
@@ -411,17 +421,6 @@ impl BashRegistry {
             .collect();
         for cancel in cancels {
             cancel.cancel();
-        }
-    }
-
-    pub fn kill_active_call(&self, target_call_id: &str) {
-        let entries = self.entries.lock().expect("bash registry");
-        for entry in entries.iter() {
-            if let ForegroundBashEntry::Spawned { call_id, pgid, .. } = entry {
-                if call_id == target_call_id {
-                    let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
-                }
-            }
         }
     }
 

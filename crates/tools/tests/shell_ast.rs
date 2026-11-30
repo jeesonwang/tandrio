@@ -628,6 +628,8 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "git diff --ext-d",
         "git grep --textc hello",
         "git log --show-sig -1",
+        "git remote show origin",
+        "find . @(-delete|-print)",
     ] {
         assert_safety(unknown_cmd, ShellCommandSafety::Unknown);
     }
@@ -638,6 +640,8 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "git diff --text",
         "git log --filter=blob:none -1",
         "git log --show-notes -1",
+        "git remote show -n origin",
+        "git remote get-url origin",
     ] {
         assert_safety(read_only_cmd, ShellCommandSafety::ReadOnly);
     }
@@ -722,22 +726,24 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
         ShellCommandSafety::ReadOnly
     );
 
-    // core.fsmonitor non-boolean downgrades git status only
+    // core.fsmonitor non-boolean downgrades index-refreshing git commands (status, diff, grep)
     set_git_config(repo.path(), &["--unset", "diff.external"]);
     set_git_config(repo.path(), &["core.fsmonitor", "example-fsmonitor"]);
+    for cmd in ["git status", "git diff", "git grep needle"] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(Vec::new()),
+                },
+            ),
+            ShellCommandSafety::Unknown
+        );
+    }
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
-            GitConfigProbe::LocalDir {
-                cwd: repo.path(),
-                env: Some(Vec::new()),
-            },
-        ),
-        ShellCommandSafety::Unknown
-    );
-    assert_eq!(
-        classify_shell_command_safety_with_probe(
-            "git diff",
+            "git log -1",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),

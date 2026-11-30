@@ -662,37 +662,65 @@ impl Drop for Slot {
     }
 }
 
-fn effective_bash_git_probe<'a>(
+async fn classify_builtin_bash_lock_key(
     ctx: &TurnCtx,
-    shell_cwd: &'a mut std::path::PathBuf,
+    args: &serde_json::Value,
     logical: bool,
     has_unfinished_mutating_ahead: bool,
-) -> Result<tools::GitConfigProbe<'a>, ()> {
+    cancel: &CancellationToken,
+) -> Option<MutationLockKey> {
+    let Some(cmd) = args.get("command").and_then(serde_json::Value::as_str) else {
+        return Some(MutationLockKey::Exclusive);
+    };
     let (state_cwd, parsed_exports) = {
         let state_lock = ctx.bridge.shell_state();
         let Ok(state) = state_lock.lock() else {
-            return Err(());
+            return Some(MutationLockKey::Exclusive);
         };
         let Some(parsed) = state.parse_exports() else {
-            return Err(());
+            return Some(MutationLockKey::Exclusive);
         };
         (state.cwd.clone(), parsed)
     };
     if tools::has_unsafe_shell_env_override(&parsed_exports) {
-        return Err(());
+        return Some(MutationLockKey::Exclusive);
     }
     if logical || !ctx.bridge.commands().is_native() || has_unfinished_mutating_ahead {
-        return Ok(tools::GitConfigProbe::UnavailableFailClosed);
+        return Some(
+            if tools::is_shell_command_read_only_ast(
+                cmd,
+                tools::GitConfigProbe::UnavailableFailClosed,
+            ) {
+                MutationLockKey::SharedRead
+            } else {
+                MutationLockKey::Exclusive
+            },
+        );
     }
-    *shell_cwd = if state_cwd.as_os_str().is_empty() {
+    let cmd_owned = cmd.to_owned();
+    let probe_cwd = if state_cwd.as_os_str().is_empty() {
         ctx.cwd.clone()
     } else {
         state_cwd
     };
-    Ok(tools::GitConfigProbe::LocalDir {
-        cwd: shell_cwd.as_path(),
-        env: Some(parsed_exports),
-    })
+    let mut probe_task = tokio::task::spawn_blocking(move || {
+        tools::is_shell_command_read_only_ast(
+            &cmd_owned,
+            tools::GitConfigProbe::LocalDir {
+                cwd: &probe_cwd,
+                env: Some(parsed_exports),
+            },
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        res = &mut probe_task => Some(if matches!(res, Ok(true)) {
+            MutationLockKey::SharedRead
+        } else {
+            MutationLockKey::Exclusive
+        }),
+    }
 }
 
 fn mutation_lock_key(
@@ -2635,20 +2663,23 @@ async fn preflight_one(
                     ctx.permission.grant(g);
                 }
             }
-            let mut shell_cwd = std::path::PathBuf::new();
-            let bash_probe =
+            let lock_key =
                 if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
-                    effective_bash_git_probe(
+                    let Some(key) = classify_builtin_bash_lock_key(
                         ctx,
-                        &mut shell_cwd,
+                        &args,
                         logical,
                         has_unfinished_mutating_ahead,
+                        cancel,
                     )
+                    .await
+                    else {
+                        return Preflight::Cancelled;
+                    };
+                    key
                 } else {
-                    Err(())
+                    mutation_lock_key(&registered, &ctx.cwd, &args, logical)
                 };
-            let lock_key =
-                mutation_lock_key_with_probe(&registered, &ctx.cwd, &args, logical, bash_probe);
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
                 approved_target,

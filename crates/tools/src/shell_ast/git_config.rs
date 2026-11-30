@@ -180,7 +180,7 @@ pub(crate) fn local_git_config_makes_command_unsafe(
 ) -> bool {
     let mut changed_directory = false;
     let mut uses_diff = false;
-    let mut uses_status = false;
+    let mut uses_fsmonitor = false;
 
     for command in collect_descendants(root, &["command"], false) {
         let Some(name) = get_command_name(command, source) else {
@@ -198,7 +198,7 @@ pub(crate) fn local_git_config_makes_command_unsafe(
             .first()
             .map(|n| unquote_argument(*n, source).to_lowercase())
             .unwrap_or_default();
-        if subcommand != "diff" && subcommand != "status" {
+        if !matches!(subcommand.as_str(), "diff" | "status" | "grep" | "describe") {
             continue;
         }
         if changed_directory {
@@ -206,12 +206,11 @@ pub(crate) fn local_git_config_makes_command_unsafe(
         }
         if subcommand == "diff" {
             uses_diff = true;
-        } else {
-            uses_status = true;
         }
+        uses_fsmonitor = true;
     }
 
-    if !uses_diff && !uses_status {
+    if !uses_diff && !uses_fsmonitor {
         return false;
     }
 
@@ -223,7 +222,7 @@ pub(crate) fn local_git_config_makes_command_unsafe(
                 return true;
             };
             let risk = get_local_git_config_risk(cwd, &env_pairs);
-            (uses_diff && risk.diff_external) || (uses_status && risk.fsmonitor)
+            (uses_diff && risk.diff_external) || (uses_fsmonitor && risk.fsmonitor)
         }
     }
 }

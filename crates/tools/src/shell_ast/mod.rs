@@ -105,6 +105,7 @@ const SHELL_EXPANSION_TYPES: &[&str] = &[
     "ansi_c_string",
     "translated_string",
     "brace_expression",
+    "extglob_pattern",
 ];
 
 const CHILD_STATEMENT_TYPES: &[&str] = &[
@@ -552,7 +553,9 @@ fn evaluate_git_safety(args: &[String]) -> ShellCommandSafety {
                 let lower = arg.to_lowercase();
                 WRITE_GIT_REMOTE_ACTIONS.contains(&lower.as_str()) || lower == "prune"
             });
-            return if has_mutating_word || invokes_helper {
+            let network_show =
+                action == "show" && !before_terminator(rest).iter().any(|arg| arg == "-n");
+            return if has_mutating_word || invokes_helper || network_show {
                 ShellCommandSafety::Unknown
             } else {
                 ShellCommandSafety::ReadOnly
@@ -837,7 +840,7 @@ fn is_unsafe_rg_arg(arg: &str) -> bool {
 fn evaluate_substitutions(node: Node<'_>, source: &str) -> ShellCommandSafety {
     let substitutions = collect_descendants(
         node,
-        &["command_substitution", "process_substitution", "``"],
+        &["command_substitution", "process_substitution"],
         true,
     );
     if substitutions.is_empty() {
