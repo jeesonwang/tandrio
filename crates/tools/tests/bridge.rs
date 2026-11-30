@@ -759,3 +759,47 @@ async fn concurrent_foreground_bashes_track_independently_and_gate_transfer() {
     registry.disarm(gen3);
     registry.disarm(gen4);
 }
+
+#[tokio::test]
+async fn clear_does_not_remove_finishing_entry_for_different_pgid() {
+    let registry = std::sync::Arc::new(tools::BashRegistry::new());
+    let (sink, mut rx) = tools::TaskEventSink::channel();
+    registry.set_event_sink(sink);
+
+    let (_tx_rx, guard1) = registry.register_foreground("call-1".into(), 101);
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundSpawned {
+            call_id: "call-1".into(),
+        })
+    );
+    assert!(registry.mark_finishing("call-1"));
+
+    // Clearing an unrelated pgid must leave call-1's Finishing entry intact.
+    registry.clear(999);
+    assert!(
+        rx.try_recv().is_err(),
+        "clear(999) must not emit ForegroundCleared for call-1"
+    );
+    assert_eq!(
+        registry.transfer().await,
+        Err(tools::TransferError::AlreadyFinishing),
+        "call-1 must remain in Finishing state after clear(999)"
+    );
+
+    // Clearing matching pgid 101 removes call-1 and emits ForegroundCleared.
+    registry.clear(101);
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundCleared {
+            call_id: "call-1".into(),
+        })
+    );
+    assert_eq!(
+        registry.transfer().await,
+        Err(tools::TransferError::NoActiveSpawnedBash)
+    );
+
+    drop(guard1);
+    assert!(rx.try_recv().is_err());
+}

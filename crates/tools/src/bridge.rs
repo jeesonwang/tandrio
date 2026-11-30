@@ -50,6 +50,7 @@ enum ForegroundBashEntry {
     },
     Finishing {
         call_id: String,
+        pgid: i32,
     },
 }
 
@@ -59,7 +60,7 @@ impl ForegroundBashEntry {
             Self::Spawned { call_id, .. }
             | Self::Transferring { call_id }
             | Self::Transferred { call_id }
-            | Self::Finishing { call_id } => call_id,
+            | Self::Finishing { call_id, .. } => call_id,
         }
     }
 }
@@ -252,12 +253,14 @@ impl BashRegistry {
         for entry in entries.iter_mut() {
             if let ForegroundBashEntry::Spawned {
                 call_id: ref active_id,
+                pgid,
                 ..
             } = *entry
             {
                 if active_id == call_id {
                     *entry = ForegroundBashEntry::Finishing {
                         call_id: call_id.to_string(),
+                        pgid,
                     };
                     return true;
                 }
@@ -327,7 +330,7 @@ impl BashRegistry {
             let mut entries = self.entries.lock().expect("bash registry");
             if let Some(pos) = entries.iter().position(|entry| match entry {
                 ForegroundBashEntry::Spawned { call_id: id, .. }
-                | ForegroundBashEntry::Finishing { call_id: id }
+                | ForegroundBashEntry::Finishing { call_id: id, .. }
                 | ForegroundBashEntry::Transferring { call_id: id } => id == call_id,
                 ForegroundBashEntry::Transferred { .. } => false,
             }) {
@@ -366,10 +369,15 @@ impl BashRegistry {
             }) {
                 let removed = entries.remove(pos);
                 Some(removed.call_id().to_string())
-            } else if let Some(pos) = entries
-                .iter()
-                .position(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
-            {
+            } else if let Some(pos) = entries.iter().position(|entry| {
+                matches!(
+                    entry,
+                    ForegroundBashEntry::Finishing {
+                        pgid: current_pgid,
+                        ..
+                    } if *current_pgid == pgid
+                )
+            }) {
                 let removed = entries.remove(pos);
                 Some(removed.call_id().to_string())
             } else {
@@ -470,10 +478,11 @@ impl BashRegistry {
                 .expect("spawned_count == 1");
             let placeholder = ForegroundBashEntry::Finishing {
                 call_id: String::new(),
+                pgid: 0,
             };
             let ForegroundBashEntry::Spawned {
                 call_id,
-                pgid: _,
+                pgid,
                 transfer_tx,
             } = std::mem::replace(&mut entries[idx], placeholder)
             else {
@@ -484,7 +493,7 @@ impl BashRegistry {
             };
             let req = TransferRequest { reply_to: tx };
             if transfer_tx.send(req).is_err() {
-                entries[idx] = ForegroundBashEntry::Finishing { call_id };
+                entries[idx] = ForegroundBashEntry::Finishing { call_id, pgid };
                 return Err(TransferError::AlreadyFinishing);
             }
         }
