@@ -595,6 +595,10 @@ fn multibyte_utf8_scripts_do_not_panic_and_classify_accurately() {
         "awk '/错误/ { print $1 > \"错误.log\" }' log",
         ShellCommandSafety::Write,
     );
+    assert_safety("kill -éé 123", ShellCommandSafety::Write);
+    assert_safety("kill --signal=a中文 123", ShellCommandSafety::Write);
+    assert_safety("pkill -🦀 proc", ShellCommandSafety::Write);
+    assert_safety("killall -s a中文 proc", ShellCommandSafety::Write);
 }
 
 #[test]
@@ -612,6 +616,10 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "rg --\\pre=sh pat",
         "sort {1..5}",
         "sort {-o,\"output\"} input",
+        "find . -exec",
+        "find . -execdir",
+        "find . -ok",
+        "find . -okdir",
     ] {
         assert_safety(unknown_cmd, ShellCommandSafety::Unknown);
     }
@@ -622,6 +630,8 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "git diff --''output=pwned",
         "sort --\\output=pwned input",
         "sed -\\i 's/a/b/' file",
+        "find . -delete -exec",
+        "find . -exec rm",
     ] {
         assert_safety(write_cmd, ShellCommandSafety::Write);
     }

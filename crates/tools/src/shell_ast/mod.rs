@@ -679,21 +679,24 @@ fn evaluate_find_safety(args: &[String]) -> ShellCommandSafety {
             continue;
         }
         if matches!(lower.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-            let invoked = args.get(i + 1).map(|s| s.to_lowercase());
-            let end = ((i + 2)..args.len())
+            let Some(invoked) = args.get(i + 1).map(|s| s.to_lowercase()) else {
+                return merge_safety(&[result, ShellCommandSafety::Unknown]);
+            };
+            let rest_start = i + 2;
+            let end = (rest_start..args.len())
                 .find(|&index| matches!(args[index].as_str(), ";" | "\\;" | "+"));
-            let invoked_args = &args[(i + 2)..end.unwrap_or(args.len())];
+            let invoked_args = args
+                .get(rest_start..end.unwrap_or(args.len()))
+                .unwrap_or(&[]);
             let mut nested = ShellCommandSafety::Unknown;
-            if let Some(ref inv) = invoked {
-                if WRITE_ROOT_COMMANDS.contains(&inv.as_str()) {
-                    nested = if has_help(invoked_args, &[]) {
-                        ShellCommandSafety::Unknown
-                    } else {
-                        ShellCommandSafety::Write
-                    };
-                } else if matches!(inv.as_str(), "kill" | "killall" | "pkill") {
-                    nested = process_safety(inv, invoked_args);
-                }
+            if WRITE_ROOT_COMMANDS.contains(&invoked.as_str()) {
+                nested = if has_help(invoked_args, &[]) {
+                    ShellCommandSafety::Unknown
+                } else {
+                    ShellCommandSafety::Write
+                };
+            } else if matches!(invoked.as_str(), "kill" | "killall" | "pkill") {
+                nested = process_safety(&invoked, invoked_args);
             }
             result = merge_safety(&[result, nested]);
             i = end.map_or(args.len(), |e| e + 1);
@@ -733,7 +736,10 @@ fn evaluate_uniq_safety(args: &[String]) -> ShellCommandSafety {
 }
 
 fn is_signal_zero(s: &str) -> bool {
-    let rest = if s.len() >= 3 && s[..3].eq_ignore_ascii_case("sig") {
+    let rest = if s
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sig"))
+    {
         &s[3..]
     } else {
         s
