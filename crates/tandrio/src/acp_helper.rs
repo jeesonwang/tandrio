@@ -1829,6 +1829,32 @@ mod helper_fix_tests {
             last_beat: Mutex::new(Instant::now()),
         }
     }
+
+    const TEST_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn accept_test_socket(
+        listener: &tokio::net::UnixListener,
+        label: &str,
+    ) -> tokio::net::UnixStream {
+        tokio::time::timeout(TEST_SOCKET_TIMEOUT, listener.accept())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label} socket connection"))
+            .unwrap_or_else(|err| panic!("{label} socket accept failed: {err}"))
+            .0
+    }
+
+    async fn read_test_socket_line(stream: &mut tokio::net::UnixStream, label: &str) -> String {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut line = String::new();
+        tokio::time::timeout(
+            TEST_SOCKET_TIMEOUT,
+            BufReader::new(stream).read_line(&mut line),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out reading {label} socket claim"))
+        .unwrap_or_else(|err| panic!("failed reading {label} socket claim: {err}"));
+        line
+    }
     #[test]
     fn prepare_write_failure_removes_private_manifest() {
         for name in ["stdout.log", "stderr.log", "state.json"] {
@@ -1970,24 +1996,20 @@ mod helper_fix_tests {
     }
     #[tokio::test]
     async fn rejected_group_never_starts_command() {
+        use tokio::io::AsyncWriteExt;
         let root = tempfile::Builder::new()
             .prefix("hg")
             .tempdir_in("/tmp")
             .unwrap();
         let dir = root.path().join("job");
         fs::create_dir(&dir).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
-        let gate = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            std::io::BufRead::read_line(
-                &mut std::io::BufReader::new(stream.try_clone().unwrap()),
-                &mut line,
-            )
-            .unwrap();
+        let listener = tokio::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let gate = tokio::spawn(async move {
+            let mut stream = accept_test_socket(&listener, "rejected_group").await;
+            let line = read_test_socket_line(&mut stream, "rejected_group").await;
             let claim: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(claim["op"], "group");
-            stream.write_all(b"{\"ok\":false}\n").unwrap();
+            stream.write_all(b"{\"ok\":false}\n").await.unwrap();
             claim["pid"].as_i64().unwrap() as i32
         });
         let marker = root.path().join("executed");
@@ -2007,7 +2029,7 @@ mod helper_fix_tests {
             execution_attempt: "test".into(),
         };
         let result = run_manifest(root.path(), &dir, &manifest).await;
-        let pid = gate.join().unwrap();
+        let pid = gate.await.unwrap();
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             -1,
@@ -2104,6 +2126,7 @@ mod helper_fix_tests {
     }
     #[tokio::test]
     async fn lost_group_and_settled_acks_keep_owner_and_retry_without_execution() {
+        use tokio::io::AsyncWriteExt;
         let root = tempfile::Builder::new()
             .prefix("hack")
             .tempdir_in("/tmp")
@@ -2115,18 +2138,13 @@ mod helper_fix_tests {
         manifest.execution_attempt = "test".into();
         let marker = root.path().join("must-not-run");
         manifest.command = format!("touch {}", sh_quote(&marker));
-        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let listener = tokio::net::UnixListener::bind(root.path().join("s")).unwrap();
         let server = Arc::clone(&app);
-        let gate = std::thread::spawn(move || {
+        let gate = tokio::spawn(async move {
             let mut group_pid = 0;
             for expected in ["exec", "group", "settled"] {
-                let (mut conn, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                std::io::BufRead::read_line(
-                    &mut std::io::BufReader::new(conn.try_clone().unwrap()),
-                    &mut line,
-                )
-                .unwrap();
+                let mut conn = accept_test_socket(&listener, expected).await;
+                let line = read_test_socket_line(&mut conn, expected).await;
                 let claim: SocketClaim = serde_json::from_str(&line).unwrap();
                 assert_eq!(claim.op, expected);
                 assert!(dispatch_claim(&server, &claim));
@@ -2134,7 +2152,7 @@ mod helper_fix_tests {
                     group_pid = claim.pid.unwrap();
                 }
                 if expected == "exec" {
-                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                    conn.write_all(b"{\"ok\":true}\n").await.unwrap();
                 }
             }
             group_pid
@@ -2146,18 +2164,22 @@ mod helper_fix_tests {
         assert!(dir.exists());
         // First settlement reaches the server but its acknowledgement is lost.
         assert!(!socket_ok(root.path(), &claim_body(&manifest, "settled", None)).await);
-        let pid = gate.join().unwrap();
+        let pid = gate.await.unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         // A fresh authenticated listener accepts the retry; no pid file is consulted.
         let _ = fs::remove_file(root.path().join("s"));
-        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let listener = tokio::net::UnixListener::bind(root.path().join("s")).unwrap();
         let server = Arc::clone(&app);
-        let retry = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            handle_socket(&server, &mut stream);
+        let retry = tokio::spawn(async move {
+            let stream = accept_test_socket(&listener, "settled_retry").await;
+            let mut std_stream = stream.into_std().unwrap();
+            std_stream.set_nonblocking(false).unwrap();
+            tokio::task::spawn_blocking(move || handle_socket(&server, &mut std_stream))
+                .await
+                .unwrap();
         });
         assert!(settle_binding(root.path(), &manifest).await);
-        retry.join().unwrap();
+        retry.await.unwrap();
         app.release(&job).unwrap();
         assert!(!dir.exists());
         assert!(app.jobs.lock().unwrap().is_empty());
@@ -2250,6 +2272,7 @@ mod helper_fix_tests {
 
     #[tokio::test]
     async fn private_socket_deadline_drops_partial_response_without_losing_owner() {
+        use tokio::io::AsyncWriteExt;
         let root = tempfile::Builder::new()
             .prefix("htime")
             .tempdir_in("/tmp")
@@ -2257,14 +2280,14 @@ mod helper_fix_tests {
         let app = app(root.path());
         let job = app.prepare(params(root.path())).unwrap().job;
         assert!(app.begin_exec(&job, "test"));
-        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let listener = tokio::net::UnixListener::bind(root.path().join("s")).unwrap();
         let (accepted, entered) = tokio::sync::oneshot::channel();
-        let (release, gate) = std::sync::mpsc::channel();
-        let peer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.write_all(b"{\"ok\":").unwrap();
-            accepted.send(()).unwrap();
-            gate.recv().unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut stream = accept_test_socket(&listener, "private_socket_deadline").await;
+            stream.write_all(b"{\"ok\":").await.unwrap();
+            let _ = accepted.send(());
+            let _ = gate.await;
         });
         let path = root.path().to_path_buf();
         let request = tokio::spawn(async move {
@@ -2275,12 +2298,22 @@ mod helper_fix_tests {
             )
             .await
         });
-        entered.await.unwrap();
+        match tokio::time::timeout(TEST_SOCKET_TIMEOUT, entered).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => match peer.await {
+                Err(err) => std::panic::resume_unwind(err.into_panic()),
+                Ok(()) => panic!("peer exited before accepting socket connection"),
+            },
+            Err(_) => {
+                peer.abort();
+                panic!("timed out waiting for peer to accept socket connection");
+            }
+        }
         assert!(!request.await.unwrap());
         assert!(app.release(&job).is_err());
         assert!(!app.reap_until(Duration::ZERO));
-        release.send(()).unwrap();
-        peer.join().unwrap();
+        let _ = release.send(());
+        peer.await.unwrap();
         assert!(app.settle_exec(&job, "test"));
         app.release(&job).unwrap();
     }
@@ -2614,8 +2647,8 @@ mod helper_fix_tests {
 
     #[tokio::test]
     async fn helper_spawn_uses_the_checked_directory_when_path_is_swapped() {
-        use std::io::{BufRead, Write};
         use std::os::unix::fs::symlink;
+        use tokio::io::AsyncWriteExt;
         let private = tempfile::tempdir().unwrap();
         let trusted = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -2626,16 +2659,13 @@ mod helper_fix_tests {
         fs::create_dir(&work).unwrap();
         let job = private.path().join("job");
         fs::create_dir(&job).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(private.path().join("s")).unwrap();
-        let gate = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            std::io::BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut line)
-                .unwrap();
+        let listener = tokio::net::UnixListener::bind(private.path().join("s")).unwrap();
+        let gate = tokio::spawn(async move {
+            let mut stream = accept_test_socket(&listener, "swapped_path_group").await;
+            let line = read_test_socket_line(&mut stream, "swapped_path_group").await;
             let claim: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(claim["op"], "group");
-            stream.write_all(b"{\"ok\":true}\n").unwrap();
+            stream.write_all(b"{\"ok\":true}\n").await.unwrap();
         });
         let manifest = Manifest {
             lease_id: "lease".into(),
@@ -2657,7 +2687,7 @@ mod helper_fix_tests {
             symlink(&outside_root, &work).unwrap();
         })
         .await;
-        gate.join().unwrap();
+        gate.await.unwrap();
         assert!(
             !outside_root.join("marker").exists(),
             "a swapped path must not redirect the command outside trusted roots"
