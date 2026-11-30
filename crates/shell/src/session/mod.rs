@@ -213,9 +213,6 @@ impl std::ops::Deref for QueuePreviews {
 pub(crate) struct AdmissionMirror {
     running_key: Mutex<Option<TurnKey>>,
     queue_hold: Mutex<Option<protocol::ContentReservation>>,
-    running_prompt_id: Mutex<Option<String>>,
-    queued_pending: AtomicBool,
-    any_queued: AtomicBool,
 }
 
 impl AdmissionMirror {
@@ -223,31 +220,19 @@ impl AdmissionMirror {
         Self {
             running_key: Mutex::new(None),
             queue_hold: Mutex::new(None),
-            running_prompt_id: Mutex::new(None),
-            queued_pending: AtomicBool::new(false),
-            any_queued: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn set_queue(
         &self,
-        running_prompt_id: Option<String>,
         running_key: Option<TurnKey>,
-        queued_pending: bool,
-        any_queued: bool,
         hold: Option<protocol::ContentReservation>,
     ) {
-        *self
-            .running_prompt_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_prompt_id;
         *self
             .running_key
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_key;
         *self.queue_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
-        self.queued_pending.store(queued_pending, Ordering::SeqCst);
-        self.any_queued.store(any_queued, Ordering::SeqCst);
     }
 
     pub(crate) fn running_key(&self) -> Option<TurnKey> {
@@ -257,45 +242,7 @@ impl AdmissionMirror {
             .clone()
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn inspect_running_prompt_id<T>(
-        &self,
-        inspect: impl FnOnce(Option<&str>) -> T,
-    ) -> T {
-        let prompt = self
-            .running_prompt_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        inspect(prompt.as_deref())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn running_prompt_id(&self) -> Option<String> {
-        self.running_prompt_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn queued_pending(&self) -> bool {
-        self.queued_pending.load(Ordering::SeqCst)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn any_queued(&self) -> bool {
-        self.any_queued.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn note_prompt_started(
-        &self,
-        prompt_id: &str,
-        hold: Option<protocol::ContentReservation>,
-    ) {
-        *self
-            .running_prompt_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.to_string());
+    pub(crate) fn note_prompt_started(&self, hold: Option<protocol::ContentReservation>) {
         *self.queue_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 }

@@ -126,7 +126,7 @@ impl TuiView {
         self.subagent_view_stack.last()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn active_subagent_path(&self) -> Option<&str> {
         self.subagent_view_stack
             .last()

@@ -106,12 +106,12 @@ impl TuiView {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshot] {
         &self.subagents
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn subagent_open_request(&self) -> Option<&str> {
         self.subagent_open_request.as_deref()
     }

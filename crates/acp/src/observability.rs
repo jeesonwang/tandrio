@@ -508,8 +508,8 @@ pub fn neutral_compaction(effect_source: &Value) -> Vec<Value> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn effect_json(effect: &CompactionEffect) -> Value {
+#[cfg(test)]
+fn effect_json(effect: &CompactionEffect) -> Value {
     match effect {
         CompactionEffect::Chunk { id, text } => chunk_json(id, text),
         CompactionEffect::Update {

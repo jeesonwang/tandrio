@@ -2,7 +2,6 @@ use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalColor {
-    #[allow(dead_code)]
     Indexed(u8),
     Rgb(u8, u8, u8),
 }
@@ -30,7 +29,6 @@ pub enum SpanRole {
     ToolOperator,
     ToolKeyword,
     ToolComment,
-    #[allow(dead_code)]
     ToolMatch,
     ToolAuxiliary,
     ToolIndicator,
@@ -66,7 +64,7 @@ pub(crate) struct MdLine {
 }
 
 /// One group of spans per source line; does not wrap.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_markdown(src: &str) -> Vec<Vec<MdSpan>> {
     parse_markdown_lines(src)
         .into_iter()

@@ -264,20 +264,6 @@ struct OutputBudgetCheck<'a> {
     cannot_fit: bool,
 }
 
-/// A preallocated source is consumed on either failure; callers only need its
-/// classification, not another large owned event in the error value.
-#[allow(dead_code)]
-pub(crate) enum ReservedSendError {
-    Closed,
-    Budget,
-}
-impl ReservedSendError {
-    #[allow(dead_code)]
-    pub(crate) fn is_budget(&self) -> bool {
-        matches!(self, Self::Budget)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentEventCorrelation {
     pub root_session_id: String,
@@ -3413,52 +3399,6 @@ impl WeakSessionEventSender {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn prepare_notice_source(
-        &self,
-        workspace: Option<&Arc<protocol::ContentWorkspace>>,
-    ) -> Result<Option<Arc<PresentationSource>>, ()> {
-        let policy = self
-            .shared
-            .policy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match policy {
-            EventDeliveryPolicy::ReliablePrepared(budget, _)
-            | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
-                if workspace.is_some_and(|workspace| !workspace.belongs_to(&budget)) {
-                    return Err(());
-                }
-                protocol::with_content_workspace_sync(workspace, || {
-                    EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(&budget)
-                })
-                .map(Some)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// The caller has paid the independent outer clone before constructing it.
-    /// Its exact source token carries the same processing workspace onward.
-    #[allow(dead_code)]
-    pub(crate) fn send_prepaid(
-        &self,
-        event: SessionEvent,
-        workspace: Arc<protocol::ContentWorkspace>,
-        source: ContentReservation,
-        source_snapshot: Option<Arc<PresentationSource>>,
-        failure: &mut Option<SessionSendError>,
-    ) -> Result<(), SessionSendFailure> {
-        self.send_prepaid_with_presentation(
-            event,
-            workspace,
-            source,
-            None,
-            source_snapshot,
-            failure,
-        )
-    }
     pub(crate) fn send_prepaid_with_presentation(
         &self,
         event: SessionEvent,
@@ -3509,34 +3449,6 @@ impl WeakSessionEventSender {
             .stop_cause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StopCause::Error);
-    }
-
-    /// Carry the caller's source reservation without inheriting a processing
-    /// workspace. Ordinary events still run their normal Prepared estimator.
-    #[allow(dead_code)]
-    pub(crate) fn send_reserved(
-        &self,
-        event: SessionEvent,
-        source: Option<ContentReservation>,
-    ) -> Result<(), ReservedSendError> {
-        let Some(tx) = self.tx.upgrade() else {
-            return Err(ReservedSendError::Closed);
-        };
-        let mut failure = None;
-        SessionEventSender {
-            source: None,
-            invalid_scope: false,
-            tx,
-            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
-            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
-            shared: Arc::clone(&self.shared),
-        }
-        .prepare_event_reserved(event, source, &mut failure)
-        .and_then(|prepared| prepared.send(&mut failure))
-        .map_err(|error| match error {
-            SessionSendFailure::Closed => ReservedSendError::Closed,
-            SessionSendFailure::Budget => ReservedSendError::Budget,
-        })
     }
 
     #[allow(clippy::result_large_err)]

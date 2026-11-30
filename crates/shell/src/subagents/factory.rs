@@ -13,7 +13,7 @@ use super::fork::{
     build_child_config_for_spawn_with_source, build_child_initial_items_with_rows,
     copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
     preview_child_agent_surface_with, resolve_child_route_and_effort_with_source, resolve_role,
-    tighten_session_policy, ChildBridgeOverrides, PreflightBudgetReport,
+    tighten_session_policy, ChildBridgeOverrides,
 };
 use super::permission::ChildPermissionHandle;
 use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy, SubagentOrigins};
@@ -74,7 +74,6 @@ pub(crate) type ChildSamplerFactory =
     Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
 pub(crate) type ChildSessionObserver = Arc<dyn Fn(&SessionHandle) + Send + Sync>;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedChildArtifacts {
     pub session_id: String,
@@ -82,14 +81,12 @@ pub struct StagedChildArtifacts {
     pub images_dir: PathBuf,
 }
 
-#[allow(dead_code)]
 pub struct StagedSpawnFilesGuard {
     session_path: PathBuf,
     images_dir: PathBuf,
     disarmed: bool,
 }
 
-#[allow(dead_code)]
 impl StagedSpawnFilesGuard {
     pub fn new(session_path: PathBuf, images_dir: PathBuf) -> Self {
         Self {
@@ -101,10 +98,6 @@ impl StagedSpawnFilesGuard {
 
     pub fn disarm(&mut self) {
         self.disarmed = true;
-    }
-
-    pub fn cleanup_now(&self) {
-        remove_staged_artifacts_sync(&self.session_path, &self.images_dir);
     }
 }
 
@@ -129,7 +122,6 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct SpawnRequest {
     pub parent_config: ChildSessionConfig,
@@ -155,15 +147,12 @@ pub struct SpawnRequest {
     pub child_control_slot: Option<Arc<dyn AgentControl>>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SpawnedChild {
     pub config: ChildSessionConfig,
     pub artifacts: StagedChildArtifacts,
-    pub preflight: PreflightBudgetReport,
 }
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct ReloadRequest {
     pub config: ChildSessionConfig,
@@ -269,8 +258,6 @@ impl FactoryDelivery {
 pub struct ChildSessionFactory {
     turn_admission: Option<crate::session::ChildTurnAdmission>,
     resident_budget: Option<Arc<protocol::ContentBudget>>,
-    #[allow(dead_code)]
-    diagnostic_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
@@ -287,7 +274,6 @@ impl ChildSessionFactory {
     pub fn new(permission: Arc<dyn PermissionHandle>, sessions_dir: PathBuf) -> Self {
         Self {
             resident_budget: None,
-            diagnostic_budget: None,
             turn_admission: None,
             permission,
             sessions_dir,
@@ -300,15 +286,6 @@ impl ChildSessionFactory {
             task_log_limit_bytes: None,
             session_log_limit_bytes: None,
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn with_diagnostic_budget(
-        mut self,
-        budget: Option<Arc<protocol::ContentBudget>>,
-    ) -> Self {
-        self.diagnostic_budget = budget;
-        self
     }
 
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
@@ -418,7 +395,6 @@ impl ChildSessionFactory {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
     }
 
-    #[allow(dead_code)]
     pub async fn create(
         &self,
         req: SpawnRequest,
@@ -439,7 +415,6 @@ impl ChildSessionFactory {
     /// 1. Allocate `(child_session_id, child_session_path)` first and guard `.jsonl` + `.jsonl.images/`.
     /// 2. Build `initial_items` with real `child_session_id`, copy images via `copy_nofollow`, and run deterministic preflight.
     /// 3. Pass `&mut ChildSessionConfig` (with `initial_items = Some(...)`) to `start` -> `load_child_chat`.
-    #[allow(dead_code)]
     pub(crate) async fn create_tracked(
         &self,
         req: SpawnRequest,
@@ -568,7 +543,7 @@ impl ChildSessionFactory {
             initial_items = updated_items;
             files_guard = returned_guard;
         }
-        let preflight = preflight_child_request(
+        let _ = preflight_child_request(
             &initial_items,
             req.fork_turns,
             &route,
@@ -638,11 +613,9 @@ impl ChildSessionFactory {
         Ok(SpawnedChild {
             config: persisted_config,
             artifacts,
-            preflight,
         })
     }
 
-    #[allow(dead_code)]
     pub async fn reload(&self, mut req: ReloadRequest) -> Result<SessionHandle, SubagentError> {
         if let Some(ref live_root) = req.live_root_policy {
             let tightened = tighten_session_policy(

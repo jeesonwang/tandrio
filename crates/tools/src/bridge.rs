@@ -368,15 +368,6 @@ impl BashRegistry {
         }
     }
 
-    pub fn kill_active_call(&self, target_call_id: &str) {
-        let state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Spawned { call_id, pgid, .. } = &*state {
-            if call_id == target_call_id {
-                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
-            }
-        }
-    }
-
     pub fn active_calls(&self) -> Vec<String> {
         let state = self.state.lock().expect("bash registry");
         match &*state {

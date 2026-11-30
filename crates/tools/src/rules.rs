@@ -544,18 +544,6 @@ impl PermissionPolicy {
         out
     }
 
-    pub fn has_bash_deny_rules(&self) -> bool {
-        self.layers.iter().flatten().any(|r| {
-            matches!(r.action, RuleAction::Deny) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
-        })
-    }
-
-    pub fn has_bash_ask_rules(&self) -> bool {
-        self.layers.iter().flatten().any(|r| {
-            matches!(r.action, RuleAction::Ask) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
-        })
-    }
-
     pub fn evaluate(&self, access: &ToolAccess, cwd: &Path) -> Option<PolicyVerdict> {
         self.evaluate_all(std::slice::from_ref(access), cwd).verdict
     }

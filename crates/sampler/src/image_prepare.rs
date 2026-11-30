@@ -818,7 +818,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("img.fifo");
         mkfifo(&fifo);
-        let err = prepare_within(request_with_user_path(fifo.to_str().unwrap()));
+        let err = prepare_within(&fifo, request_with_user_path(fifo.to_str().unwrap()));
         assert_eq!(err, format!("image file unavailable: {}", fifo.display()));
 
         let image_root = dir.path().join("s.jsonl.images");
@@ -827,7 +827,7 @@ mod tests {
         mkfifo(&child);
         let mut rooted = request_with_user_path(child.to_str().unwrap());
         rooted.image_root = Some(image_root);
-        let err = prepare_within(rooted);
+        let err = prepare_within(&child, rooted);
         assert_eq!(err, format!("image file unavailable: {}", child.display()));
     }
 
@@ -840,17 +840,28 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn prepare_within(request: ConversationRequest) -> String {
+    fn prepare_within(fifo: &std::path::Path, request: ConversationRequest) -> String {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let _ = tx.send(prepare_images(&request));
         });
         match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(_)) => panic!("fifo path must not be prepared"),
-            Ok(Err(message)) => message,
+            Ok(Ok(_)) => {
+                let _ = handle.join();
+                panic!("fifo path must not be prepared");
+            }
+            Ok(Err(message)) => {
+                let _ = handle.join();
+                message
+            }
             Err(_) => {
-                eprintln!("fifo open blocked for 2 seconds");
-                std::process::exit(1);
+                use std::os::unix::fs::OpenOptionsExt;
+                let unblock = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                drop(unblock);
+                panic!("fifo open blocked for 2 seconds");
             }
         }
     }

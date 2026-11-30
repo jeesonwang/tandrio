@@ -1,16 +1,3 @@
-mod diagnostic_channel;
-pub use diagnostic_channel::{
-    diagnostic_channel, diagnostic_mutex_heap_metadata_bytes, diagnostic_oneshot_metadata_bytes,
-    diagnostic_raw_watch_metadata_bytes, diagnostic_watch, diagnostic_watch_metadata_bytes,
-    DiagnosticReceiver, DiagnosticSender, DiagnosticWatchProbe, DiagnosticWatchReceiver,
-    DiagnosticWatchSender,
-};
-mod diagnostic;
-pub use diagnostic::{Diagnostic, DiagnosticContext, PaidDiagnosticText, PreparedDiagnostic};
-mod subagent_owned;
-pub use subagent_owned::{
-    KnownSubagentError, OwnedSubagentError, OwnedSubagentErrors, OwnedSubagentResult,
-};
 mod agent_path;
 mod agents_md;
 mod anchored;
@@ -113,9 +100,8 @@ pub use paths::{
     workspace_display_path,
 };
 pub use permission::{
-    grant_for, grant_for_registered, grant_for_registered_mode, is_auto_allow, is_edit_tool,
-    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
-    AUTO_ALLOW_TOOLS,
+    grant_for, grant_for_registered_mode, is_auto_allow, is_edit_tool, AtomicPermission,
+    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
@@ -128,8 +114,8 @@ pub use presentation::{
     SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, permission_preview, permission_preview_for, permission_preview_for_checked,
-    plain_text_preview, preview_summary, tool_argument_summary,
+    history_summary, permission_preview, permission_preview_for_checked, plain_text_preview,
+    preview_summary, tool_argument_summary,
 };
 pub use process_group::{
     pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
@@ -163,12 +149,11 @@ pub use task_logs::{
     DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{
-    BackgroundTask, CapacityError, KillOutcome, LogAvailability, OutputDrainState,
-    RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink,
-    TaskLifecycleEvent, TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation, TaskSnapshot,
-    TaskStartEvent, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS,
-    MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS, REAP_TIMEOUT, SHUTDOWN_BUDGET, SIGTERM_GRACE,
-    STOP_POST_KILL_DRAIN,
+    BackgroundTask, CapacityError, KillOutcome, LogAvailability, RunningTaskSnapshot,
+    ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink, TaskLifecycleEvent,
+    TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation, TaskSnapshot, TaskStartEvent,
+    TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS,
+    MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,

@@ -1057,17 +1057,31 @@ mod tests {
         )
         .expect("png");
         let paths = vec![fifo.clone(), png.clone()];
+        let fifo_unblock = fifo.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let chosen = preferred_image_file(&paths);
             let read = bytes_from_clipboard_image(ClipboardImage::File(fifo));
             let _ = tx.send((chosen, read));
         });
         let (chosen, read) = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(result) => result,
+            Ok(result) => {
+                let _ = handle.join();
+                result
+            }
             Err(_) => {
-                eprintln!("clipboard fifo sniff blocked for 2 seconds");
-                std::process::exit(1);
+                use std::os::unix::fs::OpenOptionsExt;
+                let unblock1 = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_unblock);
+                drop(unblock1);
+                let unblock2 = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_unblock);
+                drop(unblock2);
+                panic!("clipboard fifo sniff blocked for 2 seconds");
             }
         };
         assert_eq!(chosen, Some(png));

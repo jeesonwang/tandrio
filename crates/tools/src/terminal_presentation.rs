@@ -1,13 +1,53 @@
 //! A client terminal remains owned until its reference has a real writer receipt.
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, RwLock,
 };
 
 use protocol::ContentReservation;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::BackendError;
+
+struct WatchAllocation<T> {
+    _value: RwLock<T>,
+    _state: AtomicUsize,
+    _receivers: AtomicUsize,
+    _senders: AtomicUsize,
+    _notify_receivers: [Notify; 8],
+    _notify_senders: Notify,
+}
+
+fn notify_mutex_heap_bytes() -> usize {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        std::mem::size_of::<libc::pthread_mutex_t>()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        0
+    }
+}
+
+fn arc_bytes<T>() -> usize {
+    std::mem::size_of::<T>() + 2 * std::mem::size_of::<usize>()
+}
+
+fn diagnostic_raw_watch_metadata_bytes<T>() -> usize {
+    arc_bytes::<WatchAllocation<T>>() + 9 * notify_mutex_heap_bytes()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPresentationStatus {
@@ -64,8 +104,8 @@ pub enum TerminalReferenceError {
 
 /// Allocation bound used before creating an initial presentation channel.
 pub fn terminal_presentation_metadata_bytes() -> usize {
-    crate::diagnostic_raw_watch_metadata_bytes::<Option<TerminalPresentationStatus>>()
-        .saturating_add(crate::diagnostic_raw_watch_metadata_bytes::<ReferenceState>())
+    diagnostic_raw_watch_metadata_bytes::<Option<TerminalPresentationStatus>>()
+        .saturating_add(diagnostic_raw_watch_metadata_bytes::<ReferenceState>())
         .saturating_add(std::mem::size_of::<ReferenceGate>())
         .saturating_add(std::mem::size_of::<ContentReservation>())
         .saturating_add(4 * std::mem::size_of::<usize>())

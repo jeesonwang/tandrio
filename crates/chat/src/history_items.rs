@@ -727,27 +727,6 @@ impl HistoryItems {
             budget: self.budget.clone(),
         })
     }
-    pub(crate) fn try_append_owned(&mut self, source: &mut Self) -> ChatResult<()> {
-        if let Some(budget) = source.budget() {
-            self.attach_native_budget(budget)?;
-        }
-        // Prepare destination capacity while source buffers remain live.
-        // Payloads and position owners then move together; source capacity
-        // retires only when its actual buffers are dropped.
-        let extra = if self.legacy_capacity {
-            0
-        } else {
-            source.len().saturating_mul(native_history_growth_bytes())
-        };
-        if let Some(credit) = reserve(self.budget(), 0, extra)? {
-            self.supply_growth(credit)?;
-        }
-        self.prepare_capacity(source.len())?;
-        self.items.append(&mut source.items);
-        self.owners.append(&mut source.owners);
-        self.trim_growth();
-        Ok(())
-    }
     pub(crate) fn try_extend(&mut self, source: &Self) -> ChatResult<()> {
         if let Some(budget) = source.budget() {
             self.attach_native_budget(budget)?;

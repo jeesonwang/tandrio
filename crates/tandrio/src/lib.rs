@@ -63,7 +63,7 @@ pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
 pub use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
 pub use session_ui::{
-    handle_clear, handle_exit, run_session_loop, run_session_ui, run_session_ui_with_input,
+    handle_clear, handle_exit, run_session_loop, run_session_ui_with_input,
     run_session_ui_with_input_options, run_session_ui_with_options, ComposerDraft, InputEvent,
     PromptQueueView, QueuedKind, QueuedPromptView, SessionPickerEntry, SessionUiOptions,
     Submission,

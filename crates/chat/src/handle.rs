@@ -241,56 +241,6 @@ impl ChatStateHandle {
         Ok(())
     }
 
-    /// Internal connected close. Both source nodes and the original channel
-    /// are admitted before the writer operation; the fallback survives unwind.
-    pub async fn shutdown_history_owned(
-        &self,
-        prepared: tools::PreparedDiagnostic,
-        fallback: tools::PreparedDiagnostic,
-        reply: tools::DiagnosticSender<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
-        receipt: tools::DiagnosticReceiver<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
-    ) -> Result<(), tools::Diagnostic> {
-        let _close = match &self.supervisor {
-            Some(supervisor) => Some(supervisor.close_gate.lock().await),
-            None => None,
-        };
-        let mut fallback = Some(fallback);
-        let (prepared, lost_receipt) = match self
-            .cmd_tx
-            .send(ChatCommand::CloseWriterOwned { prepared, reply })
-        {
-            Ok(()) => match receipt.await {
-                Ok(result) => (result?, false),
-                Err(_) => (
-                    fallback
-                        .take()
-                        .expect("unwind source remains outside the writer"),
-                    true,
-                ),
-            },
-            Err(error) => match error.0 {
-                ChatCommand::CloseWriterOwned { prepared, .. } => (prepared, false),
-                _ => unreachable!("the original failed command is returned"),
-            },
-        };
-        if let Some(supervisor) = &self.supervisor {
-            let supervisor = Arc::clone(supervisor);
-            let result = tokio::task::spawn_blocking(move || supervisor.join_raw()).await;
-            let message = match result {
-                Ok(Ok(())) => None,
-                Ok(Err(message)) => Some(message),
-                Err(_) => Some("history writer join failed"),
-            };
-            if let Some(message) = message {
-                return Err(prepared.static_error(message));
-            }
-        }
-        if lost_receipt {
-            return Err(prepared.static_error("history writer lost its close receipt"));
-        }
-        Ok(())
-    }
-
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
         Self::spawn_with_environment(path, initial_system, None).await
     }
@@ -1255,32 +1205,11 @@ impl ChatStateHandle {
         &self,
         items: impl Into<crate::HistoryReplacement>,
     ) -> ChatResult<()> {
-        self.replace_items_inner(items, false).await
-    }
-
-    /// Replace the transcript, then append the last route that is already stored.
-    /// Compaction uses this so an `/effort` during the summary is not dropped.
-    pub async fn replace_items_keeping_last_route(
-        &self,
-        items: impl Into<crate::HistoryReplacement>,
-    ) -> ChatResult<()> {
-        self.replace_items_inner(items, true).await
-    }
-
-    async fn replace_items_inner(
-        &self,
-        items: impl Into<crate::HistoryReplacement>,
-        keep_last_route: bool,
-    ) -> ChatResult<()> {
         let budget = self.budget.lock().expect("history budget").clone();
         let items = items.into().admit(budget.as_ref())?;
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(ChatCommand::Replace {
-                items,
-                keep_last_route,
-                reply,
-            })
+            .send(ChatCommand::Replace { items, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

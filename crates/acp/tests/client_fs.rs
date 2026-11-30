@@ -1937,11 +1937,6 @@ fn trace_text(rig: &AcpTestRig) -> String {
         .join("\n")
 }
 
-#[allow(dead_code)]
-fn _path(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_task_join_does_not_send_two_concurrent_client_writes() {
     let mut client = RunningClient::start(Duration::from_secs(5)).await;

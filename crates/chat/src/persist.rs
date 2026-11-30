@@ -2875,9 +2875,6 @@ pub mod fault {
         HISTORY_STREAM_WRITES.load(std::sync::atomic::Ordering::Relaxed)
     }
     static FAIL_HISTORY_CLOSE: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
-    pub fn fail_history_close_for(path: PathBuf) {
-        fail_history_close_with_message_for(path, "injected history close sync failure");
-    }
     pub fn fail_history_close_with_message_for(path: PathBuf, message: &'static str) {
         FAIL_HISTORY_CLOSE
             .lock()

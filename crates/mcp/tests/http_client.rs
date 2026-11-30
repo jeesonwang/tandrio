@@ -8,6 +8,39 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    entries: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    async fn set_all(pairs: &[(&str, &str)]) -> Self {
+        let lock = ENV_LOCK.lock().await;
+        let mut entries = Vec::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            entries.push((key.to_string(), std::env::var(key).ok()));
+            std::env::set_var(key, value);
+        }
+        Self {
+            _lock: lock,
+            entries,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in self.entries.drain(..).rev() {
+            match previous {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+    }
+}
+
 #[test]
 fn resolve_http_config_redacts_secrets_from_debug() {
     // tests/http_client.rs：不改宿主环境，lookup 显式注入。
@@ -603,15 +636,17 @@ async fn initialize_lists_pages_and_calls_over_sse() {
 async fn token_reaches_target_and_host_secret_is_not_sent() {
     let fixture = RunningFixture::spawn(FixtureMode::Json).await;
     let token_key = format!("TANDRIO_MCP_HTTP_TOKEN_{}", std::process::id());
-    std::env::set_var(&token_key, "fixture-secret");
-    std::env::set_var("SAMPLER_SECRET", "sampler-secret-value");
+    let _env_guard = EnvGuard::set_all(&[
+        (&token_key, "fixture-secret"),
+        ("SAMPLER_SECRET", "sampler-secret-value"),
+    ])
+    .await;
     let mut config = http_config(&fixture.url);
     config.bearer_token_env_var = Some(token_key.clone());
     config.headers.insert("X-Tenant".into(), "acme".into());
     let client = connect(config).await.expect("connect with token");
     client.shutdown().await.expect("shutdown");
-    std::env::remove_var(&token_key);
-    std::env::remove_var("SAMPLER_SECRET");
+    drop(_env_guard);
 
     let recorded = fixture.recorded();
     assert!(!recorded.is_empty());
@@ -692,10 +727,10 @@ async fn redirect_is_not_followed_and_does_not_leak_cross_origin() {
     let origin = spawn_fixture(origin_state).await;
     let mut config = http_config(&origin.url);
     let token_key = format!("TANDRIO_MCP_HTTP_REDIRECT_{}", std::process::id());
-    std::env::set_var(&token_key, "redirect-secret");
+    let _env_guard = EnvGuard::set_all(&[(&token_key, "redirect-secret")]).await;
     config.bearer_token_env_var = Some(token_key.clone());
     let err = connect(config).await.expect_err("302");
-    std::env::remove_var(&token_key);
+    drop(_env_guard);
     assert!(
         matches!(err, McpError::Transport(_)),
         "302 must not be followed: {err:?}"
@@ -745,7 +780,7 @@ async fn oversized_sse_fails_before_decode() {
 async fn dying_get_stream_does_not_reconnect_at_two_hertz() {
     let fixture = RunningFixture::spawn(FixtureMode::DyingGet).await;
     let token_key = format!("TANDRIO_MCP_HTTP_DYING_{}", std::process::id());
-    std::env::set_var(&token_key, "dying-secret");
+    let _env_guard = EnvGuard::set_all(&[(&token_key, "dying-secret")]).await;
     let mut config = http_config(&fixture.url);
     config.bearer_token_env_var = Some(token_key.clone());
     let client = connect(config).await.expect("connect despite dying GET");
@@ -756,7 +791,7 @@ async fn dying_get_stream_does_not_reconnect_at_two_hertz() {
         .filter(|request| request.method == "GET")
         .count();
     client.shutdown().await.expect("shutdown");
-    std::env::remove_var(&token_key);
+    drop(_env_guard);
     assert!(
         gets <= 6,
         "exponential backoff must keep GET reconnects bounded over 3s, got {gets}"

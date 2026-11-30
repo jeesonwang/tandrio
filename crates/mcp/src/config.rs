@@ -334,8 +334,6 @@ pub struct ResolvedHttpConfig {
     headers: BTreeMap<String, String>,
     bearer_value: Option<String>,
     startup_timeout_sec: u64,
-    #[allow(dead_code)]
-    tool_timeout_sec: u64,
 }
 
 impl fmt::Debug for ResolvedHttpConfig {
@@ -370,11 +368,6 @@ impl ResolvedHttpConfig {
 
     pub(crate) fn startup_timeout_sec(&self) -> u64 {
         self.startup_timeout_sec
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn tool_timeout_sec(&self) -> u64 {
-        self.tool_timeout_sec
     }
 }
 
@@ -423,7 +416,6 @@ pub fn resolve_http_config(
         headers: config.headers.clone(),
         bearer_value,
         startup_timeout_sec: config.startup_timeout_sec,
-        tool_timeout_sec: config.tool_timeout_sec,
     })
 }
 

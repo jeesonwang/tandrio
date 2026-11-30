@@ -10,7 +10,7 @@ use std::{
 struct Agent {
     child: Child,
     frames: mpsc::Receiver<Value>,
-    stderr: std::thread::JoinHandle<String>,
+    stderr: Option<std::thread::JoinHandle<String>>,
     id: u64,
 }
 impl Agent {
@@ -56,7 +56,7 @@ impl Agent {
         Self {
             child,
             frames,
-            stderr,
+            stderr: Some(stderr),
             id: 0,
         }
     }
@@ -81,8 +81,29 @@ impl Agent {
     }
     fn close(mut self) -> String {
         drop(self.child.stdin.take());
-        assert!(self.child.wait().unwrap().success());
-        self.stderr.join().unwrap()
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("acp child process did not exit within 5s after closing stdin");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "acp child exited with {status}");
+        self.stderr.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 fn config(home: &Path, text: &str) {

@@ -21,10 +21,12 @@ use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, ToolLogicalLine};
 use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
+#[cfg(test)]
+use super::TranscriptModel;
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase,
-    SystemKind, ToastKind, ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR,
+    SystemKind, ToastKind, ToolStatus, TranscriptEntry, WrappedRow, ACCENT_ERROR,
     ACCENT_PRIMARY, DIM, TIMESTAMP_COLS, TOOL_PATH, WRITING,
 };
 
@@ -89,6 +91,7 @@ impl ToolFrame {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn prefix(self) -> String {
         match self {
             Self::None => String::new(),
@@ -128,6 +131,7 @@ pub(crate) struct PaintedLine {
 }
 
 impl PaintedLine {
+    #[cfg(test)]
     pub(crate) fn visual_text(&self) -> String {
         let mut text = self.frame.prefix();
         for span in &self.spans {
@@ -427,7 +431,7 @@ fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for entry in model.entries() {
@@ -436,6 +440,7 @@ pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
     lines
 }
 
+#[cfg(test)]
 pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String> {
     render_entry_painted(entry, width)
         .into_iter()
@@ -443,10 +448,12 @@ pub(crate) fn render_entry(entry: &TranscriptEntry, width: usize) -> Vec<String>
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn render_entry_painted(entry: &TranscriptEntry, width: usize) -> Vec<PaintedLine> {
     render_entry_painted_with_cwd(entry, width, None)
 }
 
+#[cfg(test)]
 pub(crate) fn render_entry_painted_with_cwd(
     entry: &TranscriptEntry,
     width: usize,
@@ -864,6 +871,7 @@ fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
     }
 }
 
+#[cfg(test)]
 fn flatten_painted(line: PaintedLine) -> String {
     let mut text = line.visual_text();
     if let Some(ts) = line.timestamp {

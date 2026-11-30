@@ -364,7 +364,6 @@ impl Peer {
         self.wait_id(&id, Duration::from_secs(10)).await
     }
 
-    #[allow(dead_code)]
     pub async fn call_allowing_close(&mut self, method: &str, params: Value) -> Value {
         let id = format!("c-{}", self.next_id);
         self.next_id += 1;

@@ -79,5 +79,3 @@ image = { workspace = true }
 [dev-dependencies]
 sampler = { path = "../sampler", features = ["test-util"] }
 tempfile = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true, features = ["compat"] }

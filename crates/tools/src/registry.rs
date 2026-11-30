@@ -212,10 +212,6 @@ impl ToolSnapshot {
             .is_permission_deferred(name, registered.tool.always_load())
     }
 
-    pub fn is_effectively_deferred(&self, name: &str) -> bool {
-        self.is_deferred_and_hidden(name)
-    }
-
     pub(crate) fn plan_surface(&self) -> &ToolSurfacePlan {
         self.surface_cache.get_or_init(|| plan_surface(self))
     }
@@ -240,11 +236,6 @@ impl ToolSnapshot {
                 .map(|spec| spec.name)
                 .collect()
         }
-    }
-
-    pub fn full_definition(&self, name: &str) -> Option<ToolSpec> {
-        self.get(name)
-            .map(|registered| registered.tool.definition())
     }
 
     pub fn is_deferred_and_hidden(&self, name: &str) -> bool {

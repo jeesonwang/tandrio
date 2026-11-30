@@ -2737,15 +2737,23 @@ mod tests {
         let pasted = fifo.to_str().unwrap().to_string();
         let cwd = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let found = image_paths_from_paste(&pasted, &cwd, None);
             let _ = tx.send(found);
         });
         let found = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(found) => found,
+            Ok(found) => {
+                let _ = handle.join();
+                found
+            }
             Err(_) => {
-                eprintln!("fifo paste sniff blocked for 2 seconds");
-                std::process::exit(1);
+                use std::os::unix::fs::OpenOptionsExt;
+                let unblock = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
+                drop(unblock);
+                panic!("fifo paste sniff blocked for 2 seconds");
             }
         };
         assert!(found.is_none());

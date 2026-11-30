@@ -692,24 +692,18 @@ impl CallerTaintCoordinator {
 }
 
 /// In-memory `TurnEffectRecorder` used by Task 5 unit tests (Task 6 provides the persistent store).
+#[cfg(test)]
 #[derive(Default)]
 pub struct InMemoryTurnEffectRecorder {
     records: Mutex<BTreeMap<(String, String, String), TurnEffectRecord>>,
-    fail_next_record: Mutex<Option<String>>,
     fail_next_finalize: Mutex<Option<String>>,
     fail_next_remove: Mutex<Option<String>>,
 }
 
+#[cfg(test)]
 impl InMemoryTurnEffectRecorder {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn inject_record_failure(&self, message: impl Into<String>) {
-        *self
-            .fail_next_record
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(message.into());
     }
 
     pub fn inject_finalize_failure(&self, message: impl Into<String>) {
@@ -759,20 +753,13 @@ impl InMemoryTurnEffectRecorder {
 }
 
 #[async_trait]
+#[cfg(test)]
 impl TurnEffectRecorder for InMemoryTurnEffectRecorder {
     async fn record_provisional(
         &self,
         key: &TurnEffectKey,
         kind: TurnEffectKind,
     ) -> Result<(), String> {
-        if let Some(err) = self
-            .fail_next_record
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            return Err(err);
-        }
         let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
         let map_key = (
             key.session_id.clone(),

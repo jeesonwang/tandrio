@@ -352,7 +352,6 @@ impl McpClient {
         let book = ScopeBook::shared(
             &config.name,
             &session_id,
-            false,
             Arc::new(move || counted.reverse_consumers()),
         );
         let injected = InjectedRmcpTransport::new(transport, Arc::clone(&book));
@@ -446,10 +445,6 @@ impl McpClient {
             });
         }
         Ok(out)
-    }
-
-    pub async fn refresh_tools(self: &Arc<Self>) -> Result<Vec<RegisteredTool>, McpError> {
-        self.refresh_tools_with_cancel(&self.lifetime).await
     }
 
     pub async fn refresh_tools_with_cancel(
@@ -650,7 +645,7 @@ async fn connect_stdio(
     let stderr = spawned.stderr;
     let pid = spawned.pid;
     let guard = spawned.guard;
-    let book = ScopeBook::shared(&config.name, &session_id, false, Arc::new(|| 1));
+    let book = ScopeBook::shared(&config.name, &session_id, Arc::new(|| 1));
     let parts = session_parts(&config.name, &session_id, handler, Arc::clone(&book));
     let transport = ScopedTransport {
         inner: spawned.transport,
@@ -731,7 +726,7 @@ async fn connect_http(
 ) -> Result<Arc<McpClient>, McpError> {
     let exceeded_flag = Arc::new(AtomicBool::new(false));
     let transport = http_transport(&resolved, Arc::clone(&exceeded_flag))?;
-    let book = ScopeBook::shared(&config.name, &session_id, true, Arc::new(|| 1));
+    let book = ScopeBook::shared(&config.name, &session_id, Arc::new(|| 1));
     let parts = session_parts(&config.name, &session_id, handler, Arc::clone(&book));
     let transport = ScopedTransport {
         inner: transport,
@@ -807,7 +802,7 @@ async fn connect_sse(
     let exceeded_flag = Arc::new(AtomicBool::new(false));
     let startup = Duration::from_secs(resolved.startup_timeout_sec());
     let transport = connect_legacy_sse(&resolved, Arc::clone(&exceeded_flag), startup).await?;
-    let book = ScopeBook::shared(&config.name, &session_id, false, Arc::new(|| 1));
+    let book = ScopeBook::shared(&config.name, &session_id, Arc::new(|| 1));
     let parts = session_parts(&config.name, &session_id, handler, Arc::clone(&book));
     let transport = ScopedTransport {
         inner: transport,

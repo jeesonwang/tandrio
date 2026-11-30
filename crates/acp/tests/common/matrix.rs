@@ -157,14 +157,6 @@ pub fn declared_keys(version: u32) -> BTreeSet<(u32, String, String, String)> {
         .collect()
 }
 
-pub fn error_codes_covered(report: &MatrixReport) -> BTreeSet<i32> {
-    report
-        .rows
-        .iter()
-        .flat_map(|row| row.error_codes.iter().copied())
-        .collect()
-}
-
 /// Sticky gates and barriers. Ordering does not sleep.
 pub struct FaultScheduler {
     gates: Mutex<HashMap<String, Arc<Notify>>>,

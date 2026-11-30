@@ -99,8 +99,6 @@ struct PendingReverse {
 struct BookInner {
     source: ReverseSource,
     pending: BTreeMap<String, PendingReverse>,
-    #[allow(dead_code)]
-    precise: bool,
 }
 
 /// Per-connection scope book. Outbound ids are registered before the bytes leave.
@@ -113,7 +111,6 @@ impl ScopeBook {
     pub fn shared(
         server: &str,
         session_id: &str,
-        precise: bool,
         consumer_count: Arc<dyn Fn() -> usize + Send + Sync>,
     ) -> Arc<Self> {
         let consumers = consumer_count();
@@ -128,7 +125,6 @@ impl ScopeBook {
                     outbound: BTreeMap::new(),
                 },
                 pending: BTreeMap::new(),
-                precise,
             }),
         })
     }
@@ -256,7 +252,7 @@ mod tests {
 
     #[test]
     fn origin_cancel_does_not_retire_other_pending_requests() {
-        let book = ScopeBook::shared("docs", "sess", false, std::sync::Arc::new(|| 1));
+        let book = ScopeBook::shared("docs", "sess", std::sync::Arc::new(|| 1));
         book.register_outbound(&json!(1), Some("turn-a".into()));
         book.register_outbound(&json!(2), Some("turn-b".into()));
         let keep = CancellationToken::new();

@@ -140,14 +140,6 @@ fn grant_for_mode(
     }
 }
 
-pub fn grant_for_registered(
-    cwd: &Path,
-    tool: &RegisteredTool,
-    args: &serde_json::Value,
-) -> Option<PermissionGrant> {
-    grant_for_registered_mode(cwd, tool, args, false)
-}
-
 /// Preserve remote logical paths in permission grants and remembered decisions.
 pub fn grant_for_registered_mode(
     cwd: &Path,

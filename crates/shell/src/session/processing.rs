@@ -471,19 +471,6 @@ impl EventProcessingAdmission {
             processing.saturating_add(source_bytes),
         )
     }
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn notice_workspace(
-        &self,
-        agent: &str,
-        prompt: &str,
-    ) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
-        ContentWorkspace::reserve_with_items(
-            &self.budget,
-            1,
-            crate::subagents::manager::notice_workspace_bound(agent.len(), prompt.len(), 0),
-        )
-    }
     /// Publish actual state replacement before retiring its source token. Each
     /// consumer supplies its own previous value; there is no keyed side table.
     pub fn replace_retained(&self, previous: usize, current: usize) {
@@ -659,20 +646,6 @@ impl ChildCompletionAdmission {
     }
     pub(crate) fn processing_admission(&self) -> Arc<EventProcessingAdmission> {
         self.processing.clone()
-    }
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn nested(
-        parent: Arc<Self>,
-        agent_id: &str,
-        native_id: &str,
-    ) -> Result<Arc<Self>, BudgetExceeded> {
-        Self::nested_with_correlation(
-            parent,
-            agent_id,
-            native_id,
-            super::AgentEventCorrelation::default(),
-        )
     }
     pub(crate) fn nested_with_correlation(
         parent: Arc<Self>,

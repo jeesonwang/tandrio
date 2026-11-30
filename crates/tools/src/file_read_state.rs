@@ -102,14 +102,14 @@ pub fn local_stat_if_matching_len(path: &Path, expected_len: u64) -> Option<Loca
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return Some(LocalFileStat {
+        Some(LocalFileStat {
             mtime: meta.modified().ok()?,
             len: meta.len(),
             dev: meta.dev(),
             ino: meta.ino(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
-        });
+        })
     }
     #[cfg(not(unix))]
     Some(LocalFileStat {
