@@ -4,6 +4,7 @@ mod anchored;
 mod backends;
 mod bridge;
 mod changes;
+pub mod classifier_input;
 mod deferred;
 mod dispatch;
 mod file_op_lock;
@@ -64,6 +65,10 @@ pub use bridge::{
 pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
     FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
+};
+pub use classifier_input::{
+    bounded_text, build_mcp_classifier_input, mask_sensitive_json,
+    project_tool_call_classifier_input, redact_and_bound, redact_sensitive_text, McpToolHints,
 };
 pub use deferred::{
     cap_external_inline_description, deferred_declaration_fingerprint, escape_json_tag_chars,
@@ -147,9 +152,9 @@ pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog,
 pub use subagents::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
     AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
-    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool,
-    SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch, ToolScope,
-    TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
+    InterruptAgentTool, ListAgentsTool, SendAgentMessageArgs, SendAgentMessageTool, SpawnAgentArgs,
+    SpawnAgentTool, SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch,
+    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
     remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,
@@ -164,7 +169,7 @@ pub use tasks::{
     MAX_UNDELIVERED_TASKS, SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
-    mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
-    SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolOutputObserver,
-    ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
+    mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,
+    MutationIntent, SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta,
+    ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

@@ -8,7 +8,7 @@ use skills::{
     SkillCatalog, SkillError,
 };
 
-use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{
     bounded_display_text, sanitize_display_text, skill_header_summary, SkillDisplay,
     ToolDisplayData, TOOL_DISPLAY_VERSION,
@@ -76,6 +76,21 @@ impl Tool for LoadSkillTool {
         "Load a skill by exact catalog name and return its body.\n\
          Use this to read skill instructions into context. Loading does not execute scripts, \
          change models, or grant extra tool permissions. Follow-up work still uses the normal tools."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let name = crate::classifier_input::redact_and_bound(
+            &args.name,
+            crate::classifier_input::MAX_NAME_CHARS,
+        );
+        ClassifierProjection {
+            text: serde_json::json!({ "name": name.text }).to_string(),
+            truncated: name.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

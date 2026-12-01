@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use protocol::ToolSpec;
 
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 
 #[async_trait]
 pub trait ErasedTool: Send + Sync + 'static {
@@ -15,6 +15,15 @@ pub trait ErasedTool: Send + Sync + 'static {
     }
     fn search_hint(&self) -> &str {
         ""
+    }
+    fn classifier_input(&self, _args: &serde_json::Value) -> String {
+        String::new()
+    }
+    fn classifier_projection(&self, args: &serde_json::Value) -> ClassifierProjection {
+        ClassifierProjection {
+            text: self.classifier_input(args),
+            truncated: false,
+        }
     }
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult;
 }
@@ -45,6 +54,17 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
 
     fn search_hint(&self) -> &str {
         self.0.search_hint()
+    }
+
+    fn classifier_input(&self, args: &serde_json::Value) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &serde_json::Value) -> ClassifierProjection {
+        match serde_json::from_value::<T::Args>(args.clone()) {
+            Ok(parsed) => self.0.classifier_projection(&parsed),
+            Err(_) => ClassifierProjection::default(),
+        }
     }
 
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {

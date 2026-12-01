@@ -13,7 +13,7 @@ use tokio::process::Command;
 use crate::backends::{DirectoryEntryKind, TextSnapshot};
 use crate::paths::resolve_path;
 use crate::schema::IntegerSchema;
-use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{
     clamp_display_text, SearchDisplay, SearchGroup, SearchLine, SearchLineKind, ToolDisplayData,
     MAX_DISPLAY_BYTES,
@@ -408,6 +408,40 @@ impl Tool for GrepTool {
          - Respects .gitignore unless you pass a broad glob like '--glob *'.\n\
          - Only filter by 'type' or 'glob' when you are sure of the file type; import paths may not match source file types (.js vs .ts).\n\
          - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report \"at least\" counts."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let pattern = crate::classifier_input::redact_and_bound(
+            &args.pattern,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let mut truncated = pattern.truncated;
+        let mut obj = serde_json::Map::new();
+        obj.insert("pattern".into(), serde_json::Value::String(pattern.text));
+        if let Some(raw_path) = args.path.as_deref() {
+            let path = crate::classifier_input::redact_and_bound(
+                raw_path,
+                crate::classifier_input::MAX_STRING_CHARS,
+            );
+            truncated |= path.truncated;
+            obj.insert("path".into(), serde_json::Value::String(path.text));
+        }
+        if let Some(raw_glob) = args.glob.as_deref() {
+            let glob = crate::classifier_input::redact_and_bound(
+                raw_glob,
+                crate::classifier_input::MAX_STRING_CHARS,
+            );
+            truncated |= glob.truncated;
+            obj.insert("glob".into(), serde_json::Value::String(glob.text));
+        }
+        ClassifierProjection {
+            text: serde_json::Value::Object(obj).to_string(),
+            truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

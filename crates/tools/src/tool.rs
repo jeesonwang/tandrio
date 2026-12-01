@@ -1146,6 +1146,13 @@ impl ToolRunResult {
     }
 }
 
+/// Safety-projected tool arguments for the AUTO approval classifier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassifierProjection {
+    pub text: String,
+    pub truncated: bool,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync + 'static {
     type Args: DeserializeOwned + Send + schemars::JsonSchema;
@@ -1163,6 +1170,18 @@ pub trait Tool: Send + Sync + 'static {
     }
     fn parameters_schema(&self) -> serde_json::Value {
         crate::schema::generate_schema::<Self::Args>()
+    }
+    /// Return a safety-only projection string for the approval classifier;
+    /// defaults to empty so un-overridden tools never leak raw arguments.
+    fn classifier_input(&self, _args: &Self::Args) -> String {
+        String::new()
+    }
+    /// Return the classifier projection together with whether any field was truncated.
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        ClassifierProjection {
+            text: self.classifier_input(args),
+            truncated: false,
+        }
     }
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output;
 }

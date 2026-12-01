@@ -434,6 +434,7 @@ impl McpClient {
                     entry.raw_name.clone(),
                     entry.description.clone(),
                     entry.schema.clone(),
+                    entry.annotations,
                     Arc::clone(self),
                 )),
                 origin: ToolOrigin::Mcp {

@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::schema::IntegerSchema;
-use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
+use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ReadDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 fn schema_default_offset() -> Option<i64> {
@@ -62,6 +62,32 @@ impl Tool for ReadFileTool {
          - The target_file parameter can be a relative path in the workspace or an absolute path\n\
          - By default, it reads up to 1000 lines starting from the beginning of the file\n\
          - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end"
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let target_file = crate::classifier_input::redact_and_bound(
+            &args.target_file,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "target_file".into(),
+            serde_json::Value::String(target_file.text),
+        );
+        if let Some(offset) = args.offset {
+            obj.insert("offset".into(), serde_json::json!(offset));
+        }
+        if let Some(limit) = args.limit {
+            obj.insert("limit".into(), serde_json::json!(limit));
+        }
+        ClassifierProjection {
+            text: serde_json::Value::Object(obj).to_string(),
+            truncated: target_file.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

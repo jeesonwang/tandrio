@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::{
     validate_edit_precondition, EditGuardError, EditOpKind, EditPrecondition, FileReadEvidence,
@@ -39,6 +39,27 @@ impl Tool for WriteFileTool {
         "Create or overwrite a file.\n\n\
          - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use edit_file.\n\
          - Parent directories are created for you."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let path = crate::classifier_input::redact_and_bound(
+            &args.path,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let text = serde_json::json!({
+            "path": path.text,
+            "content_lines": args.content.lines().count(),
+            "content_bytes": args.content.len(),
+        })
+        .to_string();
+        ClassifierProjection {
+            text,
+            truncated: path.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

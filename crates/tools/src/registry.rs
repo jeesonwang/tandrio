@@ -212,6 +212,13 @@ impl ToolSnapshot {
             .is_permission_deferred(name, registered.tool.always_load())
     }
 
+    pub fn project_tool_call_classifier_input(
+        &self,
+        args: &serde_json::Value,
+    ) -> crate::tool::ClassifierProjection {
+        crate::classifier_input::project_tool_call_classifier_input(self, args)
+    }
+
     pub(crate) fn plan_surface(&self) -> &ToolSurfacePlan {
         self.surface_cache.get_or_init(|| plan_surface(self))
     }

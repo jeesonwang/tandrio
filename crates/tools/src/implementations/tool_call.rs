@@ -8,7 +8,7 @@ use crate::deferred::{
     ToolNameResolution,
 };
 use crate::registry::{RegisteredTool, ToolSnapshot};
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 
 pub const DEFERRED_TOOL_CALL_REFUSAL_PREFIX: &str = "[tool_call bridge refused] ";
 
@@ -209,6 +209,14 @@ impl Tool for ToolCallTool {
             name.insert("minLength".to_string(), serde_json::json!(1));
         }
         schema
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        crate::classifier_input::fail_closed_tool_call_target(&args.name)
     }
 
     async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {

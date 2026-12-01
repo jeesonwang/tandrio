@@ -13,7 +13,7 @@ use crate::presentation::MAX_DISPLAY_BYTES;
 use crate::schema::IntegerSchema;
 use crate::task_logs::TaskLogPage;
 use crate::tasks::{KillOutcome, ShutdownCleanupReport, TaskRecordSnapshot};
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -770,6 +770,45 @@ impl Tool for SpawnAgentTool {
          - fork_turns defaults to 'all' (inherit parent prefix up to this call) or can be 'none'."
     }
 
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let task_name = crate::classifier_input::redact_and_bound(
+            &args.task_name,
+            crate::classifier_input::MAX_NAME_CHARS,
+        );
+        let message = crate::classifier_input::redact_and_bound(
+            &args.message,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let mut truncated = task_name.truncated || message.truncated;
+        let mut obj = serde_json::Map::new();
+        if let Some(agent_type) = args
+            .agent_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let role = crate::classifier_input::redact_and_bound(
+                agent_type,
+                crate::classifier_input::MAX_NAME_CHARS,
+            );
+            truncated |= role.truncated;
+            obj.insert("agent_type".into(), serde_json::Value::String(role.text));
+        }
+        obj.insert(
+            "task_name".into(),
+            serde_json::Value::String(task_name.text),
+        );
+        obj.insert("message".into(), serde_json::Value::String(message.text));
+        ClassifierProjection {
+            text: serde_json::Value::Object(obj).to_string(),
+            truncated,
+        }
+    }
+
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Err(err) = AgentPath::validate_task_name(&args.task_name) {
             return invalid_arguments(&err.to_string());
@@ -833,6 +872,31 @@ impl Tool for SendAgentMessageTool {
          - mode is required with no default: 'steer' (inject into current turn or start one), 'queue' (start after current turn finishes, or immediately if idle), or 'note' (deliver to inbox without waking an idle recipient).\n\
          - Target '/root' accepts only 'note'. Non-path IDs return not_found.\n\
          - Returns accepted and message_id without echoing the message body."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let target = crate::classifier_input::redact_and_bound(
+            &args.target,
+            crate::classifier_input::MAX_NAME_CHARS,
+        );
+        let message = crate::classifier_input::redact_and_bound(
+            &args.message,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let text = serde_json::json!({
+            "target": target.text,
+            "mode": args.mode,
+            "message": message.text,
+        })
+        .to_string();
+        ClassifierProjection {
+            text,
+            truncated: target.truncated || message.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

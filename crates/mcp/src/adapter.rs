@@ -5,8 +5,8 @@ use base64::Engine as _;
 use protocol::{InvocationOutcome, ToolSpec, MAX_RAW_IMAGE_BYTES};
 use rmcp::model::{ContentBlock, ImageContent};
 use tools::{
-    mcp_display, mcp_header_summary, mcp_status_label, ErasedTool, ImageStore, McpResultPreview,
-    ToolContext, ToolRunResult,
+    mcp_display, mcp_header_summary, mcp_status_label, ClassifierProjection, ErasedTool,
+    ImageStore, McpResultPreview, ToolContext, ToolRunResult,
 };
 
 use crate::client::McpClient;
@@ -93,6 +93,34 @@ impl ErasedTool for ReadMcpResourceTool {
         "mcp resource read uri"
     }
 
+    fn classifier_input(&self, args: &serde_json::Value) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &serde_json::Value) -> ClassifierProjection {
+        let server = args.get("server").and_then(serde_json::Value::as_str);
+        let uri = args.get("uri").and_then(serde_json::Value::as_str);
+        let (Some(server), Some(uri)) = (server, uri) else {
+            return ClassifierProjection::default();
+        };
+        let server_proj = tools::classifier_input::redact_and_bound(
+            server,
+            tools::classifier_input::MAX_NAME_CHARS,
+        );
+        let uri_proj = tools::classifier_input::redact_and_bound(
+            uri,
+            tools::classifier_input::MAX_STRING_CHARS,
+        );
+        ClassifierProjection {
+            text: serde_json::json!({
+                "server": server_proj.text,
+                "uri": uri_proj.text,
+            })
+            .to_string(),
+            truncated: server_proj.truncated || uri_proj.truncated,
+        }
+    }
+
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         let server = args.get("server").and_then(serde_json::Value::as_str);
         let uri = args.get("uri").and_then(serde_json::Value::as_str);
@@ -142,6 +170,7 @@ pub struct McpToolAdapter {
     raw_name: String,
     description: String,
     schema: serde_json::Value,
+    annotations: Option<tools::classifier_input::McpToolHints>,
     search_hint: String,
     client: Arc<McpClient>,
 }
@@ -153,6 +182,7 @@ impl McpToolAdapter {
         raw_name: String,
         description: String,
         schema: serde_json::Value,
+        annotations: Option<tools::classifier_input::McpToolHints>,
         client: Arc<McpClient>,
     ) -> Self {
         let search_hint = format!("mcp {server}");
@@ -162,6 +192,7 @@ impl McpToolAdapter {
             raw_name,
             description,
             schema,
+            annotations,
             search_hint,
             client,
         }
@@ -299,6 +330,19 @@ impl ErasedTool for McpToolAdapter {
         &self.search_hint
     }
 
+    fn classifier_input(&self, args: &serde_json::Value) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &serde_json::Value) -> ClassifierProjection {
+        tools::classifier_input::build_mcp_classifier_input(
+            &self.server,
+            &self.raw_name,
+            self.annotations.as_ref(),
+            args,
+        )
+    }
+
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         match self
             .client
@@ -381,5 +425,88 @@ mod tests {
         assert!(!registered.tool.always_load());
         assert!(!registered.tool.search_hint().is_empty());
         assert!(!registered.tool.search_hint().contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_adapter_bounds_oversized_and_control_char_names() {
+        use crate::transport::{McpNotificationStream, McpRpcError};
+        use crate::{McpMessageTransport, McpServerConfig};
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+
+        struct EmptyTransport;
+
+        #[async_trait]
+        impl McpMessageTransport for EmptyTransport {
+            async fn request(
+                &self,
+                method: &str,
+                _params: Option<serde_json::Value>,
+                _cancel: CancellationToken,
+            ) -> Result<serde_json::Value, McpRpcError> {
+                match method {
+                    "initialize" => Ok(json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "mock", "version": "1.0"}
+                    })),
+                    "tools/list" => Ok(json!({"tools": []})),
+                    other => Err(McpRpcError::new(
+                        -32601,
+                        format!("unexpected {other}"),
+                        None,
+                    )),
+                }
+            }
+
+            async fn notify(
+                &self,
+                _method: &str,
+                _params: Option<serde_json::Value>,
+            ) -> Result<(), McpRpcError> {
+                Ok(())
+            }
+
+            fn notification_stream(&self) -> McpNotificationStream {
+                Box::pin(futures::stream::pending())
+            }
+        }
+
+        let client = McpClient::connect_injected(
+            McpServerConfig::stdio("srv", "noop"),
+            Arc::new(EmptyTransport),
+            CancellationToken::new(),
+            "sess-adapter",
+        )
+        .await
+        .expect("connect");
+
+        let adapter = McpToolAdapter::new(
+            "srv__bad".into(),
+            "srv\r\n\u{0000}".into(),
+            format!("{}\u{2028}", "x".repeat(220)),
+            "desc".into(),
+            json!({"type": "object", "properties": {}}),
+            Some(tools::classifier_input::McpToolHints {
+                read_only_hint: Some(true),
+                destructive_hint: None,
+                idempotent_hint: None,
+                open_world_hint: Some(false),
+            }),
+            client,
+        );
+        let proj = adapter.classifier_projection(&json!({"q": "ok"}));
+        assert!(proj.truncated);
+        assert_eq!(adapter.classifier_input(&json!({"q": "ok"})), proj.text);
+        let parsed: serde_json::Value = serde_json::from_str(&proj.text).unwrap();
+        assert_eq!(parsed["name_truncated"], true);
+        assert!(parsed.get("arguments_truncated").is_none());
+        assert_eq!(
+            parsed["annotations"],
+            json!({"readOnlyHint": true, "openWorldHint": false})
+        );
+        assert!(!parsed["server"].as_str().unwrap().contains('\r'));
+        assert!(!parsed["server"].as_str().unwrap().contains('\u{0000}'));
+        assert!(parsed["tool"].as_str().unwrap().contains("…[truncated "));
     }
 }

@@ -1,0 +1,505 @@
+use std::sync::{Arc, Mutex, Weak};
+
+use async_trait::async_trait;
+use protocol::ConversationItem;
+use serde_json::{json, Value};
+use skills::SkillCatalog;
+use tokio_util::sync::CancellationToken;
+use tools::classifier_input::{
+    bounded_text, build_mcp_classifier_input, mask_sensitive_json,
+    project_tool_call_classifier_input, redact_sensitive_text, McpToolHints, MAX_DEPTH,
+    MAX_ENTRIES, MAX_NAME_CHARS, MAX_STRING_CHARS, MAX_TOTAL_CHARS,
+};
+use tools::implementations::ask_user::AskUserTool;
+use tools::implementations::bash::{BashArgs, BashTool};
+use tools::implementations::edit_file::{EditFileArgs, EditFileTool};
+use tools::implementations::grep::{GrepArgs, GrepTool};
+use tools::implementations::kill_task::KillTaskTool;
+use tools::implementations::list_dir::{ListDirArgs, ListDirTool};
+use tools::implementations::load_skill::{LoadSkillArgs, LoadSkillTool};
+use tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
+use tools::implementations::task_output::TaskOutputTool;
+use tools::implementations::todo::{TodoState, TodoWriteTool};
+use tools::implementations::tool_call::{ToolCallArgs, ToolCallTool};
+use tools::implementations::tool_search::ToolSearchTool;
+use tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
+use tools::{
+    AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentSendResult,
+    AgentSnapshot, AgentSpawnResult, AgentWaitResult, BashRegistry, ClassifierProjection,
+    ErasedTool, ForkTurns, InterruptAgentTool, KillOutcome, ListAgentsTool, ReviewedDeclarations,
+    SendAgentMessageArgs, SendAgentMessageTool, ShellState, SpawnAgentArgs, SpawnAgentTool,
+    SubagentError, TaskLogPage, TaskRecordSnapshot, TaskRegistry, Tool, ToolAdapter, ToolBridge,
+    TreeCleanupReport, WaitAgentTool, WaitBounds,
+};
+
+struct NoopAgentControl;
+
+#[async_trait]
+impl AgentControl for NoopAgentControl {
+    async fn spawn_agent(
+        &self,
+        _task_name: &str,
+        _message: String,
+        _agent_type: Option<&str>,
+        _fork_turns: ForkTurns,
+        _model: Option<&str>,
+        _reasoning_effort: Option<&str>,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<AgentSpawnResult, SubagentError> {
+        Err(SubagentError::Runtime("noop".into()))
+    }
+
+    async fn send_agent_message(
+        &self,
+        _target: &str,
+        _message: String,
+        _mode: AgentMessageMode,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<AgentSendResult, SubagentError> {
+        Err(SubagentError::Runtime("noop".into()))
+    }
+
+    async fn interrupt_agent(
+        &self,
+        _target: &str,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<AgentInterruptResult, SubagentError> {
+        Err(SubagentError::Runtime("noop".into()))
+    }
+
+    async fn list_agents(
+        &self,
+        _path_prefix: Option<&str>,
+    ) -> Result<AgentListResult, SubagentError> {
+        Ok(AgentListResult { agents: Vec::new() })
+    }
+
+    async fn wait_agent(
+        &self,
+        _timeout_ms: u64,
+        _cancel: &CancellationToken,
+    ) -> Result<AgentWaitResult, SubagentError> {
+        Ok(AgentWaitResult {
+            message: String::new(),
+            timed_out: false,
+        })
+    }
+
+    async fn terminate_agent(
+        &self,
+        _target_path: &str,
+    ) -> Result<TreeCleanupReport, SubagentError> {
+        Ok(TreeCleanupReport::default())
+    }
+
+    async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+        Ok(TreeCleanupReport::default())
+    }
+
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
+        Ok(Vec::new())
+    }
+
+    fn has_open_agents(&self) -> bool {
+        false
+    }
+
+    fn read_transcript(&self, _target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        Err(SubagentError::NotFound)
+    }
+
+    async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_tree_task_log_page(
+        &self,
+        _owner_session_id: Option<&str>,
+        _task_id: &str,
+        _offset: u64,
+        _length: usize,
+    ) -> Result<TaskLogPage, SubagentError> {
+        Err(SubagentError::NotFound)
+    }
+
+    async fn kill_tree_task(
+        &self,
+        _owner_session_id: Option<&str>,
+        _task_id: &str,
+    ) -> Result<KillOutcome, SubagentError> {
+        Ok(KillOutcome::NotFound)
+    }
+}
+
+fn make_bash_tool() -> BashTool {
+    BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(Mutex::new(ShellState::new(std::path::PathBuf::from(".")))),
+        Arc::new(TaskRegistry::new()),
+    )
+}
+
+#[test]
+fn default_classifier_input_is_empty_and_invalid_args_never_leak() {
+    let tasks = Arc::new(TaskRegistry::new());
+    let control: Arc<dyn AgentControl> = Arc::new(NoopAgentControl);
+
+    let default_tools: Vec<(Box<dyn ErasedTool>, Value)> = vec![
+        (
+            Box::new(ToolAdapter(TodoWriteTool {
+                todos: Arc::new(Mutex::new(TodoState::default())),
+            })),
+            json!({"todos": [{"id": "1", "content": "secret-todo", "status": "pending"}]}),
+        ),
+        (
+            Box::new(ToolAdapter(AskUserTool {
+                interaction: Arc::new(Mutex::new(None)),
+            })),
+            json!({"question": "secret question?"}),
+        ),
+        (
+            Box::new(ToolAdapter(KillTaskTool {
+                tasks: Arc::clone(&tasks),
+            })),
+            json!({"task_id": "task-123"}),
+        ),
+        (
+            Box::new(ToolAdapter(TaskOutputTool { tasks })),
+            json!({"task_ids": ["task-123"], "timeout": 100}),
+        ),
+        (
+            Box::new(ToolAdapter(ToolSearchTool::new(
+                Weak::new(),
+                ReviewedDeclarations::new(),
+            ))),
+            json!({"query": "select:bash"}),
+        ),
+        (
+            Box::new(ToolAdapter(ListAgentsTool::new(Arc::clone(&control)))),
+            json!({"path_prefix": "/root/secret"}),
+        ),
+        (
+            Box::new(ToolAdapter(WaitAgentTool::new(
+                Arc::clone(&control),
+                WaitBounds::DEFAULT,
+            ))),
+            json!({"timeout_ms": 5000}),
+        ),
+        (
+            Box::new(ToolAdapter(InterruptAgentTool::new(control))),
+            json!({"target": "/root/build"}),
+        ),
+    ];
+
+    for (tool, args) in default_tools {
+        assert_eq!(
+            tool.classifier_input(&args),
+            "",
+            "tool {} should default to empty classifier_input",
+            tool.id()
+        );
+        assert_eq!(
+            tool.classifier_projection(&args),
+            ClassifierProjection {
+                text: String::new(),
+                truncated: false,
+            },
+            "tool {} should default to empty non-truncated projection",
+            tool.id()
+        );
+    }
+
+    let bash_adapter = ToolAdapter(make_bash_tool());
+    let invalid = json!({"unexpected": "secret-should-never-leak"});
+    assert_eq!(bash_adapter.classifier_input(&invalid), "");
+    assert_eq!(
+        bash_adapter.classifier_projection(&invalid),
+        ClassifierProjection {
+            text: String::new(),
+            truncated: false,
+        }
+    );
+
+    let write_adapter = ToolAdapter(WriteFileTool);
+    assert_eq!(
+        write_adapter.classifier_projection(&invalid),
+        ClassifierProjection::default()
+    );
+}
+
+#[test]
+fn builtin_tools_project_only_security_fields_and_redact_secrets() {
+    // WriteFileTool: path + counts only, no file content
+    let write_proj = WriteFileTool.classifier_projection(&WriteFileArgs {
+        path: "src/secret.env".into(),
+        content: "SECRET_LINE_1=abc\nSECRET_LINE_2=xyz".into(),
+    });
+    assert!(!write_proj.truncated);
+    let write_json: Value = serde_json::from_str(&write_proj.text).expect("valid write JSON");
+    assert_eq!(write_json["path"], "src/secret.env");
+    assert_eq!(write_json["content_lines"], 2);
+    assert_eq!(
+        write_json["content_bytes"],
+        "SECRET_LINE_1=abc\nSECRET_LINE_2=xyz".len()
+    );
+    assert!(!write_proj.text.contains("SECRET_LINE"));
+
+    // EditFileTool: path + replace_all + byte lengths only, no source snippets
+    let edit_proj = EditFileTool.classifier_projection(&EditFileArgs {
+        file_path: "src/config.rs".into(),
+        old_string: "OLD_SECRET_TOKEN".into(),
+        new_string: "NEW_SECRET_TOKEN_LONGER".into(),
+        replace_all: true,
+    });
+    assert!(!edit_proj.truncated);
+    let edit_json: Value = serde_json::from_str(&edit_proj.text).expect("valid edit JSON");
+    assert_eq!(edit_json["file_path"], "src/config.rs");
+    assert_eq!(edit_json["replace_all"], true);
+    assert_eq!(edit_json["old_bytes"], "OLD_SECRET_TOKEN".len());
+    assert_eq!(edit_json["new_bytes"], "NEW_SECRET_TOKEN_LONGER".len());
+    assert!(!edit_proj.text.contains("OLD_SECRET_TOKEN"));
+    assert!(!edit_proj.text.contains("NEW_SECRET_TOKEN"));
+
+    // ReadFileTool
+    let read_proj = ReadFileTool.classifier_projection(&ReadFileArgs {
+        target_file: "Cargo.toml".into(),
+        offset: Some(10),
+        limit: Some(50),
+    });
+    assert!(!read_proj.truncated);
+    let read_json: Value = serde_json::from_str(&read_proj.text).expect("valid read JSON");
+    assert_eq!(read_json["target_file"], "Cargo.toml");
+    assert_eq!(read_json["offset"], 10);
+    assert_eq!(read_json["limit"], 50);
+
+    // ListDirTool
+    let list_proj = ListDirTool.classifier_projection(&ListDirArgs {
+        target_directory: "crates/tools".into(),
+    });
+    assert!(!list_proj.truncated);
+    let list_json: Value = serde_json::from_str(&list_proj.text).expect("valid list JSON");
+    assert_eq!(list_json["target_directory"], "crates/tools");
+
+    // GrepTool
+    let grep_proj = GrepTool.classifier_projection(&GrepArgs {
+        pattern: "Bearer sk-abc123".into(),
+        path: Some("src".into()),
+        glob: Some("*.rs".into()),
+        ..Default::default()
+    });
+    assert!(!grep_proj.truncated);
+    let grep_json: Value = serde_json::from_str(&grep_proj.text).expect("valid grep JSON");
+    assert_eq!(grep_json["pattern"], "Bearer [REDACTED]");
+    assert_eq!(grep_json["path"], "src");
+    assert_eq!(grep_json["glob"], "*.rs");
+    assert!(!grep_proj.text.contains("sk-abc123"));
+
+    // LoadSkillTool: name only, args omitted
+    let load_skill = LoadSkillTool::new(Arc::new(SkillCatalog::default()));
+    let skill_proj = load_skill.classifier_projection(&LoadSkillArgs {
+        name: "rust-dev".into(),
+        args: "SECRET_SKILL_ARG".into(),
+    });
+    assert!(!skill_proj.truncated);
+    let skill_json: Value = serde_json::from_str(&skill_proj.text).expect("valid load_skill JSON");
+    assert_eq!(skill_json["name"], "rust-dev");
+    assert!(!skill_proj.text.contains("SECRET_SKILL_ARG"));
+
+    // BashTool: redacts secrets, drops description, preserves timeout/block_until_ms, sets truncated
+    let bash = make_bash_tool();
+    let bash_proj = bash.classifier_projection(&BashArgs {
+        command: "curl -H \"Authorization: Bearer sk-abc123\" https://user:pass@host/api && OPENAI_API_KEY=sk-1234567890 ./run.sh".into(),
+        timeout: Some(5000),
+        description: Some("SECRET_DESC".into()),
+        block_until_ms: Some(0),
+    });
+    assert!(!bash_proj.truncated);
+    let bash_json: Value = serde_json::from_str(&bash_proj.text).expect("valid bash JSON");
+    assert_eq!(bash_json["timeout"], 5000);
+    assert_eq!(bash_json["block_until_ms"], 0);
+    assert!(bash_json.get("description").is_none());
+    let cmd = bash_json["command"].as_str().expect("command string");
+    assert!(cmd.contains("Bearer [REDACTED]"), "{cmd}");
+    assert!(cmd.contains("https://[REDACTED]@host/api"), "{cmd}");
+    assert!(cmd.contains("OPENAI_API_KEY=[REDACTED]"), "{cmd}");
+    assert!(!cmd.contains("sk-abc123"), "{cmd}");
+    assert!(!cmd.contains("user:pass"), "{cmd}");
+    assert!(!cmd.contains("sk-1234567890"), "{cmd}");
+    assert!(!bash_proj.text.contains("SECRET_DESC"));
+
+    let clipped_bash = bash.classifier_projection(&BashArgs {
+        command: "x".repeat(MAX_STRING_CHARS + 50),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(clipped_bash.truncated);
+    assert!(clipped_bash.text.contains("…[truncated 50 chars]"));
+
+    // SpawnAgentTool & SendAgentMessageTool
+    let control: Arc<dyn AgentControl> = Arc::new(NoopAgentControl);
+    let spawn_tool = SpawnAgentTool::new(Arc::clone(&control));
+    let spawn_proj = spawn_tool.classifier_projection(&SpawnAgentArgs {
+        task_name: "worker".into(),
+        message: "Use Bearer sk-abc123 and https://alice:hunter2@db.local".into(),
+        agent_type: Some("explorer".into()),
+        fork_turns: Some("none".into()),
+        model: Some("fast".into()),
+        reasoning_effort: Some("low".into()),
+    });
+    assert!(!spawn_proj.truncated);
+    let spawn_json: Value = serde_json::from_str(&spawn_proj.text).expect("valid spawn JSON");
+    assert_eq!(spawn_json["agent_type"], "explorer");
+    assert_eq!(spawn_json["task_name"], "worker");
+    let spawn_msg = spawn_json["message"].as_str().expect("spawn message");
+    assert!(spawn_msg.contains("Bearer [REDACTED]"), "{spawn_msg}");
+    assert!(
+        spawn_msg.contains("https://[REDACTED]@db.local"),
+        "{spawn_msg}"
+    );
+    assert!(!spawn_msg.contains("sk-abc123"));
+    assert!(!spawn_msg.contains("hunter2"));
+
+    let send_tool = SendAgentMessageTool::new(Arc::clone(&control));
+    let send_proj = send_tool.classifier_projection(&SendAgentMessageArgs {
+        target: "/root/worker".into(),
+        message: "OPENAI_API_KEY=sk-1234567890 proceed".into(),
+        mode: AgentMessageMode::Steer,
+    });
+    assert!(!send_proj.truncated);
+    let send_json: Value = serde_json::from_str(&send_proj.text).expect("valid send JSON");
+    assert_eq!(send_json["target"], "/root/worker");
+    assert_eq!(send_json["mode"], "steer");
+    assert_eq!(send_json["message"], "OPENAI_API_KEY=[REDACTED] proceed");
+
+    // ToolCallTool fail-closed + project_tool_call_classifier_input single-layer unwrap
+    let mut map = serde_json::Map::new();
+    map.insert("command".into(), json!("echo hello"));
+    let direct_tool_call = ToolCallTool.classifier_projection(&ToolCallArgs {
+        name: "bash".into(),
+        arguments: map,
+    });
+    assert!(!direct_tool_call.truncated);
+    let direct_json: Value = serde_json::from_str(&direct_tool_call.text).expect("valid json");
+    assert_eq!(direct_json, json!({"target": "bash"}));
+    assert!(!direct_tool_call.text.contains("echo hello"));
+
+    let mut bridge = ToolBridge::mvp();
+    bridge.register_agents(control, WaitBounds::DEFAULT);
+    let snapshot = bridge.snapshot();
+
+    let unwrapped = project_tool_call_classifier_input(
+        &snapshot,
+        &json!({
+            "name": "bash",
+            "arguments": {"command": "OPENAI_API_KEY=sk-1234567890 ls"}
+        }),
+    );
+    assert!(!unwrapped.truncated);
+    assert_eq!(
+        serde_json::from_str::<Value>(&unwrapped.text).unwrap(),
+        json!({"command": "OPENAI_API_KEY=[REDACTED] ls"})
+    );
+    assert_eq!(
+        snapshot.project_tool_call_classifier_input(&json!({
+            "name": "bash",
+            "arguments": {"command": "x".repeat(MAX_STRING_CHARS + 12)}
+        })),
+        ClassifierProjection {
+            text: serde_json::to_string(&json!({
+                "command": format!("{}…[truncated 12 chars]", "x".repeat(MAX_STRING_CHARS))
+            }))
+            .unwrap(),
+            truncated: true,
+        }
+    );
+
+    // Nested tool_call must fail closed without recursing or leaking arguments
+    let nested = project_tool_call_classifier_input(
+        &snapshot,
+        &json!({
+            "name": "tool_call",
+            "arguments": {"name": "bash", "arguments": {"command": "rm -rf /"}}
+        }),
+    );
+    assert!(!nested.truncated);
+    assert_eq!(
+        serde_json::from_str::<Value>(&nested.text).unwrap(),
+        json!({"target": "tool_call"})
+    );
+    assert!(!nested.text.contains("rm -rf"));
+
+    // Unknown target must fail closed without leaking arguments
+    let unknown = project_tool_call_classifier_input(
+        &snapshot,
+        &json!({
+            "name": "nonexistent_tool",
+            "arguments": {"secret": "should-never-leak"}
+        }),
+    );
+    assert!(!unknown.truncated);
+    assert_eq!(
+        serde_json::from_str::<Value>(&unknown.text).unwrap(),
+        json!({"target": "nonexistent_tool"})
+    );
+    assert!(!unknown.text.contains("should-never-leak"));
+}
+
+#[test]
+fn multibyte_utf8_and_control_chars_bounded_without_panic() {
+    let input = format!("{}\r\n\u{0000}\u{2028}", "密钥🔑".repeat(2000));
+    assert_eq!(input.chars().count(), 6004);
+
+    let redacted = redact_sensitive_text(&input);
+    assert!(!redacted
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    assert!(redacted.contains("密钥🔑"));
+
+    let bounded = bounded_text(&input, MAX_STRING_CHARS);
+    assert!(bounded.truncated);
+    assert!(!bounded
+        .text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    assert!(bounded.text.ends_with("…[truncated 4004 chars]"));
+
+    let bash = make_bash_tool();
+    let bash_proj = bash.classifier_projection(&BashArgs {
+        command: input,
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(bash_proj.truncated);
+    let parsed: Value = serde_json::from_str(&bash_proj.text).expect("valid utf-8 JSON");
+    let cmd = parsed["command"].as_str().expect("command");
+    assert!(!cmd
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    assert!(cmd.ends_with("…[truncated 4004 chars]"));
+
+    // Ensure exported constants and helpers match §5.3.2 contract
+    assert_eq!(MAX_NAME_CHARS, 200);
+    assert_eq!(MAX_STRING_CHARS, 2_000);
+    assert_eq!(MAX_TOTAL_CHARS, 16_000);
+    assert_eq!(MAX_DEPTH, 8);
+    assert_eq!(MAX_ENTRIES, 64);
+
+    let masked = mask_sensitive_json(&json!({"API-Key": "raw-val"}));
+    assert_eq!(masked["API-Key"], "[REDACTED]");
+
+    let mcp_proj = build_mcp_classifier_input(
+        "srv",
+        "tool",
+        Some(&McpToolHints::default()),
+        &json!({"ok": true}),
+    );
+    assert!(!mcp_proj.truncated);
+}

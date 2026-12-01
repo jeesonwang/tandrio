@@ -26,7 +26,7 @@ use crate::tasks::{
     TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, SIGTERM_GRACE,
     STOP_POST_KILL_DRAIN,
 };
-use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolOutputDelta, ToolRunResult};
 
 pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
 
@@ -1498,6 +1498,29 @@ impl Tool for BashTool {
             }
         }
         schema
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let command = crate::classifier_input::redact_and_bound(
+            &args.command,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let mut obj = serde_json::Map::new();
+        obj.insert("command".into(), serde_json::Value::String(command.text));
+        if let Some(timeout) = args.timeout {
+            obj.insert("timeout".into(), serde_json::json!(timeout));
+        }
+        if let Some(block_until_ms) = args.block_until_ms {
+            obj.insert("block_until_ms".into(), serde_json::json!(block_until_ms));
+        }
+        ClassifierProjection {
+            text: serde_json::Value::Object(obj).to_string(),
+            truncated: command.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

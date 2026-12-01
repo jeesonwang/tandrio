@@ -5,7 +5,7 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{
     clamp_display_text, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
     MAX_DISPLAY_BYTES,
@@ -79,6 +79,28 @@ impl Tool for EditFileTool {
          - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
          - If `old_string` is not found, returns an error without changing the file. No fuzzy matching or free-form editing.\n\
          - Empty old_string is illegal; use write_file to replace the whole file."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let file_path = crate::classifier_input::redact_and_bound(
+            &args.file_path,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        let text = serde_json::json!({
+            "file_path": file_path.text,
+            "replace_all": args.replace_all,
+            "old_bytes": args.old_string.len(),
+            "new_bytes": args.new_string.len(),
+        })
+        .to_string();
+        ClassifierProjection {
+            text,
+            truncated: file_path.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

@@ -80,6 +80,20 @@ pub(crate) struct CatalogEntry {
     pub raw_name: String,
     pub description: String,
     pub schema: serde_json::Value,
+    pub annotations: Option<tools::classifier_input::McpToolHints>,
+}
+
+fn extract_tool_hints(
+    annotations: Option<&rmcp::model::ToolAnnotations>,
+) -> Option<tools::classifier_input::McpToolHints> {
+    let annotations = annotations?;
+    let hints = tools::classifier_input::McpToolHints {
+        read_only_hint: annotations.read_only_hint,
+        destructive_hint: annotations.destructive_hint,
+        idempotent_hint: annotations.idempotent_hint,
+        open_world_hint: annotations.open_world_hint,
+    };
+    (!hints.is_empty()).then_some(hints)
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +203,7 @@ pub(crate) fn ingest_tools(server: &str, tools: &[Tool]) -> Result<IngestedTools
             raw_name: raw_name.to_string(),
             description,
             schema,
+            annotations: extract_tool_hints(tool.annotations.as_ref()),
         });
     }
     Ok(IngestedTools {

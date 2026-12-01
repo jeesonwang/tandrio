@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::paths::{resolve_path, workspace_display_path};
-use crate::tool::{Tool, ToolContext, ToolRunResult};
+use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ListDisplay, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 10_000;
@@ -48,6 +48,24 @@ impl Tool for ListDirTool {
          - The result does not display dot-files and dot-directories.\n    \
          - Respects .gitignore patterns (files/directories ignored by git are not shown).\n    \
          - Large directories are summarized with file counts and extension breakdowns instead of listing all files."
+    }
+
+    fn classifier_input(&self, args: &Self::Args) -> String {
+        self.classifier_projection(args).text
+    }
+
+    fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
+        let target_directory = crate::classifier_input::redact_and_bound(
+            &args.target_directory,
+            crate::classifier_input::MAX_STRING_CHARS,
+        );
+        ClassifierProjection {
+            text: serde_json::json!({
+                "target_directory": target_directory.text,
+            })
+            .to_string(),
+            truncated: target_directory.truncated,
+        }
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
