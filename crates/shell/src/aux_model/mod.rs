@@ -1,0 +1,476 @@
+pub mod approval;
+pub mod difficulty;
+pub mod title;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use protocol::{
+    clamp_thinking_level, ApiBackend, ContentBudget, ConversationRequest, ConversationResponse,
+    ProviderScope, ReasoningRequest, RequestBuilder, Temperature, ThinkingLevel, UserItem,
+};
+use sampler::{
+    shared_sampling_client, OneShotSampler, OneShotSamplingError, SamplingAccess,
+    SamplingAccessError, SamplingError, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::session::{sampler_config_from_route, RouteSnapshot};
+
+pub use approval::{classify_approval, ApprovalVerdict, ClassifierStage, PendingApprovalContext};
+pub use difficulty::{classify_difficulty, DifficultyLevel};
+pub use title::generate_session_title;
+
+pub type MainRouteReader = Arc<dyn Fn() -> RouteSnapshot + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuxModelRole {
+    SessionTitle,
+    DifficultyClassify,
+    ApprovalClassify,
+}
+
+#[derive(Debug, Clone)]
+pub enum SmallModelRoute {
+    Unconfigured,
+    Available(RouteSnapshot),
+    UnavailableInConnection { provider: String, model: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct AuxCallOptions {
+    pub role: AuxModelRole,
+    pub temperature: Option<Temperature>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub max_output_tokens: u32,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuxLlmError {
+    #[error("aux llm request timed out")]
+    Timeout,
+    #[error("aux llm request cancelled")]
+    Cancelled,
+    #[error("aux llm provider unauthorized or disabled: {0}")]
+    UnauthorizedOrDisabled(String),
+    #[error("aux llm request failed: {0}")]
+    RequestFailed(String),
+}
+
+#[async_trait]
+pub trait AuxLlmClient: Send + Sync {
+    async fn complete(
+        &self,
+        route: &RouteSnapshot,
+        request: ConversationRequest,
+        options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, AuxLlmError>;
+}
+
+pub struct SamplerAuxClient {
+    sampler: Arc<OneShotSampler>,
+    content_budget: Option<Arc<ContentBudget>>,
+}
+
+impl SamplerAuxClient {
+    pub fn native() -> Self {
+        Self {
+            sampler: Arc::new(OneShotSampler::native(shared_sampling_client())),
+            content_budget: None,
+        }
+    }
+
+    pub fn guarded(
+        access: Arc<dyn SamplingAccess>,
+        content_budget: Option<Arc<ContentBudget>>,
+    ) -> Self {
+        Self {
+            sampler: Arc::new(OneShotSampler::guarded(
+                shared_sampling_client(),
+                access,
+                content_budget.clone(),
+            )),
+            content_budget,
+        }
+    }
+
+    pub fn new(
+        sampling_access: Option<Arc<dyn SamplingAccess>>,
+        content_budget: Option<Arc<ContentBudget>>,
+    ) -> Self {
+        match sampling_access {
+            Some(access) => Self::guarded(access, content_budget),
+            None => Self::native(),
+        }
+    }
+
+    pub fn from_sampler(
+        sampler: OneShotSampler,
+        content_budget: Option<Arc<ContentBudget>>,
+    ) -> Self {
+        Self {
+            sampler: Arc::new(sampler),
+            content_budget,
+        }
+    }
+}
+
+#[async_trait]
+impl AuxLlmClient for SamplerAuxClient {
+    async fn complete(
+        &self,
+        route: &RouteSnapshot,
+        mut request: ConversationRequest,
+        options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, AuxLlmError> {
+        if cancel.is_cancelled() {
+            return Err(AuxLlmError::Cancelled);
+        }
+
+        let deadline = Instant::now() + options.timeout;
+        apply_options_to_request(route, &mut request, options);
+
+        if self.sampler.is_guarded() {
+            let provider_id = route.route_name.trim();
+            let model_id = if !route.model_id.trim().is_empty() {
+                route.model_id.trim()
+            } else {
+                route.endpoint.model.trim()
+            };
+            if provider_id.is_empty() || model_id.is_empty() {
+                return Err(AuxLlmError::UnauthorizedOrDisabled(
+                    "missing provider or model id for guarded aux sampling".into(),
+                ));
+            }
+            let scope = ProviderScope::new(route.endpoint.api_backend, provider_id, model_id);
+            let sampler = Arc::clone(&self.sampler);
+            let permit = {
+                let begin_handle = tokio::task::spawn_blocking(move || sampler.begin_turn(&scope));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AuxLlmError::Cancelled),
+                    res = tokio::time::timeout_at(deadline, begin_handle) => match res {
+                        Err(_elapsed) => return Err(AuxLlmError::Timeout),
+                        Ok(Err(join_err)) => {
+                            return Err(AuxLlmError::RequestFailed(format!(
+                                "aux sampling authorization failed: {join_err}"
+                            )));
+                        }
+                        Ok(Ok(Err(access_err))) => return Err(map_access_error(access_err)),
+                        Ok(Ok(Ok(permit))) => permit,
+                    },
+                }
+            };
+
+            if cancel.is_cancelled() {
+                return Err(AuxLlmError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AuxLlmError::Timeout);
+            }
+
+            let mut builder = RequestBuilder::adopt(request, self.content_budget.as_ref())
+                .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
+            builder
+                .set_route(permit.replay_scope())
+                .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
+            let payload = builder.freeze();
+
+            self.sampler
+                .complete_once_with_permit(
+                    &permit,
+                    payload,
+                    options.max_output_tokens,
+                    remaining,
+                    cancel,
+                )
+                .await
+                .map_err(map_one_shot_error)
+        } else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AuxLlmError::Timeout);
+            }
+            let config = sampler_config_from_route(route, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+                .map_err(AuxLlmError::RequestFailed)?;
+
+            sampler::complete_once(
+                self.sampler.client(),
+                &config,
+                &request,
+                options.max_output_tokens,
+                remaining,
+                cancel,
+            )
+            .await
+            .map_err(map_one_shot_error)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AuxModelRouter {
+    small_model: SmallModelRoute,
+    main_route: MainRouteReader,
+    sampling_access: Option<Arc<dyn SamplingAccess>>,
+    content_budget: Option<Arc<ContentBudget>>,
+    client: Arc<dyn AuxLlmClient>,
+}
+
+impl AuxModelRouter {
+    pub fn new(
+        small_model: SmallModelRoute,
+        main_route: MainRouteReader,
+        sampling_access: Option<Arc<dyn SamplingAccess>>,
+        content_budget: Option<Arc<ContentBudget>>,
+        client: Arc<dyn AuxLlmClient>,
+    ) -> Self {
+        Self {
+            small_model,
+            main_route,
+            sampling_access,
+            content_budget,
+            client,
+        }
+    }
+
+    pub fn with_sampler(
+        small_model: SmallModelRoute,
+        main_route: MainRouteReader,
+        sampling_access: Option<Arc<dyn SamplingAccess>>,
+        content_budget: Option<Arc<ContentBudget>>,
+    ) -> Self {
+        let client: Arc<dyn AuxLlmClient> = Arc::new(SamplerAuxClient::new(
+            sampling_access.clone(),
+            content_budget.clone(),
+        ));
+        Self::new(
+            small_model,
+            main_route,
+            sampling_access,
+            content_budget,
+            client,
+        )
+    }
+
+    pub fn small_model(&self) -> &SmallModelRoute {
+        &self.small_model
+    }
+
+    pub fn main_route(&self) -> RouteSnapshot {
+        (self.main_route)()
+    }
+
+    pub fn sampling_access(&self) -> Option<&Arc<dyn SamplingAccess>> {
+        self.sampling_access.as_ref()
+    }
+
+    pub fn content_budget(&self) -> Option<&Arc<ContentBudget>> {
+        self.content_budget.as_ref()
+    }
+
+    pub fn resolve_route(&self, _role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
+        match &self.small_model {
+            SmallModelRoute::Unconfigured => Ok(((self.main_route)(), false)),
+            SmallModelRoute::Available(small) => {
+                let main = (self.main_route)();
+                let distinct = !routes_match(small, &main);
+                Ok((small.clone(), distinct))
+            }
+            SmallModelRoute::UnavailableInConnection { provider, model } => {
+                Err(AuxLlmError::UnauthorizedOrDisabled(format!(
+                    "small_model {provider}/{model} is unavailable in current connection"
+                )))
+            }
+        }
+    }
+
+    pub async fn complete(
+        &self,
+        role: AuxModelRole,
+        items: Vec<protocol::ConversationItem>,
+        options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<(ConversationResponse, bool), AuxLlmError> {
+        let (route, distinct) = self.resolve_route(role)?;
+        let resp = self
+            .complete_on_route(&route, items, options, cancel)
+            .await?;
+        Ok((resp, distinct))
+    }
+
+    pub async fn complete_on_route(
+        &self,
+        route: &RouteSnapshot,
+        items: Vec<protocol::ConversationItem>,
+        options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, AuxLlmError> {
+        if cancel.is_cancelled() {
+            return Err(AuxLlmError::Cancelled);
+        }
+        let scope = provider_scope_for_route(route);
+        let mut request = ConversationRequest::new(scope, items, Vec::new());
+        apply_options_to_request(route, &mut request, options);
+        self.client.complete(route, request, options, cancel).await
+    }
+}
+
+fn routes_match(a: &RouteSnapshot, b: &RouteSnapshot) -> bool {
+    a.route_name == b.route_name
+        && a.model_id == b.model_id
+        && a.endpoint.api_backend == b.endpoint.api_backend
+        && a.endpoint.base_url == b.endpoint.base_url
+}
+
+pub(crate) fn provider_scope_for_route(route: &RouteSnapshot) -> ProviderScope {
+    let provider_id = if route.route_name.trim().is_empty() {
+        "default"
+    } else {
+        route.route_name.trim()
+    };
+    let model = if !route.model_id.trim().is_empty() {
+        route.model_id.trim()
+    } else if !route.endpoint.model.trim().is_empty() {
+        route.endpoint.model.trim()
+    } else {
+        "unknown"
+    };
+    ProviderScope::new(route.endpoint.api_backend, provider_id, model)
+}
+
+fn apply_options_to_request(
+    route: &RouteSnapshot,
+    request: &mut ConversationRequest,
+    options: &AuxCallOptions,
+) {
+    if request.temperature.is_none() {
+        if let Some(temperature) = options.temperature {
+            request.temperature = Some(temperature);
+        }
+    }
+    if matches!(request.reasoning, ReasoningRequest::Omit) {
+        request.reasoning = resolve_reasoning_request(route, options.thinking_level);
+    }
+}
+
+pub(crate) fn resolve_reasoning_request(
+    route: &RouteSnapshot,
+    requested: Option<ThinkingLevel>,
+) -> ReasoningRequest {
+    if !route.reasoning {
+        return ReasoningRequest::Omit;
+    }
+    let Some(requested) = requested else {
+        return ReasoningRequest::Omit;
+    };
+    let available: Vec<ThinkingLevel> = route.thinking_map.keys().copied().collect();
+    let Some(clamped) = clamp_thinking_level(requested, &available) else {
+        return ReasoningRequest::Omit;
+    };
+    let Some(effort) = route.thinking_map.get(&clamped) else {
+        return ReasoningRequest::Omit;
+    };
+    if route.endpoint.api_backend == ApiBackend::Messages {
+        if clamped == ThinkingLevel::Off {
+            ReasoningRequest::MessagesDisabled
+        } else {
+            ReasoningRequest::MessagesAdaptive {
+                effort: effort.clone(),
+            }
+        }
+    } else {
+        ReasoningRequest::Effort(effort.clone())
+    }
+}
+
+fn map_access_error(err: SamplingAccessError) -> AuxLlmError {
+    match err {
+        SamplingAccessError::AuthRequired
+        | SamplingAccessError::Unavailable
+        | SamplingAccessError::OwnerMismatch
+        | SamplingAccessError::ExecutorMismatch
+        | SamplingAccessError::ScopeMismatch => {
+            AuxLlmError::UnauthorizedOrDisabled(err.to_string())
+        }
+        SamplingAccessError::ContentBudgetExceeded => AuxLlmError::RequestFailed(err.to_string()),
+    }
+}
+
+fn map_one_shot_error(err: OneShotSamplingError) -> AuxLlmError {
+    match err {
+        OneShotSamplingError::Timeout => AuxLlmError::Timeout,
+        OneShotSamplingError::Cancelled => AuxLlmError::Cancelled,
+        OneShotSamplingError::Access(access_err) => map_access_error(access_err),
+        OneShotSamplingError::BudgetShortfall { .. } => AuxLlmError::RequestFailed(err.to_string()),
+        OneShotSamplingError::Sampling(sampling_err) => match sampling_err {
+            SamplingError::Auth { .. } => {
+                AuxLlmError::UnauthorizedOrDisabled(sampling_err.to_string())
+            }
+            SamplingError::Cancelled => AuxLlmError::Cancelled,
+            other => AuxLlmError::RequestFailed(other.to_string()),
+        },
+    }
+}
+
+pub(crate) fn extract_user_text_source(user: &UserItem) -> Option<String> {
+    if let Some(skill) = &user.skill_invocation {
+        let orig = skill.original_input.trim();
+        let name = skill.name.trim();
+        if !orig.is_empty() {
+            if !name.is_empty() && !orig.contains(name) {
+                return Some(format!("[skill: {name}] {orig}"));
+            }
+            return Some(skill.original_input.clone());
+        }
+        if !name.is_empty() {
+            return Some(format!("/{name}"));
+        }
+        return None;
+    }
+    if let Some(authored) = &user.user_authored_text {
+        if !authored.trim().is_empty() {
+            return Some(authored.clone());
+        }
+        return None;
+    }
+    if !user.content.trim().is_empty() {
+        return Some(user.content.clone());
+    }
+    None
+}
+
+pub(crate) fn strip_markdown_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    if let Some(newline_idx) = rest.find('\n') {
+        let after_header = &rest[newline_idx + 1..];
+        if let Some(inner) = after_header.trim_end().strip_suffix("```") {
+            return inner.trim();
+        }
+        return trimmed;
+    }
+    if let Some(inner) = rest.trim_end().strip_suffix("```") {
+        let inner = inner.trim();
+        let without_lang = inner
+            .strip_prefix("json")
+            .map(str::trim_start)
+            .unwrap_or(inner);
+        return without_lang;
+    }
+    trimmed
+}
+
+pub(crate) fn char_boundary_index(s: &str, max_chars: usize) -> usize {
+    s.char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(idx, _)| idx)
+}

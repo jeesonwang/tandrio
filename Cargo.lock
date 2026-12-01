@@ -3025,6 +3025,7 @@ dependencies = [
  "toml",
  "tools",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
