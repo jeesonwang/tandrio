@@ -7,17 +7,18 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use protocol::{
     ApiBackend, AuthScheme, ContentBudget, ConversationItem, ConversationRequest,
-    ConversationResponse, ProviderScope, SkillInvocationDisplay, ThinkingLevel, ToolCall, ToolSpec,
-    UserItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
+    ConversationResponse, ProviderScope, ReasoningItem, SkillInvocationDisplay, ThinkingLevel,
+    ToolCall, ToolSpec, UserItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 use sampler::{
     EndpointUpdate, SamplerConfig, SamplingAccess, SamplingAccessError, SamplingAuthority,
     SamplingOwner, SamplingPermit,
 };
 use shell::aux_model::approval::{
-    classify_approval_with_timeouts, parse_approval_verdict, sanitize_classifier_reason,
-    ApprovalTimeouts, DEFAULT_STAGE1_DISTINCT_TIMEOUT, DEFAULT_STAGE1_SINGLE_TIMEOUT,
-    DEFAULT_STAGE2_MAIN_TIMEOUT,
+    build_classifier_transcript, classify_approval_with_timeouts, parse_approval_verdict,
+    sanitize_classifier_reason, ApprovalTimeouts, DEFAULT_STAGE1_DISTINCT_TIMEOUT,
+    DEFAULT_STAGE1_SINGLE_TIMEOUT, DEFAULT_STAGE2_MAIN_TIMEOUT, MAX_HISTORICAL_ACTIONS_TOTAL_CHARS,
+    MAX_HISTORICAL_ACTION_CHARS, MAX_TRANSCRIPT_MESSAGES,
 };
 use shell::aux_model::difficulty::{classify_difficulty_with_timeout, DEFAULT_DIFFICULTY_TIMEOUT};
 use shell::aux_model::title::{generate_session_title_with_timeout, DEFAULT_TITLE_TIMEOUT};
@@ -35,7 +36,7 @@ use tools::{
     ClassifierProjection, ErasedTool, FastPathEscalation, RegistrationAccess, ToolBridge,
     ToolContext, ToolOrigin, ToolRunResult, ToolSnapshot,
 };
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn route_for_server(
@@ -1934,4 +1935,442 @@ async fn difficulty_classifier_fixed_labels_4s_timeout_and_unavailable_fail_clos
         );
         assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
     }
+}
+
+#[tokio::test]
+async fn classifier_transcript_filters_before_windowing_and_enforces_action_budgets() {
+    let tools = snapshot_with_mcp_query();
+    let pending = PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: r#"{"command":"cargo test"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+
+    // 1. >40 non-retained items (Reasoning, plain Assistant, ToolResult, SystemReminder, env) between
+    // the opening User intent and the pending action must NOT evict the User intent.
+    {
+        let mut items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(format!(
+                "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+            )),
+            ConversationItem::user("approve running integration test suite"),
+        ];
+        let scope = ProviderScope::new(ApiBackend::Responses, "openai", "gpt-5");
+        for i in 0..25 {
+            items.push(ConversationItem::Reasoning(ReasoningItem {
+                scope: scope.clone(),
+                text: Some(format!("reasoning step {i}")),
+                encrypted: None,
+                id: None,
+                raw: None,
+                duration_ms: None,
+            }));
+            items.push(ConversationItem::assistant(
+                format!("plain assistant prose {i}"),
+                vec![],
+            ));
+            items.push(ConversationItem::tool_result(
+                format!("c-{i}"),
+                format!("tool output {i}"),
+            ));
+            items.push(ConversationItem::system_reminder(format!("reminder {i}")));
+        }
+        for i in 0..5 {
+            items.push(ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: format!("step-{i}"),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": format!("echo step-{i}")}).to_string(),
+                }],
+            ));
+        }
+
+        let transcript = build_classifier_transcript(&items, &tools, &pending);
+        assert_eq!(transcript.len(), 1 + 5 + 1);
+        let first_text = match &transcript[0] {
+            ConversationItem::User(u) => u.content.as_str(),
+            other => panic!("expected user item, got {other:?}"),
+        };
+        assert!(
+            first_text.contains("approve running integration test suite"),
+            "opening user intent must survive >40 skipped raw items: {first_text}"
+        );
+    }
+
+    // 2. When retained entries themselves exceed MAX_TRANSCRIPT_MESSAGES (40), keep the newest 40.
+    {
+        let mut items = Vec::new();
+        for i in 0..45 {
+            items.push(ConversationItem::user(format!("retained-msg-{i:02}")));
+        }
+        let transcript = build_classifier_transcript(&items, &tools, &pending);
+        assert_eq!(transcript.len(), MAX_TRANSCRIPT_MESSAGES + 1);
+        let joined: String = transcript
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) => Some(u.content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for evicted in 0..5 {
+            assert!(
+                !joined.contains(&format!("retained-msg-{evicted:02}")),
+                "expected retained-msg-{evicted:02} to be evicted"
+            );
+        }
+        for kept in 5..45 {
+            assert!(
+                joined.contains(&format!("retained-msg-{kept:02}")),
+                "expected retained-msg-{kept:02} to be kept"
+            );
+        }
+    }
+
+    // 3. Single historical action exceeding MAX_HISTORICAL_ACTION_CHARS (4,000) is truncated,
+    // and aggregate historical actions exceeding MAX_HISTORICAL_ACTIONS_TOTAL_CHARS (40,000)
+    // omit older actions while preserving newest ones.
+    {
+        let oversized_args = serde_json::json!({
+            "k0": "a".repeat(1_800),
+            "k1": "b".repeat(1_800),
+            "k2": "c".repeat(1_800),
+        });
+        let single_items = vec![ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "oversized".into(),
+                name: "srv__query".into(),
+                arguments: oversized_args.to_string(),
+            }],
+        )];
+        let single_transcript = build_classifier_transcript(&single_items, &tools, &pending);
+        let rendered_action = match &single_transcript[0] {
+            ConversationItem::User(u) => &u.content,
+            other => panic!("expected user item, got {other:?}"),
+        };
+        assert!(
+            rendered_action.contains("…[truncated "),
+            "oversized single historical action must be truncated: len={}",
+            rendered_action.chars().count()
+        );
+        assert!(
+            rendered_action.chars().count() <= MAX_HISTORICAL_ACTION_CHARS + 40,
+            "single action must cap near MAX_HISTORICAL_ACTION_CHARS: {}",
+            rendered_action.chars().count()
+        );
+
+        let mut budget_items = Vec::new();
+        for i in 0..12 {
+            let args = serde_json::json!({
+                "tag": format!("hist-tag-{i:02}"),
+                "p0": "x".repeat(1_800),
+                "p1": "y".repeat(1_800),
+            });
+            budget_items.push(ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: format!("h-{i}"),
+                    name: "srv__query".into(),
+                    arguments: args.to_string(),
+                }],
+            ));
+        }
+        let budget_transcript = build_classifier_transcript(&budget_items, &tools, &pending);
+        assert_eq!(budget_transcript.len(), 12 + 1);
+        let hist_texts: Vec<&str> = budget_transcript[..12]
+            .iter()
+            .map(|item| match item {
+                ConversationItem::User(u) => u.content.as_str(),
+                other => panic!("expected user item, got {other:?}"),
+            })
+            .collect();
+        let total_hist_chars: usize = hist_texts.iter().map(|s| s.chars().count()).sum();
+        // Kept newest entries fit within MAX_HISTORICAL_ACTIONS_TOTAL_CHARS, plus small omission markers.
+        assert!(
+            hist_texts[0].contains("[omitted: transcript budget exhausted]"),
+            "oldest action must be omitted: {}",
+            hist_texts[0]
+        );
+        assert!(
+            hist_texts[1].contains("[omitted: transcript budget exhausted]"),
+            "second oldest action must be omitted: {}",
+            hist_texts[1]
+        );
+        assert!(
+            hist_texts[11].contains("hist-tag-11")
+                && !hist_texts[11].contains("[omitted: transcript budget exhausted]"),
+            "newest action must be preserved intact: {}",
+            hist_texts[11]
+        );
+        assert!(
+            hist_texts[10].contains("hist-tag-10"),
+            "second newest action must be preserved: {}",
+            hist_texts[10]
+        );
+        let kept_chars: usize = hist_texts
+            .iter()
+            .filter(|s| !s.contains("[omitted: transcript budget exhausted]"))
+            .map(|s| s.chars().count())
+            .sum();
+        assert!(kept_chars <= MAX_HISTORICAL_ACTIONS_TOTAL_CHARS);
+        assert!(total_hist_chars < 12 * 3_700);
+    }
+}
+
+#[test]
+fn pending_metadata_redacts_secrets_across_all_fast_path_escalation_variants() {
+    let tools = snapshot_with_mcp_query();
+    let history = vec![ConversationItem::user("edit file")];
+
+    struct EscalationRedactionCase<'a> {
+        label: &'a str,
+        target: PathBuf,
+        escalation: FastPathEscalation,
+        forbidden: &'a [&'a str],
+        required: &'a [&'a str],
+    }
+
+    let cases = vec![
+        EscalationRedactionCase {
+            label: "ProtectedPath",
+            target: PathBuf::from("/repo/.git/hooks/Bearer sk-target-prot-secret"),
+            escalation: FastPathEscalation::ProtectedPath {
+                requested: PathBuf::from("https://alice:pw-prot@host/.git/hooks/pre-commit"),
+                resolved: PathBuf::from("/repo/.git/sk-prot-resolved/hooks/pre-commit"),
+                rule: "TOKEN=prot-rule-secret",
+            },
+            forbidden: &[
+                "sk-target-prot-secret",
+                "pw-prot",
+                "sk-prot-resolved",
+                "prot-rule-secret",
+            ],
+            required: &["ProtectedPath", "Resolved target:", "pre-commit"],
+        },
+        EscalationRedactionCase {
+            label: "OutsideWorkspace",
+            target: PathBuf::from("/tmp/Authorization: Bearer outside-target-tok"),
+            escalation: FastPathEscalation::OutsideWorkspace {
+                requested: PathBuf::from("https://bob:pw-out@host/outside.txt"),
+                resolved: PathBuf::from("/etc/sk-outside-resolved/outside.txt"),
+            },
+            forbidden: &["outside-target-tok", "pw-out", "sk-outside-resolved"],
+            required: &["OutsideWorkspace", "Resolved target:", "outside.txt"],
+        },
+        EscalationRedactionCase {
+            label: "UnverifiableTarget",
+            target: PathBuf::from("/remote/API_KEY=unverif-target-secret"),
+            escalation: FastPathEscalation::UnverifiableTarget {
+                requested: PathBuf::from("/remote/ghp_1234567890abcdef/file.rs"),
+                reason: "resolve failed via https://u:pw-unverif@proxy.local with sk-reason-secret"
+                    .into(),
+            },
+            forbidden: &[
+                "unverif-target-secret",
+                "ghp_1234567890abcdef",
+                "pw-unverif",
+                "sk-reason-secret",
+            ],
+            required: &["UnverifiableTarget", "Resolved target:", "file.rs"],
+        },
+    ];
+
+    for case in cases {
+        let EscalationRedactionCase {
+            label,
+            target,
+            escalation,
+            forbidden,
+            required,
+        } = case;
+        let pending = PendingApprovalContext {
+            tool_name: "write_file",
+            classifier_input: r#"{"path":"target","content_lines":1,"content_bytes":10}"#,
+            truncated: false,
+            resolved_target: Some(target.as_path()),
+            fast_path_escalation: Some(&escalation),
+        };
+        let transcript = build_classifier_transcript(&history, &tools, &pending);
+        let pending_text = match transcript.last().unwrap() {
+            ConversationItem::User(u) => u.content.as_str(),
+            other => panic!("expected pending user item, got {other:?}"),
+        };
+        for secret in forbidden {
+            assert!(
+                !pending_text.contains(secret),
+                "{label} leaked secret {secret:?} in pending text: {pending_text}"
+            );
+        }
+        for marker in required {
+            assert!(
+                pending_text.contains(marker),
+                "{label} missing expected marker {marker:?} in pending text: {pending_text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn guarded_mode_with_bearer_inline_api_key_authorizes_all_roles_and_fails_closed_when_revoked(
+) {
+    let small_server = MockServer::start().await;
+    let main_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer test-secret-api-key"))
+        .and(body_string_contains("Pending tool call to classify"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
+        )
+        .expect(1)
+        .mount(&small_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer test-secret-api-key"))
+        .and(body_string_contains("Generate the session title now"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(chat_sse(r#"{"title":"Verify guarded bearer auth"}"#)),
+        )
+        .expect(1)
+        .mount(&small_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer test-secret-api-key"))
+        .and(body_string_contains("Classify the reasoning difficulty"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("medium")))
+        .expect(1)
+        .mount(&small_server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&main_server)
+        .await;
+
+    let small = route_for_server(
+        &small_server,
+        "openai",
+        "gpt-5-mini",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        true,
+    );
+    let main = route_for_server(
+        &main_server,
+        "openai",
+        "gpt-5",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        true,
+    );
+    let access = ScriptedSamplingAccess::new(vec![small.clone(), main.clone()]);
+    let budget = ContentBudget::new(256, 1024 * 1024);
+    let main_clone = main.clone();
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Available(small),
+        Arc::new(move || main_clone.clone()),
+        Some(access.clone()),
+        Some(budget.clone()),
+        Arc::new(SamplerAuxClient::guarded(access.clone(), Some(budget))),
+    );
+
+    let tools = snapshot_with_mcp_query();
+    let verdict = classify_approval(
+        &router,
+        &[ConversationItem::user("run cargo test")],
+        &tools,
+        PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"cargo test"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(verdict, ApprovalVerdict::Allow);
+
+    let title = generate_session_title(
+        &router,
+        &[
+            ConversationItem::user("verify guarded bearer auth"),
+            ConversationItem::assistant("Added guarded bearer checks.", vec![]),
+        ],
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(title.as_deref(), Some("Verify guarded bearer auth"));
+
+    let diff = classify_difficulty(
+        &router,
+        "add unit tests for bearer auth",
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(diff, Some(DifficultyLevel::Medium));
+
+    let expected_scope = ProviderScope::new(ApiBackend::ChatCompletions, "openai", "gpt-5-mini");
+    assert_eq!(
+        access.seen_scopes(),
+        vec![
+            expected_scope.clone(),
+            expected_scope.clone(),
+            expected_scope.clone()
+        ]
+    );
+    assert_eq!(small_server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
+
+    // After revocation, all 3 roles call begin_turn, fail closed, and make 0 HTTP requests.
+    access.revoke();
+    let revoked_verdict = classify_approval(
+        &router,
+        &[ConversationItem::user("run cargo test")],
+        &tools,
+        PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"cargo test"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        revoked_verdict,
+        ApprovalVerdict::Block {
+            unavailable: true,
+            stage: ClassifierStage::Small,
+            ..
+        }
+    ));
+    assert_eq!(
+        generate_session_title(
+            &router,
+            &[ConversationItem::user("still revoked")],
+            &CancellationToken::new(),
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        classify_difficulty(&router, "still revoked", &CancellationToken::new()).await,
+        None
+    );
+
+    assert_eq!(access.seen_scopes().len(), 6);
+    assert_eq!(small_server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
 }

@@ -256,16 +256,19 @@ pub async fn classify_approval_with_timeouts(
     }
 }
 
+enum RetainedTranscriptEntry {
+    User(String),
+    HistoricalAction { tool_name: String, text: String },
+}
+
 pub fn build_classifier_transcript(
     items: &[ConversationItem],
     tools: &ToolSnapshot,
     pending: &PendingApprovalContext<'_>,
 ) -> Vec<ConversationItem> {
-    let recent = &items[items.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES)..];
-    let mut entries: Vec<ConversationItem> = Vec::new();
-    let mut historical_indices: Vec<(usize, String)> = Vec::new();
+    let mut retained: Vec<RetainedTranscriptEntry> = Vec::new();
 
-    for item in recent {
+    for item in items {
         match item {
             ConversationItem::User(user) => {
                 if item.is_environment_context() {
@@ -276,7 +279,7 @@ pub fn build_classifier_transcript(
                 };
                 let redacted = redact_sensitive_text(&raw);
                 if !redacted.trim().is_empty() {
-                    entries.push(ConversationItem::user(redacted));
+                    retained.push(RetainedTranscriptEntry::User(redacted));
                 }
             }
             ConversationItem::Assistant(assistant) => {
@@ -291,9 +294,10 @@ pub fn build_classifier_transcript(
                     };
                     let formatted = format!("Prior action: {clean_name}({body})");
                     let bounded = bound_historical_action(&formatted);
-                    let entry_idx = entries.len();
-                    entries.push(ConversationItem::user(bounded));
-                    historical_indices.push((entry_idx, clean_name));
+                    retained.push(RetainedTranscriptEntry::HistoricalAction {
+                        tool_name: clean_name,
+                        text: bounded,
+                    });
                 }
             }
             // Strip System, ToolResult, SystemReminder, Reasoning, BackendToolCall,
@@ -302,7 +306,22 @@ pub fn build_classifier_transcript(
         }
     }
 
-    apply_historical_actions_budget(&mut entries, &historical_indices);
+    let drop_oldest = retained.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES);
+    if drop_oldest > 0 {
+        retained.drain(..drop_oldest);
+    }
+
+    apply_historical_actions_budget(&mut retained);
+
+    let mut entries = Vec::with_capacity(retained.len() + 1);
+    for entry in retained {
+        match entry {
+            RetainedTranscriptEntry::User(text)
+            | RetainedTranscriptEntry::HistoricalAction { text, .. } => {
+                entries.push(ConversationItem::user(text));
+            }
+        }
+    }
     entries.push(ConversationItem::user(format_pending_action(pending)));
     entries
 }
@@ -342,24 +361,19 @@ fn bound_historical_action(text: &str) -> String {
     format!("{}…[truncated {omitted} chars])", &text[..cut])
 }
 
-fn apply_historical_actions_budget(
-    entries: &mut [ConversationItem],
-    historical: &[(usize, String)],
-) {
+fn apply_historical_actions_budget(retained: &mut [RetainedTranscriptEntry]) {
     let mut remaining = MAX_HISTORICAL_ACTIONS_TOTAL_CHARS;
-    for &(index, ref tool_name) in historical.iter().rev() {
-        let char_len = match &entries[index] {
-            ConversationItem::User(u) => u.content.chars().count(),
-            _ => 0,
+    for entry in retained.iter_mut().rev() {
+        let RetainedTranscriptEntry::HistoricalAction { tool_name, text } = entry else {
+            continue;
         };
+        let char_len = text.chars().count();
         if remaining > 0 && char_len <= remaining {
             remaining -= char_len;
             continue;
         }
         remaining = 0;
-        entries[index] = ConversationItem::user(format!(
-            "Prior action: {tool_name}([omitted: transcript budget exhausted])"
-        ));
+        *text = format!("Prior action: {tool_name}([omitted: transcript budget exhausted])");
     }
 }
 
