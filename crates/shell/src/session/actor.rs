@@ -3285,6 +3285,24 @@ impl SessionActor {
         if self.queue_edit_hold.as_deref() == Some(prompt_id) {
             self.queue_edit_hold = None;
         }
+        if let Some(run) = self.running.as_mut() {
+            if matches!(
+                &run.pending,
+                Some(PendingTurnTransition::QueueSendNow { prompt_id: selected })
+                    if selected == prompt_id
+            ) {
+                run.pending = Some(PendingTurnTransition::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                });
+            }
+        }
+        if self.release_selected.as_deref() == Some(prompt_id) {
+            self.release_selected = None;
+            if self.holding_release.is_some() {
+                self.release_starts_queue = self.turn_ctx.resume_queue_after_cancel;
+            }
+        }
         taken
     }
 
@@ -3410,9 +3428,18 @@ impl SessionActor {
             }
             self.cancel_running_preserve_compact();
         } else if start_if_idle {
-            self.move_queued_to_front(&prompt_id);
-            self.start_next_queued().await;
-            self.publish_queue_state();
+            if self.holding_release.is_some() {
+                if self.release_selected.is_none() {
+                    self.move_queued_to_front(&prompt_id);
+                    self.release_selected = Some(prompt_id);
+                    self.release_starts_queue = true;
+                    self.publish_queue_state();
+                }
+            } else {
+                self.move_queued_to_front(&prompt_id);
+                self.start_next_queued().await;
+                self.publish_queue_state();
+            }
         }
     }
 
@@ -5377,6 +5404,7 @@ impl SessionActor {
                 self.merge_running_pending(PendingTurnTransition::Delete);
                 if let Some(running) = &self.running {
                     running.cancel.cancel();
+                    self.turn_ctx.cancel_active_requests(true);
                 }
                 self.deferred.push_front(SessionCommand::Shutdown);
             }
@@ -5386,6 +5414,7 @@ impl SessionActor {
                 self.exit_after_transition = true;
                 if let Some(running) = &self.running {
                     running.cancel.cancel();
+                    self.turn_ctx.cancel_active_requests(true);
                 }
                 self.deferred.push_front(command);
             }

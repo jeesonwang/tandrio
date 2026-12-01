@@ -10164,3 +10164,89 @@ async fn send_now_during_overflow_hard_compact_fallthrough_returns_cancelled() {
     assert_eq!(summarizer_submit_count(&probe), 3);
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn send_now_remove_selected_then_reselect_during_preserved_compact_starts_new_selection() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            ScriptedResponse::Gated {
+                started: compact_started.clone(),
+                release: compact_release.clone(),
+                events: vec![completed_event(&compacted_summary("reselect-preserved"))],
+            },
+            completed_text("from-w"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let q_rx = send_prompt(&h, "Q", "first-queued", FollowUpRoute::Queue);
+    let w_rx = send_prompt(&h, "W", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "Q".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "Q".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), q_rx)
+            .await
+            .expect("Q removal should cancel Q oneshot")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(2), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-w".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    h.send(SessionCommand::Shutdown);
+}
