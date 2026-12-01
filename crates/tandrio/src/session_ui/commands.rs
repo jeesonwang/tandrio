@@ -603,6 +603,11 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
                 if session_is_empty(&self.handle).await {
+                    if self.status.effort_auto {
+                        let _ = self.handle.set_effort_auto(false).await;
+                        self.status.effort_auto = false;
+                        publish_model_footer(view, &self.status, &self.catalog);
+                    }
                     return None;
                 }
                 request_session_replace(

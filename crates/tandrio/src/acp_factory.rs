@@ -1264,6 +1264,24 @@ mod small_model_tests {
             self.hits.load(Ordering::SeqCst)
         }
 
+        fn aux_request_count(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| is_aux_request(&r.body))
+                .count()
+        }
+
+        fn primary_request_count(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| !is_aux_request(&r.body))
+                .count()
+        }
+
         fn requests(&self) -> Vec<MockRequest> {
             let guard = self.requests.lock().unwrap();
             guard
@@ -1274,6 +1292,13 @@ mod small_model_tests {
                 })
                 .collect()
         }
+    }
+
+    fn is_aux_request(body: &str) -> bool {
+        body.contains(
+            "You are a security classifier for an AI coding agent operating in auto mode.",
+        ) || body.contains("Generate a concise title that captures")
+            || body.contains("Classify the reasoning difficulty of the user's programming task.")
     }
 
     fn text_sse(text: &str) -> String {
@@ -1373,9 +1398,18 @@ mod small_model_tests {
             text_sse(r#"{"verdict":"allow","reason":""}"#),
         ])
         .await;
+        let work_dir = tempfile::tempdir().unwrap();
+        let blocked_marker = work_dir.path().join("blocked-after-disable.txt");
         let main_mock = MockServer::spawn([
             tool_call_sse("c1", "bash", &json!({"command": "echo ok"}).to_string()),
             text_sse("turn-1-done"),
+            tool_call_sse(
+                "c2",
+                "bash",
+                &json!({"command": format!("echo nope > {}", blocked_marker.display())})
+                    .to_string(),
+            ),
+            text_sse("turn-2-done"),
         ])
         .await;
 
@@ -1508,7 +1542,6 @@ model = "alt-small"
         assert!(snap.endpoint.api_key.is_none(), "route must stay redacted");
 
         // 3. Live session executes Auto bash approval using ConnectionAuth for "alt" (alt-secret header)
-        let work_dir = tempfile::tempdir().unwrap();
         let scope = scope_for_route(&startup, cfg.auto_compact_threshold_percent).unwrap();
         let policy = crate::session_wiring_from_app_config(
             &cfg,
@@ -1580,34 +1613,63 @@ model = "alt-small"
             "distinct small_model provider alt must carry authorized alt-secret header: {:?}",
             alt_reqs.iter().map(|r| &r.auth_header).collect::<Vec<_>>()
         );
+        assert_eq!(
+            main_mock.aux_request_count(),
+            0,
+            "Turn 1 must route all aux requests to alt, never main_mock"
+        );
 
-        // 4. Mid-session disable_provider("alt") -> 0 further HTTP requests hit alt
+        // 4. Mid-session disable_provider("alt") -> 0 further HTTP requests hit alt AND 0 aux fallback hits main_mock
         let alt_before = alt_mock.hit_count();
+        let main_primary_before = main_mock.primary_request_count();
         auth.disable_provider("alt").unwrap();
         let (tx2, _rx2) = tokio::sync::oneshot::channel();
         handle.send(shell::SessionCommand::Prompt {
             accepted_to: None,
             client_submission: None,
             prompt_id: "p2".into(),
-            text: "follow-up with alt disabled".into(),
+            text: "follow-up bash with alt disabled".into(),
             image_spans: Vec::new(),
             route: shell::FollowUpRoute::Queue,
             respond_to: tx2,
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut turn2_outcome = None;
         loop {
             assert!(tokio::time::Instant::now() < deadline, "turn 2 timed out");
             match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
-                Ok(Some(shell::SessionEvent::TurnEnded { .. })) => break,
+                Ok(Some(shell::SessionEvent::TurnEnded { outcome, .. })) => {
+                    turn2_outcome = Some(outcome);
+                    break;
+                }
                 Ok(Some(_)) => continue,
                 Ok(None) => break,
                 Err(_) => continue,
             }
         }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            turn2_outcome,
+            Some(shell::TurnOutcome::PermissionDenied),
+            "Layer 3 bash must fail closed via ask->deny when small_model is disabled"
+        );
+        assert!(
+            !blocked_marker.exists(),
+            "Layer 3 bash must NOT execute after disable_provider(alt)"
+        );
         assert_eq!(
             alt_mock.hit_count(),
             alt_before,
             "disabled small_model provider must receive 0 requests"
+        );
+        assert_eq!(
+            main_mock.aux_request_count(),
+            0,
+            "disabled small_model must NOT fall back to main_mock for difficulty, approval, or title"
+        );
+        assert!(
+            main_mock.primary_request_count() > main_primary_before,
+            "main conversation turn must still reach main_mock while aux roles stay blocked"
         );
 
         // 4b. Also disable main -> 0 requests hit either alt or main
@@ -1686,5 +1748,413 @@ model = "alt-small"
         );
 
         let _ = handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_factory_auth_scheme_none_small_model_unavailable_and_revocation_fail_closed() {
+        let ollama_mock = MockServer::spawn([
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+        ])
+        .await;
+
+        let work_pre = tempfile::tempdir().unwrap();
+        let pre_marker = work_pre.path().join("pre-unavailable.txt");
+        let main_mock_pre = MockServer::spawn([
+            tool_call_sse(
+                "c_pre",
+                "bash",
+                &json!({"command": format!("echo pre > {}", pre_marker.display())}).to_string(),
+            ),
+            text_sse("pre-done"),
+        ])
+        .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let tandrio_dir = state_dir.path().join(".tandrio");
+        std::fs::create_dir_all(&tandrio_dir).unwrap();
+        let config_file = tandrio_dir.join("config.toml");
+        let pre_toml = format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{main_url}"
+api_key = "main-secret"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+reasoning = true
+[providers.models.thinking_level_map]
+low = "low"
+high = "high"
+
+[[providers]]
+id = "ollama"
+api = "chat_completions"
+base_url = "{ollama_url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "qwen3:8b"
+
+[small_model]
+provider = "ollama"
+model = "qwen3:8b"
+"#,
+            main_url = main_mock_pre.url,
+            ollama_url = ollama_mock.url
+        );
+        std::fs::write(&config_file, &pre_toml).unwrap();
+
+        let cli = Cli::try_parse_from(["tandrio", "--acp", "--auto"]).unwrap();
+        let cfg_pre = load_startup_config(&cli, &EnvSnapshot::default(), Some(state_dir.path()))
+            .expect("load_startup_config");
+        let factory_pre = Arc::new(TandrioSessionFactory::new(
+            cfg_pre.clone(),
+            acp::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            },
+            native_profile(),
+            PermissionMode::Auto,
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: Some(state_dir.path().to_path_buf()),
+                config_dir: config_file.parent().map(Path::to_path_buf),
+            },
+        ));
+        let gw_pre = Gateway::new(
+            factory_pre.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage: acp::SessionStorageLayout {
+                    root: state_dir.path().to_path_buf(),
+                },
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let auth_pre = gw_pre
+            .install_auth(
+                Arc::new(AppCredentialSource::new(
+                    Some(config_file.clone()),
+                    cli.clone(),
+                )),
+                "main",
+            )
+            .expect("install_auth pre");
+        factory_pre.install_auth(auth_pre.clone());
+        factory_pre.install_sampling_access(auth_pre.clone());
+        auth_pre
+            .login(acp::CONFIGURED_CREDENTIALS)
+            .expect("login main");
+
+        // 1. Pre-session disabled AuthScheme::None ("ollama") -> UnavailableInConnection
+        //    Running an actual Turn with effort_auto=true and Layer 3 bash produces 0 aux hits on BOTH ollama_mock and main_mock_pre.
+        let mut disabled_overlay = ProviderOverlaySnapshot::default();
+        disabled_overlay.disabled.insert("ollama".into());
+        let disabled_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: disabled_overlay,
+            auth_generation: 1,
+        };
+        let disabled_routes = factory_pre.projected_routes(&disabled_ctx);
+        let startup_pre = factory_pre.startup_route(&disabled_ctx, &disabled_routes);
+        let pre_small =
+            factory_pre.projected_small_model(&disabled_ctx, &disabled_routes, &startup_pre);
+        assert!(matches!(
+            pre_small,
+            SmallModelRoute::UnavailableInConnection {
+                ref provider,
+                ref model
+            } if provider == "ollama" && model == "qwen3:8b"
+        ));
+
+        let scope_pre =
+            scope_for_route(&startup_pre, cfg_pre.auto_compact_threshold_percent).unwrap();
+        let policy_pre = crate::session_wiring_from_app_config(
+            &cfg_pre,
+            work_pre.path(),
+            scope_pre.provider_scope.clone(),
+        )
+        .unwrap();
+        let cat_pre = gw_pre.catalog();
+        let wiring_pre = policy_pre
+            .with_small_model(pre_small)
+            .with_sampling_access(auth_pre.clone())
+            .with_sampler_override(SamplerHandle::spawn_with_access(
+                scope_pre.clone(),
+                auth_pre.clone(),
+            ))
+            .with_disabled_providers(move |visit| cat_pre.inspect_disabled(visit));
+        let mut def_pre = agent::AgentDefinition::builtin();
+        def_pre.permission_mode = PermissionMode::Auto;
+        let handle_pre = AgentHost::new_session_in_workspace(
+            protocol::WorkspaceIdentity::new(
+                "native".into(),
+                work_pre.path().to_path_buf(),
+                vec![],
+            )
+            .unwrap(),
+            def_pre,
+            scope_pre,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            None,
+            wiring_pre,
+        )
+        .await
+        .unwrap();
+        handle_pre.set_effort_auto(true).await.unwrap();
+        let mut events_pre = handle_pre.subscribe().unwrap();
+        let (tx_pre, _rx_pre) = tokio::sync::oneshot::channel();
+        handle_pre.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "pre-1".into(),
+            text: "attempt bash while ollama UnavailableInConnection".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx_pre,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut pre_outcome = None;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "pre turn timed out");
+            match tokio::time::timeout(Duration::from_millis(200), events_pre.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { outcome, .. })) => {
+                    pre_outcome = Some(outcome);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            pre_outcome,
+            Some(shell::TurnOutcome::PermissionDenied),
+            "pre-session UnavailableInConnection must fail closed on Layer 3 bash"
+        );
+        assert!(!pre_marker.exists());
+        assert_eq!(
+            ollama_mock.hit_count(),
+            0,
+            "pre-session UnavailableInConnection ollama must receive 0 requests"
+        );
+        assert_eq!(
+            main_mock_pre.aux_request_count(),
+            0,
+            "pre-session UnavailableInConnection must send 0 aux fallback requests to main"
+        );
+        assert_eq!(main_mock_pre.primary_request_count(), 1);
+        let _ = handle_pre.shutdown().await;
+
+        // 2. Enabled AuthScheme::None ("ollama") -> Turn 1 routes aux via ollama with no Authorization header,
+        //    then post-session disable_provider("ollama") revokes both ollama and aux fallback to main.
+        let work_post = tempfile::tempdir().unwrap();
+        let post_marker = work_post.path().join("post-revoked.txt");
+        let main_mock_post = MockServer::spawn([
+            tool_call_sse("c_ok", "bash", &json!({"command": "echo ok"}).to_string()),
+            text_sse("turn-1-ok"),
+            tool_call_sse(
+                "c_rev",
+                "bash",
+                &json!({"command": format!("echo rev > {}", post_marker.display())}).to_string(),
+            ),
+            text_sse("turn-2-ok"),
+        ])
+        .await;
+        let post_toml = pre_toml.replace(&main_mock_pre.url, &main_mock_post.url);
+        std::fs::write(&config_file, &post_toml).unwrap();
+
+        let cfg_post = load_startup_config(&cli, &EnvSnapshot::default(), Some(state_dir.path()))
+            .expect("load_startup_config post");
+        let factory_post = Arc::new(TandrioSessionFactory::new(
+            cfg_post.clone(),
+            acp::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            },
+            native_profile(),
+            PermissionMode::Auto,
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: Some(state_dir.path().to_path_buf()),
+                config_dir: config_file.parent().map(Path::to_path_buf),
+            },
+        ));
+        let gw_post = Gateway::new(
+            factory_post.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage: acp::SessionStorageLayout {
+                    root: state_dir.path().to_path_buf(),
+                },
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let auth_post = gw_post
+            .install_auth(
+                Arc::new(AppCredentialSource::new(Some(config_file), cli)),
+                "main",
+            )
+            .expect("install_auth post");
+        factory_post.install_auth(auth_post.clone());
+        factory_post.install_sampling_access(auth_post.clone());
+        auth_post
+            .login(acp::CONFIGURED_CREDENTIALS)
+            .expect("login main post");
+
+        let enabled_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: ProviderOverlaySnapshot::default(),
+            auth_generation: 1,
+        };
+        let post_routes = factory_post.projected_routes(&enabled_ctx);
+        let post_startup = factory_post.startup_route(&enabled_ctx, &post_routes);
+        assert!(!auth_post.has_grant("ollama"));
+        let post_small =
+            factory_post.projected_small_model(&enabled_ctx, &post_routes, &post_startup);
+        assert!(auth_post.has_grant("ollama"));
+        assert!(matches!(
+            post_small,
+            SmallModelRoute::Available(ref snap) if snap.route_name == "ollama" && snap.model_id == "qwen3:8b"
+        ));
+
+        let scope_post =
+            scope_for_route(&post_startup, cfg_post.auto_compact_threshold_percent).unwrap();
+        let policy_post = crate::session_wiring_from_app_config(
+            &cfg_post,
+            work_post.path(),
+            scope_post.provider_scope.clone(),
+        )
+        .unwrap();
+        let cat_post = gw_post.catalog();
+        let wiring_post = policy_post
+            .with_small_model(post_small)
+            .with_sampling_access(auth_post.clone())
+            .with_sampler_override(SamplerHandle::spawn_with_access(
+                scope_post.clone(),
+                auth_post.clone(),
+            ))
+            .with_disabled_providers(move |visit| cat_post.inspect_disabled(visit));
+        let mut def_post = agent::AgentDefinition::builtin();
+        def_post.permission_mode = PermissionMode::Auto;
+        let handle_post = AgentHost::new_session_in_workspace(
+            protocol::WorkspaceIdentity::new(
+                "native".into(),
+                work_post.path().to_path_buf(),
+                vec![],
+            )
+            .unwrap(),
+            def_post,
+            scope_post,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            None,
+            wiring_post,
+        )
+        .await
+        .unwrap();
+        handle_post.set_effort_auto(true).await.unwrap();
+        let mut events_post = handle_post.subscribe().unwrap();
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        handle_post.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "post-1".into(),
+            text: "run echo ok".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx1,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post turn 1 timed out"
+            );
+            match tokio::time::timeout(Duration::from_millis(200), events_post.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { .. })) => break,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while ollama_mock.hit_count() < 3 && tokio::time::Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ollama_mock.hit_count() >= 3);
+        assert!(
+            ollama_mock
+                .requests()
+                .iter()
+                .all(|r| r.auth_header.is_none()),
+            "AuthScheme::None small model must not send Authorization header"
+        );
+        assert_eq!(main_mock_post.aux_request_count(), 0);
+
+        let ollama_before = ollama_mock.hit_count();
+        let main_post_primary_before = main_mock_post.primary_request_count();
+        auth_post.disable_provider("ollama").unwrap();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        handle_post.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "post-2".into(),
+            text: "attempt bash after ollama disable".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx2,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut post_outcome2 = None;
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post turn 2 timed out"
+            );
+            match tokio::time::timeout(Duration::from_millis(200), events_post.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { outcome, .. })) => {
+                    post_outcome2 = Some(outcome);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(post_outcome2, Some(shell::TurnOutcome::PermissionDenied));
+        assert!(!post_marker.exists());
+        assert_eq!(
+            ollama_mock.hit_count(),
+            ollama_before,
+            "disabled AuthScheme::None ollama must receive 0 additional requests"
+        );
+        assert_eq!(
+            main_mock_post.aux_request_count(),
+            0,
+            "disabled AuthScheme::None ollama must trigger 0 aux fallback requests to main"
+        );
+        assert!(main_mock_post.primary_request_count() > main_post_primary_before);
+
+        let _ = handle_post.shutdown().await;
     }
 }

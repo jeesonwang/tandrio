@@ -104,6 +104,8 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     }
 }
 
+type ModelFooterLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 struct RecordingView {
     inner: NullView,
     toasts: Arc<Mutex<Vec<String>>>,
@@ -133,6 +135,7 @@ struct RecordingView {
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
     changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
+    model_footers: ModelFooterLog,
 }
 
 impl RecordingView {
@@ -166,6 +169,7 @@ impl RecordingView {
             headers: Arc::new(Mutex::new(Vec::new())),
             bound_changes: Arc::new(Mutex::new(Vec::new())),
             changes_snapshots: Arc::new(Mutex::new(Vec::new())),
+            model_footers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -220,8 +224,25 @@ impl SessionView for RecordingView {
     fn set_model(&mut self, model: &str) {
         self.inner.set_model(model);
     }
+    fn set_model_footer(
+        &mut self,
+        model_id: &str,
+        provider: &str,
+        provider_count: usize,
+        thinking: Option<&str>,
+    ) {
+        self.model_footers
+            .lock()
+            .expect("model_footers")
+            .push((model_id.to_string(), thinking.map(str::to_string)));
+        self.inner
+            .set_model_footer(model_id, provider, provider_count, thinking);
+    }
     fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
-        self.headers.lock().expect("headers").push(cwd.to_path_buf());
+        self.headers
+            .lock()
+            .expect("headers")
+            .push(cwd.to_path_buf());
         self.inner.set_header(branch, cwd);
     }
     fn bind_changes(&mut self, session_id: &str) {
@@ -10709,7 +10730,11 @@ async fn fork_command_forks_live_session_in_place_preserves_source_and_initializ
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     let source_bytes_before = std::fs::read(&h.source_path).unwrap();
     let initial_bound = h.bound_changes.lock().unwrap().len();
@@ -10746,7 +10771,9 @@ async fn fork_command_forks_live_session_in_place_preserves_source_and_initializ
 
     let systems = h.systems.lock().unwrap().clone();
     assert!(
-        systems.iter().any(|msg| msg.contains(&h.source_id) && msg.contains("Forked from")),
+        systems
+            .iter()
+            .any(|msg| msg.contains(&h.source_id) && msg.contains("Forked from")),
         "expected fork confirmation citing {}: {systems:?}",
         h.source_id
     );
@@ -10784,7 +10811,11 @@ async fn fork_without_title_inherits_source_title() {
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/rename Original Title".into()))
@@ -10852,7 +10883,11 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     let initial_bound = h.bound_changes.lock().unwrap().len();
     h.input_tx
@@ -10888,11 +10923,9 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     let src_head = String::from_utf8_lossy(&fork_git(&repo, &["rev-parse", "HEAD"]).stdout)
         .trim()
         .to_string();
-    let wt_head = String::from_utf8_lossy(
-        &fork_git(&switched_cwd, &["rev-parse", "HEAD"]).stdout,
-    )
-    .trim()
-    .to_string();
+    let wt_head = String::from_utf8_lossy(&fork_git(&switched_cwd, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
     assert_eq!(src_head, wt_head);
 
     let systems = h.systems.lock().unwrap().clone();
@@ -10926,7 +10959,11 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork Picked title".into()))
@@ -11044,7 +11081,11 @@ async fn fork_rejects_busy_turn_without_cancelling() {
     )
     .await;
 
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn finished cleanly").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "turn finished cleanly",
+    )
+    .await;
     assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
 
     finish_fork_harness(h).await;
@@ -11074,7 +11115,9 @@ async fn fork_rejects_running_background_task() {
         false,
     )
     .await;
-    h.input_tx.send(InputEvent::Line("start bg".into())).unwrap();
+    h.input_tx
+        .send(InputEvent::Line("start bg".into()))
+        .unwrap();
     wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 done").await;
 
     h.input_tx
@@ -11105,7 +11148,11 @@ async fn fork_worktree_flag_outside_git_repo_errors() {
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork --worktree".into()))
@@ -11143,7 +11190,11 @@ async fn fork_rolls_back_worktree_when_fork_history_fails() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     // Remove the backing session file so `fork_history` fails after worktree creation.
     std::fs::remove_file(&h.source_path).unwrap();
@@ -11194,7 +11245,11 @@ async fn fork_picker_cancel_leaves_session_unchanged() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx.send(InputEvent::Line("/fork".into())).unwrap();
     wait_fork_cond(
@@ -11236,7 +11291,11 @@ async fn fork_into_worktree_from_untracked_subdir_errors_and_rolls_back() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork --worktree".into()))
@@ -11393,7 +11452,9 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     let switched_cwd = headers.lock().unwrap().last().unwrap().clone();
 
     // Turn 3: forked session must prompt again instead of reusing source AllowSession grant.
-    input_tx.send(InputEvent::Line("run in fork".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("run in fork".into()))
+        .unwrap();
     wait_fork_cond(
         || permission_ask.lock().unwrap().is_some(),
         "forked session must prompt for bash again",
@@ -11471,7 +11532,10 @@ async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reaso
         .iter()
         .map(|cell| cell.symbol())
         .collect();
-    assert!(auto_screen.contains("auto"), "footer must render auto: {auto_screen}");
+    assert!(
+        auto_screen.contains("auto"),
+        "footer must render auto: {auto_screen}"
+    );
 
     // 2. /status shows permission = auto and small model = ollama/qwen3:8b
     rt.dispatch_input(InputEvent::Line("/status".into()), &mut view)
@@ -11744,4 +11808,334 @@ reasoning = false
     );
     drop(rt);
     let _ = actor.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_effort_auto_resets_across_empty_new_clear_and_session_replacements() {
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let cwd_dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.clone(),
+    };
+
+    let mut sampler = test_sampler_config();
+    sampler.model = "gpt-5".into();
+    let thinking_map = std::collections::BTreeMap::from([
+        (protocol::ThinkingLevel::Low, "low".into()),
+        (protocol::ThinkingLevel::High, "high".into()),
+    ]);
+    let live_route = shell::RouteSnapshot {
+        route_name: "default".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: sampler.base_url.clone(),
+            api_key: Some("k".into()),
+            api_backend: sampler.api_backend,
+            auth_scheme: sampler.auth_scheme,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: sampler.context_window,
+            max_completion_tokens: sampler.max_completion_tokens,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: true,
+        parallel_tool_calls: None,
+        startup_thinking: Some(protocol::ThinkingLevel::High),
+        thinking_map: thinking_map.clone(),
+    };
+    use clap::Parser as _;
+    let catalog = crate::config::load_config(
+        &crate::Cli::try_parse_from(["tandrio"]).unwrap(),
+        &crate::EnvSnapshot::default(),
+        Some(
+            r#"
+api = "chat_completions"
+base_url = "https://example.invalid/v1"
+api_key = "k"
+model = "gpt-5"
+thinking_level = "high"
+
+[[models]]
+id = "gpt-5"
+reasoning = true
+[models.thinking_level_map]
+low = "low"
+high = "high"
+"#,
+        ),
+    )
+    .unwrap()
+    .catalog;
+
+    // Part A: Empty-session /new and /clear reset StatusSnapshot.effort_auto, SessionHandle, and footer
+    let (empty_sampler, _probe_empty) = scripted_handle(vec![]);
+    let live_slot = Arc::new(Mutex::new(live_route.clone()));
+    let mut empty_wiring = test_wiring()
+        .with_storage(layout.clone())
+        .with_route_slots(live_route.clone(), live_slot)
+        .with_active_route(live_route.clone())
+        .with_sampler_override(empty_sampler);
+    empty_wiring.routes = vec![live_route.clone()];
+    empty_wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    let empty_route_memory = super::session_ui::RouteMemory::install(&mut empty_wiring, &sampler);
+    let (empty_perm, _empty_asks) = InteractivePermission::pair();
+    let empty_handle = AgentHost::new_session_with_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler.clone(),
+        empty_perm.clone(),
+        None,
+        None,
+        empty_wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let mut empty_rt = runtime_at(cwd.join("config.toml").as_path());
+    empty_rt.handle = empty_handle;
+    empty_rt.permission = empty_perm;
+    empty_rt.catalog = catalog;
+    empty_rt.route_memory = empty_route_memory;
+    empty_rt.sync_status_from_live();
+    let mut tui = TuiView::headless_for_test(100, 30);
+
+    for cmd in ["/new", "/clear"] {
+        empty_rt
+            .dispatch_input(InputEvent::Line("/effort auto".into()), &mut tui)
+            .await;
+        assert!(empty_rt.status.effort_auto);
+        assert!(empty_rt.handle.config_snapshot().await.unwrap().effort_auto);
+        tui.draw().unwrap();
+        let auto_buf: String = tui
+            .test_backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            auto_buf.contains("gpt-5 · auto"),
+            "footer must show auto before {cmd}: {auto_buf}"
+        );
+
+        empty_rt
+            .dispatch_input(InputEvent::Line(cmd.into()), &mut tui)
+            .await;
+        assert!(
+            !empty_rt.status.effort_auto,
+            "empty {cmd} must reset StatusSnapshot.effort_auto"
+        );
+        assert!(
+            !empty_rt.handle.config_snapshot().await.unwrap().effort_auto,
+            "empty {cmd} must reset SessionHandle effort_auto"
+        );
+        tui.draw().unwrap();
+        let reset_buf: String = tui
+            .test_backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            reset_buf.contains("gpt-5 · high") && !reset_buf.contains("gpt-5 · auto"),
+            "empty {cmd} must restore footer to high: {reset_buf}"
+        );
+    }
+    let _ = empty_rt.handle.shutdown().await;
+
+    // Seed a non-empty prior session file for /resume verification
+    let prev_ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let (_, prev_path) = chat::create_session(&layout, &prev_ws).unwrap();
+    let prev_chat = ChatStateHandle::spawn(prev_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    prev_chat
+        .push_user_message("prior-session-msg".into())
+        .await
+        .unwrap();
+    prev_chat.shutdown_history().await.unwrap();
+
+    // Part B: Non-empty /new, /clear, /resume, and /fork reset effort_auto and refresh footer
+    let (sampler_handle, _probe) = scripted_handle(vec![
+        completed_text("reply-1"),
+        completed_text("reply-2"),
+        completed_text("reply-3"),
+    ]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let live_slot = Arc::new(Mutex::new(live_route.clone()));
+    let mut wiring = test_wiring()
+        .with_storage(layout)
+        .with_route_slots(live_route.clone(), live_slot)
+        .with_active_route(live_route.clone())
+        .with_sampler_override(sampler_handle);
+    wiring.routes = vec![live_route.clone()];
+    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        route_memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live_threshold,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler.clone(),
+        permission.clone(),
+        None,
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui_ops = view.ui_ops.clone();
+    let model_footers = view.model_footers.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            sampler,
+            wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    // Helper steps: send prompt so session is non-empty -> /effort auto -> transition -> assert reset
+    let assert_auto_then_reset = |prev_sys_len: usize, label: &str| {
+        let footers = model_footers.lock().unwrap();
+        assert_eq!(
+            footers.last().and_then(|(_, t)| t.as_deref()),
+            Some("high"),
+            "{label} must reset footer thinking to high: {footers:?}"
+        );
+        let sys = systems.lock().unwrap();
+        let recent = &sys[prev_sys_len..];
+        assert!(
+            recent.iter().any(|s| s == "thinking  high")
+                && !recent.iter().any(|s| s.starts_with("thinking  auto")),
+            "{label} must reset /status thinking from auto to high: {recent:?}"
+        );
+    };
+
+    let footer_is_auto = || {
+        model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|(_, t)| t.as_deref())
+            == Some("auto")
+    };
+    let replace_done = |ops_mark: usize| {
+        let ops = ui_ops.lock().unwrap();
+        ops.len() > ops_mark && ops.last() == Some(&None)
+    };
+    let has_thinking_line = |mark: usize| {
+        systems.lock().unwrap()[mark..]
+            .iter()
+            .any(|s| s.starts_with("thinking  "))
+    };
+
+    // 1. Non-empty /new
+    input_tx.send(InputEvent::Line("msg-1".into())).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+    input_tx
+        .send(InputEvent::Line("/effort auto".into()))
+        .unwrap();
+    wait_fork_cond(footer_is_auto, "footer auto before /new").await;
+    let ops_before = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    wait_fork_cond(|| replace_done(ops_before), "non-empty /new completed").await;
+    let sys_mark = systems.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_fork_cond(|| has_thinking_line(sys_mark), "/status after /new").await;
+    assert_auto_then_reset(sys_mark, "non-empty /new");
+
+    // 2. Non-empty /clear
+    input_tx.send(InputEvent::Line("msg-2".into())).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 2, "turn 2").await;
+    input_tx
+        .send(InputEvent::Line("/effort auto".into()))
+        .unwrap();
+    wait_fork_cond(footer_is_auto, "footer auto before /clear").await;
+    let ops_before = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    wait_fork_cond(|| replace_done(ops_before), "non-empty /clear completed").await;
+    let sys_mark = systems.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_fork_cond(|| has_thinking_line(sys_mark), "/status after /clear").await;
+    assert_auto_then_reset(sys_mark, "non-empty /clear");
+
+    // 3. /resume
+    input_tx.send(InputEvent::Line("msg-3".into())).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 3, "turn 3").await;
+    input_tx
+        .send(InputEvent::Line("/effort auto".into()))
+        .unwrap();
+    wait_fork_cond(footer_is_auto, "footer auto before /resume").await;
+    let ops_before = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::ResumeSession(prev_path)).unwrap();
+    wait_fork_cond(|| replace_done(ops_before), "/resume completed").await;
+    let sys_mark = systems.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_fork_cond(|| has_thinking_line(sys_mark), "/status after /resume").await;
+    assert_auto_then_reset(sys_mark, "/resume");
+
+    // 4. /fork --no-worktree (resumed session is non-empty!)
+    input_tx
+        .send(InputEvent::Line("/effort auto".into()))
+        .unwrap();
+    wait_fork_cond(footer_is_auto, "footer auto before /fork").await;
+    let sys_before_fork = systems.lock().unwrap().len();
+    input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            systems.lock().unwrap()[sys_before_fork..]
+                .iter()
+                .any(|s| s.contains("Forked from"))
+        },
+        "/fork completed",
+    )
+    .await;
+    let sys_mark = systems.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    wait_fork_cond(|| has_thinking_line(sys_mark), "/status after /fork").await;
+    assert_auto_then_reset(sys_mark, "/fork");
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(10), ui)
+        .await
+        .expect("ui exit timeout")
+        .expect("ui task");
+    assert_eq!(code, 0);
 }
