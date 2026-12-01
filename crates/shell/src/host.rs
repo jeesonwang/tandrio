@@ -94,6 +94,7 @@ pub struct SessionWiring {
     pub tool_scope: ToolScope,
     pub tools_config: tools::ToolsConfig,
     pub can_background_bash: bool,
+    pub interaction_mode: agent::InteractionMode,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
@@ -119,6 +120,15 @@ pub struct SessionWiring {
 impl SessionWiring {
     pub fn with_resident_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
         self.resident_budget = Some(budget);
+        self
+    }
+
+    pub fn tool_scope(&self) -> &ToolScope {
+        &self.tool_scope
+    }
+
+    pub fn with_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
+        self.interaction_mode = mode;
         self
     }
 
@@ -150,6 +160,7 @@ impl SessionWiring {
             tool_scope: ToolScope::All,
             tools_config: tools::ToolsConfig::default(),
             can_background_bash: true,
+            interaction_mode: agent::InteractionMode::Interactive,
             file_op_lock: None,
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
@@ -442,13 +453,21 @@ fn build_agent_and_bridge(
     agent_slot: Option<Arc<AgentControlSlot>>,
     extras: Option<AgentBuildExtras>,
 ) -> BuiltTools {
-    let effective_can_bg = wiring.can_background_bash && wiring.tool_scope.allows("bash");
-    let effective_scope = subagent_fork::tighten_scope_for_max_resident(
-        subagent_fork::tighten_scope_for_background_bash(
-            wiring.tool_scope.clone(),
-            effective_can_bg,
-        ),
+    let base_scope = if definition.interaction_mode == agent::InteractionMode::Headless {
+        wiring.tool_scope.without_tool("ask_user")
+    } else {
+        wiring.tool_scope.clone()
+    };
+    let effective_can_bg = wiring.can_background_bash && base_scope.allows("bash");
+    let narrowed_scope = subagent_fork::tighten_scope_for_max_resident(
+        subagent_fork::tighten_scope_for_background_bash(base_scope, effective_can_bg),
         wiring.max_resident_subagents,
+    );
+    let effective_scope = subagent_fork::complete_allowset_deferred_bridge(
+        narrowed_scope,
+        &ToolScope::All,
+        &BTreeSet::new(),
+        &wiring.tools_config,
     );
     let backends = wiring.backends.as_ref();
     let mut bridge = if let Some(backends) = backends {
@@ -489,6 +508,7 @@ fn build_agent_and_bridge(
         );
     }
     let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
+    let deferred_tools: BTreeSet<String> = bridge.hidden_deferred_names();
     let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
     let fallback_route = wiring
         .active_route
@@ -518,6 +538,7 @@ fn build_agent_and_bridge(
         available_roles,
         available_models,
         registered_tools,
+        deferred_tools,
     };
     let mut builder = AgentBuilder::new(cwd, definition)
         .tools(Arc::clone(&bridge))
@@ -530,7 +551,9 @@ fn build_agent_and_bridge(
             builder = builder.with_agents_text(text);
         }
         if let Some((paths, git_root, chain)) = extras.agent_paths {
-            builder = builder.with_agent_paths(paths, git_root, chain);
+            builder = builder
+                .with_workspace_git_root(git_root.clone())
+                .with_agent_paths(paths, git_root, chain);
         }
     }
     let agent = builder.build();
@@ -809,6 +832,7 @@ pub(crate) async fn prepare_child_discovery(
             CancellationToken::new(),
         )
         .await;
+        config.reload_spec.discovery_roots = config.discovery_roots.clone();
     }
     Ok(())
 }
@@ -844,7 +868,10 @@ pub(crate) async fn build_child_bridge_overrides(
             CancellationToken::new(),
         )
         .await;
-        (Some(text), Some((paths, None, chain)))
+        (
+            Some(text),
+            Some((paths, config.discovery_roots.git_root.clone(), chain)),
+        )
     } else {
         (None, None)
     };
@@ -1228,6 +1255,7 @@ impl AgentHost {
             workspace,
             authorized_workspace,
         } = scopes;
+        wiring.interaction_mode = definition.interaction_mode;
         let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
         wiring.policy.policy = wiring
             .policy
@@ -1282,9 +1310,9 @@ impl AgentHost {
             slot.clone(),
             Some(AgentBuildExtras {
                 agents_text: agents.as_ref().map(|(text, _, _, _)| text.clone()),
-                agent_paths: agents
-                    .as_ref()
-                    .map(|(_, paths, chain, _)| (paths.clone(), None, chain.clone())),
+                agent_paths: agents.as_ref().map(|(_, paths, chain, git_root)| {
+                    (paths.clone(), git_root.clone(), chain.clone())
+                }),
                 remote_workspace,
             }),
         );
@@ -1483,6 +1511,7 @@ impl AgentHost {
         mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
+        wiring.interaction_mode = definition.interaction_mode;
         if let Some(scope) = wiring.authorized_workspace.as_ref() {
             let remote = !matches!(scope.namespace(), "native" | "local");
             let contained = if !cwd.is_absolute() {
@@ -1689,7 +1718,13 @@ fn build_child_factory_from_wiring(
     wiring: &SessionWiring,
     sessions_dir: PathBuf,
 ) -> ChildSessionFactory {
+    let host_tool_scope = handle
+        .tool_bridge()
+        .map(|b| b.tool_scope())
+        .unwrap_or_else(|| wiring.tool_scope.clone());
     let mut factory = ChildSessionFactory::new(handle.permission(), sessions_dir)
+        .with_host_interaction_mode(wiring.interaction_mode)
+        .with_host_tool_scope(host_tool_scope)
         .with_changes_if_absent(handle.changes_ledger())
         .with_task_log_limits(wiring.task_log_limit_bytes, wiring.session_log_limit_bytes)
         .with_delivery(wiring.delivery_policy.clone())
@@ -1941,8 +1976,8 @@ mod tests {
         );
         assert!(!built.bridge.can_background_bash());
         let sys = &built.agent.system_prompt;
-        assert!(sys.contains("## Agent Capabilities"));
-        assert!(sys.contains("foreground-only execution (background execution disabled)"));
+        assert!(sys.contains("# Agent Capabilities"));
+        assert!(sys.contains("foreground only"));
         assert!(!sys.contains("write_file"));
         assert!(!sys.contains("get_task_output"));
         assert!(!sys.contains("kill_task"));

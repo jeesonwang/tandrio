@@ -2418,6 +2418,9 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
         can_background_bash: true,
         defaults_seeded: AtomicBool::new(false),
     });
+    bridge.register(tools::implementations::task_output::TaskOutputTool {
+        tasks: Arc::clone(&bridge.tasks),
+    });
     let bg_ro = bridge
         .call(
             ctx(dir.path()).with_read_only_bash(true),
@@ -2547,7 +2550,7 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
     log_store.register_task("t-heavy", None);
     let mut payload = Vec::new();
     payload.extend_from_slice("𝄞".as_bytes()); // 4-byte leading UTF-8
-    for i in 0..4500 {
+    for i in 0..16_000 {
         match i % 4 {
             0 => payload.push(b'"'),
             1 => payload.push(b'\\'),
@@ -2575,7 +2578,7 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
                     task_ids: vec!["t-heavy".into()],
                     timeout: None,
                     offset: Some(off),
-                    length: Some(8_192),
+                    length: Some(32_768),
                 },
             )
             .await;

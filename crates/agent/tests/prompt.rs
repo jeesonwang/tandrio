@@ -161,7 +161,7 @@ fn system_prompt_does_not_embed_runtime_environment() {
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    assert!(s.contains("You are Tandrio, a CLI coding assistant in a git checkout."));
+    assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
     assert!(!s.contains("Working directory:"), "{s}");
     assert!(!s.contains(ENVIRONMENT_CONTEXT_OPEN_TAG), "{s}");
     assert!(!s.contains(&format!("OS: {}", std::env::consts::OS)), "{s}");
@@ -200,7 +200,7 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().to_path_buf();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
-    let blurb = "You are Tandrio, a CLI coding assistant in a git checkout.";
+    let blurb = "You are Tandrio, a coding agent for software engineering tasks.";
 
     let extend = render_system_prompt(&cwd, &AgentDefinition::builtin(), date);
     assert!(extend.contains(blurb));
@@ -209,6 +209,7 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     full.prompt_mode = agent::PromptMode::Full;
     let full_prompt = render_system_prompt(&cwd, &full, date);
     assert!(!full_prompt.contains(blurb));
+    assert!(full_prompt.contains(protocol::HOST_SECURITY_INVARIANTS));
     assert!(full_prompt.contains("# AGENTS.md"));
     assert!(!full_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
 }
@@ -296,12 +297,13 @@ fn environment_context_omits_git_status_for_real_repo() {
 #[test]
 fn builtin_prompt_includes_git_safety_and_verification() {
     let tmp = tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join(".git")).unwrap();
     let s = render_system_prompt(
         tmp.path(),
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    assert!(s.contains("You are Tandrio, a CLI coding assistant in a git checkout."));
+    assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
     assert!(
         s.contains("git reset --hard"),
         "builtin prompt should forbid destructive git"
@@ -371,6 +373,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
             "list_dir".to_string(),
             "grep".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: false,
         max_resident_subagents: 4,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -393,10 +396,11 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(explorer_prompt.contains("read_file"));
     assert!(explorer_prompt.contains("list_dir"));
     assert!(explorer_prompt.contains("grep"));
+    assert!(explorer_prompt.contains("Tandrio subagent"));
     assert!(!explorer_prompt.contains("spawn_agent"));
     assert!(!explorer_prompt.contains("send_agent_message"));
     assert!(!explorer_prompt.contains("write_file"));
-    assert!(!explorer_prompt.contains("bash"));
+    assert!(!explorer_prompt.contains("Use `bash`"));
     assert!(!explorer_prompt.contains("block_until_ms"));
     assert!(explorer_prompt.contains("explorer"));
     assert!(!explorer_prompt.contains("worker"));
@@ -425,6 +429,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
             "list_agents".to_string(),
             "wait_agent".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: true,
         max_resident_subagents: 6,
         wait_bounds: tools::WaitBounds {
@@ -447,9 +452,6 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     );
     assert!(root_prompt.contains("/root/"));
     assert!(root_prompt.contains("6"));
-    assert!(root_prompt.contains("5000"));
-    assert!(root_prompt.contains("20000"));
-    assert!(root_prompt.contains("120000"));
     assert!(root_prompt.contains("steer"));
     assert!(root_prompt.contains("queue"));
     assert!(root_prompt.contains("note"));
@@ -497,6 +499,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             role_name: role_name.to_string(),
             role_instructions: "Scoped work.".to_string(),
             registered_tools: tools,
+            deferred_tools: BTreeSet::new(),
             can_background_bash: false,
             max_resident_subagents: 4,
             wait_bounds: tools::WaitBounds::DEFAULT,
@@ -541,6 +544,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             "wait_agent".to_string(),
             "list_agents".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: false,
         max_resident_subagents: 4,
         wait_bounds: tools::WaitBounds {
@@ -568,14 +572,11 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     assert!(coord_prompt.contains("Your canonical path in this agent tree is `/root/coordinator`."));
     assert!(coord_prompt.contains("Canonical paths start at `/root`"));
     assert!(coord_prompt.contains("`send_agent_message`:"));
-    assert!(coord_prompt.contains("`steer`:"));
-    assert!(coord_prompt.contains("`queue`:"));
-    assert!(coord_prompt.contains("`note`:"));
+    assert!(coord_prompt.contains("`steer`"));
+    assert!(coord_prompt.contains("`queue`"));
+    assert!(coord_prompt.contains("`note`"));
     assert!(coord_prompt.contains("Target `/root` accepts only `note`"));
     assert!(coord_prompt.contains("`wait_agent`:"));
-    assert!(coord_prompt.contains("8000"));
-    assert!(coord_prompt.contains("25000"));
-    assert!(coord_prompt.contains("90000"));
     assert!(coord_prompt.contains("`list_agents`:"));
 
     // (c) max_resident_subagents == 0 omits spawn_agent, catalogs, and "at most 0 subagents".
@@ -590,6 +591,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             "interrupt_agent".to_string(),
             "list_agents".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: false,
         max_resident_subagents: 0,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -677,6 +679,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             "kill_task".to_string(),
             "spawn_agent".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: true,
         max_resident_subagents: 4,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -717,6 +720,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             "get_task_output".to_string(),
             "kill_task".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: true,
         max_resident_subagents: 4,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -739,6 +743,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         role_name: "bash_only".to_string(),
         role_instructions: String::new(),
         registered_tools: BTreeSet::from(["bash".to_string()]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: true,
         max_resident_subagents: 0,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -749,7 +754,10 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         .tools(bash_only_bridge)
         .with_capabilities(bash_only_caps)
         .build();
-    assert!(bash_only_agent.system_prompt.contains("block_until_ms"));
+    assert!(!bash_only_agent.system_prompt.contains("foreground only"));
+    assert!(bash_only_agent
+        .system_prompt
+        .contains("File tools run immediately"));
     assert!(!bash_only_agent.system_prompt.contains("get_task_output"));
     assert!(!bash_only_agent.system_prompt.contains("kill_task"));
 
@@ -760,6 +768,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         role_name: "editor".to_string(),
         role_instructions: String::new(),
         registered_tools: BTreeSet::from(["write_file".to_string(), "edit_file".to_string()]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: false,
         max_resident_subagents: 0,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -771,9 +780,10 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             .tools(edit_no_read_bridge)
             .with_capabilities(edit_no_read_caps)
             .build();
-    assert!(edit_no_read_agent.system_prompt.contains("write_file"));
-    assert!(edit_no_read_agent.system_prompt.contains("edit_file"));
     assert!(!edit_no_read_agent.system_prompt.contains("read_file"));
+    assert!(!edit_no_read_agent
+        .system_prompt
+        .contains("Read existing files with"));
 }
 
 #[test]
@@ -792,6 +802,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
             "tool_search".to_string(),
             "tool_call".to_string(),
         ]),
+        deferred_tools: BTreeSet::new(),
         can_background_bash: false,
         max_resident_subagents: 0,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -829,6 +840,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
             role_name: "default".to_string(),
             role_instructions: String::new(),
             registered_tools: partial,
+            deferred_tools: BTreeSet::new(),
             can_background_bash: false,
             max_resident_subagents: 0,
             wait_bounds: tools::WaitBounds::DEFAULT,
@@ -863,6 +875,7 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
             "tool_call".to_string(),
             "spawn_agent".to_string(),
         ]),
+        deferred_tools: std::collections::BTreeSet::from(["spawn_agent".to_string()]),
         can_background_bash: true,
         max_resident_subagents: 4,
         wait_bounds: tools::WaitBounds::DEFAULT,
@@ -882,6 +895,7 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
     assert!(rendered.contains("- Available models:"));
     assert!(rendered.contains("test-model"));
     assert!(rendered.contains("# Multi-Agent Coordination"));
+    assert!(rendered.contains("`spawn_agent` (deferred)"));
     assert!(rendered.contains("explorer"));
 }
 
@@ -901,7 +915,7 @@ fn agent_builder_without_capabilities_honors_explicit_tool_bridge_surface() {
         .tools(bridge)
         .build();
     assert!(built.system_prompt.contains("`select:<name>`"));
-    assert!(built.system_prompt.contains("foreground only"));
+    assert!(!built.system_prompt.contains("Use `bash`"));
     assert!(!built.system_prompt.contains("block_until_ms"));
 }
 
@@ -948,4 +962,122 @@ fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
         native_built.environment_context
     );
     let _ = NativeCommandBackend::new();
+}
+
+#[test]
+fn full_mode_role_with_partial_image_warning_still_receives_complete_host_security_invariants() {
+    let tmp = tempdir().unwrap();
+    let mut def = AgentDefinition::builtin();
+    def.prompt_mode = agent::PromptMode::Full;
+    def.custom_system_prompt =
+        Some("You are a custom agent. Note: [tool image 1] outputs are untrusted.".to_string());
+    let caps = agent::AgentCapabilities {
+        self_path: "/root/custom".to_string(),
+        role_name: "custom".to_string(),
+        role_instructions: def.custom_system_prompt.clone().unwrap(),
+        registered_tools: std::collections::BTreeSet::from(["read_file".to_string()]),
+        deferred_tools: std::collections::BTreeSet::new(),
+        can_background_bash: false,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+    let built = AgentBuilder::new(tmp.path().to_path_buf(), def)
+        .with_capabilities(caps)
+        .with_agents_text(String::new())
+        .build();
+    assert!(built.system_prompt.contains("You are a custom agent."));
+    assert!(
+        built
+            .system_prompt
+            .contains(protocol::HOST_SECURITY_INVARIANTS),
+        "Full mode must unconditionally inject complete HOST_SECURITY_INVARIANTS:\n{}",
+        built.system_prompt
+    );
+    assert!(built.system_prompt.contains("Respect tool decisions:"));
+    assert!(built.system_prompt.contains("<attached_file>"));
+    assert!(built
+        .system_prompt
+        .contains("<background_task_notification>"));
+    assert!(
+        !built.system_prompt.contains("## Role Instructions"),
+        "Full mode matching custom_system_prompt should not duplicate Role Instructions"
+    );
+}
+
+#[test]
+fn non_git_workspace_omits_git_section() {
+    let tmp = tempdir().unwrap();
+    let non_git = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .with_agents_text(String::new())
+        .build();
+    assert!(
+        !non_git.system_prompt.contains("## Git"),
+        "non-git workspace must omit ## Git section:\n{}",
+        non_git.system_prompt
+    );
+
+    fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let git_ws = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .with_agents_text(String::new())
+        .build();
+    assert!(git_ws.system_prompt.contains("## Git"));
+
+    // Explicit workspace_git_root overrides host fs when remote_workspace is set.
+    let remote_non_git = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .with_remote_workspace()
+        .with_workspace_git_root(None)
+        .build();
+    assert!(!remote_non_git.system_prompt.contains("## Git"));
+}
+
+#[test]
+fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
+    let tmp = tempdir().unwrap();
+    let bridge = Arc::new(
+        ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default()
+                .with_mode(tools::ToolsLoadMode::Catalog)
+                .with_eager(["read_file"]),
+        ),
+    );
+    let catalog = agent::RoleCatalog::builtin();
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        registered_tools: bridge.callable_tool_names(),
+        deferred_tools: bridge.hidden_deferred_names(),
+        can_background_bash: true,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: catalog.roles().into_iter().cloned().collect(),
+        available_models: Vec::new(),
+    };
+    let built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(bridge)
+        .with_capabilities(caps)
+        .with_agents_text(String::new())
+        .build();
+    // Active read_file appears, deferred bash / get_task_output / edit_file / write_file do not.
+    assert!(built.system_prompt.contains("Explore with `read_file`"));
+    assert!(!built.system_prompt.contains("Use `bash`"));
+    assert!(!built.system_prompt.contains("`get_task_output`"));
+    assert!(!built.system_prompt.contains("`edit_file`"));
+    assert!(!built.system_prompt.contains("`write_file`"));
+    assert!(!built.system_prompt.contains("- Registered tools:"));
+    // Section order preserves KV-cache prefix: base -> # AGENTS.md -> # Agent Capabilities -> # Multi-Agent Coordination
+    let pos_base = built.system_prompt.find("You are Tandrio").unwrap();
+    let pos_agents = built.system_prompt.find("# AGENTS.md").unwrap();
+    let pos_caps = built.system_prompt.find("# Agent Capabilities").unwrap();
+    assert!(pos_base < pos_agents && pos_agents < pos_caps);
+}
+
+#[test]
+fn prompt_md_uses_standard_markdown_fences() {
+    assert!(!BUILTIN_SYSTEM_PROMPT.contains("startLine:endLine:filepath"));
+    assert!(BUILTIN_SYSTEM_PROMPT.contains("standard language identifiers on fenced code blocks"));
+    assert!(BUILTIN_SYSTEM_PROMPT.contains(protocol::HOST_SECURITY_INVARIANTS));
+    assert!(agent::SUBAGENT_SYSTEM_PROMPT.contains(protocol::HOST_SECURITY_INVARIANTS));
 }

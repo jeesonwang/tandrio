@@ -46,17 +46,23 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
     let now = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
     let rendered = render_system_prompt(tmp.path(), &AgentDefinition::builtin(), now);
     assert!(
-        !rendered.contains(SKILL_CATALOG_BEGIN),
+        !rendered.contains(&format!("{SKILL_CATALOG_BEGIN}\n")),
         "initial renderer must not bake the catalog: {rendered}"
     );
+    assert!(!rendered.contains(SKILL_CATALOG_END));
+    assert!(!rendered.contains("Review the current diff."));
     assert!(!rendered.contains("SECRET_BODY"));
 
     let agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin()).build();
     assert!(
-        !agent.system_prompt.contains(SKILL_CATALOG_BEGIN),
+        !agent
+            .system_prompt
+            .contains(&format!("{SKILL_CATALOG_BEGIN}\n")),
         "AgentBuilder must not append a catalog copy: {}",
         agent.system_prompt
     );
+    assert!(!agent.system_prompt.contains(SKILL_CATALOG_END));
+    assert!(!agent.system_prompt.contains("Review the current diff."));
     assert!(!agent.system_prompt.contains("SECRET_BODY"));
 }
 

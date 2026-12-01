@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use tools::AGENT_COORDINATION_TOOLS;
 use tools::{ToolScope, WaitBounds};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+use crate::config::PromptMode;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentRole {
     #[serde(default)]
     pub name: String,
@@ -16,6 +18,8 @@ pub struct AgentRole {
     pub instructions: String,
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disallowed_tools: BTreeSet<String>,
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
@@ -24,14 +28,23 @@ pub struct AgentRole {
     pub can_delegate: bool,
     #[serde(default)]
     pub can_background_bash: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_mode: Option<PromptMode>,
 }
 
 impl AgentRole {
-    /// Effective [`ToolScope`] implied by `allowed_tools`, `can_delegate`, and `can_background_bash`.
+    /// Effective [`ToolScope`] implied by `allowed_tools`, `disallowed_tools`, `can_delegate`, and `can_background_bash`.
     pub fn tool_scope(&self) -> ToolScope {
         let base = match &self.allowed_tools {
             None => ToolScope::All,
             Some(tools) => ToolScope::AllowSet(tools.iter().cloned().collect()),
+        };
+        let base = if self.disallowed_tools.is_empty() {
+            base
+        } else {
+            base.intersect(&ToolScope::Exclude(self.disallowed_tools.clone()))
         };
         let scoped = if self.can_delegate {
             base
@@ -71,10 +84,13 @@ impl RoleCatalog {
                 description: "Full-capability general coding agent.".to_string(),
                 instructions: String::new(),
                 allowed_tools: None,
+                disallowed_tools: BTreeSet::new(),
                 default_model: None,
                 default_reasoning_effort: None,
                 can_delegate: true,
                 can_background_bash: true,
+                max_turns: None,
+                prompt_mode: None,
             },
             AgentRole {
                 name: "explorer".to_string(),
@@ -86,18 +102,20 @@ impl RoleCatalog {
                     "read_file".to_string(),
                     "list_dir".to_string(),
                     "grep".to_string(),
-                    "tool_search".to_string(),
-                    "tool_call".to_string(),
                 ]),
+                disallowed_tools: BTreeSet::new(),
                 default_model: None,
                 default_reasoning_effort: None,
                 can_delegate: false,
                 can_background_bash: false,
+                max_turns: None,
+                prompt_mode: None,
             },
             AgentRole {
                 name: "worker".to_string(),
-                description: "Implementation agent for scoped file edits and command execution."
-                    .to_string(),
+                description:
+                    "Implementation agent for scoped file edits and command execution (does not ask the user or invoke external MCP tools)."
+                        .to_string(),
                 instructions:
                     "Complete the assigned scoped task, verify your changes, and report concise results."
                         .to_string(),
@@ -120,10 +138,13 @@ impl RoleCatalog {
                     "list_agents".to_string(),
                     "wait_agent".to_string(),
                 ]),
+                disallowed_tools: BTreeSet::new(),
                 default_model: None,
                 default_reasoning_effort: None,
                 can_delegate: true,
                 can_background_bash: true,
+                max_turns: None,
+                prompt_mode: None,
             },
         ];
         for role in builtins {
@@ -173,6 +194,7 @@ pub struct AgentCapabilities {
     pub role_name: String,
     pub role_instructions: String,
     pub registered_tools: BTreeSet<String>,
+    pub deferred_tools: BTreeSet<String>,
     pub can_background_bash: bool,
     pub max_resident_subagents: usize,
     pub wait_bounds: WaitBounds,
@@ -199,7 +221,7 @@ mod tests {
         assert_eq!(
             explorer.allowed_tools.as_deref(),
             Some(
-                ["read_file", "list_dir", "grep", "tool_search", "tool_call"]
+                ["read_file", "list_dir", "grep"]
                     .map(str::to_string)
                     .as_slice()
             )
@@ -212,8 +234,6 @@ mod tests {
                 "read_file".to_string(),
                 "list_dir".to_string(),
                 "grep".to_string(),
-                "tool_search".to_string(),
-                "tool_call".to_string(),
             ]))
         );
 
@@ -237,12 +257,7 @@ mod tests {
             .register(AgentRole {
                 name: "   ".to_string(),
                 description: "blank".to_string(),
-                instructions: String::new(),
-                allowed_tools: None,
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
-                can_background_bash: false,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(err.contains("empty"));
@@ -251,12 +266,7 @@ mod tests {
             .register(AgentRole {
                 name: " explorer ".to_string(),
                 description: "padded".to_string(),
-                instructions: String::new(),
-                allowed_tools: None,
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
-                can_background_bash: false,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(err.contains("whitespace"));
@@ -265,12 +275,7 @@ mod tests {
             .register(AgentRole {
                 name: "explorer".to_string(),
                 description: "dup".to_string(),
-                instructions: String::new(),
-                allowed_tools: None,
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
-                can_background_bash: false,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(err.contains("already registered"));
@@ -283,8 +288,7 @@ mod tests {
                 allowed_tools: Some(vec!["read_file".to_string(), "grep".to_string()]),
                 default_model: Some("model-a".to_string()),
                 default_reasoning_effort: Some(ThinkingLevel::High),
-                can_delegate: false,
-                can_background_bash: false,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(catalog.roles().len(), 4);
@@ -296,17 +300,14 @@ mod tests {
         let custom_coord = AgentRole {
             name: "coordinator".into(),
             description: "coord".into(),
-            instructions: String::new(),
             allowed_tools: Some(vec![
                 "read_file".into(),
                 "send_agent_message".into(),
                 "wait_agent".into(),
                 "list_agents".into(),
             ]),
-            default_model: None,
-            default_reasoning_effort: None,
             can_delegate: true,
-            can_background_bash: false,
+            ..Default::default()
         };
         let scope = custom_coord.tool_scope();
         assert!(scope.allows("read_file"));

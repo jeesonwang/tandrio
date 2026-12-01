@@ -96,6 +96,20 @@ impl ToolsConfig {
                 && !allowlist.iter().any(|item| item.eq_ignore_ascii_case(name))
         })
     }
+
+    pub fn may_defer_tool_name(&self, name: &str) -> bool {
+        if matches!(name, "tool_search" | "tool_call") {
+            return false;
+        }
+        if self.is_permission_deferred(name, false) || name.contains("__") {
+            return true;
+        }
+        let should_defer = matches!(
+            name,
+            "get_task_output" | "kill_task" | "ask_user" | "interrupt_agent" | "list_agents"
+        );
+        matches!(self.mode, ToolsLoadMode::Catalog) && should_defer
+    }
 }
 
 pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

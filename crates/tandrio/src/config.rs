@@ -3125,6 +3125,7 @@ fn parse_subagents_config(
             default_reasoning_effort,
             can_delegate: role_cfg.can_delegate,
             can_background_bash,
+            ..Default::default()
         };
         role_catalog
             .register(role)

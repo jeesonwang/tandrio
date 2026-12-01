@@ -1062,7 +1062,7 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     assert!(sys.contains("- Available models:"), "{sys}");
     assert!(sys.contains("# Multi-Agent Coordination"), "{sys}");
     assert!(sys.contains("gpt-5"), "{sys}");
-    assert!(sys.contains("- \"spawn_agent\":"), "{sys}");
+    assert!(sys.contains("- `spawn_agent` (deferred):"), "{sys}");
 
     handle.shutdown().await.unwrap();
 }

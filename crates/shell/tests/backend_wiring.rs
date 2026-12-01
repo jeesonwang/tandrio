@@ -3588,3 +3588,181 @@ async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
     assert_eq!(surviving.len(), 1);
     assert!(surviving.keys().any(|k| k.path().ends_with("kept")));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_git_section_follows_remote_workspace_git_root_not_host_fs() {
+    // Case A: Host dir HAS `.git`, remote MemFile discovery does NOT -> omit `## Git` on root and subagent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/host-branch\n").unwrap();
+
+        let discovery = MemFile::new("remote-no-git");
+        let files = MemFile::new("editor");
+        let workspace = WorkspaceIdentity::new("container".into(), cwd.clone(), vec![]).unwrap();
+        let backends = ToolBackends {
+            files,
+            discovery_files: discovery,
+            commands: Arc::new(NativeCommandBackend::new()),
+        };
+        let (root_sampler, root_probe) =
+            scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("root-ok", vec![]),
+                },
+            ])]);
+        let root = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring()
+                .with_interaction_mode(agent::InteractionMode::Acp)
+                .with_backends(workspace, backends)
+                .with_storage(chat::SessionStorageLayout {
+                    root: cwd.join("storage-a"),
+                })
+                .with_sampler_override(root_sampler),
+        )
+        .await
+        .unwrap();
+        let p = root.submit_prompt("hi".into()).unwrap();
+        assert!(matches!(
+            p.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let child_probe_slot: Arc<Mutex<Option<sampler::ScriptedProbe>>> =
+            Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&child_probe_slot);
+        let factory = ChildSessionFactory::new(root.permission(), cwd.join("children-a"))
+            .with_inherited(root.inheritance().unwrap())
+            .with_host_interaction_mode(agent::InteractionMode::Acp)
+            .with_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-ok", vec![]),
+                    },
+                ])]);
+                *slot_cb.lock().unwrap() = Some(p);
+                s
+            });
+        let (child, _) = factory
+            .create(child_spawn_req(child_config(cwd.clone())))
+            .await
+            .unwrap();
+        let cp = child.submit_prompt("hi child".into()).unwrap();
+        assert!(matches!(
+            cp.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+
+        for (label, probe) in [
+            ("root", root_probe),
+            ("child", child_probe_slot.lock().unwrap().take().unwrap()),
+        ] {
+            let reqs = probe.captured_requests();
+            let sys = match reqs[0].items.first() {
+                Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+                other => panic!("{label} missing system: {other:?}"),
+            };
+            assert!(
+                !sys.contains("## Git") && !sys.contains("Never run destructive commands"),
+                "{label} must omit Git section when remote workspace is non-git even if host has .git: {sys}"
+            );
+        }
+        child.shutdown().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    // Case B: Host dir has NO `.git`, remote MemFile discovery HAS `.git/HEAD` -> include `## Git` on root and subagent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+
+        let discovery = MemFile::new("remote-with-git")
+            .insert(cwd.join(".git/HEAD"), "ref: refs/heads/remote-main\n");
+        let files = MemFile::new("editor");
+        let workspace = WorkspaceIdentity::new("container".into(), cwd.clone(), vec![]).unwrap();
+        let backends = ToolBackends {
+            files,
+            discovery_files: discovery,
+            commands: Arc::new(NativeCommandBackend::new()),
+        };
+        let (root_sampler, root_probe) =
+            scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("root-ok", vec![]),
+                },
+            ])]);
+        let root = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring()
+                .with_interaction_mode(agent::InteractionMode::Acp)
+                .with_backends(workspace, backends)
+                .with_storage(chat::SessionStorageLayout {
+                    root: cwd.join("storage-b"),
+                })
+                .with_sampler_override(root_sampler),
+        )
+        .await
+        .unwrap();
+        let p = root.submit_prompt("hi".into()).unwrap();
+        assert!(matches!(
+            p.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let child_probe_slot: Arc<Mutex<Option<sampler::ScriptedProbe>>> =
+            Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&child_probe_slot);
+        let factory = ChildSessionFactory::new(root.permission(), cwd.join("children-b"))
+            .with_inherited(root.inheritance().unwrap())
+            .with_host_interaction_mode(agent::InteractionMode::Acp)
+            .with_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-ok", vec![]),
+                    },
+                ])]);
+                *slot_cb.lock().unwrap() = Some(p);
+                s
+            });
+        let (child, _) = factory
+            .create(child_spawn_req(child_config(cwd.clone())))
+            .await
+            .unwrap();
+        let cp = child.submit_prompt("hi child".into()).unwrap();
+        assert!(matches!(
+            cp.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+
+        for (label, probe) in [
+            ("root", root_probe),
+            ("child", child_probe_slot.lock().unwrap().take().unwrap()),
+        ] {
+            let reqs = probe.captured_requests();
+            let sys = match reqs[0].items.first() {
+                Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+                other => panic!("{label} missing system: {other:?}"),
+            };
+            assert!(
+                sys.contains("## Git") && sys.contains("Never run destructive commands"),
+                "{label} must include Git section when remote workspace has .git even if host does not: {sys}"
+            );
+        }
+        child.shutdown().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+}

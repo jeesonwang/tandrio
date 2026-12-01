@@ -743,7 +743,7 @@ pub mod notice;
 
 pub use notice::{
     agent_message_fragment, background_task_notice_fragment, escape_closing_tag, escape_xml_attr,
-    normalize_notices, sanitize_notice_inline, turn_aborted_fragment,
+    normalize_notices, sanitize_notice_inline, turn_aborted_fragment, HOST_SECURITY_INVARIANTS,
 };
 
 #[derive(Default)]

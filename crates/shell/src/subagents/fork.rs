@@ -76,6 +76,32 @@ pub fn tighten_scope_for_max_resident(
     }
 }
 
+pub(crate) fn complete_allowset_deferred_bridge(
+    scope: ToolScope,
+    parent_scope: &ToolScope,
+    disallowed_tools: &BTreeSet<String>,
+    tools_config: &tools::ToolsConfig,
+) -> ToolScope {
+    let ToolScope::AllowSet(mut set) = scope else {
+        return scope;
+    };
+    if disallowed_tools.contains("tool_search")
+        || disallowed_tools.contains("tool_call")
+        || !parent_scope.allows("tool_search")
+        || !parent_scope.allows("tool_call")
+    {
+        return ToolScope::AllowSet(set);
+    }
+    if set
+        .iter()
+        .any(|name| tools_config.may_defer_tool_name(name))
+    {
+        set.insert("tool_search".to_string());
+        set.insert("tool_call".to_string());
+    }
+    ToolScope::AllowSet(set)
+}
+
 pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) -> SessionPolicy {
     saved.tighten_with(live_root)
 }
@@ -300,6 +326,7 @@ pub fn build_child_capabilities(
     role_catalog: &RoleCatalog,
 ) -> AgentCapabilities {
     let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
+    let deferred_tools: BTreeSet<String> = bridge.hidden_deferred_names();
     let can_background_bash = config.can_background_bash
         && bridge.can_background_bash()
         && registered_tools.contains("bash");
@@ -320,6 +347,7 @@ pub fn build_child_capabilities(
         role_name: config.role.name.clone(),
         role_instructions: config.role.instructions.clone(),
         registered_tools,
+        deferred_tools,
         can_background_bash,
         max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
@@ -362,14 +390,30 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
     route_from_catalog: bool,
 ) -> ChildSessionConfig {
-    let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role);
+    let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role)
+        .without_tool("ask_user");
     let can_background_bash =
         resolve_can_background_bash(parent_config.can_background_bash, &role, &base_scope);
-    let effective_tool_scope = tighten_scope_for_max_resident(
+    let narrowed_scope = tighten_scope_for_max_resident(
         tighten_scope_for_background_bash(base_scope, can_background_bash),
         parent_config.reload_spec.max_resident_subagents,
     );
+    let effective_tool_scope = complete_allowset_deferred_bridge(
+        narrowed_scope,
+        &parent_config.effective_tool_scope,
+        &role.disallowed_tools,
+        &parent_config.reload_spec.tools_config,
+    );
     let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
+
+    let mut child_definition = parent_config.definition.clone();
+    if role.prompt_mode == Some(agent::PromptMode::Full) {
+        child_definition.prompt_mode = agent::PromptMode::Full;
+        child_definition.custom_system_prompt = Some(role.instructions.clone());
+    } else {
+        child_definition.prompt_mode = agent::PromptMode::Extend;
+        child_definition.custom_system_prompt = None;
+    }
 
     let policy = match live_root_policy {
         Some(live) => tighten_session_policy(
@@ -381,6 +425,8 @@ pub(crate) fn build_child_config_for_spawn_with_source(
 
     let mut reload_spec: PersistedChildConfig = parent_config.reload_spec.clone();
     reload_spec.version = super::store::AGENT_RECORD_VERSION;
+    reload_spec.definition =
+        super::config::PersistedAgentDefinition::from_definition(&child_definition);
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
     reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
     if let Some(origin) = (route_from_catalog || route.route_name != parent_config.route.route_name)
@@ -410,7 +456,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
 
     ChildSessionConfig {
         cwd: parent_config.cwd.clone(),
-        definition: parent_config.definition.clone(),
+        definition: child_definition,
         route,
         routes: parent_config.routes.clone(),
         thinking_level,
@@ -523,7 +569,9 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
         builder = builder.with_agents_text(text);
     }
     if let Some((paths, git_root, chain)) = agent_paths {
-        builder = builder.with_agent_paths(paths, git_root, chain);
+        builder = builder
+            .with_workspace_git_root(git_root.clone())
+            .with_agent_paths(paths, git_root, chain);
     }
     let agent = builder.build();
     (agent, bridge)
@@ -1364,6 +1412,7 @@ mod tests {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: true,
+            ..Default::default()
         };
         let leaf_scope = resolve_child_tool_scope(&ToolScope::All, &leaf_none_tools);
         for coord_tool in AGENT_COORDINATION_TOOLS {
@@ -1444,6 +1493,7 @@ mod tests {
             default_reasoning_effort: Some(ThinkingLevel::Low),
             can_delegate: true,
             can_background_bash: true,
+            ..Default::default()
         };
 
         // ForkTurns::All ignores role defaults: uses explicit > parent.
@@ -1975,6 +2025,7 @@ mod tests {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
+            ..Default::default()
         };
         let non_delegating_coord_cfg = build_child_config_for_spawn(
             &parent_cfg,

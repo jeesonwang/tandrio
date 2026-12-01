@@ -23,10 +23,13 @@ pub fn default_child_role() -> AgentRole {
         description: "Full-capability general coding agent.".to_string(),
         instructions: String::new(),
         allowed_tools: None,
+        disallowed_tools: Default::default(),
         default_model: None,
         default_reasoning_effort: None,
         can_delegate: true,
         can_background_bash: true,
+        max_turns: None,
+        prompt_mode: None,
     }
 }
 
@@ -96,6 +99,8 @@ pub struct PersistedAgentDefinition {
     pub name: String,
     pub description: String,
     pub prompt_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_system_prompt: Option<String>,
     pub permission_mode: String,
     pub tools: Vec<String>,
     pub agents_md: bool,
@@ -108,6 +113,8 @@ impl PersistedAgentDefinition {
             name: self.name.clone(),
             description: self.description.clone(),
             prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
+            custom_system_prompt: self.custom_system_prompt.clone(),
+            interaction_mode: agent::InteractionMode::Interactive,
             permission_mode: parse_permission_mode(&self.permission_mode)?,
             tools: self.tools.clone(),
             agents_md: self.agents_md,
@@ -120,6 +127,7 @@ impl PersistedAgentDefinition {
             name: definition.name.clone(),
             description: definition.description.clone(),
             prompt_mode: prompt_mode_name(definition.prompt_mode).to_string(),
+            custom_system_prompt: definition.custom_system_prompt.clone(),
             permission_mode: permission_mode_name(definition.permission_mode).to_string(),
             tools: definition.tools.clone(),
             agents_md: definition.agents_md,
@@ -247,6 +255,10 @@ pub struct PersistedChildConfig {
 
 impl PersistedChildConfig {
     pub fn to_role(&self) -> AgentRole {
+        let disallowed_tools = match &self.effective_tool_scope {
+            ToolScope::Exclude(set) => set.clone(),
+            _ => std::collections::BTreeSet::new(),
+        };
         AgentRole {
             name: self.role_name.clone(),
             description: String::new(),
@@ -255,10 +267,13 @@ impl PersistedChildConfig {
                 ToolScope::All | ToolScope::Exclude(_) => None,
                 ToolScope::AllowSet(set) => Some(set.iter().cloned().collect()),
             },
+            disallowed_tools,
             default_model: Some(self.route.model_id.clone()),
             default_reasoning_effort: self.route.thinking_level,
             can_delegate: self.can_delegate,
             can_background_bash: self.can_background_bash,
+            max_turns: Some(self.max_turns),
+            prompt_mode: parse_prompt_mode(&self.definition.prompt_mode).ok(),
         }
     }
 }

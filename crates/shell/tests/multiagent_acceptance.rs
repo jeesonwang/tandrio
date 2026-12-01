@@ -1188,6 +1188,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
                 default_reasoning_effort: None,
                 can_delegate: true,
                 can_background_bash: true,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -1730,6 +1731,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2128,6 +2130,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: Some(ThinkingLevel::Low),
             can_delegate: true,
             can_background_bash: true,
+            ..Default::default()
         })
         .unwrap();
     // Restricted delegating role: foreground-only bash, no skills, no write_file.
@@ -2145,6 +2148,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: true,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
     catalog
@@ -2157,6 +2161,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: true,
+            ..Default::default()
         })
         .unwrap();
     catalog
@@ -2169,6 +2174,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2444,7 +2450,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             _ => panic!("missing system"),
         };
         assert!(!sys.contains("SECRET_SKILL_PAYLOAD"));
-        assert!(!sys.contains("<skill_catalog>"));
+        assert!(!sys.contains("<skill_catalog>\n") && !sys.contains("</skill_catalog>"));
         let last_blob = format!("{:?}", reqs.last().unwrap().items);
         assert!(
             !last_blob.contains("SECRET_SKILL_PAYLOAD"),

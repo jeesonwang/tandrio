@@ -5,11 +5,11 @@ use std::sync::Arc;
 use tools::{build_gitignore, startup_dir_chain, BackendShell, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
-use crate::config::AgentDefinition;
+use crate::config::{AgentDefinition, PromptAudience};
 use crate::prompt::{
     render_environment_context_with_shell, render_remote_environment_context_with_shell,
-    render_system_prompt_with_capabilities_and_agents, render_system_prompt_with_tools_and_agents,
-    tandrio_user_dir,
+    render_system_prompt_with_capabilities_and_agents_and_git,
+    render_system_prompt_with_tools_and_agents_and_git, tandrio_user_dir,
 };
 use crate::roles::AgentCapabilities;
 
@@ -20,6 +20,7 @@ pub struct AgentBuilder {
     /// When set, project rules come from this text instead of a local AGENTS.md scan.
     agents_text: Option<String>,
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    workspace_git_root: Option<Option<PathBuf>>,
     remote_workspace: bool,
     capabilities: Option<AgentCapabilities>,
 }
@@ -32,6 +33,7 @@ impl AgentBuilder {
             tools: None,
             agents_text: None,
             agent_paths: None,
+            workspace_git_root: None,
             remote_workspace: false,
             capabilities: None,
         }
@@ -50,6 +52,12 @@ impl AgentBuilder {
         chain: Vec<PathBuf>,
     ) -> Self {
         self.agent_paths = Some((paths, git_root, chain));
+        self
+    }
+
+    /// Explicit git root discovered from an authorized workspace backend (`Some(None)` = non-git).
+    pub fn with_workspace_git_root(mut self, git_root: Option<PathBuf>) -> Self {
+        self.workspace_git_root = Some(git_root);
         self
     }
 
@@ -82,12 +90,30 @@ impl AgentBuilder {
                 seed_agents_md_tracker(&tools, &self.cwd);
             }
         }
+        let is_git_repo = match &self.workspace_git_root {
+            Some(root) => root.is_some(),
+            None if self.remote_workspace => false,
+            None => {
+                if let Some((_, git_root, _)) = &self.agent_paths {
+                    git_root.is_some()
+                } else {
+                    tools::git_root(&self.cwd).is_some()
+                }
+            }
+        };
         let now = chrono::Local::now().date_naive();
+        let active_bridge = tools.active_tool_names();
+        let hidden_bridge = tools.hidden_deferred_names();
+        let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
         let effective_caps = self.capabilities.map(|mut caps| {
-            let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
             caps.registered_tools = caps
                 .registered_tools
                 .intersection(&bridge_tools)
+                .cloned()
+                .collect();
+            caps.deferred_tools = caps
+                .registered_tools
+                .intersection(&hidden_bridge)
                 .cloned()
                 .collect();
             caps.can_background_bash = caps.can_background_bash
@@ -96,30 +122,34 @@ impl AgentBuilder {
             caps
         });
         let system_prompt = if let Some(caps) = effective_caps.as_ref() {
-            render_system_prompt_with_capabilities_and_agents(
+            render_system_prompt_with_capabilities_and_agents_and_git(
                 &self.cwd,
                 &self.definition,
                 now,
                 Some(caps),
                 self.agents_text.as_deref(),
+                is_git_repo,
             )
         } else if explicit_tools {
-            let bridge_tools = tools.callable_tool_names();
             let can_background_bash = tools.can_background_bash() && bridge_tools.contains("bash");
-            render_system_prompt_with_tools_and_agents(
+            render_system_prompt_with_tools_and_agents_and_git(
                 &self.cwd,
                 &self.definition,
-                &bridge_tools,
+                PromptAudience::Primary,
+                &active_bridge,
+                &hidden_bridge,
                 can_background_bash,
+                is_git_repo,
                 self.agents_text.as_deref(),
             )
         } else {
-            render_system_prompt_with_capabilities_and_agents(
+            render_system_prompt_with_capabilities_and_agents_and_git(
                 &self.cwd,
                 &self.definition,
                 now,
                 None,
                 self.agents_text.as_deref(),
+                is_git_repo,
             )
         };
         let env_shell =

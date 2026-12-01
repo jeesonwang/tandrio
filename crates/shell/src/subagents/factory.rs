@@ -268,6 +268,8 @@ pub struct ChildSessionFactory {
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     task_log_limit_bytes: Option<u64>,
     session_log_limit_bytes: Option<u64>,
+    host_interaction_mode: agent::InteractionMode,
+    host_tool_scope: tools::ToolScope,
 }
 
 impl ChildSessionFactory {
@@ -285,7 +287,30 @@ impl ChildSessionFactory {
             disabled_providers: None,
             task_log_limit_bytes: None,
             session_log_limit_bytes: None,
+            host_interaction_mode: agent::InteractionMode::Interactive,
+            host_tool_scope: tools::ToolScope::All,
         }
+    }
+
+    pub fn with_host_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
+        self.host_interaction_mode = mode;
+        self
+    }
+
+    pub fn with_host_tool_scope(mut self, scope: tools::ToolScope) -> Self {
+        self.host_tool_scope = scope;
+        self
+    }
+
+    fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
+        config.definition.interaction_mode = self.host_interaction_mode;
+        config.effective_tool_scope = config
+            .effective_tool_scope
+            .without_tool("ask_user")
+            .intersect(&self.host_tool_scope);
+        config.reload_spec.definition =
+            super::config::PersistedAgentDefinition::from_definition(&config.definition);
+        config.reload_spec.effective_tool_scope = config.effective_tool_scope.clone();
     }
 
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
@@ -470,6 +495,7 @@ impl ChildSessionFactory {
             req.live_root_policy.as_ref(),
             route_from_catalog,
         );
+        self.enforce_host_constraints(&mut config);
         prepare_child_discovery(&mut config, self.inherited.as_ref())
             .await
             .map_err(|err| match err {
@@ -630,6 +656,7 @@ impl ChildSessionFactory {
         let caller_taint = req
             .caller_taint
             .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
+        self.enforce_host_constraints(&mut req.config);
         self.start(
             &mut req.config,
             req.session_path,

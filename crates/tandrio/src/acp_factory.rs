@@ -351,6 +351,8 @@ impl SessionFactory for TandrioSessionFactory {
         wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         let mut definition = agent::AgentDefinition::builtin();
         definition.permission_mode = self.permission_mode;
+        definition.interaction_mode = agent::InteractionMode::Acp;
+        wiring = wiring.with_interaction_mode(agent::InteractionMode::Acp);
         let max_turns = start.max_turns.or(self.max_turns);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),

@@ -889,6 +889,18 @@ impl ToolBridge {
         self.registry.read().expect("tool registry").definitions()
     }
 
+    pub fn active_tool_names(&self) -> std::collections::BTreeSet<String> {
+        self.snapshot()
+            .definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect()
+    }
+
+    pub fn hidden_deferred_names(&self) -> std::collections::BTreeSet<String> {
+        self.snapshot().hidden_deferred_names()
+    }
+
     pub fn callable_tool_names(&self) -> std::collections::BTreeSet<String> {
         self.registry
             .read()
