@@ -470,13 +470,26 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
+        const MAX_SKILL_PROMPT_BYTES: usize = 64 * 1024;
         // Head/tail truncation drops middle todo lines or tool_search <functions> blocks,
         // corrupting the pane snapshot and breaking reviewed declaration replay.
         let preserve_full_text = matches!(name, "todo_write" | "tool_search");
+        let max_prompt_bytes = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill"
+        {
+            MAX_SKILL_PROMPT_BYTES
+        } else {
+            MAX_DISPLAY_BYTES
+        };
         let content = if preserve_full_text {
             result.prompt_text.clone()
         } else {
-            truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
+            truncate_tool_output_with_hint(
+                name,
+                origin,
+                &result.prompt_text,
+                max_prompt_bytes,
+                args,
+            )
         };
         let evidence = (result.ok
             && matches!(origin, ToolOrigin::Builtin)
@@ -491,7 +504,7 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
-            content_truncated: !preserve_full_text && result.prompt_text.len() > MAX_DISPLAY_BYTES,
+            content_truncated: !preserve_full_text && result.prompt_text.len() > max_prompt_bytes,
             summary: result.summary,
             preview,
             preview_truncated,
@@ -512,6 +525,63 @@ impl ExecutedCall {
         }
         executed
     }
+}
+
+fn floor_char_boundary_str(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary_str(s: &str, min_bytes: usize) -> usize {
+    let mut start = min_bytes.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn truncate_tool_output_with_hint(
+    name: &str,
+    origin: &ToolOrigin,
+    text: &str,
+    max: usize,
+    args: &serde_json::Value,
+) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let hint = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill" {
+        "Read remaining sections of <base_directory>/SKILL.md in chunks with read_file(offset, limit)"
+    } else if name == "get_task_output"
+        || (name == "bash"
+            && (args.get("block_until_ms").is_some_and(|v| !v.is_null())
+                || text.contains("task_id: ")))
+    {
+        "Paginate full disk log with get_task_output(task_id=..., offset=..., length=...)"
+    } else if matches!(name, "bash" | "grep") {
+        "Re-run with a narrower path, glob, or pipeline filter"
+    } else {
+        return truncate_head_tail(text, max);
+    };
+
+    let worst_footer = format!("\n\n[truncated {} bytes; {hint}]\n\n", text.len());
+    if worst_footer.len() >= max {
+        let mut fallback = format!("\n\n[truncated {} bytes; {hint}]", text.len());
+        if fallback.len() > max {
+            let end = floor_char_boundary_str(&fallback, max);
+            fallback.truncate(end);
+        }
+        return fallback;
+    }
+    let keep = max.saturating_sub(worst_footer.len()) / 2;
+    let head = floor_char_boundary_str(text, keep);
+    let tail_start = ceil_char_boundary_str(text, text.len().saturating_sub(keep)).max(head);
+    let omitted = tail_start.saturating_sub(head);
+    let footer = format!("\n\n[truncated {omitted} bytes; {hint}]\n\n");
+    format!("{}{}{}", &text[..head], footer, &text[tail_start..])
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -703,7 +773,17 @@ async fn classify_builtin_bash_lock_key(
         };
         (state.cwd.clone(), state.exports.clone(), parsed)
     };
-    if tools::has_unsafe_shell_env_override(&parsed_exports) {
+    let env_policy = ctx.bridge.commands().readonly_env_policy();
+    let unsafe_env = match env_policy {
+        tools::ReadonlyEnvPolicy::Untrusted => return Some((MutationLockKey::Exclusive, None)),
+        tools::ReadonlyEnvPolicy::InheritsHostProcess => {
+            tools::has_unsafe_shell_env_override(&parsed_exports, true)
+        }
+        tools::ReadonlyEnvPolicy::CleanIsolated => {
+            tools::has_unsafe_shell_env_override(&parsed_exports, false)
+        }
+    };
+    if unsafe_env {
         return Some((MutationLockKey::Exclusive, None));
     }
     let proof = BashReadOnlyProof {
@@ -3108,11 +3188,6 @@ async fn execute_prepared(
             stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
                 && prepared
                     .args
-                    .get("background")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
-                && prepared
-                    .args
                     .get("block_until_ms")
                     .is_none_or(serde_json::Value::is_null),
         };
@@ -3664,6 +3739,11 @@ fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    fn host_env_lock() -> &'static tokio::sync::RwLock<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn completed_future_keeps_paid_slot_until_box_is_dropped() {
         use std::sync::atomic::Ordering;
@@ -7410,6 +7490,10 @@ pub(super) mod tests {
             true
         }
 
+        fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+            tools::ReadonlyEnvPolicy::InheritsHostProcess
+        }
+
         async fn spawn(
             &self,
             spec: tools::CommandSpec,
@@ -7662,6 +7746,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn readonly_bash_calls_execute_in_parallel_and_with_read_file() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -7679,6 +7764,8 @@ pub(super) mod tests {
             true,
         )
         .await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
 
         let batch_handle = tokio::spawn({
             let ctx = ctx.clone();
@@ -8374,6 +8461,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn persisted_unsafe_shell_exports_downgrade_readonly_bash_to_exclusive() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -8443,7 +8531,7 @@ pub(super) mod tests {
         {
             let state_lock = ctx.bridge.shell_state();
             let mut state = state_lock.lock().unwrap();
-            state.exports.clear();
+            state.exports = "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
             state.cwd = external_repo;
         }
         assert_eq!(
@@ -8812,6 +8900,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn lock_wait_rechecks_git_config_and_upgrades_to_exclusive() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -8826,6 +8915,8 @@ pub(super) mod tests {
         let (ctx, _chat, _event_rx) =
             turn_ctx_with_backends(cwd.clone(), permission, None, backend, lock.clone(), true)
                 .await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
 
         let tools_snap = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);
@@ -8966,5 +9057,248 @@ pub(super) mod tests {
         let results = tool_results(&chat.items().await.unwrap());
         let last = results.last().expect("third bash result");
         assert!(last.contains('3'), "expected COUNT=3, got: {last}");
+    }
+
+    #[tokio::test]
+    async fn readonly_env_policy_gates_shared_read_for_untrusted_clean_isolated_and_host_process() {
+        struct EnvVarGuard(&'static str, Option<std::ffi::OsString>);
+        impl EnvVarGuard {
+            fn set(key: &'static str, value: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self(key, prev)
+            }
+        }
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(prev) => std::env::set_var(self.0, prev),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        struct PolicyBackend(tools::ReadonlyEnvPolicy);
+        #[async_trait]
+        impl tools::CommandBackend for PolicyBackend {
+            fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+                self.0
+            }
+            async fn spawn(
+                &self,
+                _spec: tools::CommandSpec,
+                _cancel: CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                Err(tools::BackendError::unsupported("unused"))
+            }
+        }
+
+        let _lock = host_env_lock().write().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let perm: Arc<dyn PermissionHandle> = Arc::new(AtomicPermission::allow_all());
+        let args = serde_json::json!({"command": "echo hi"});
+
+        // 1. Untrusted (ClientTerminalBackend): always Exclusive even when host env is clean.
+        {
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd.clone(),
+                Arc::clone(&perm),
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::Untrusted)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+            let got = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.0, super::MutationLockKey::Exclusive);
+        }
+
+        // 2. CleanIsolated (RemoteHelperBackend): ignores host BASH_ENV, but rejects same-value GIT_CONFIG_GLOBAL in remote exports.
+        {
+            let _host_bash_env = EnvVarGuard::set("BASH_ENV", "/tmp/host-bash-env");
+            let _host_git_cfg = EnvVarGuard::set("GIT_CONFIG_GLOBAL", "/etc/shared-gitconfig");
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd.clone(),
+                Arc::clone(&perm),
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::CleanIsolated)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+
+            // Clean remote exports -> SharedRead even though host BASH_ENV is set.
+            let got_clean = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got_clean.0, super::MutationLockKey::SharedRead);
+
+            // Remote export sets GIT_CONFIG_GLOBAL to the exact same value as host -> still Exclusive!
+            {
+                let state_lock = ctx.bridge.shell_state();
+                let mut st = state_lock.lock().unwrap();
+                st.exports = "export GIT_CONFIG_GLOBAL='/etc/shared-gitconfig'\n".into();
+            }
+            let got_git_cfg = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got_git_cfg.0, super::MutationLockKey::Exclusive);
+        }
+
+        // 3. InheritsHostProcess: host BASH_ENV forces Exclusive.
+        {
+            let _host_bash_env = EnvVarGuard::set("BASH_ENV", "/tmp/host-bash-env");
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd,
+                perm,
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::InheritsHostProcess)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+            let got = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.0, super::MutationLockKey::Exclusive);
+        }
+    }
+
+    #[test]
+    fn agent_builder_and_bash_tool_surface_follow_backend_shell_capability() {
+        struct CapBackend(tools::BackendShell);
+        #[async_trait]
+        impl tools::CommandBackend for CapBackend {
+            fn shell_capability(&self) -> tools::BackendShell {
+                self.0.clone()
+            }
+            async fn spawn(
+                &self,
+                _spec: tools::CommandSpec,
+                _cancel: CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                Err(tools::BackendError::unsupported("unused"))
+            }
+        }
+
+        for (cap, expected_tool_word, expected_env_word) in [
+            (
+                tools::BackendShell::Bash {
+                    program: "bash".into(),
+                },
+                "via bash",
+                "<shell>bash</shell>",
+            ),
+            (
+                tools::BackendShell::PosixSh {
+                    program: "/bin/sh".into(),
+                },
+                "POSIX /bin/sh",
+                "<shell>/bin/sh</shell>",
+            ),
+            (
+                tools::BackendShell::Unknown,
+                "host shell",
+                "<shell>unknown</shell>",
+            ),
+        ] {
+            let bridge = Arc::new(ToolBridge::mvp_with(
+                None,
+                Arc::new(CapBackend(cap.clone())),
+                tools::FileOpLock::new(),
+            ));
+            let bash_def = bridge
+                .tool_definitions()
+                .into_iter()
+                .find(|d| d.name == "bash")
+                .expect("bash definition");
+            assert!(
+                bash_def.description.contains(expected_tool_word),
+                "unexpected bash description for {cap:?}: {}",
+                bash_def.description
+            );
+            let built = agent::AgentBuilder::new(
+                PathBuf::from("/workspace"),
+                agent::AgentDefinition::builtin(),
+            )
+            .tools(Arc::clone(&bridge))
+            .build();
+            assert!(
+                built.environment_context.contains(expected_env_word),
+                "unexpected environment context shell line for {cap:?}: {}",
+                built.environment_context
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_tool_output_with_hint_respects_skill_64k_and_bash_16k_caps() {
+        let skill_ok = format!(
+            "<loaded_skill name=\"big\" source=\"cwd\" base_directory=\".agents/skills/big\">\n{}\n</loaded_skill>",
+            "a".repeat(40_000)
+        );
+        let exec_ok = super::ExecutedCall::from_result(
+            "load_skill",
+            ToolRunResult::new(true, skill_ok.clone(), "loaded"),
+            &ToolOrigin::SkillLoader,
+            &serde_json::json!({"name": "big"}),
+        );
+        assert!(!exec_ok.content_truncated);
+        assert_eq!(exec_ok.content, skill_ok);
+
+        let skill_over = format!(
+            "<loaded_skill name=\"big\" source=\"cwd\" base_directory=\".agents/skills/big\">\n{}\n</loaded_skill>",
+            "b".repeat(80_000)
+        );
+        let exec_over = super::ExecutedCall::from_result(
+            "load_skill",
+            ToolRunResult::new(true, skill_over, "loaded"),
+            &ToolOrigin::SkillLoader,
+            &serde_json::json!({"name": "big"}),
+        );
+        assert!(exec_over.content_truncated);
+        assert!(exec_over.content.len() <= 64 * 1024);
+        assert!(exec_over
+            .content
+            .contains("base_directory=\".agents/skills/big\""));
+        assert!(exec_over.content.contains("read_file"));
+
+        let bash_over = "c".repeat(30_000);
+        let exec_bash = super::ExecutedCall::from_result(
+            "bash",
+            ToolRunResult::new(true, bash_over, "bash"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"command": "cat big"}),
+        );
+        assert!(exec_bash.content_truncated);
+        assert!(exec_bash.content.len() <= super::MAX_DISPLAY_BYTES);
+        assert!(exec_bash.content.contains("narrower path"));
     }
 }

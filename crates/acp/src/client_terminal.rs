@@ -43,10 +43,10 @@ use async_trait::async_trait;
 use tokio::sync::{oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tools::{
-    ensure_command_sandbox, BackendError, BackendErrorKind, BackendResult, ByteSpan,
+    ensure_command_sandbox, BackendError, BackendErrorKind, BackendResult, BackendShell, ByteSpan,
     CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec, HelperJobId,
-    HelperOutput, NativeCommandBackend, OutputCursor, OutputView, PreparedShellJob, ShellState,
-    ShellStateSnapshot,
+    HelperOutput, NativeCommandBackend, OutputCursor, OutputView, PreparedShellJob,
+    ReadonlyEnvPolicy, ShellState, ShellStateSnapshot,
 };
 
 use crate::error::{AcpResult, ProtocolError};
@@ -670,6 +670,14 @@ struct ClientHandle {
 impl CommandBackend for ClientTerminalBackend {
     fn accepts_shell_wrapper(&self) -> bool {
         false
+    }
+
+    fn shell_capability(&self) -> BackendShell {
+        BackendShell::Unknown
+    }
+
+    fn readonly_env_policy(&self) -> ReadonlyEnvPolicy {
+        ReadonlyEnvPolicy::Untrusted
     }
 
     async fn spawn(
@@ -2107,5 +2115,24 @@ mod helper_snapshot_fix_tests {
         assert_eq!(out.stdout.len(), 65536);
         assert_eq!(out.cursor.stdout, 65536);
         assert_eq!(out.view, OutputView::Chunk);
+    }
+
+    #[tokio::test]
+    async fn client_terminal_backend_reports_unknown_shell_and_untrusted_readonly_env() {
+        let registry = ResourceRegistry::new(
+            crate::transport::ConnectionId::fresh(),
+            CancellationToken::new(),
+        );
+        let backend = ClientTerminalBackend::new(TerminalCaps::new(true), registry);
+        assert_eq!(backend.shell_capability(), tools::BackendShell::Unknown);
+        assert_eq!(
+            backend.readonly_env_policy(),
+            tools::ReadonlyEnvPolicy::Untrusted
+        );
+        let native = NativeCommandBackend::new();
+        assert_eq!(
+            native.readonly_env_policy(),
+            tools::ReadonlyEnvPolicy::InheritsHostProcess
+        );
     }
 }

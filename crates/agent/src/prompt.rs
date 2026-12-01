@@ -6,8 +6,8 @@ use chrono::NaiveDate;
 use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
 use tools::{
-    format_startup_agents_md, git_root, startup_dir_chain, AGENTS_MD_FILENAME,
-    STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    format_startup_agents_md, git_root, resolve_posix_shell, startup_dir_chain, BackendShell,
+    AGENTS_MD_FILENAME, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 
 use crate::config::{AgentDefinition, PromptMode};
@@ -102,20 +102,10 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn current_shell() -> String {
-    #[cfg(unix)]
-    {
-        match std::env::var("SHELL") {
-            Ok(s) if !s.is_empty() => s,
-            _ => "/bin/sh".into(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match std::env::var("COMSPEC") {
-            Ok(s) if !s.is_empty() => s,
-            _ => "cmd.exe".into(),
-        }
+fn shell_tag_value(shell: &BackendShell) -> &str {
+    match shell {
+        BackendShell::Bash { program } | BackendShell::PosixSh { program } => program.as_str(),
+        BackendShell::Unknown => "unknown",
     }
 }
 
@@ -170,12 +160,25 @@ pub fn render_current_environment_context(cwd: &Path) -> String {
     render_environment_context(cwd, chrono::Local::now().date_naive())
 }
 
+pub fn render_current_environment_context_with_shell(cwd: &Path, shell: &BackendShell) -> String {
+    render_environment_context_with_shell(cwd, chrono::Local::now().date_naive(), shell)
+}
+
 /// Remote paths and platform details cannot be inferred from the agent host.
 pub fn render_remote_environment_context(cwd: &Path, now: NaiveDate) -> String {
+    render_remote_environment_context_with_shell(cwd, now, &BackendShell::Unknown)
+}
+
+pub fn render_remote_environment_context_with_shell(
+    cwd: &Path,
+    now: NaiveDate,
+    shell: &BackendShell,
+) -> String {
     let cwd = protocol::workspace::normalize_lexically(cwd);
     let body = format!(
-        "<cwd>{}</cwd>\n<os>unknown</os>\n<shell>unknown</shell>\n<current_date>{}</current_date>",
+        "<cwd>{}</cwd>\n<os>unknown</os>\n<shell>{}</shell>\n<current_date>{}</current_date>",
         xml_text(&cwd.display().to_string()),
+        xml_text(shell_tag_value(shell)),
         now.format("%Y-%m-%d"),
     );
     format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
@@ -185,13 +188,28 @@ pub fn render_current_remote_environment_context(cwd: &Path) -> String {
     render_remote_environment_context(cwd, chrono::Local::now().date_naive())
 }
 
+pub fn render_current_remote_environment_context_with_shell(
+    cwd: &Path,
+    shell: &BackendShell,
+) -> String {
+    render_remote_environment_context_with_shell(cwd, chrono::Local::now().date_naive(), shell)
+}
+
 pub fn render_environment_context(cwd: &Path, now: NaiveDate) -> String {
+    render_environment_context_with_shell(cwd, now, resolve_posix_shell())
+}
+
+pub fn render_environment_context_with_shell(
+    cwd: &Path,
+    now: NaiveDate,
+    shell: &BackendShell,
+) -> String {
     let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let mut body = format!(
         "<cwd>{}</cwd>\n<os>{}</os>\n<shell>{}</shell>\n<current_date>{}</current_date>",
         xml_text(&cwd_display.display().to_string()),
         xml_text(std::env::consts::OS),
-        xml_text(&current_shell()),
+        xml_text(shell_tag_value(shell)),
         now.format("%Y-%m-%d"),
     );
     if let Some(branch) = current_git_branch(cwd) {

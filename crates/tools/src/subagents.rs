@@ -770,6 +770,19 @@ impl Tool for SpawnAgentTool {
          - fork_turns defaults to 'all' (inherit parent prefix up to this call) or can be 'none'."
     }
 
+    fn parameters_schema(&self) -> serde_json::Value {
+        let mut schema = crate::schema::generate_schema::<Self::Args>();
+        if let Some(fork_turns) = schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("fork_turns"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            fork_turns.insert("type".to_string(), serde_json::json!("string"));
+            fork_turns.insert("enum".to_string(), serde_json::json!(["all", "none"]));
+        }
+        schema
+    }
+
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Err(err) = AgentPath::validate_task_name(&args.task_name) {
             return invalid_arguments(&err.to_string());

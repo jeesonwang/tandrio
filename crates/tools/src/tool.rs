@@ -1178,6 +1178,9 @@ pub trait Tool: Send + Sync + 'static {
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    fn dynamic_description(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(self.description())
+    }
     fn should_defer(&self) -> bool {
         false
     }

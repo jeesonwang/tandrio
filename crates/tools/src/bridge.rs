@@ -637,6 +637,7 @@ impl ToolBridge {
                             crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
                         pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
                         can_background_bash: enabled,
+                        defaults_seeded: AtomicBool::new(false),
                     })),
                     origin: ToolOrigin::Builtin,
                     access: RegistrationAccess::Builtin,
@@ -795,6 +796,7 @@ impl ToolBridge {
             background_max_runtime: crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
             pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
             can_background_bash: true,
+            defaults_seeded: AtomicBool::new(false),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),

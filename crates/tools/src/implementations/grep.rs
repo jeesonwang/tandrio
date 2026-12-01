@@ -405,7 +405,7 @@ impl Tool for GrepTool {
         "Search file contents with regular expressions (ripgrep).\n\n\
          - Full regex syntax, so escape literal special characters: `functionCall\\(`, or `interface\\{\\}` to find interface{} in Go.\n\
          - Pass pattern as a raw regex string — no surrounding quotes.\n\
-         - Respects .gitignore unless you pass a broad glob like '--glob *'.\n\
+         - Respects .gitignore unless you pass a broad glob parameter such as glob: \"*\".\n\
          - Only filter by 'type' or 'glob' when you are sure of the file type; import paths may not match source file types (.js vs .ts).\n\
          - Output is ripgrep-style: ':' marks match lines, '-' marks context lines, grouped by file. Large results are capped and report \"at least\" counts."
     }

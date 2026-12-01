@@ -2753,13 +2753,12 @@ fn list_dir_result_summary(content: &str) -> Option<String> {
         .count();
     let noun = if entries == 1 { "entry" } else { "entries" };
     let incomplete = content.lines().any(|line| {
-        line == "Note: this directory is too large to list fully. Try list_dir on a narrower path, or use grep / bash."
+        line.trim_start()
+            .starts_with("Note: this directory is too large to list fully.")
             || line
                 .strip_prefix("Note: there are more than ")
                 .and_then(|line| {
-                    line.strip_suffix(
-                        " items in the directory, so not all files may be shown.",
-                    )
+                    line.strip_suffix(" items in the directory, so not all files may be shown.")
                 })
                 .is_some_and(|count| count.parse::<usize>().is_ok())
     });

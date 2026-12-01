@@ -46,17 +46,17 @@ pub use anchored::{
 };
 pub use backends::{
     command_model_text, ensure_command_sandbox, job_token, BackendAuthorityId, BackendError,
-    BackendErrorKind, BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend,
-    CommandBackend, CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec,
-    DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent, HeartbeatReport,
-    HelperCommandBackend, HelperExit, HelperJobId, HelperJobStatus, HelperOutput, HelperSnapshot,
-    HelperStreamSnapshot, IdleCommandHandle, JobParams, NativeCommandBackend, NativeFileBackend,
-    OutputCursor, OutputParams, OutputView, OutputWire, PathIdentity, PrepareParams,
-    PreparedShellJob, SandboxRequirement, SandboxWire, SnapshotWire, StateWire, StreamSnapshotWire,
-    TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
-    HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
-    JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
-    TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
+    BackendErrorKind, BackendOperationContext, BackendResult, BackendShell, ByteSpan,
+    ClientCommandBackend, CommandBackend, CommandCompletion, CommandExit, CommandHandle,
+    CommandOutput, CommandSpec, DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent,
+    HeartbeatReport, HelperCommandBackend, HelperExit, HelperJobId, HelperJobStatus, HelperOutput,
+    HelperSnapshot, HelperStreamSnapshot, IdleCommandHandle, JobParams, NativeCommandBackend,
+    NativeFileBackend, OutputCursor, OutputParams, OutputView, OutputWire, PathIdentity,
+    PrepareParams, PreparedShellJob, ReadonlyEnvPolicy, SandboxRequirement, SandboxWire,
+    SnapshotWire, StateWire, StreamSnapshotWire, TextRevision, TextSnapshot, WriteGuarantee,
+    WritePrecondition, WriteReceipt, HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME,
+    HELPER_SNAPSHOT_BUDGET, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT,
+    TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
 };
 pub use bridge::{
     ActiveBashCallState, BashRegistry, FileReadInitialization, ForegroundBashGuard, ToolBridge,
@@ -146,8 +146,8 @@ pub use shell_ast::{
     is_shell_command_read_only_ast, GitConfigProbe, ShellCommandSafety,
 };
 pub use shell_state::{
-    has_unsafe_shell_env_override, private_state_file, OwnedStateDump, ShellState,
-    ShellStateSnapshot,
+    has_unsafe_shell_env_override, is_unsafe_startup_env_key, private_state_file,
+    resolve_posix_shell, OwnedStateDump, ShellState, ShellStateSnapshot,
 };
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
@@ -158,8 +158,9 @@ pub use subagents::{
     WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
-    remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,
-    TaskLogPage, TaskLogStore, DEFAULT_SESSION_LIMIT_BYTES, DEFAULT_TASK_LIMIT_BYTES,
+    decode_log_prefix, first_decodable_unit_len, remove_task_sidecar_dir, task_dir_for,
+    tasks_meta_path_for, TaskLogConfig, TaskLogError, TaskLogPage, TaskLogRawPage, TaskLogStore,
+    DEFAULT_SAFE_LOG_PAGE_BYTES, DEFAULT_SESSION_LIMIT_BYTES, DEFAULT_TASK_LIMIT_BYTES,
     DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{

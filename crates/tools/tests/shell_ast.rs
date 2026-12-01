@@ -700,6 +700,13 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     let repo = tempfile::tempdir().unwrap();
     init_temp_git_repo(repo.path());
 
+    let trusted_path = || {
+        vec![(
+            "PATH".to_string(),
+            "/usr/bin:/bin:/usr/local/bin".to_string(),
+        )]
+    };
+
     // diff.external downgrades git diff --cached only
     set_git_config(repo.path(), &["diff.external", "example-external-diff"]);
     assert_eq!(
@@ -707,7 +714,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::Unknown
@@ -717,7 +724,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::ReadOnly
@@ -727,7 +734,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::Unknown
@@ -737,7 +744,10 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
+                env: Some(vec![
+                    ("PATH".into(), "/usr/bin:/bin:/usr/local/bin".into()),
+                    ("GIT_CONFIG".into(), "/dev/null".into()),
+                ]),
             },
         ),
         ShellCommandSafety::Unknown
@@ -747,7 +757,10 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
+                env: Some(vec![
+                    ("PATH".into(), "/usr/bin:/bin:/usr/local/bin".into()),
+                    ("GIT_CONFIG".into(), "/dev/null".into()),
+                ]),
             },
         ),
         ShellCommandSafety::ReadOnly
@@ -766,7 +779,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
                 cmd,
                 GitConfigProbe::LocalDir {
                     cwd: repo.path(),
-                    env: Some(Vec::new()),
+                    env: Some(trusted_path()),
                 },
             ),
             ShellCommandSafety::Unknown
@@ -777,7 +790,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git log -1",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::ReadOnly
@@ -790,7 +803,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::ReadOnly
@@ -805,7 +818,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git 'diff' --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(Vec::new()),
+                env: Some(trusted_path()),
             },
         ),
         ShellCommandSafety::Unknown
@@ -819,10 +832,13 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git 'diff' --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(vec![(
-                    "GIT_CONFIG_GLOBAL".to_string(),
-                    global_cfg.to_string_lossy().into_owned(),
-                )]),
+                env: Some(vec![
+                    ("PATH".into(), "/usr/bin:/bin:/usr/local/bin".into()),
+                    (
+                        "GIT_CONFIG_GLOBAL".to_string(),
+                        global_cfg.to_string_lossy().into_owned(),
+                    ),
+                ]),
             },
         ),
         ShellCommandSafety::Unknown
@@ -835,10 +851,13 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
             "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
-                env: Some(vec![(
-                    "GIT_CONFIG_GLOBAL".to_string(),
-                    global_cfg.to_string_lossy().into_owned(),
-                )]),
+                env: Some(vec![
+                    ("PATH".into(), "/usr/bin:/bin:/usr/local/bin".into()),
+                    (
+                        "GIT_CONFIG_GLOBAL".to_string(),
+                        global_cfg.to_string_lossy().into_owned(),
+                    ),
+                ]),
             },
         ),
         ShellCommandSafety::ReadOnly
@@ -851,7 +870,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
                 cmd,
                 GitConfigProbe::LocalDir {
                     cwd: repo.path(),
-                    env: Some(Vec::new()),
+                    env: Some(trusted_path()),
                 },
             ),
             ShellCommandSafety::Unknown,
@@ -1015,6 +1034,10 @@ fn git_diff_driver_textconv_and_command_downgrade_readonly_commands() {
     let global_cfg = repo.path().join("global.config");
     fs::write(&global_cfg, "").unwrap();
     let isolated_env = vec![
+        (
+            "PATH".to_string(),
+            "/usr/bin:/bin:/usr/local/bin".to_string(),
+        ),
         (
             "GIT_CONFIG_GLOBAL".to_string(),
             global_cfg.to_string_lossy().into_owned(),

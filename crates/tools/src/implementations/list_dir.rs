@@ -15,8 +15,8 @@ const TOP_K_EXTENSIONS: usize = 3;
 const MAX_GLOBAL_ITEMS: usize = 100_000;
 const MAX_SEED_ITEMS: usize = 100_000;
 const ROOT_TRUNCATION_NOTICE: &str = "    ...\n\n\
-    Note: this directory is too large to list fully. Try list_dir on a narrower path, or \
-    use grep / bash.";
+    Note: this directory is too large to list fully. Try list_dir on a narrower subdirectory, or \
+    use grep.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListDirArgs {
@@ -47,7 +47,8 @@ impl Tool for ListDirTool {
          Other details:\n    \
          - The result does not display dot-files and dot-directories.\n    \
          - Respects .gitignore patterns (files/directories ignored by git are not shown).\n    \
-         - Large directories are summarized with file counts and extension breakdowns instead of listing all files."
+         - Large directories are summarized with file counts and extension breakdowns instead of listing all files.\n    \
+         - On remote workspace backends, lists direct non-hidden entries of target_directory without gitignore filtering or recursive summary."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

@@ -8750,6 +8750,11 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                 ))),
                 tasks: std::sync::Arc::new(tools::TaskRegistry::new()),
                 backend: backend.clone() as std::sync::Arc<dyn tools::CommandBackend>,
+                pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+                background_max_runtime:
+                    tools::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
+                can_background_bash: true,
+                defaults_seeded: std::sync::atomic::AtomicBool::new(false),
             };
             let ctx = tools::ToolContext::new(dir, tokio_util::sync::CancellationToken::new())
                 .with_execution(protocol::ExecutionOwner {
@@ -8775,7 +8780,6 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                         command: "true".into(),
                         timeout: Some(15_000),
                         description: None,
-                        background: None,
                         block_until_ms: None,
                     },
                 )

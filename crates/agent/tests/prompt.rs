@@ -904,3 +904,48 @@ fn agent_builder_without_capabilities_honors_explicit_tool_bridge_surface() {
     assert!(built.system_prompt.contains("foreground only"));
     assert!(!built.system_prompt.contains("block_until_ms"));
 }
+
+#[test]
+fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
+    use tools::{BackendShell, NativeCommandBackend};
+
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    for (cap, expected_tag) in [
+        (
+            BackendShell::Bash {
+                program: "/bin/bash".into(),
+            },
+            "<shell>/bin/bash</shell>",
+        ),
+        (
+            BackendShell::PosixSh {
+                program: "/bin/sh".into(),
+            },
+            "<shell>/bin/sh</shell>",
+        ),
+        (BackendShell::Unknown, "<shell>unknown</shell>"),
+    ] {
+        let local_env = agent::render_environment_context_with_shell(tmp.path(), date, &cap);
+        assert!(local_env.contains(expected_tag), "{cap:?}: {local_env}");
+        let remote_env =
+            agent::render_remote_environment_context_with_shell(tmp.path(), date, &cap);
+        assert!(remote_env.contains(expected_tag), "{cap:?}: {remote_env}");
+    }
+
+    // NativeCommandBackend on default local AgentBuilder reports resolved POSIX/bash shell,
+    // whereas with_remote_workspace + default native bridge still reports <shell>unknown</shell>.
+    let native_built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .with_agents_text(String::new())
+        .build();
+    let expected_native = format!(
+        "<shell>{}</shell>",
+        tools::resolve_posix_shell().binary_path()
+    );
+    assert!(
+        native_built.environment_context.contains(&expected_native),
+        "{}",
+        native_built.environment_context
+    );
+    let _ = NativeCommandBackend::new();
+}

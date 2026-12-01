@@ -17,8 +17,10 @@ use crate::tool::{Tool, ToolContext, ToolControl, ToolRunResult};
 pub struct AskUserArgs {
     /// Question shown to the user. This does not set a safety class.
     pub question: String,
-    /// Optional form schema. Known secret fields never use this form.
     #[serde(default)]
+    #[schemars(
+        description = "Optional flat form JSON Schema: object with allowed top-level keys [type, properties, required, title, description, _meta]; type must be 'object'; properties entries support types [boolean, string, number, integer, array] (optional title, description, default, _meta, enum/oneOf/minLength/maxLength/pattern/format on string, minimum/maximum on numbers, items/minItems/maxItems on array). Omit for free-text questions. Never request secrets."
+    )]
     pub schema: Option<Value>,
 }
 
@@ -37,6 +39,7 @@ impl Tool for AskUserTool {
 
     fn description(&self) -> &'static str {
         "Ask the user an ordinary question and wait until a later prompt continues the turn.\n\n\
+         When this returns 'Waiting for the user.', end the turn and wait for the user's answer in a later prompt; do not retry ask_user or invent an answer.\n\n\
          Do not use this for API keys, tokens, passwords, or other secrets. \
          Host detection is limited and cannot recognize every secret request."
     }

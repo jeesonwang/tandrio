@@ -30,7 +30,7 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: self.0.id().to_string(),
-            description: self.0.description().to_string(),
+            description: self.0.dynamic_description().into_owned(),
             parameters: self.0.parameters_schema(),
         }
     }
@@ -50,7 +50,16 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         match serde_json::from_value::<T::Args>(args) {
             Ok(parsed) => self.0.run(&ctx, parsed).await.into(),
-            Err(_) => ToolRunResult::new(false, "invalid arguments", "invalid arguments"),
+            Err(err) => {
+                let clean = crate::presentation::sanitize_display_text(&err.to_string());
+                let end = crate::floor_char_boundary(&clean, 512);
+                let detail = &clean[..end];
+                ToolRunResult::new(
+                    false,
+                    format!("invalid arguments: {detail}"),
+                    "invalid arguments",
+                )
+            }
         }
     }
 }

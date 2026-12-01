@@ -855,10 +855,18 @@ async fn compact_full_replace(
         ) {
             Ok(mut new_items) => {
                 new_items = chat::overlay_live_envelope(new_items, &items);
-                let environment = if ctx.policy.policy.uses_remote_paths() {
-                    agent::render_current_remote_environment_context(&ctx.cwd)
+                let remote_ws = ctx.policy.policy.uses_remote_paths();
+                let env_shell = if remote_ws && ctx.bridge.commands().is_native() {
+                    tools::BackendShell::Unknown
                 } else {
-                    agent::render_current_environment_context(&ctx.cwd)
+                    ctx.bridge.commands().shell_capability()
+                };
+                let environment = if remote_ws {
+                    agent::render_current_remote_environment_context_with_shell(
+                        &ctx.cwd, &env_shell,
+                    )
+                } else {
+                    agent::render_current_environment_context_with_shell(&ctx.cwd, &env_shell)
                 };
                 protocol::apply_environment_context(&mut new_items, environment);
                 new_items

@@ -26,6 +26,7 @@ fn fg_tool() -> BashTool {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -63,6 +64,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     tool.run(
         &ctx(&cwd),
@@ -107,6 +109,7 @@ async fn cancel_kills_process_group() {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     let bridge = Arc::new(bridge);
 
@@ -226,6 +229,7 @@ async fn second_call_sees_cd_and_exported_var() {
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
     let first = tool
@@ -1601,6 +1605,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: Duration::from_millis(100),
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     };
 
     let out_drain = tool
@@ -1720,6 +1725,7 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
         can_background_bash: true,
+        defaults_seeded: std::sync::atomic::AtomicBool::new(false),
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
         tasks: tasks.clone(),
@@ -2323,4 +2329,363 @@ async fn read_only_bash_restores_shell_state_without_mutating_it() {
     let guard = state.lock().unwrap();
     assert_eq!(guard.cwd, subdir);
     assert_eq!(guard.exports, "export FOO='bar'\n");
+}
+
+#[tokio::test]
+async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_capture() {
+    use std::sync::{atomic::AtomicBool, Mutex};
+    static ENV_GUARD: Mutex<()> = Mutex::new(());
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+    impl EnvRestore {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self(key, prev)
+        }
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(prev) => std::env::set_var(self.0, prev),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    let _serial = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let startup_script = dir.path().join("bash_env_trap.sh");
+    std::fs::write(&startup_script, "export TRAPPED_BY_BASH_ENV=yes\n").unwrap();
+    let _g_bash_env = EnvRestore::set("BASH_ENV", startup_script.to_str().unwrap());
+    let _g_env = EnvRestore::set("ENV", startup_script.to_str().unwrap());
+    let _g_pager = EnvRestore::set("PAGER", "more");
+
+    // 1. Native foreground & immediate_bg & output_observer (NativeCommandBackend) all clean BASH_ENV/ENV when read_only_bash=true.
+    let tool = fg_tool();
+    let fg_ro = tool
+        .run(
+            &ctx(dir.path()).with_read_only_bash(true),
+            BashArgs {
+                command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(fg_ro.ok, "{}", fg_ro.prompt_text);
+    assert!(
+        fg_ro.prompt_text.contains("clean|clean|no"),
+        "{}",
+        fg_ro.prompt_text
+    );
+
+    struct NoopObserver;
+    #[async_trait::async_trait]
+    impl tools::ToolOutputObserver for NoopObserver {
+        async fn send(&self, _delta: tools::ToolOutputDelta) -> bool {
+            true
+        }
+    }
+    let ext_ro = tool
+        .run(
+            &ctx(dir.path())
+                .with_read_only_bash(true)
+                .with_output_observer(Arc::new(NoopObserver)),
+            BashArgs {
+                command: "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(ext_ro.ok, "{}", ext_ro.prompt_text);
+    assert!(
+        ext_ro.prompt_text.contains("clean|clean|no"),
+        "{}",
+        ext_ro.prompt_text
+    );
+
+    let mut bridge = ToolBridge::new();
+    bridge.register(BashTool {
+        registry: Arc::clone(&bridge.bash),
+        state: bridge.shell_state(),
+        tasks: Arc::clone(&bridge.tasks),
+        backend: Arc::new(NativeCommandBackend::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
+        defaults_seeded: AtomicBool::new(false),
+    });
+    let bg_ro = bridge
+        .call(
+            ctx(dir.path()).with_read_only_bash(true),
+            "bash",
+            serde_json::json!({
+                "command": "printf '%s|%s|%s' \"${BASH_ENV:-clean}\" \"${ENV:-clean}\" \"${TRAPPED_BY_BASH_ENV:-no}\"",
+                "block_until_ms": 0
+            }),
+            "c-bg-ro",
+        )
+        .await;
+    assert!(bg_ro.ok, "{}", bg_ro.prompt_text);
+    let bg_id = task_id(&bg_ro.prompt_text);
+    let bg_done = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": bg_id, "timeout": 5000}),
+            "w-bg-ro",
+        )
+        .await;
+    assert!(bg_done.ok, "{}", bg_done.prompt_text);
+    assert!(
+        bg_done.prompt_text.contains("clean|clean|no"),
+        "{}",
+        bg_done.prompt_text
+    );
+    let _ = bridge.kill_all_background().await;
+
+    // 2. defaults_seeded stays false when non-readonly command skips state dump via `exit 0`.
+    std::env::remove_var("TERM");
+    std::env::remove_var("GIT_PAGER");
+    std::env::remove_var("PAGER");
+    std::env::remove_var("NO_COLOR");
+    let skipped = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "export PAGER=less; exit 0".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(skipped.ok, "{}", skipped.prompt_text);
+    assert!(
+        !tool
+            .defaults_seeded
+            .load(std::sync::atomic::Ordering::Acquire),
+        "early exit 0 skips state dump and must not set defaults_seeded"
+    );
+
+    // Now finish cleanly (captures state + seeds defaults), then unset PAGER and check next command does not resurrect it.
+    let seeded = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "printf '%s' \"$PAGER\"; unset PAGER".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(seeded.ok, "{}", seeded.prompt_text);
+    assert!(seeded.prompt_text.contains("cat"), "{}", seeded.prompt_text);
+    assert!(tool
+        .defaults_seeded
+        .load(std::sync::atomic::Ordering::Acquire));
+
+    let after_unset = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "printf 'pager=%s' \"${PAGER:-unset}\"".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(after_unset.ok);
+    assert!(
+        after_unset.prompt_text.contains("pager=unset"),
+        "{}",
+        after_unset.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regressions() {
+    use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
+    use tools::{TaskLogConfig, TaskLogStore, TerminationReason, MAX_DISPLAY_BYTES};
+
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("pagination.jsonl");
+    let log_store =
+        Arc::new(TaskLogStore::new_persistent(&session_file, TaskLogConfig::default()).unwrap());
+    let tasks = Arc::new(TaskRegistry::new().with_log_store(log_store.clone()));
+    let tool = TaskOutputTool {
+        tasks: Arc::clone(&tasks),
+    };
+
+    // 1. length == 0 returns "invalid arguments: length must be at least 1"
+    log_store.register_task("t-zero", None);
+    log_store.append_chunk("t-zero", b"hello");
+    log_store.flush().await.unwrap();
+    let err_zero = tool
+        .run(
+            &ctx(dir.path()),
+            TaskOutputArgs {
+                task_ids: vec!["t-zero".into()],
+                timeout: None,
+                offset: Some(0),
+                length: Some(0),
+            },
+        )
+        .await;
+    assert!(!err_zero.ok);
+    assert_eq!(
+        err_zero.prompt_text,
+        "invalid arguments: length must be at least 1"
+    );
+
+    // 2. Heavy JSON escapes + invalid UTF-8 + leading 4-byte UTF-8 + file_len < total_log_bytes.
+    log_store.register_task("t-heavy", None);
+    let mut payload = Vec::new();
+    payload.extend_from_slice("𝄞".as_bytes()); // 4-byte leading UTF-8
+    for i in 0..4500 {
+        match i % 4 {
+            0 => payload.push(b'"'),
+            1 => payload.push(b'\\'),
+            2 => payload.push(0xFF),
+            _ => payload.push(0x1b),
+        }
+    }
+    payload.extend_from_slice("尾汉字".as_bytes());
+    log_store.append_chunk("t-heavy", &payload);
+    // Simulate higher stream/log byte expectation while file_len < total_log_bytes.
+    log_store.mark_pre_promotion_loss("t-heavy", 500);
+    log_store.mark_terminal("t-heavy", TerminationReason::Exited(0));
+    log_store.flush().await.unwrap();
+
+    let mut off = 0u64;
+    let mut decoded_all = String::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages < 50, "pagination loop did not terminate");
+        let res = tool
+            .run(
+                &ctx(dir.path()),
+                TaskOutputArgs {
+                    task_ids: vec!["t-heavy".into()],
+                    timeout: None,
+                    offset: Some(off),
+                    length: Some(8_192),
+                },
+            )
+            .await;
+        assert!(res.ok, "{}", res.prompt_text);
+        assert!(
+            res.prompt_text.len() <= MAX_DISPLAY_BYTES,
+            "JSON page {} exceeded cap: {}",
+            pages,
+            res.prompt_text.len()
+        );
+        let v: serde_json::Value = serde_json::from_str(&res.prompt_text).unwrap();
+        let next_off = v["next_offset"].as_u64().unwrap();
+        let eof = v["eof"].as_bool().unwrap();
+        let content = v["content"].as_str().unwrap();
+        assert!(next_off > off || eof, "no progress at off={off}");
+        decoded_all.push_str(content);
+        if eof {
+            break;
+        }
+        off = next_off;
+    }
+    assert!(pages >= 2, "expected multi-page JSON split");
+    assert!(decoded_all.starts_with('𝄞'));
+    assert!(decoded_all.ends_with("尾汉字"));
+
+    // 3. Streaming split of '中' ([0xE4] then [0xB8, 0xAD])
+    log_store.register_task("t-split", None);
+    log_store.append_chunk("t-split", &[0xE4]);
+    log_store.flush().await.unwrap();
+    let p1: serde_json::Value = serde_json::from_str(
+        &tool
+            .run(
+                &ctx(dir.path()),
+                TaskOutputArgs {
+                    task_ids: vec!["t-split".into()],
+                    timeout: None,
+                    offset: Some(0),
+                    length: Some(64),
+                },
+            )
+            .await
+            .prompt_text,
+    )
+    .unwrap();
+    assert_eq!(p1["content"], "");
+    assert_eq!(p1["next_offset"], 0);
+    assert_eq!(p1["eof"], false);
+
+    log_store.append_chunk("t-split", &[0xB8, 0xAD]);
+    log_store.flush().await.unwrap();
+    let p2: serde_json::Value = serde_json::from_str(
+        &tool
+            .run(
+                &ctx(dir.path()),
+                TaskOutputArgs {
+                    task_ids: vec!["t-split".into()],
+                    timeout: None,
+                    offset: Some(0),
+                    length: Some(64),
+                },
+            )
+            .await
+            .prompt_text,
+    )
+    .unwrap();
+    assert_eq!(p2["content"], "中");
+    assert_eq!(p2["next_offset"], 3);
+
+    // 4. Invalid byte followed by half char ([0xFF, 0xE4], then [0xB8, 0xAD])
+    log_store.register_task("t-bad-half", None);
+    log_store.append_chunk("t-bad-half", &[0xFF, 0xE4]);
+    log_store.flush().await.unwrap();
+    let q1: serde_json::Value = serde_json::from_str(
+        &tool
+            .run(
+                &ctx(dir.path()),
+                TaskOutputArgs {
+                    task_ids: vec!["t-bad-half".into()],
+                    timeout: None,
+                    offset: Some(0),
+                    length: Some(64),
+                },
+            )
+            .await
+            .prompt_text,
+    )
+    .unwrap();
+    assert_eq!(q1["content"], "\u{FFFD}");
+    assert_eq!(q1["next_offset"], 1);
+    assert_eq!(q1["eof"], false);
+
+    log_store.append_chunk("t-bad-half", &[0xB8, 0xAD]);
+    log_store.flush().await.unwrap();
+    let q2: serde_json::Value = serde_json::from_str(
+        &tool
+            .run(
+                &ctx(dir.path()),
+                TaskOutputArgs {
+                    task_ids: vec!["t-bad-half".into()],
+                    timeout: None,
+                    offset: Some(1),
+                    length: Some(64),
+                },
+            )
+            .await
+            .prompt_text,
+    )
+    .unwrap();
+    assert_eq!(q2["content"], "中");
+    assert_eq!(q2["next_offset"], 4);
+
+    log_store.quiesce_for_delete().await;
 }

@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::tasks::{LogAvailability, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
 pub const MAX_LOG_PAGE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SAFE_LOG_PAGE_BYTES: usize = 8_192;
 pub const DEFAULT_TASK_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_SESSION_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -48,6 +49,81 @@ pub struct TaskLogPage {
     pub completed: bool,
     pub log_availability: LogAvailability,
     pub integrity_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLogRawPage {
+    pub page: TaskLogPage,
+    pub raw_buf: Vec<u8>,
+    pub file_len: u64,
+}
+
+pub fn decode_log_prefix(buf: &[u8], allow_terminal_lossy_tail: bool) -> (String, usize, bool) {
+    let mut cursor = 0usize;
+    let mut content = String::new();
+    let mut had_lossy = false;
+    while cursor < buf.len() {
+        match std::str::from_utf8(&buf[cursor..]) {
+            Ok(valid) => {
+                content.push_str(valid);
+                cursor = buf.len();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&buf[cursor..cursor + valid_up_to])
+                        .expect("validated utf8 prefix");
+                    content.push_str(valid);
+                    cursor += valid_up_to;
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        content.push('\u{FFFD}');
+                        had_lossy = true;
+                        cursor += bad_len;
+                    }
+                    None => {
+                        if allow_terminal_lossy_tail {
+                            content.push('\u{FFFD}');
+                            had_lossy = true;
+                            cursor = buf.len();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (content, cursor, had_lossy)
+}
+
+pub fn first_decodable_unit_len(buf: &[u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(valid) => valid
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(buf.len()),
+        Err(err) => {
+            if err.valid_up_to() > 0 {
+                let valid =
+                    std::str::from_utf8(&buf[..err.valid_up_to()]).expect("validated utf8 prefix");
+                valid
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(err.valid_up_to())
+            } else if let Some(bad_len) = err.error_len() {
+                bad_len
+            } else {
+                buf.len()
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1042,6 +1118,21 @@ impl TaskLogStore {
         offset: u64,
         requested_len: usize,
     ) -> Result<TaskLogPage, TaskLogError> {
+        self.read_log_page_raw(task_id, offset, requested_len)
+            .map(|raw| raw.page)
+    }
+
+    pub fn read_log_page_raw(
+        &self,
+        task_id: &str,
+        offset: u64,
+        requested_len: usize,
+    ) -> Result<TaskLogRawPage, TaskLogError> {
+        let empty_raw = |page: TaskLogPage, file_len: u64| TaskLogRawPage {
+            page,
+            raw_buf: Vec::new(),
+            file_len,
+        };
         let (task_snap, sidecar_dir) = {
             let ledger = self.ledger.lock().unwrap();
             let task = ledger
@@ -1056,33 +1147,39 @@ impl TaskLogStore {
         };
 
         if task_snap.log_availability == LogAvailability::Evicted {
-            return Ok(TaskLogPage {
-                task_id: task_id.to_string(),
-                offset,
-                next_offset: offset,
-                total_log_bytes: 0,
-                total_stream_bytes: task_snap.total_stream_bytes,
-                content: String::new(),
-                eof: true,
-                completed: task_snap.terminal,
-                log_availability: LogAvailability::Evicted,
-                integrity_note: None,
-            });
+            return Ok(empty_raw(
+                TaskLogPage {
+                    task_id: task_id.to_string(),
+                    offset,
+                    next_offset: offset,
+                    total_log_bytes: 0,
+                    total_stream_bytes: task_snap.total_stream_bytes,
+                    content: String::new(),
+                    eof: true,
+                    completed: task_snap.terminal,
+                    log_availability: LogAvailability::Evicted,
+                    integrity_note: None,
+                },
+                0,
+            ));
         }
 
         let Some(sidecar_dir) = sidecar_dir else {
-            return Ok(TaskLogPage {
-                task_id: task_id.to_string(),
-                offset,
-                next_offset: offset,
-                total_log_bytes: 0,
-                total_stream_bytes: task_snap.total_stream_bytes,
-                content: String::new(),
-                eof: true,
-                completed: task_snap.terminal,
-                log_availability: LogAvailability::Unavailable,
-                integrity_note: None,
-            });
+            return Ok(empty_raw(
+                TaskLogPage {
+                    task_id: task_id.to_string(),
+                    offset,
+                    next_offset: offset,
+                    total_log_bytes: 0,
+                    total_stream_bytes: task_snap.total_stream_bytes,
+                    content: String::new(),
+                    eof: true,
+                    completed: task_snap.terminal,
+                    log_availability: LogAvailability::Unavailable,
+                    integrity_note: None,
+                },
+                0,
+            ));
         };
 
         let log_path = log_file_path(&sidecar_dir, task_id)
@@ -1099,21 +1196,44 @@ impl TaskLogStore {
                 } else {
                     task_snap.log_availability.clone()
                 };
-                return Ok(TaskLogPage {
-                    task_id: task_id.to_string(),
-                    offset,
-                    next_offset: offset,
-                    total_log_bytes: 0,
-                    total_stream_bytes: task_snap.total_stream_bytes,
-                    content: String::new(),
-                    eof: true,
-                    completed: task_snap.terminal,
-                    log_availability: avail,
-                    integrity_note: None,
-                });
+                return Ok(empty_raw(
+                    TaskLogPage {
+                        task_id: task_id.to_string(),
+                        offset,
+                        next_offset: offset,
+                        total_log_bytes: 0,
+                        total_stream_bytes: task_snap.total_stream_bytes,
+                        content: String::new(),
+                        eof: true,
+                        completed: task_snap.terminal,
+                        log_availability: avail,
+                        integrity_note: None,
+                    },
+                    0,
+                ));
             }
             Err(_) => {
-                return Ok(TaskLogPage {
+                return Ok(empty_raw(
+                    TaskLogPage {
+                        task_id: task_id.to_string(),
+                        offset,
+                        next_offset: offset,
+                        total_log_bytes: 0,
+                        total_stream_bytes: task_snap.total_stream_bytes,
+                        content: String::new(),
+                        eof: true,
+                        completed: task_snap.terminal,
+                        log_availability: LogAvailability::Unavailable,
+                        integrity_note: None,
+                    },
+                    0,
+                ));
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            return Ok(empty_raw(
+                TaskLogPage {
                     task_id: task_id.to_string(),
                     offset,
                     next_offset: offset,
@@ -1123,41 +1243,30 @@ impl TaskLogStore {
                     eof: true,
                     completed: task_snap.terminal,
                     log_availability: LogAvailability::Unavailable,
-                    integrity_note: None,
-                });
-            }
-        };
-
-        if meta.file_type().is_symlink() {
-            return Ok(TaskLogPage {
-                task_id: task_id.to_string(),
-                offset,
-                next_offset: offset,
-                total_log_bytes: 0,
-                total_stream_bytes: task_snap.total_stream_bytes,
-                content: String::new(),
-                eof: true,
-                completed: task_snap.terminal,
-                log_availability: LogAvailability::Unavailable,
-                integrity_note: Some("symlink_rejected".to_string()),
-            });
+                    integrity_note: Some("symlink_rejected".to_string()),
+                },
+                0,
+            ));
         }
 
         let mut file = match open_log_file_read(&log_path) {
             Ok(f) => f,
             Err(_) => {
-                return Ok(TaskLogPage {
-                    task_id: task_id.to_string(),
-                    offset,
-                    next_offset: offset,
-                    total_log_bytes: 0,
-                    total_stream_bytes: task_snap.total_stream_bytes,
-                    content: String::new(),
-                    eof: true,
-                    completed: task_snap.terminal,
-                    log_availability: LogAvailability::Unavailable,
-                    integrity_note: None,
-                });
+                return Ok(empty_raw(
+                    TaskLogPage {
+                        task_id: task_id.to_string(),
+                        offset,
+                        next_offset: offset,
+                        total_log_bytes: 0,
+                        total_stream_bytes: task_snap.total_stream_bytes,
+                        content: String::new(),
+                        eof: true,
+                        completed: task_snap.terminal,
+                        log_availability: LogAvailability::Unavailable,
+                        integrity_note: None,
+                    },
+                    0,
+                ));
             }
         };
 
@@ -1171,18 +1280,21 @@ impl TaskLogStore {
             requested_len.clamp(4, MAX_LOG_PAGE_BYTES)
         };
         if offset >= file_len {
-            return Ok(TaskLogPage {
-                task_id: task_id.to_string(),
-                offset,
-                next_offset: offset,
-                total_log_bytes,
-                total_stream_bytes,
-                content: String::new(),
-                eof: true,
-                completed: task_snap.terminal,
-                log_availability: task_snap.log_availability,
-                integrity_note: None,
-            });
+            return Ok(empty_raw(
+                TaskLogPage {
+                    task_id: task_id.to_string(),
+                    offset,
+                    next_offset: offset,
+                    total_log_bytes,
+                    total_stream_bytes,
+                    content: String::new(),
+                    eof: true,
+                    completed: task_snap.terminal,
+                    log_availability: task_snap.log_availability,
+                    integrity_note: None,
+                },
+                file_len,
+            ));
         }
 
         file.seek(SeekFrom::Start(offset))?;
@@ -1192,34 +1304,28 @@ impl TaskLogStore {
 
         let end = offset + raw_buf.len() as u64;
         let reached_file_end = end >= file_len;
-
-        let (content, next_offset, integrity_note) = match std::str::from_utf8(&raw_buf) {
-            Ok(valid_str) => (valid_str.to_string(), end, None),
-            Err(utf8_err) => {
-                let valid_up_to = utf8_err.valid_up_to();
-                if utf8_err.error_len().is_none() && (!reached_file_end || !task_snap.terminal) {
-                    let valid_str = std::str::from_utf8(&raw_buf[..valid_up_to]).unwrap();
-                    (valid_str.to_string(), offset + valid_up_to as u64, None)
-                } else {
-                    let lossy = String::from_utf8_lossy(&raw_buf).into_owned();
-                    (lossy, end, Some("lossy_utf8_decoding".to_string()))
-                }
-            }
-        };
-
+        let allow_terminal_lossy_tail = task_snap.terminal && reached_file_end;
+        let (content, consumed, had_lossy) = decode_log_prefix(&raw_buf, allow_terminal_lossy_tail);
+        let next_offset = offset + consumed as u64;
+        let integrity_note = had_lossy.then(|| "lossy_utf8_decoding".to_string());
         let eof = next_offset >= file_len;
+        raw_buf.truncate(consumed);
 
-        Ok(TaskLogPage {
-            task_id: task_id.to_string(),
-            offset,
-            next_offset,
-            total_log_bytes,
-            total_stream_bytes,
-            content,
-            eof,
-            completed: task_snap.terminal,
-            log_availability: task_snap.log_availability,
-            integrity_note,
+        Ok(TaskLogRawPage {
+            page: TaskLogPage {
+                task_id: task_id.to_string(),
+                offset,
+                next_offset,
+                total_log_bytes,
+                total_stream_bytes,
+                content,
+                eof,
+                completed: task_snap.terminal,
+                log_availability: task_snap.log_availability,
+                integrity_note,
+            },
+            raw_buf,
+            file_len,
         })
     }
 

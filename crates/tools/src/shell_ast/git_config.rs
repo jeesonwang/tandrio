@@ -4,7 +4,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tree_sitter::Node;
@@ -146,66 +145,18 @@ fn resolve_trusted_git(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
-#[cfg(unix)]
-fn probe_login_shell_path() -> Option<OsString> {
-    use std::os::unix::ffi::OsStringExt;
-
-    type CachedLoginPath = Option<(Option<OsString>, Option<OsString>, OsString)>;
-    static LOGIN_PATH_CACHE: OnceLock<Mutex<CachedLoginPath>> = OnceLock::new();
-
-    let host_path = std::env::var_os("PATH");
-    let host_home = std::env::var_os("HOME");
-    let cache = LOGIN_PATH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_path, cached_home, value)) = guard.as_ref() {
-            if *cached_path == host_path && *cached_home == host_home {
-                return Some(value.clone());
-            }
-        }
-    }
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-lc", "printf '%s' \"$PATH\""])
-        .current_dir("/")
-        .env_remove("ENV")
-        .env_remove("BASH_ENV")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let (status, bytes) = run_command_bounded(
-        &mut cmd,
-        GIT_CONFIG_PROBE_TIMEOUT,
-        MAX_GIT_CONFIG_OUTPUT_BYTES,
-    )?;
-    if !status.success() || bytes.is_empty() {
-        return None;
-    }
-    let resolved = OsString::from_vec(bytes);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((host_path, host_home, resolved.clone()));
-    }
-    Some(resolved)
-}
-
-#[cfg(not(unix))]
-fn probe_login_shell_path() -> Option<OsString> {
-    None
-}
-
-fn session_git_matches_trusted_with_login_path(
+fn session_git_matches_trusted_with_process_path(
     env_pairs: &[(String, String)],
     trusted_git: &Path,
-    probe_login_path: impl FnOnce() -> Option<OsString>,
+    process_path: Option<OsString>,
 ) -> bool {
     let effective_path = env_pairs
         .iter()
         .rev()
         .find(|(key, _)| key == "PATH")
         .map(|(_, value)| OsStr::new(value.as_str()).to_os_string())
-        .or_else(probe_login_path);
-    let Some(effective_path) = effective_path else {
-        return false;
-    };
+        .or(process_path)
+        .unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     if effective_path.is_empty() {
         return false;
     }
@@ -213,7 +164,7 @@ fn session_git_matches_trusted_with_login_path(
 }
 
 fn session_git_matches_trusted(env_pairs: &[(String, String)], trusted_git: &Path) -> bool {
-    session_git_matches_trusted_with_login_path(env_pairs, trusted_git, probe_login_shell_path)
+    session_git_matches_trusted_with_process_path(env_pairs, trusted_git, std::env::var_os("PATH"))
 }
 
 fn is_allowed_git_probe_env(key: &str) -> bool {
@@ -680,19 +631,19 @@ mod tests {
     }
 
     #[test]
-    fn session_git_identity_uses_login_shell_path_when_session_path_absent() {
+    fn session_git_identity_uses_process_path_when_session_path_absent() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let trusted_dir = root.join("trusted");
-        let login_dir = root.join("login");
+        let other_dir = root.join("other");
         fs::create_dir_all(&trusted_dir).unwrap();
-        fs::create_dir_all(&login_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
 
         let trusted_git = trusted_dir.join("git");
-        let login_git = login_dir.join("git");
-        for path in [&trusted_git, &login_git] {
+        let other_git = other_dir.join("git");
+        for path in [&trusted_git, &other_git] {
             fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
             let mut perms = fs::metadata(path).unwrap().permissions();
             perms.set_mode(0o755);
@@ -700,16 +651,32 @@ mod tests {
         }
 
         assert!(
-            !session_git_matches_trusted_with_login_path(&[], &trusted_git, || Some(
-                login_dir.as_os_str().to_os_string()
-            ),),
-            "mismatching login shell PATH must fail closed"
+            !session_git_matches_trusted_with_process_path(
+                &[],
+                &trusted_git,
+                Some(other_dir.as_os_str().to_os_string()),
+            ),
+            "mismatching process PATH must fail closed"
         );
         assert!(
-            session_git_matches_trusted_with_login_path(&[], &trusted_git, || Some(
-                trusted_dir.as_os_str().to_os_string()
-            ),),
-            "matching login shell PATH must be accepted"
+            !session_git_matches_trusted_with_process_path(
+                &[],
+                &trusted_git,
+                Some(OsString::new()),
+            ),
+            "explicit empty process PATH must fail closed"
+        );
+        assert!(
+            session_git_matches_trusted_with_process_path(
+                &[],
+                &trusted_git,
+                Some(trusted_dir.as_os_str().to_os_string()),
+            ),
+            "matching process PATH must be accepted"
+        );
+        assert!(
+            !session_git_matches_trusted_with_process_path(&[], &trusted_git, None),
+            "unset PATH falls back to /usr/bin:/bin and rejects temp trusted_git"
         );
     }
 }

@@ -37,11 +37,23 @@ pub struct TaskOutputArgs {
         description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
     )]
     pub timeout: Option<u64>,
-    #[serde(default)]
-    #[schemars(description = "Optional byte offset to start reading full logs for a single task.")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
+    )]
+    #[schemars(
+        with = "IntegerSchema",
+        description = "Optional byte offset for paginated log reading (single task_id only; ignores timeout)."
+    )]
     pub offset: Option<u64>,
-    #[serde(default)]
-    #[schemars(description = "Optional maximum bytes to read for a single task (up to 65536).")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_usize"
+    )]
+    #[schemars(
+        with = "IntegerSchema",
+        description = "Optional maximum bytes to read per log page (>= 1, single task_id only; ignores timeout; capped so the JSON response fits within 16 KiB)."
+    )]
     pub length: Option<usize>,
 }
 
@@ -160,11 +172,11 @@ impl Tool for TaskOutputTool {
     }
 
     fn description(&self) -> &'static str {
-        "Get output and status from background bash tasks.\n\n\
+        "Get status/output snapshots from background bash tasks, or paginate full logs for a single task.\n\n\
          Usage notes:\n\
-         - Pass bash task_ids with one or more ids, at most 20 ids. For a single task use a one-element array. Multiple ids with a positive timeout wait until all of those bash tasks complete. This tool does not wait on subagents.\n\
-         - The default timeout is 0. Omit timeout or pass 0 for a non-blocking snapshot. A positive timeout waits up to that many milliseconds, at most 300000. timeout_ms is accepted as an alias.\n\
-         - Returns current output, status, and exit code if completed."
+         - Pass 1 to at most 20 ids via task_ids for bash tasks (does not wait on subagents). Snapshot mode returns current output tail, status, termination_reason, and log_availability.\n\
+         - Snapshot/wait mode (when offset and length are omitted): timeout defaults to 0 (non-blocking); positive timeout (up to 300000 ms) waits until all of those bash tasks complete.\n\
+         - Paginated log mode (when offset or length >= 1 is provided): requires a single task_id, ignores timeout (never waits), and returns JSON with task_id, offset, next_offset, total_log_bytes, total_stream_bytes, content, eof, completed, and log_availability (capped so each response fits under 16 KiB)."
     }
 
     fn should_defer(&self) -> bool {
@@ -175,26 +187,48 @@ impl Tool for TaskOutputTool {
         "task output log poll wait background bash status"
     }
 
+    fn parameters_schema(&self) -> serde_json::Value {
+        let mut schema = crate::schema::generate_schema::<Self::Args>();
+        if let Some(length) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|props| props.get_mut("length"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            length.insert("minimum".to_string(), serde_json::json!(1));
+        }
+        schema
+    }
+
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if args.length == Some(0) {
+            return ToolRunResult::new(
+                false,
+                "invalid arguments: length must be at least 1",
+                "invalid arguments",
+            );
+        }
         let ids = resolve_task_ids(&args.task_ids);
         if ids.is_empty() {
             return ToolRunResult::new(
                 false,
-                "Provide a non-empty task_ids list.",
+                "invalid arguments: Provide a non-empty task_ids list.",
                 "invalid arguments",
             );
         }
         if ids.len() > MAX_MULTI_WAIT_IDS {
             return ToolRunResult::new(
                 false,
-                format!("task_ids exceeds maximum of {MAX_MULTI_WAIT_IDS} entries."),
+                format!(
+                    "invalid arguments: task_ids exceeds maximum of {MAX_MULTI_WAIT_IDS} entries."
+                ),
                 "invalid arguments",
             );
         }
         if ids.len() != 1 && (args.offset.is_some() || args.length.is_some()) {
             return ToolRunResult::new(
                 false,
-                "Pagination parameters (offset/length) are only supported for a single task ID.",
+                "invalid arguments: Pagination parameters (offset/length) are only supported for a single task ID.",
                 "invalid arguments",
             );
         }
@@ -211,10 +245,11 @@ impl Tool for TaskOutputTool {
             let offset = args.offset.unwrap_or(0);
             let length = args
                 .length
-                .unwrap_or(crate::task_logs::MAX_LOG_PAGE_BYTES)
-                .min(crate::task_logs::MAX_LOG_PAGE_BYTES);
-            return match log_store.read_log_page(id, offset, length) {
-                Ok(page) => {
+                .unwrap_or(crate::task_logs::DEFAULT_SAFE_LOG_PAGE_BYTES)
+                .clamp(4, crate::task_logs::DEFAULT_SAFE_LOG_PAGE_BYTES);
+            return match log_store.read_log_page_raw(id, offset, length) {
+                Ok(raw) => {
+                    let page = raw.page;
                     let snap = self.tasks.record_snapshot(id);
                     let termination_reason = snap.as_ref().and_then(|s| s.termination.clone());
                     let cleanup_unconfirmed = snap
@@ -238,29 +273,101 @@ impl Tool for TaskOutputTool {
                         cleanup_unconfirmed: bool,
                     }
 
-                    let resp = PaginatedResponse {
-                        task_id: page.task_id.clone(),
-                        offset: page.offset,
-                        next_offset: page.next_offset,
-                        total_log_bytes: page.total_log_bytes,
-                        total_stream_bytes: page.total_stream_bytes,
-                        content: page.content.clone(),
-                        eof: page.eof,
-                        completed: page.completed,
-                        log_availability: page.log_availability,
-                        integrity_note: page.integrity_note,
-                        termination_reason,
-                        cleanup_unconfirmed,
+                    let build_resp =
+                        |content: String,
+                         next_offset: u64,
+                         eof: bool,
+                         integrity_note: Option<String>| {
+                            PaginatedResponse {
+                                task_id: page.task_id.clone(),
+                                offset: page.offset,
+                                next_offset,
+                                total_log_bytes: page.total_log_bytes,
+                                total_stream_bytes: page.total_stream_bytes,
+                                content,
+                                eof,
+                                completed: page.completed,
+                                log_availability: page.log_availability.clone(),
+                                integrity_note,
+                                termination_reason: termination_reason.clone(),
+                                cleanup_unconfirmed,
+                            }
+                        };
+
+                    let mut raw_take = raw.raw_buf.len();
+                    let mut content = page.content;
+                    let mut integrity_note = page.integrity_note;
+                    let mut truncated_by_json_cap = false;
+
+                    let initial_next_offset = page.offset + raw_take as u64;
+                    let initial_eof = initial_next_offset >= raw.file_len;
+                    let initial_resp = build_resp(
+                        content.clone(),
+                        initial_next_offset,
+                        initial_eof,
+                        integrity_note.clone(),
+                    );
+                    if raw_take > 0
+                        && serde_json::to_string_pretty(&initial_resp)
+                            .is_ok_and(|s| s.len() > MAX_DISPLAY_BYTES)
+                    {
+                        let lo_floor =
+                            crate::task_logs::first_decodable_unit_len(&raw.raw_buf).min(raw_take);
+                        if lo_floor < raw_take {
+                            let mut lo = lo_floor;
+                            let mut hi = raw_take - 1;
+                            let mut best: Option<(String, usize, bool)> = None;
+                            while lo <= hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let (cand_content, cand_take, cand_lossy) =
+                                    crate::task_logs::decode_log_prefix(&raw.raw_buf[..mid], false);
+                                if cand_take == 0 {
+                                    lo = mid + 1;
+                                    continue;
+                                }
+                                let cand_next = page.offset + cand_take as u64;
+                                let cand_note =
+                                    cand_lossy.then(|| "lossy_utf8_decoding".to_string());
+                                let cand_resp =
+                                    build_resp(cand_content.clone(), cand_next, false, cand_note);
+                                let fits = serde_json::to_string_pretty(&cand_resp)
+                                    .is_ok_and(|s| s.len() <= MAX_DISPLAY_BYTES);
+                                if fits {
+                                    best = Some((cand_content, cand_take, cand_lossy));
+                                    lo = mid + 1;
+                                } else if mid <= lo_floor {
+                                    break;
+                                } else {
+                                    hi = mid - 1;
+                                }
+                            }
+                            if let Some((cand_content, cand_take, cand_lossy)) = best {
+                                content = cand_content;
+                                raw_take = cand_take;
+                                integrity_note =
+                                    cand_lossy.then(|| "lossy_utf8_decoding".to_string());
+                                truncated_by_json_cap = true;
+                            }
+                        }
+                    }
+
+                    let next_offset = if raw.raw_buf.is_empty() {
+                        page.next_offset
+                    } else {
+                        page.offset + raw_take as u64
                     };
+                    let eof = if raw.raw_buf.is_empty() {
+                        page.eof
+                    } else {
+                        !truncated_by_json_cap && next_offset >= raw.file_len
+                    };
+                    let resp = build_resp(content.clone(), next_offset, eof, integrity_note);
 
                     let prompt_text = serde_json::to_string_pretty(&resp).unwrap_or_default();
                     let result = ToolRunResult::new(
                         true,
                         prompt_text,
-                        format!(
-                            "get_task_output {id} (offset {offset}..{})",
-                            page.next_offset
-                        ),
+                        format!("get_task_output {id} (offset {offset}..{next_offset})"),
                     );
                     with_task_display(
                         result,
@@ -271,7 +378,7 @@ impl Tool for TaskOutputTool {
                             } else {
                                 ToolDisplayStatus::Running
                             },
-                            output: page.content,
+                            output: content,
                             output_truncated: false,
                         }],
                     )

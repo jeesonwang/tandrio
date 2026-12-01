@@ -27,7 +27,7 @@ pub struct ReadFileArgs {
     #[schemars(
         with = "IntegerSchema",
         default = "schema_default_offset",
-        description = "The line number to start reading from. Only provide if the file is too large to read at once."
+        description = "Optional 1-based line number to start reading from (negative counts from the end, e.g. -20 reads the last 20 lines). Ignored for image files."
     )]
     pub offset: Option<i64>,
     #[serde(
@@ -61,7 +61,8 @@ impl Tool for ReadFileTool {
          Usage:\n\
          - The target_file parameter can be a relative path in the workspace or an absolute path\n\
          - By default, it reads up to 1000 lines starting from the beginning of the file\n\
-         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end"
+         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end\n\
+         - Supports text files (1-based LINE_NUMBER| prefix) and common images (PNG, JPEG, GIF, WebP)."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {

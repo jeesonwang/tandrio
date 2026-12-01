@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    ensure_command_sandbox, BackendError, BackendErrorKind, BackendResult, CommandBackend,
-    CommandExit, CommandHandle, CommandOutput, CommandSpec, HelperJobId, HelperJobStatus,
-    OutputCursor,
+    ensure_command_sandbox, BackendError, BackendErrorKind, BackendResult, BackendShell,
+    CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec, HelperJobId,
+    HelperJobStatus, OutputCursor, ReadonlyEnvPolicy,
 };
 
 use crate::client_terminal::{output_from_helper, TerminalHelper};
@@ -76,6 +76,16 @@ struct RemoteHandle {
 impl CommandBackend for RemoteHelperBackend {
     fn accepts_shell_wrapper(&self) -> bool {
         false
+    }
+
+    fn shell_capability(&self) -> BackendShell {
+        BackendShell::PosixSh {
+            program: "/bin/sh".into(),
+        }
+    }
+
+    fn readonly_env_policy(&self) -> ReadonlyEnvPolicy {
+        ReadonlyEnvPolicy::CleanIsolated
     }
 
     async fn spawn(
@@ -339,7 +349,7 @@ async fn monitor(
             if !output.eof {
                 continue;
             }
-            let shell = if spec.capture_shell_state {
+            let shell = if spec.capture_shell_state && exit.state_captured {
                 Some(shared.helper.state(job).await?)
             } else {
                 None
@@ -450,6 +460,7 @@ mod tests {
                         code: None,
                         signal: Some(9),
                         timed_out: false,
+                        state_captured: false,
                     },
                 })
             } else {
@@ -623,5 +634,100 @@ mod tests {
         assert_eq!(decode_stream(&[0xbd], &mut pending, false), "");
         assert_eq!(decode_stream(&[0xa0, b'!'], &mut pending, true), "你!");
         assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_helper_and_client_terminal_report_expected_capabilities_and_gate_state_captured(
+    ) {
+        struct UncapturedStateHelper {
+            state_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl TerminalHelper for UncapturedStateHelper {
+            async fn prepare(&self, spec: CommandSpec) -> BackendResult<PreparedShellJob> {
+                Ok(PreparedShellJob {
+                    program: "helper".into(),
+                    args: vec![],
+                    cwd: spec.cwd,
+                    job: HelperJobId {
+                        lease_id: "lease".into(),
+                        owner: spec.owner,
+                        namespace: "remote".into(),
+                        token: "token".into(),
+                    },
+                })
+            }
+            async fn start(&self, _: &HelperJobId) -> BackendResult<()> {
+                Ok(())
+            }
+            async fn status(&self, _: &HelperJobId) -> BackendResult<HelperJobStatus> {
+                Ok(HelperJobStatus::Exited {
+                    exit: HelperExit {
+                        code: Some(0),
+                        signal: None,
+                        timed_out: false,
+                        state_captured: false,
+                    },
+                })
+            }
+            async fn output(
+                &self,
+                _: &HelperJobId,
+                cursor: OutputCursor,
+            ) -> BackendResult<HelperOutput> {
+                Ok(HelperOutput {
+                    stdout: vec![],
+                    stderr: vec![],
+                    cursor,
+                    eof: true,
+                    snapshot: None,
+                })
+            }
+            async fn state(&self, _: &HelperJobId) -> BackendResult<tools::ShellStateSnapshot> {
+                self.state_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(tools::ShellStateSnapshot {
+                    cwd: std::path::PathBuf::from("/"),
+                    exports: String::new(),
+                })
+            }
+            async fn kill(&self, _: &HelperJobId) -> BackendResult<()> {
+                Ok(())
+            }
+            async fn release(&self, _: &HelperJobId) -> BackendResult<()> {
+                Ok(())
+            }
+        }
+
+        let helper = Arc::new(UncapturedStateHelper {
+            state_calls: AtomicUsize::new(0),
+        });
+        let registry = ResourceRegistry::new(
+            crate::transport::ConnectionId::fresh(),
+            CancellationToken::new(),
+        );
+        let backend = RemoteHelperBackend::new(
+            helper.clone(),
+            registry.clone(),
+            None,
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            backend.shell_capability(),
+            tools::BackendShell::PosixSh {
+                program: "/bin/sh".into()
+            }
+        );
+        assert_eq!(
+            backend.readonly_env_policy(),
+            tools::ReadonlyEnvPolicy::CleanIsolated
+        );
+
+        let mut s = spec();
+        s.capture_shell_state = true;
+        let handle = backend.spawn(s, CancellationToken::new()).await.unwrap();
+        let exit = handle.wait().await.unwrap();
+        assert!(exit.shell.is_none());
+        assert_eq!(helper.state_calls.load(Ordering::SeqCst), 0);
+        handle.release().await.unwrap();
     }
 }

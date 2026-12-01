@@ -24,7 +24,9 @@ pub struct EditFileArgs {
         description = "The non-empty text to match exactly, including whitespace and indentation. Must be unique unless replace_all is true; no match is an error."
     )]
     pub old_string: String,
-    #[schemars(description = "The text to replace it with (must be different from old_string)")]
+    #[schemars(
+        description = "The replacement text (pass an empty string to delete matched text)."
+    )]
     pub new_string: String,
     #[serde(
         default,

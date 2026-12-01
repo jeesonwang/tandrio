@@ -2,12 +2,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
+use tools::{build_gitignore, startup_dir_chain, BackendShell, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
 use crate::prompt::{
-    render_environment_context, render_remote_environment_context,
+    render_environment_context_with_shell, render_remote_environment_context_with_shell,
     render_system_prompt_with_capabilities_and_agents, render_system_prompt_with_tools_and_agents,
     tandrio_user_dir,
 };
@@ -122,10 +122,16 @@ impl AgentBuilder {
                 self.agents_text.as_deref(),
             )
         };
+        let env_shell =
+            if self.remote_workspace && (!explicit_tools || tools.commands().is_native()) {
+                BackendShell::Unknown
+            } else {
+                tools.commands().shell_capability()
+            };
         let environment_context = if self.remote_workspace {
-            render_remote_environment_context(&self.cwd, now)
+            render_remote_environment_context_with_shell(&self.cwd, now, &env_shell)
         } else {
-            render_environment_context(&self.cwd, now)
+            render_environment_context_with_shell(&self.cwd, now, &env_shell)
         };
         Agent {
             definition: self.definition,
