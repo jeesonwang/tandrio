@@ -53,4 +53,4 @@ pub use tools::{
 };
 
 mod fork;
-pub use fork::{freeze_disk_tree, ForkHandle};
+pub use fork::{freeze_disk_tree, ForkHandle, ForkHistoryError};

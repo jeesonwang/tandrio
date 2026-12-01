@@ -519,7 +519,7 @@ pub(crate) fn host_session_factory(
                 target_cwd,
                 definition,
                 sampler,
-                permission,
+                permission.scoped_for_session(),
                 resume_path,
                 max_turns,
                 wiring,
@@ -647,13 +647,15 @@ impl WorktreeRollbackGuard {
         self.0.take()
     }
 
-    async fn rollback_async(&mut self) {
+    async fn rollback_async(&mut self) -> Result<(), String> {
         if let Some(created) = self.0.take() {
-            let _ = tokio::task::spawn_blocking(move || {
+            return tokio::task::spawn_blocking(move || {
                 crate::worktree::remove_worktree(&created.source_root, &created.root)
             })
-            .await;
+            .await
+            .map_err(|err| format!("worktree rollback task failed: {err}"))?;
         }
+        Ok(())
     }
 }
 
@@ -665,27 +667,24 @@ impl Drop for WorktreeRollbackGuard {
     }
 }
 
-async fn execute_fork_replace(
-    src_cwd: PathBuf,
-    session_path: PathBuf,
-    fork_handle: shell::ForkHandle,
-    worktree: bool,
-    factory: SessionFactory,
-) -> Result<PreparedSession, String> {
-    let layout = storage_layout_for_session_path(&session_path)?;
-    let mut created_guard = if worktree {
-        let wt_base = layout.root.join(".tandrio").join("worktrees");
-        let wt_cwd = src_cwd.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::worktree::create_detached_worktree(&wt_base, &wt_cwd)
-                .map(|wt| WorktreeRollbackGuard(Some(wt)))
-        })
-        .await
-        .map_err(|err| format!("worktree task failed: {err}"))??
-    } else {
-        WorktreeRollbackGuard(None)
-    };
+async fn rollback_with_context(guard: &mut WorktreeRollbackGuard, err: String) -> String {
+    match guard.rollback_async().await {
+        Ok(()) => err,
+        Err(cleanup_err) => format!("{err} (worktree cleanup unconfirmed: {cleanup_err})"),
+    }
+}
 
+async fn finalize_fork_with_worktree<F, Fut>(
+    mut created_guard: WorktreeRollbackGuard,
+    src_cwd: PathBuf,
+    layout: chat::SessionStorageLayout,
+    worktree_factory: SessionFactory,
+    run_fork: F,
+) -> Result<PreparedSession, String>
+where
+    F: FnOnce(chat::SessionTransactions, chat::SessionDescriptor) -> Fut,
+    Fut: Future<Output = Result<chat::ForkedSession, shell::ForkHistoryError>> + Send + 'static,
+{
     let target_cwd = created_guard
         .0
         .as_ref()
@@ -694,8 +693,11 @@ async fn execute_fork_replace(
     let canonical_cwd = match tokio::fs::canonicalize(&target_cwd).await {
         Ok(path) => path,
         Err(err) => {
-            created_guard.rollback_async().await;
-            return Err(format!("cannot resolve target cwd: {err}"));
+            return Err(rollback_with_context(
+                &mut created_guard,
+                format!("cannot resolve target cwd: {err}"),
+            )
+            .await);
         }
     };
     let workspace = match protocol::WorkspaceIdentity::new(
@@ -705,23 +707,59 @@ async fn execute_fork_replace(
     ) {
         Ok(workspace) => workspace,
         Err(err) => {
-            created_guard.rollback_async().await;
-            return Err(err.to_string());
+            return Err(rollback_with_context(&mut created_guard, err.to_string()).await);
         }
     };
 
     let target = chat::SessionTransactions::target(workspace);
     let transactions = chat::SessionTransactions::new(layout);
-    let forked = match fork_handle.fork_history(transactions, target).await {
-        Ok(forked) => forked,
-        Err(err) => {
-            created_guard.rollback_async().await;
-            return Err(err);
-        }
-    };
-    // History is now committed cleanly on disk; disarm rollback and report retained
-    // worktree on any subsequent failure rather than destroying forked workspace state.
-    let committed_wt = created_guard.take();
+    // Transfer rollback ownership to a detached task that can still observe the
+    // transaction outcome if the UI exits and drops this future in flight.
+    let pending_wt = created_guard.take();
+    let fork_fut = run_fork(transactions, target);
+    let (result_tx, result_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = match fork_fut.await {
+            Ok(forked) => Ok((forked, pending_wt)),
+            Err(err) => {
+                if err.confirmed_unpublished {
+                    let msg = match pending_wt {
+                        Some(wt) => {
+                            match tokio::task::spawn_blocking(move || {
+                                crate::worktree::remove_worktree(&wt.source_root, &wt.root)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => err.message,
+                                Ok(Err(cleanup_err)) => {
+                                    format!(
+                                        "{} (worktree cleanup unconfirmed: {cleanup_err})",
+                                        err.message
+                                    )
+                                }
+                                Err(join_err) => {
+                                    format!(
+                                        "{} (worktree cleanup unconfirmed: worktree rollback task failed: {join_err})",
+                                        err.message
+                                    )
+                                }
+                            }
+                        }
+                        None => err.message,
+                    };
+                    Err(msg)
+                } else if let Some(wt) = pending_wt {
+                    Err(format_retained_worktree_error(&err.message, &wt.root))
+                } else {
+                    Err(err.message)
+                }
+            }
+        };
+        let _ = result_tx.send(outcome);
+    });
+    let (forked, committed_wt) = result_rx
+        .await
+        .map_err(|_| "fork transaction task ended unexpectedly".to_string())??;
 
     if let Err(err) = shell::initialize_empty_changes_ledger(
         forked.id.clone(),
@@ -736,7 +774,7 @@ async fn execute_fork_replace(
         return Err(err);
     }
 
-    match factory(SessionOpenTarget {
+    match worktree_factory(SessionOpenTarget {
         cwd: Some(canonical_cwd),
         resume_path: Some(forked.path),
     })
@@ -753,6 +791,33 @@ async fn execute_fork_replace(
             Err(err)
         }
     }
+}
+
+async fn execute_fork_replace(
+    src_cwd: PathBuf,
+    session_path: PathBuf,
+    fork_handle: shell::ForkHandle,
+    worktree: bool,
+    factory: SessionFactory,
+) -> Result<PreparedSession, String> {
+    let layout = storage_layout_for_session_path(&session_path)?;
+    let created_guard = if worktree {
+        let wt_base = layout.root.join(".tandrio").join("worktrees");
+        let wt_cwd = src_cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::worktree::create_detached_worktree(&wt_base, &wt_cwd)
+                .map(|wt| WorktreeRollbackGuard(Some(wt)))
+        })
+        .await
+        .map_err(|err| format!("worktree task failed: {err}"))??
+    } else {
+        WorktreeRollbackGuard(None)
+    };
+
+    finalize_fork_with_worktree(created_guard, src_cwd, layout, factory, |transactions, target| {
+        fork_handle.fork_history_detailed(transactions, target)
+    })
+    .await
 }
 
 pub(crate) fn start_fork_replace(
@@ -1280,6 +1345,228 @@ mod tests {
         assert_eq!(
             msg,
             "boom (worktree retained at /tmp/my work's tree/repo; remove with `git worktree remove '/tmp/my work'\\''s tree/repo'`)"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_fork_retains_worktree_on_published_error_and_reports_unconfirmed_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let wt_root = root.join("wt-published");
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        let guard = super::WorktreeRollbackGuard(Some(crate::worktree::CreatedWorktree {
+            root: wt_root.clone(),
+            cwd: wt_root.clone(),
+            source_root: root.join("missing-repo"),
+            head_sha: "deadbeef".into(),
+        }));
+        let factory: super::SessionFactory = std::sync::Arc::new(|_| {
+            Box::pin(async { Err("unused".to_string()) })
+        });
+        let err = super::finalize_fork_with_worktree(
+            guard,
+            root.clone(),
+            chat::SessionStorageLayout { root: root.clone() },
+            factory.clone(),
+            |_, _| async {
+                Err(shell::ForkHistoryError {
+                    message: "fork committed; cleanup failed".into(),
+                    published: true,
+                    confirmed_unpublished: false,
+                })
+            },
+        )
+        .await
+        .err()
+        .expect("published error must propagate");
+        assert!(err.contains("worktree retained at"), "{err}");
+        assert!(wt_root.is_dir(), "published fork must retain worktree");
+
+        let wt_unpub = root.join("wt-unpublished");
+        std::fs::create_dir_all(&wt_unpub).unwrap();
+        let unpub_guard = super::WorktreeRollbackGuard(Some(crate::worktree::CreatedWorktree {
+            root: wt_unpub.clone(),
+            cwd: wt_unpub.clone(),
+            source_root: root.join("not-a-git-repo"),
+            head_sha: "deadbeef".into(),
+        }));
+        let err = super::finalize_fork_with_worktree(
+            unpub_guard,
+            root.clone(),
+            chat::SessionStorageLayout { root },
+            factory,
+            |_, _| async {
+                Err(shell::ForkHistoryError {
+                    message: "prepublication failure".into(),
+                    published: false,
+                    confirmed_unpublished: true,
+                })
+            },
+        )
+        .await
+        .err()
+        .expect("unpublished error must propagate");
+        assert!(
+            err.contains("worktree cleanup unconfirmed:"),
+            "expected unconfirmed cleanup warning: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_fork_retains_worktree_when_ui_drops_future_before_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let layout = chat::SessionStorageLayout { root: root.clone() };
+        let src_dir = root.join("src-repo");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_ws = protocol::WorkspaceIdentity::new("native".into(), src_dir.clone(), Vec::new())
+            .unwrap();
+        let src_session_dir = layout.session_dir(&src_ws).unwrap();
+        std::fs::create_dir_all(&src_session_dir).unwrap();
+        let src_id = uuid::Uuid::now_v7().to_string();
+        let src_path = src_session_dir.join(format!("{src_id}.jsonl"));
+        let env_ctx = format!(
+            "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
+            src_dir.display()
+        );
+        let chat = chat::ChatStateHandle::spawn_with_environment(
+            src_path,
+            "sys".into(),
+            Some(env_ctx),
+        )
+        .await
+        .unwrap();
+
+        let wt_root = root.join("wt-inflight-drop");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let guard = super::WorktreeRollbackGuard(Some(crate::worktree::CreatedWorktree {
+            root: wt_root.clone(),
+            cwd: wt_root.clone(),
+            source_root: root.join("missing-repo"),
+            head_sha: "deadbeef".into(),
+        }));
+        let factory: super::SessionFactory =
+            std::sync::Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let finalize_fut = super::finalize_fork_with_worktree(
+            guard,
+            src_dir,
+            layout,
+            factory,
+            move |transactions, target| async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let res = chat.fork_session(transactions, target).await.map_err(|e| {
+                    shell::ForkHistoryError {
+                        message: e.to_string(),
+                        published: e.is_fork_published(),
+                        confirmed_unpublished: e.is_fork_confirmed_unpublished(),
+                    }
+                });
+                let _ = done_tx.send(res.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
+                res
+            },
+        );
+        tokio::pin!(finalize_fut);
+
+        // Drive finalize_fork_with_worktree until the background fork task is spawned and entered.
+        tokio::select! {
+            _ = &mut finalize_fut => panic!("finalize must wait on gated fork transaction"),
+            res = entered_rx => res.unwrap(),
+        }
+        // Simulate UI EOF (`finish_session_loop` dropping the pending replace future)
+        // before the actor receipt returns.
+        drop(finalize_fut);
+
+        // Let the actor publish the fork cleanly; worktree must NOT be deleted.
+        let _ = release_tx.send(());
+        done_rx
+            .await
+            .unwrap()
+            .expect("fork_session should publish cleanly");
+        tokio::task::yield_now().await;
+        assert!(
+            wt_root.is_dir(),
+            "published fork must retain worktree even when UI future dropped before receipt"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_fork_rolls_back_worktree_when_ui_drops_future_and_unpublished() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "Test User"],
+            vec!["config", "user.email", "test@example.com"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        std::fs::write(repo.join("f.txt"), "hi\n").unwrap();
+        for args in [vec!["add", "f.txt"], vec!["commit", "-m", "init"]] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let wt_base = root.join("worktrees");
+        let created = crate::worktree::create_detached_worktree(&wt_base, &repo).unwrap();
+        let wt_root = created.root.clone();
+        let guard = super::WorktreeRollbackGuard(Some(created));
+        let factory: super::SessionFactory =
+            std::sync::Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let finalize_fut = super::finalize_fork_with_worktree(
+            guard,
+            repo.clone(),
+            chat::SessionStorageLayout { root },
+            factory,
+            move |_, _| async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                Err(shell::ForkHistoryError {
+                    message: "prepublication failure".into(),
+                    published: false,
+                    confirmed_unpublished: true,
+                })
+            },
+        );
+        tokio::pin!(finalize_fut);
+
+        tokio::select! {
+            _ = &mut finalize_fut => panic!("finalize must wait on gated fork transaction"),
+            res = entered_rx => res.unwrap(),
+        }
+        drop(finalize_fut);
+
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while wt_root.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !wt_root.exists(),
+            "confirmed unpublished fork must still roll back detached worktree after UI drop"
         );
     }
 }

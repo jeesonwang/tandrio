@@ -22,14 +22,13 @@ fn assert_safety(command: &str, expected: ShellCommandSafety) {
 }
 
 #[test]
-fn qwen_ast_parity_read_only_write_and_unknown() {
+fn ast_parity_read_only_write_and_unknown() {
     // Basic checks
     assert_safety("ls -la", ShellCommandSafety::ReadOnly);
     assert_safety("rm -rf temp", ShellCommandSafety::Write);
     assert_safety("ls > out.txt", ShellCommandSafety::Write);
     assert_safety("echo $(touch file)", ShellCommandSafety::Write);
 
-    // Issue #8582 substitution forms and literal twins
     for command in [
         "echo \"$\\\n(touch /tmp/pwned)\"",
         "echo \"${one=\"$\"}${two=\"$one(touch /tmp/pwned)\"}${two@P}\"",
@@ -70,8 +69,11 @@ fn qwen_ast_parity_read_only_write_and_unknown() {
         "awk '/pattern/ {print}' file.txt",
         "sed 's/foo/bar/' file.txt",
         "sed -n '1,5p' file.txt",
-        "git status",
-        "git diff --word-diff=color -- file.txt",
+        "git --no-optional-locks status",
+        "git diff --cached",
+        "git diff --staged",
+        "git diff --no-index a b",
+        "git diff --cached --word-diff=color -- file.txt",
         "git log --oneline -10",
         "git --version",
         "git --help",
@@ -81,22 +83,22 @@ fn qwen_ast_parity_read_only_write_and_unknown() {
         "git branch",
         "git branch -a",
         "git remote -v",
-        "git status --short",
+        "git --no-optional-locks status --short",
         "ls | cat && pwd",
-        "(git status)",
+        "(git --no-optional-locks status)",
         "{ ls; pwd; }",
         "cat <<EOF\nhello\nEOF",
         "echo 2>&1",
         "echo >&-",
         "cat <&-",
-        "git status \\{\\{\\{",
-        "git status \\[a-z\\]",
+        "git --no-optional-locks status \\{\\{\\{",
+        "git --no-optional-locks status \\[a-z\\]",
         "git log --grep='[fix]'",
         "uniq input.txt",
         "uniq -- -f",
         "git branch --list --color=always topic",
-        "git diff -o patch",
-        "git diff -Oorderfile",
+        "git diff --cached -o patch",
+        "git diff --cached -Oorderfile",
         "git log -p",
         "git show -p HEAD",
         "git blame -p file",
@@ -330,6 +332,11 @@ fn qwen_ast_parity_read_only_write_and_unknown() {
         "git -p log",
         "git --unknown-option status",
         "git -- status",
+        "git status",
+        "git status --short",
+        "(git status)",
+        "git --no-optional-locks status --help",
+        "git --no-optional-locks --help",
         "git --help commit",
         "git status --help",
         "git log --help",
@@ -354,6 +361,12 @@ fn qwen_ast_parity_read_only_write_and_unknown() {
         "git branch --format --delete",
         "git branch --sort -d",
         "git diff --output=",
+        "git diff",
+        "git --no-optional-locks diff",
+        "git diff HEAD",
+        "git diff --word-diff=color -- file.txt",
+        "git diff -- --cached",
+        "git describe --dirty",
         "git blame --output=blame.out file",
         "git diff --ext-diff",
         "git show --textconv HEAD:file",
@@ -530,7 +543,7 @@ fn qwen_ast_parity_read_only_write_and_unknown() {
             ShellCommandSafety::Unknown,
         ),
         (
-            format!("git status {unmatched_braces}"),
+            format!("git --no-optional-locks status {unmatched_braces}"),
             ShellCommandSafety::ReadOnly,
         ),
     ];
@@ -567,7 +580,10 @@ fn tandrio_session_state_commands_and_comments() {
         assert_safety(cmd, ShellCommandSafety::Unknown);
     }
 
-    assert_safety("# check status\ngit status", ShellCommandSafety::ReadOnly);
+    assert_safety(
+        "# check status\ngit --no-optional-locks status",
+        ShellCommandSafety::ReadOnly,
+    );
     assert_safety("# header\nls -la\n# footer", ShellCommandSafety::ReadOnly);
     assert_safety("# remove build\nrm -rf target", ShellCommandSafety::Write);
 }
@@ -629,6 +645,7 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
         "git grep --textc hello",
         "git log --show-sig -1",
         "git remote show origin",
+        "git diff --text",
         "find . @(-delete|-print)",
     ] {
         assert_safety(unknown_cmd, ShellCommandSafety::Unknown);
@@ -637,7 +654,7 @@ fn crlf_non_bare_command_names_and_flag_obfuscation_fail_closed() {
     for read_only_cmd in [
         "git grep --only-matching -eFOO hello.rs",
         "git grep -e foo --or -e bar",
-        "git diff --text",
+        "git diff --cached --text",
         "git log --filter=blob:none -1",
         "git log --show-notes -1",
         "git remote show -n origin",
@@ -683,11 +700,11 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     let repo = tempfile::tempdir().unwrap();
     init_temp_git_repo(repo.path());
 
-    // diff.external downgrades git diff only
+    // diff.external downgrades git diff --cached only
     set_git_config(repo.path(), &["diff.external", "example-external-diff"]);
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git diff",
+            "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),
@@ -697,7 +714,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     );
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
+            "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),
@@ -707,7 +724,17 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     );
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git diff",
+            "git status",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(Vec::new()),
+            },
+        ),
+        ShellCommandSafety::Unknown
+    );
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
@@ -717,7 +744,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     );
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
+            "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(vec![("GIT_CONFIG".into(), "/dev/null".into())]),
@@ -726,10 +753,14 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
         ShellCommandSafety::ReadOnly
     );
 
-    // core.fsmonitor non-boolean downgrades index-refreshing git commands (status, diff, grep)
+    // core.fsmonitor non-boolean downgrades index-refreshing git commands (status, diff --cached, grep)
     set_git_config(repo.path(), &["--unset", "diff.external"]);
     set_git_config(repo.path(), &["core.fsmonitor", "example-fsmonitor"]);
-    for cmd in ["git status", "git diff", "git grep needle"] {
+    for cmd in [
+        "git --no-optional-locks status",
+        "git diff --cached",
+        "git grep needle",
+    ] {
         assert_eq!(
             classify_shell_command_safety_with_probe(
                 cmd,
@@ -756,7 +787,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     set_git_config(repo.path(), &["core.fsmonitor", "false"]);
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
+            "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),
@@ -771,7 +802,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     set_git_config(repo.path(), &["include.path", &included.to_string_lossy()]);
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git 'diff'",
+            "git 'diff' --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(Vec::new()),
@@ -785,7 +816,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     fs::write(&global_cfg, "").unwrap();
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git 'diff'",
+            "git 'diff' --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(vec![(
@@ -801,7 +832,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     set_git_config(repo.path(), &["diff.external", ""]);
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git diff",
+            "git diff --cached",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: Some(vec![(
@@ -813,10 +844,25 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
         ShellCommandSafety::ReadOnly
     );
 
+    // Working-tree `git diff` stays Unknown even in a clean repo (diff.autoRefreshIndex)
+    for cmd in ["git diff", "git --no-optional-locks diff"] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(Vec::new()),
+                },
+            ),
+            ShellCommandSafety::Unknown,
+            "{cmd} may refresh .git/index and must remain Unknown"
+        );
+    }
+
     // env: None (unparseable exports) fails closed on git status/diff, leaves ls ReadOnly
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
+            "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: repo.path(),
                 env: None,
@@ -839,25 +885,26 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     let target = tempfile::tempdir().unwrap();
     init_temp_git_repo(target.path());
     assert!(!is_shell_command_read_only_ast(
-        &format!("cd {} && git status", target.path().display()),
+        &format!("cd {} && git --no-optional-locks status", target.path().display()),
         GitConfigProbe::LocalDir {
             cwd: repo.path(),
             env: Some(Vec::new()),
         },
     ));
 
-    // UnavailableFailClosed downgrades git diff / git status to Unknown, allows ls
-    assert_eq!(
-        classify_shell_command_safety_with_probe("git diff", GitConfigProbe::UnavailableFailClosed,),
-        ShellCommandSafety::Unknown
-    );
-    assert_eq!(
-        classify_shell_command_safety_with_probe(
-            "git status",
-            GitConfigProbe::UnavailableFailClosed,
-        ),
-        ShellCommandSafety::Unknown
-    );
+    // UnavailableFailClosed downgrades git diff / git status / git blame to Unknown, allows ls
+    for cmd in [
+        "git diff",
+        "git diff --cached",
+        "git blame file",
+        "git --no-optional-locks status",
+    ] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(cmd, GitConfigProbe::UnavailableFailClosed),
+            ShellCommandSafety::Unknown,
+            "{cmd} must downgrade under UnavailableFailClosed"
+        );
+    }
     assert_eq!(
         classify_shell_command_safety_with_probe("ls", GitConfigProbe::UnavailableFailClosed,),
         ShellCommandSafety::ReadOnly
@@ -869,7 +916,7 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     fs::write(broken_repo.path().join(".git/config"), "[broken\n").unwrap();
     assert_eq!(
         classify_shell_command_safety_with_probe(
-            "git status",
+            "git --no-optional-locks status",
             GitConfigProbe::LocalDir {
                 cwd: broken_repo.path(),
                 env: Some(Vec::new()),
@@ -887,4 +934,242 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
         ),
         ShellCommandSafety::ReadOnly
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_path_git_override_is_never_executed_and_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempfile::tempdir().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let fake_bin = tempfile::tempdir().unwrap();
+    let marker = fake_bin.path().join("invoked.marker");
+    let fake_git = fake_bin.path().join("git");
+    fs::write(
+        &fake_git,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_git, perms).unwrap();
+
+    let system_path = "/usr/bin:/bin:/usr/local/bin";
+    let shadowed_path = format!("{}:{system_path}", fake_bin.path().display());
+    for cmd in ["git diff --cached", "git log -1", "git rev-parse HEAD"] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(vec![("PATH".into(), shadowed_path.clone())]),
+                },
+            ),
+            ShellCommandSafety::Unknown,
+            "{cmd} must fail closed when session PATH resolves to a different git"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "probe must never execute git from session PATH"
+    );
+
+    // Relative PATH entry before host git must also fail closed.
+    let relative_path = format!(".:{system_path}");
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git rev-parse HEAD",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(vec![("PATH".into(), relative_path)]),
+            },
+        ),
+        ShellCommandSafety::Unknown
+    );
+
+    // Appending an extra directory after trusted system git keeps the same resolved binary and stays ReadOnly.
+    let trailing_path = format!("{system_path}:{}", fake_bin.path().display());
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git rev-parse HEAD",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(vec![("PATH".into(), trailing_path)]),
+            },
+        ),
+        ShellCommandSafety::ReadOnly
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn git_diff_driver_textconv_and_command_downgrade_readonly_commands() {
+    let repo = tempfile::tempdir().unwrap();
+    init_temp_git_repo(repo.path());
+
+    let global_cfg = repo.path().join("global.config");
+    fs::write(&global_cfg, "").unwrap();
+    let isolated_env = vec![
+        (
+            "GIT_CONFIG_GLOBAL".to_string(),
+            global_cfg.to_string_lossy().into_owned(),
+        ),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ];
+
+    // Local diff.<driver>.textconv downgrades diff --cached, log, show, and blame, while rev-parse stays ReadOnly.
+    set_git_config(repo.path(), &["diff.pdf.textconv", "/bin/true"]);
+    for cmd in [
+        "git diff --cached",
+        "git log -p",
+        "git log -1",
+        "git show HEAD",
+        "git blame sample.txt",
+    ] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(isolated_env.clone()),
+                },
+            ),
+            ShellCommandSafety::Unknown,
+            "{cmd} must fail closed when diff.*.textconv is configured"
+        );
+    }
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git rev-parse HEAD",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(isolated_env.clone()),
+            },
+        ),
+        ShellCommandSafety::ReadOnly
+    );
+
+    // Local empty value overrides textconv back to ReadOnly.
+    set_git_config(repo.path(), &["diff.pdf.textconv", ""]);
+    for cmd in ["git diff --cached", "git blame sample.txt"] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(isolated_env.clone()),
+                },
+            ),
+            ShellCommandSafety::ReadOnly,
+            "{cmd} should return ReadOnly once textconv is cleared"
+        );
+    }
+
+    // Global diff.<driver>.textconv via GIT_CONFIG_GLOBAL also downgrades diff --cached, log, show, and blame.
+    fs::write(&global_cfg, "[diff \"globaldoc\"]\n\ttextconv = /bin/true\n").unwrap();
+    for cmd in [
+        "git diff --cached",
+        "git log -p",
+        "git show HEAD",
+        "git blame sample.txt",
+    ] {
+        assert_eq!(
+            classify_shell_command_safety_with_probe(
+                cmd,
+                GitConfigProbe::LocalDir {
+                    cwd: repo.path(),
+                    env: Some(isolated_env.clone()),
+                },
+            ),
+            ShellCommandSafety::Unknown,
+            "{cmd} must fail closed when global diff.*.textconv is configured"
+        );
+    }
+
+    // Clear global textconv and verify diff.<driver>.command downgrades git diff --cached.
+    fs::write(&global_cfg, "").unwrap();
+    set_git_config(repo.path(), &["diff.mydriver.command", "/bin/true"]);
+    assert_eq!(
+        classify_shell_command_safety_with_probe(
+            "git diff --cached",
+            GitConfigProbe::LocalDir {
+                cwd: repo.path(),
+                env: Some(isolated_env),
+            },
+        ),
+        ShellCommandSafety::Unknown
+    );
+}
+
+#[test]
+fn expansion_assignments_and_arithmetic_downgrade_to_unknown() {
+    for cmd in [
+        "echo $((COUNT=COUNT+1))",
+        "echo \"$((COUNT+=1))\"",
+        "echo $((COUNT++))",
+        "echo $((++COUNT))",
+        "echo ${COUNT:=1}",
+        "echo \"${COUNT=1}\"",
+        "echo \"${A:-${COUNT:=1}}\"",
+        "echo \"${ARR[x=1]}\"",
+        "cat <<EOF\n$((COUNT=1))\nEOF",
+        "cat <<EOF\n${COUNT:=1}\nEOF",
+    ] {
+        assert_safety(cmd, ShellCommandSafety::Unknown);
+    }
+
+    for cmd in [
+        "echo '$((COUNT=1))'",
+        "echo '${COUNT:=1}'",
+        "echo \"${COUNT:-1}\"",
+        "echo \"${COUNT:+1}\"",
+        "echo \"${COUNT:-=}\"",
+        "echo \"${two@Q}\"",
+    ] {
+        assert_safety(cmd, ShellCommandSafety::ReadOnly);
+    }
+}
+
+#[test]
+fn deeply_nested_ast_does_not_overflow_stack() {
+    let nested_subshell = format!("{}ls{}", "(".repeat(2000), ")".repeat(2000));
+    let _ = classify_shell_command_safety(&nested_subshell);
+
+    let chained_list = format!("{}ls", "ls && ".repeat(2000));
+    assert_eq!(
+        classify_shell_command_safety(&chained_list),
+        ShellCommandSafety::ReadOnly
+    );
+
+    let nested_cmd_sub = format!("{}ls{}", "echo $(".repeat(500), ")".repeat(500));
+    assert_ne!(
+        classify_shell_command_safety(&nested_cmd_sub),
+        ShellCommandSafety::ReadOnly
+    );
+}
+
+#[test]
+fn printf_percent_n_and_options_downgrade_to_unknown() {
+    for cmd in [
+        "printf abc%n COUNT",
+        "printf 'abc%n' COUNT",
+        "printf '%s%10n' hi COUNT",
+        "printf -- 'a%n' COUNT",
+        "printf '%%%n' COUNT",
+        "printf '%2$n' hi COUNT",
+        "printf '%lln' COUNT",
+        "printf '%N' COUNT",
+    ] {
+        assert_safety(cmd, ShellCommandSafety::Unknown);
+    }
+
+    for cmd in [
+        "printf '%s' value",
+        "printf '%%n' COUNT",
+        "printf -- '%s\\n' hi",
+    ] {
+        assert_safety(cmd, ShellCommandSafety::ReadOnly);
+    }
 }

@@ -3,6 +3,21 @@ use crate::{SessionCommand, SessionHandle};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkHistoryError {
+    pub message: String,
+    pub published: bool,
+    pub confirmed_unpublished: bool,
+}
+
+impl std::fmt::Display for ForkHistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ForkHistoryError {}
+
 #[derive(Clone)]
 pub struct ForkHandle {
     pub(crate) cmd: mpsc::UnboundedSender<SessionCommand>,
@@ -27,24 +42,51 @@ impl ForkHandle {
         Ok(hold)
     }
 
+    pub async fn fork_history_detailed(
+        self,
+        transactions: chat::SessionTransactions,
+        target: chat::SessionDescriptor,
+    ) -> Result<chat::ForkedSession, ForkHistoryError> {
+        let budget = transactions.content_budget();
+        let children = match &self.children {
+            Some(children) => children.freeze_for_fork(budget).await.map_err(|e| {
+                ForkHistoryError {
+                    message: e.to_string(),
+                    published: false,
+                    confirmed_unpublished: true,
+                }
+            })?,
+            None => freeze_disk_tree(&self.path, budget)
+                .await
+                .map_err(|message| ForkHistoryError {
+                    message,
+                    published: false,
+                    confirmed_unpublished: true,
+                })?,
+        };
+        let _actor = self.freeze_actor().await.map_err(|message| ForkHistoryError {
+            message,
+            published: false,
+            confirmed_unpublished: true,
+        })?;
+        self.chat
+            .fork_with_children(transactions, target, children)
+            .await
+            .map_err(|e| ForkHistoryError {
+                published: e.is_fork_published(),
+                confirmed_unpublished: e.is_fork_confirmed_unpublished(),
+                message: e.to_string(),
+            })
+    }
+
     pub async fn fork_history(
         self,
         transactions: chat::SessionTransactions,
         target: chat::SessionDescriptor,
     ) -> Result<chat::ForkedSession, String> {
-        let budget = transactions.content_budget();
-        let children = match &self.children {
-            Some(children) => children
-                .freeze_for_fork(budget)
-                .await
-                .map_err(|e| e.to_string())?,
-            None => freeze_disk_tree(&self.path, budget).await?,
-        };
-        let _actor = self.freeze_actor().await?;
-        self.chat
-            .fork_with_children(transactions, target, children)
+        self.fork_history_detailed(transactions, target)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.message)
     }
     pub(crate) async fn freeze(
         &self,

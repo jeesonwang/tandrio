@@ -130,6 +130,13 @@ impl InteractivePermission {
             .contains(grant)
     }
 
+    pub fn scoped_for_session(self: &Arc<Self>) -> Arc<dyn PermissionHandle> {
+        Arc::new(SessionScopedPermission {
+            parent: Arc::clone(self),
+            grants: Mutex::new(HashSet::new()),
+        })
+    }
+
     pub async fn request(
         &self,
         name: &str,
@@ -137,6 +144,61 @@ impl InteractivePermission {
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         <Self as PermissionHandle>::request(self, name, summary, grant).await
+    }
+}
+
+struct SessionScopedPermission {
+    parent: Arc<InteractivePermission>,
+    grants: Mutex<HashSet<PermissionGrant>>,
+}
+
+#[async_trait]
+impl PermissionHandle for SessionScopedPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.parent.send_request(name, summary, None, grant).await
+    }
+
+    async fn request_preview(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.parent
+            .send_request(name, &preview.summary, Some(preview.clone()), grant)
+            .await
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.parent.set_bypass(on);
+    }
+
+    fn bypass(&self) -> bool {
+        self.parent.bypass()
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.parent.set_accept_edits(on);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.parent.accept_edits()
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("permission grants").insert(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("permission grants")
+            .contains(grant)
     }
 }
 
@@ -234,5 +296,28 @@ mod tests {
         assert_eq!(ask.display_name(), "docs / search");
         let debug = format!("{ask:?}");
         assert!(!debug.contains("secret-fingerprint"), "{debug}");
+    }
+
+    #[test]
+    fn scoped_for_session_isolates_grants_while_sharing_modes() {
+        let (perm, _rx) = InteractivePermission::pair();
+        let first = perm.scoped_for_session();
+        let second = perm.scoped_for_session();
+        let grant = PermissionGrant::Command {
+            command: "echo hi".into(),
+        };
+
+        first.grant(grant.clone());
+        assert!(first.is_granted(&grant));
+        assert!(!second.is_granted(&grant));
+        assert!(!perm.is_granted(&grant));
+
+        first.set_bypass(true);
+        assert!(perm.bypass());
+        assert!(second.bypass());
+
+        perm.set_accept_edits(true);
+        assert!(first.accept_edits());
+        assert!(second.accept_edits());
     }
 }

@@ -50,6 +50,7 @@ impl WaitKind {
 pub struct FileOpLock {
     inner: Arc<Mutex<LockInner>>,
     next_id: Arc<AtomicU64>,
+    mutation_epoch: Arc<AtomicU64>,
 }
 
 struct LockInner {
@@ -66,6 +67,7 @@ struct QueuedWaiter {
     id: u64,
     kind: WaitKind,
     tx: oneshot::Sender<()>,
+    is_upgrade: bool,
 }
 
 struct WaiterTicket {
@@ -94,11 +96,16 @@ impl FileOpLock {
                 holders: HashMap::new(),
             })),
             next_id: Arc::new(AtomicU64::new(1)),
+            mutation_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
         Arc::ptr_eq(&left.inner, &right.inner)
+    }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::SeqCst)
     }
 
     fn alloc_id(&self) -> u64 {
@@ -116,11 +123,15 @@ impl FileOpLock {
         inner.wait_queue.retain(|waiter| waiter.id != id);
         inner.active_global_readers.remove(&id);
         inner.active_path_readers.remove(&id);
-        inner.active_writers.remove(&id);
+        let mut mutated = inner.active_writers.remove(&id).is_some();
         if inner.exclusive_owner == Some(id) {
             inner.exclusive_owner = None;
+            mutated = true;
         }
         inner.holders.remove(&id);
+        if mutated {
+            self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         inner.process_queue();
     }
 
@@ -174,7 +185,12 @@ impl FileOpLock {
                 .any(|w| w.kind.conflicts_with(&kind));
         if blocked {
             let (tx, rx) = oneshot::channel();
-            inner.wait_queue.push_back(QueuedWaiter { id, kind, tx });
+            inner.wait_queue.push_back(QueuedWaiter {
+                id,
+                kind,
+                tx,
+                is_upgrade: false,
+            });
             PendingFileOpLock {
                 manager: self.clone(),
                 id,
@@ -262,6 +278,86 @@ pub struct FileOpLockGuard {
     release: bool,
 }
 
+impl FileOpLockGuard {
+    /// Atomically trade this held lock for an exclusive reservation ahead of any
+    /// non-upgrade waiters already queued, preserving batch execution order.
+    pub fn upgrade_to_exclusive(mut self) -> PendingFileOpLock {
+        if !self.release {
+            if self.manager.held_by_current_task(None)
+                && self.manager.lock_inner().exclusive_owner.is_some()
+            {
+                return PendingFileOpLock {
+                    manager: self.manager.clone(),
+                    id: 0,
+                    state: PendingState::Ready(Some(FileOpLockGuard {
+                        manager: self.manager.clone(),
+                        id: 0,
+                        release: false,
+                    })),
+                };
+            }
+            return self.manager.reserve_exclusive();
+        }
+
+        self.release = false;
+        let new_id = self.manager.alloc_id();
+        let mut inner = self.manager.lock_inner();
+        inner.active_global_readers.remove(&self.id);
+        inner.active_path_readers.remove(&self.id);
+        let mut mutated = inner.active_writers.remove(&self.id).is_some();
+        if inner.exclusive_owner == Some(self.id) {
+            inner.exclusive_owner = None;
+            mutated = true;
+        }
+        inner.holders.remove(&self.id);
+        if mutated {
+            self.manager.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let pos = inner
+            .wait_queue
+            .iter()
+            .position(|w| !w.is_upgrade)
+            .unwrap_or(inner.wait_queue.len());
+        if pos == 0 && !inner.conflicts_with_active(&WaitKind::Exclusive) {
+            inner.activate(new_id, &WaitKind::Exclusive);
+            PendingFileOpLock {
+                manager: self.manager.clone(),
+                id: new_id,
+                state: PendingState::Ready(Some(FileOpLockGuard {
+                    manager: self.manager.clone(),
+                    id: new_id,
+                    release: true,
+                })),
+            }
+        } else {
+            let (tx, rx) = oneshot::channel();
+            inner.wait_queue.insert(
+                pos,
+                QueuedWaiter {
+                    id: new_id,
+                    kind: WaitKind::Exclusive,
+                    tx,
+                    is_upgrade: true,
+                },
+            );
+            inner.process_queue();
+            PendingFileOpLock {
+                manager: self.manager.clone(),
+                id: new_id,
+                state: PendingState::Queued {
+                    ticket: WaiterTicket {
+                        manager: self.manager.clone(),
+                        id: new_id,
+                        disarmed: false,
+                    },
+                    rx,
+                },
+            }
+        }
+    }
+}
+
 impl Drop for FileOpLockGuard {
     fn drop(&mut self) {
         if self.release {
@@ -289,7 +385,9 @@ impl PendingFileOpLock {
         match &mut self.state {
             PendingState::Ready(guard) => {
                 let guard = guard.take().expect("ready guard present");
-                self.manager.remember_holder(self.id);
+                if guard.release {
+                    self.manager.remember_holder(self.id);
+                }
                 guard
             }
             PendingState::Queued { ticket, rx } => {
@@ -1643,5 +1741,119 @@ mod tests {
             .expect("w2 acquires after w released")
             .unwrap();
         h_w2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_to_exclusive_keeps_already_queued_writer_blocked() {
+        let mgr = FileOpLock::new();
+        let r1 = mgr.wait_for_shared_read().await;
+
+        let w = mgr.reserve_exclusive();
+        assert!(!w.is_ready(), "queued writer must wait behind shared reader");
+        let (w_acquired_tx, mut w_acquired_rx) = oneshot::channel();
+        let h_w = tokio::spawn(async move {
+            let _g_w = w.wait().await;
+            let _ = w_acquired_tx.send(());
+        });
+
+        let pending_upgrade = r1.upgrade_to_exclusive();
+        assert!(
+            pending_upgrade.is_ready(),
+            "sole reader upgrading to exclusive should acquire immediately without waking queued writer"
+        );
+        let excl_guard = pending_upgrade.wait().await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            w_acquired_rx.try_recv().is_err(),
+            "already-queued exclusive writer must NOT overtake upgraded guard"
+        );
+
+        drop(excl_guard);
+        tokio::time::timeout(std::time::Duration::from_millis(200), w_acquired_rx)
+            .await
+            .expect("queued writer acquires once upgraded exclusive guard drops")
+            .unwrap();
+        h_w.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_to_exclusive_with_concurrent_reader_runs_before_queued_writer() {
+        // Sub-case A: second reader stays read-only and drops; first upgrade wakes before queued writer.
+        {
+            let mgr = FileOpLock::new();
+            let r1 = mgr.wait_for_shared_read().await;
+            let r2 = mgr.wait_for_shared_read().await;
+
+            let w3 = mgr.reserve_exclusive();
+            assert!(!w3.is_ready());
+            let upg1 = r1.upgrade_to_exclusive();
+            assert!(!upg1.is_ready(), "must wait while r2 still holds shared read");
+
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let order_u1 = order.clone();
+            let h_u1 = tokio::spawn(async move {
+                let g = upg1.wait().await;
+                order_u1.lock().unwrap().push("upg1");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                drop(g);
+            });
+            let order_w3 = order.clone();
+            let h_w3 = tokio::spawn(async move {
+                let _g = w3.wait().await;
+                order_w3.lock().unwrap().push("w3");
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(r2);
+
+            h_u1.await.unwrap();
+            h_w3.await.unwrap();
+            assert_eq!(*order.lock().unwrap(), vec!["upg1", "w3"]);
+        }
+
+        // Sub-case B: both concurrent readers upgrade; neither deadlocks and both run ahead of queued writer.
+        {
+            let mgr = FileOpLock::new();
+            let r1 = mgr.wait_for_shared_read().await;
+            let r2 = mgr.wait_for_shared_read().await;
+
+            let w3 = mgr.reserve_exclusive();
+            let upg1 = r1.upgrade_to_exclusive();
+            let upg2 = r2.upgrade_to_exclusive();
+            assert!(!upg1.is_ready());
+            assert!(
+                !upg2.is_ready(),
+                "second upgrade must queue behind first upgrade, not steal exclusive lock"
+            );
+
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let order_u1 = order.clone();
+            let h_u1 = tokio::spawn(async move {
+                let g = upg1.wait().await;
+                order_u1.lock().unwrap().push("upg1");
+                drop(g);
+            });
+            let order_u2 = order.clone();
+            let h_u2 = tokio::spawn(async move {
+                let g = upg2.wait().await;
+                order_u2.lock().unwrap().push("upg2");
+                drop(g);
+            });
+            let order_w3 = order.clone();
+            let h_w3 = tokio::spawn(async move {
+                let _g = w3.wait().await;
+                order_w3.lock().unwrap().push("w3");
+            });
+
+            tokio::time::timeout(std::time::Duration::from_millis(300), async {
+                h_u1.await.unwrap();
+                h_u2.await.unwrap();
+                h_w3.await.unwrap();
+            })
+            .await
+            .expect("both upgrades and queued writer must complete without deadlock");
+            assert_eq!(*order.lock().unwrap(), vec!["upg1", "upg2", "w3"]);
+        }
     }
 }

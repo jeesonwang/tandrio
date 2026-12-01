@@ -50,7 +50,6 @@ const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "remote",
     "rev-parse",
     "show",
-    "status",
     "describe",
 ];
 
@@ -232,46 +231,57 @@ fn unquote_posix_word(text: &str) -> String {
 }
 
 pub(crate) fn unquote_argument(node: Node<'_>, source: &str) -> String {
-    match node.kind() {
-        "raw_string" => {
-            let text = node_text(node, source);
-            text.strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .unwrap_or(text)
-                .to_string()
-        }
-        "string" => {
-            let text = node_text(node, source);
-            if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-                unquote_double_quoted(&text[1..text.len() - 1])
-            } else {
-                text.to_string()
+    let mut out = String::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current.kind() {
+            "raw_string" => {
+                let text = node_text(current, source);
+                out.push_str(
+                    text.strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .unwrap_or(text),
+                );
             }
-        }
-        "word" | "number" => unquote_posix_word(node_text(node, source)),
-        "concatenation" => {
-            let mut out = String::new();
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                out.push_str(&unquote_argument(child, source));
+            "string" => {
+                let text = node_text(current, source);
+                if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+                    out.push_str(&unquote_double_quoted(&text[1..text.len() - 1]));
+                } else {
+                    out.push_str(text);
+                }
             }
-            out
+            "word" | "number" => out.push_str(&unquote_posix_word(node_text(current, source))),
+            "concatenation" => {
+                let child_count = current.child_count();
+                for i in (0..child_count).rev() {
+                    if let Some(child) = current.child(i) {
+                        stack.push(child);
+                    }
+                }
+            }
+            _ => out.push_str(node_text(current, source)),
         }
-        _ => node_text(node, source).to_string(),
     }
+    out
 }
 
 fn collect_unquoted_pattern_text(node: Node<'_>, source: &str, out: &mut String) {
-    match node.kind() {
-        "word" | "number" => out.push_str(node_text(node, source)),
-        "raw_string" | "string" => out.push('x'),
-        "concatenation" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_unquoted_pattern_text(child, source, out);
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current.kind() {
+            "word" | "number" => out.push_str(node_text(current, source)),
+            "raw_string" | "string" => out.push('x'),
+            "concatenation" => {
+                let child_count = current.child_count();
+                for i in (0..child_count).rev() {
+                    if let Some(child) = current.child(i) {
+                        stack.push(child);
+                    }
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -481,12 +491,20 @@ fn evaluate_git_safety(args: &[String]) -> ShellCommandSafety {
             ShellCommandSafety::Unknown
         };
     }
-    if first.starts_with('-') {
+    let (no_optional_locks, effective_args) = if first == "--no-optional-locks" {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    let Some(sub_first) = effective_args.first() else {
+        return ShellCommandSafety::Unknown;
+    };
+    if sub_first.starts_with('-') {
         return ShellCommandSafety::Unknown;
     }
 
-    let subcommand = first.to_lowercase();
-    let rest = &args[1..];
+    let subcommand = sub_first.to_lowercase();
+    let rest = &effective_args[1..];
     let options = before_terminator(rest);
     let invokes_helper = options.iter().any(|arg| is_git_external_helper_option(arg))
         || (subcommand == "grep"
@@ -514,7 +532,8 @@ fn evaluate_git_safety(args: &[String]) -> ShellCommandSafety {
         };
     }
 
-    if !READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand.as_str()) {
+    let is_safe_status = subcommand == "status" && no_optional_locks;
+    if !is_safe_status && !READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand.as_str()) {
         return ShellCommandSafety::Unknown;
     }
 
@@ -533,6 +552,25 @@ fn evaluate_git_safety(args: &[String]) -> ShellCommandSafety {
     }
 
     if subcommand != "branch" && has_help(rest, &[]) {
+        return ShellCommandSafety::Unknown;
+    }
+
+    if subcommand == "diff"
+        && !options
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--cached" | "--staged" | "--no-index"))
+    {
+        return ShellCommandSafety::Unknown;
+    }
+
+    if subcommand == "describe"
+        && options.iter().any(|arg| {
+            arg == "--dirty"
+                || arg.starts_with("--dirty=")
+                || arg == "--broken"
+                || arg.starts_with("--broken=")
+        })
+    {
         return ShellCommandSafety::Unknown;
     }
 
@@ -837,36 +875,126 @@ fn is_unsafe_rg_arg(arg: &str) -> bool {
             .is_some_and(|rest| rest.find('z').is_some_and(|pos| !rest[..pos].contains('-')))
 }
 
-fn evaluate_substitutions(node: Node<'_>, source: &str) -> ShellCommandSafety {
+fn has_mutating_shell_expansion(node: Node<'_>) -> bool {
+    for desc in collect_descendants(node, &["arithmetic_expansion", "expansion"], false) {
+        if desc.kind() == "arithmetic_expansion" {
+            return true;
+        }
+        let mut cursor = desc.walk();
+        let children: Vec<_> = desc.children(&mut cursor).collect();
+        for pair in children.windows(2) {
+            if pair[0].kind() == "@" && pair[1].kind() == "P" {
+                return true;
+            }
+        }
+        for child in children {
+            let kind = child.kind();
+            if kind == "subscript" || (!child.is_named() && matches!(kind, "=" | ":=")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_substitutions<'a>(
+    node: Node<'a>,
+    worklist: &mut Vec<Node<'a>>,
+) -> ShellCommandSafety {
+    let mut result = if has_mutating_shell_expansion(node) {
+        ShellCommandSafety::Unknown
+    } else {
+        ShellCommandSafety::ReadOnly
+    };
     let substitutions = collect_descendants(
         node,
         &["command_substitution", "process_substitution"],
         true,
     );
-    if substitutions.is_empty() {
-        for expansion in collect_descendants(node, &["expansion"], false) {
-            let mut cursor = expansion.walk();
-            let children: Vec<_> = expansion.children(&mut cursor).collect();
-            for pair in children.windows(2) {
-                if pair[0].kind() == "@" && pair[1].kind() == "P" {
-                    return ShellCommandSafety::Unknown;
-                }
+    if !substitutions.is_empty() {
+        result = ShellCommandSafety::Unknown;
+        for substitution in substitutions {
+            let mut cursor = substitution.walk();
+            for child in substitution.named_children(&mut cursor) {
+                worklist.push(child);
             }
         }
-        return ShellCommandSafety::ReadOnly;
     }
-
-    let mut results = vec![ShellCommandSafety::Unknown];
-    for substitution in substitutions {
-        let mut cursor = substitution.walk();
-        for child in substitution.named_children(&mut cursor) {
-            results.push(evaluate_statement_safety(child, source));
-        }
-    }
-    merge_safety(&results)
+    result
 }
 
-fn evaluate_command_safety(command_node: Node<'_>, source: &str) -> ShellCommandSafety {
+fn printf_format_uses_n_specifier(format: &str) -> bool {
+    let bytes = format.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len()
+            && matches!(
+                bytes[i],
+                b'0'..=b'9'
+                    | b'-'
+                    | b'+'
+                    | b' '
+                    | b'#'
+                    | b'\''
+                    | b'*'
+                    | b'.'
+                    | b'$'
+                    | b'h'
+                    | b'l'
+                    | b'j'
+                    | b't'
+                    | b'z'
+                    | b'L'
+                    | b'q'
+            )
+        {
+            i += 1;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'n' | b'N') {
+            return true;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn evaluate_printf_safety(args: &[String]) -> ShellCommandSafety {
+    let Some(first) = args.first() else {
+        return ShellCommandSafety::ReadOnly;
+    };
+    let format = if first == "--" {
+        args.get(1)
+    } else if first.starts_with('-') {
+        return ShellCommandSafety::Unknown;
+    } else {
+        Some(first)
+    };
+    if format.is_some_and(|fmt| printf_format_uses_n_specifier(fmt)) {
+        ShellCommandSafety::Unknown
+    } else {
+        ShellCommandSafety::ReadOnly
+    }
+}
+
+fn evaluate_command_direct<'a>(
+    command_node: Node<'a>,
+    source: &str,
+    worklist: &mut Vec<Node<'a>>,
+) -> ShellCommandSafety {
     let name_node = command_node.child_by_field_name("name");
     let raw_root = name_node.map(|n| node_text(n, source));
     let root = name_node.map(|n| node_text(n, source).to_lowercase());
@@ -942,15 +1070,7 @@ fn evaluate_command_safety(command_node: Node<'_>, source: &str) -> ShellCommand
                 ShellCommandSafety::Unknown
             }
         }
-        (_, _, Some("printf"))
-            if before_terminator(&args).iter().any(|arg| {
-                arg.strip_prefix('-').is_some_and(|rest| {
-                    rest.find('v').is_some_and(|pos| !rest[..pos].contains('-'))
-                })
-            }) =>
-        {
-            ShellCommandSafety::Unknown
-        }
+        (_, _, Some("printf")) => evaluate_printf_safety(&args),
         (_, _, Some("less" | "more")) => ShellCommandSafety::Unknown,
         (_, _, Some("rg" | "ripgrep"))
             if before_terminator(&args)
@@ -1008,24 +1128,31 @@ fn evaluate_command_safety(command_node: Node<'_>, source: &str) -> ShellCommand
         result = merge_safety(&[result, ShellCommandSafety::Unknown]);
     }
 
-    let mut all = vec![result, evaluate_redirection_safety(command_node, source)];
+    let mut all = vec![
+        result,
+        evaluate_redirection_safety(command_node, source, worklist),
+    ];
     let mut sub_cursor = command_node.walk();
     for child in command_node.named_children(&mut sub_cursor) {
         if !child.kind().ends_with("_redirect") {
-            all.push(evaluate_substitutions(child, source));
+            all.push(collect_substitutions(child, worklist));
         }
     }
     merge_safety(&all)
 }
 
-fn evaluate_redirection_safety(node: Node<'_>, source: &str) -> ShellCommandSafety {
+fn evaluate_redirection_safety<'a>(
+    node: Node<'a>,
+    source: &str,
+    worklist: &mut Vec<Node<'a>>,
+) -> ShellCommandSafety {
     let mut result = ShellCommandSafety::ReadOnly;
     let mut cursor = node.walk();
     for redirect in node.named_children(&mut cursor) {
         if !redirect.kind().ends_with("_redirect") {
             continue;
         }
-        result = merge_safety(&[result, evaluate_substitutions(redirect, source)]);
+        result = merge_safety(&[result, collect_substitutions(redirect, worklist)]);
         if redirect.kind() != "file_redirect" {
             continue;
         }
@@ -1072,40 +1199,53 @@ fn evaluate_redirection_safety(node: Node<'_>, source: &str) -> ShellCommandSafe
     result
 }
 
-fn children_safety(node: Node<'_>, source: &str, floor: ShellCommandSafety) -> ShellCommandSafety {
-    let mut all = vec![floor];
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        all.push(evaluate_statement_safety(child, source));
-    }
-    merge_safety(&all)
-}
-
-fn evaluate_statement_safety(node: Node<'_>, source: &str) -> ShellCommandSafety {
-    match node.kind() {
-        "command" => evaluate_command_safety(node, source),
-        "comment" => ShellCommandSafety::ReadOnly,
-        kind if CHILD_STATEMENT_TYPES.contains(&kind) => {
-            children_safety(node, source, ShellCommandSafety::ReadOnly)
+fn evaluate_root_safety(root: Node<'_>, source: &str) -> (bool, ShellCommandSafety) {
+    let mut has_non_comment = false;
+    let mut acc = ShellCommandSafety::ReadOnly;
+    let mut worklist = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if child.kind() != "comment" {
+            has_non_comment = true;
         }
-        "redirected_statement" => {
-            let mut all = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if !child.kind().ends_with("_redirect") {
-                    all.push(evaluate_statement_safety(child, source));
+        worklist.push(child);
+    }
+    while let Some(node) = worklist.pop() {
+        let step = match node.kind() {
+            "command" => evaluate_command_direct(node, source, &mut worklist),
+            "comment" => ShellCommandSafety::ReadOnly,
+            kind if CHILD_STATEMENT_TYPES.contains(&kind) => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    worklist.push(child);
                 }
+                ShellCommandSafety::ReadOnly
             }
-            all.push(evaluate_redirection_safety(node, source));
-            merge_safety(&all)
-        }
-        "variable_assignment" | "variable_assignments" => merge_safety(&[
-            ShellCommandSafety::Unknown,
-            evaluate_substitutions(node, source),
-        ]),
-        "function_definition" => ShellCommandSafety::Unknown,
-        _ => children_safety(node, source, ShellCommandSafety::Unknown),
+            "redirected_statement" => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    if !child.kind().ends_with("_redirect") {
+                        worklist.push(child);
+                    }
+                }
+                evaluate_redirection_safety(node, source, &mut worklist)
+            }
+            "variable_assignment" | "variable_assignments" => merge_safety(&[
+                ShellCommandSafety::Unknown,
+                collect_substitutions(node, &mut worklist),
+            ]),
+            "function_definition" => ShellCommandSafety::Unknown,
+            _ => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    worklist.push(child);
+                }
+                ShellCommandSafety::Unknown
+            }
+        };
+        acc = merge_safety(&[acc, step]);
     }
+    (has_non_comment, acc)
 }
 
 fn classify_internal(
@@ -1125,20 +1265,10 @@ fn classify_internal(
         return ShellCommandSafety::Unknown;
     }
 
-    let mut has_non_comment = false;
-    let mut results = Vec::new();
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.kind() != "comment" {
-            has_non_comment = true;
-        }
-        results.push(evaluate_statement_safety(child, command));
-    }
+    let (has_non_comment, mut safety) = evaluate_root_safety(root, command);
     if !has_non_comment {
         return ShellCommandSafety::Unknown;
     }
-
-    let mut safety = merge_safety(&results);
     if allow_continuation_recheck
         && safety == ShellCommandSafety::ReadOnly
         && command.contains("\\\n")

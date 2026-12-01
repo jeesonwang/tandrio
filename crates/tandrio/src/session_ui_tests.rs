@@ -11227,3 +11227,155 @@ async fn fork_into_worktree_from_untracked_subdir_errors_and_rolls_back() {
 
     finish_fork_harness(h).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.clone(),
+    };
+
+    let cmd_json = r#"{"command":"printf 'ran\n' > fork-perm-check.txt"}"#;
+    let sampler = test_sampler_config();
+    let (source_sampler, _source_probe) = scripted_handle(vec![
+        completed_with_calls("", vec![tool_call("b1", "bash", cmd_json)]),
+        completed_text("first"),
+        completed_with_calls("", vec![tool_call("b2", "bash", cmd_json)]),
+        completed_text("second"),
+    ]);
+    let (fork_sampler, _fork_probe) = scripted_handle(vec![
+        completed_with_calls("", vec![tool_call("b3", "bash", cmd_json)]),
+        completed_text("third"),
+    ]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let mut source_wiring = test_wiring()
+        .with_storage(layout.clone())
+        .with_sampler_override(source_sampler);
+    let _ = super::session_ui::RouteMemory::install(&mut source_wiring, &sampler);
+    let mut factory_wiring = test_wiring()
+        .with_storage(layout)
+        .with_sampler_override(fork_sampler);
+    let route_memory = super::session_ui::RouteMemory::install(&mut factory_wiring, &sampler);
+    let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        repo.clone(),
+        AgentDefinition::builtin(),
+        route_memory,
+        permission.clone(),
+        None,
+        factory_wiring,
+        live,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        repo.clone(),
+        AgentDefinition::builtin(),
+        sampler.clone(),
+        permission.scoped_for_session(),
+        None,
+        None,
+        source_wiring.clone(),
+    )
+    .await
+    .expect("spawn session");
+    let events = handle.subscribe().expect("subscribe");
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let permission_ask = view.permission_ask.clone();
+    let headers = view.headers.clone();
+    let bound_changes = view.bound_changes.clone();
+    let systems = view.systems.clone();
+    let turn_ended = view.turn_ended.clone();
+
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            sampler,
+            source_wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    // Turn 1: source session prompts for bash, user grants for this session ("a").
+    input_tx.send(InputEvent::Line("run once".into())).unwrap();
+    wait_fork_cond(
+        || permission_ask.lock().unwrap().is_some(),
+        "source session permission ask",
+    )
+    .await;
+    input_tx.send(InputEvent::Line("a".into())).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    assert!(repo.join("fork-perm-check.txt").exists());
+
+    // Turn 2: same command in source session is allowed without prompting.
+    std::fs::remove_file(repo.join("fork-perm-check.txt")).unwrap();
+    input_tx.send(InputEvent::Line("run twice".into())).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while turn_ended.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second turn end timed out: turn_ended={}, permission_ask={:?}, systems={:?}",
+            turn_ended.load(Ordering::SeqCst),
+            permission_ask.lock().unwrap(),
+            systems.lock().unwrap()
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(repo.join("fork-perm-check.txt").exists());
+    assert!(permission_ask.lock().unwrap().is_none());
+
+    // Fork into a clean worktree.
+    let initial_bound = bound_changes.lock().unwrap().len();
+    input_tx
+        .send(InputEvent::Line("/fork --worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            bound_changes.lock().unwrap().len() > initial_bound
+                && systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("Forked from"))
+        },
+        "fork completed",
+    )
+    .await;
+    let switched_cwd = headers.lock().unwrap().last().unwrap().clone();
+
+    // Turn 3: forked session must prompt again instead of reusing source AllowSession grant.
+    input_tx.send(InputEvent::Line("run in fork".into())).unwrap();
+    wait_fork_cond(
+        || permission_ask.lock().unwrap().is_some(),
+        "forked session must prompt for bash again",
+    )
+    .await;
+    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 3, "third turn end").await;
+    assert!(
+        !switched_cwd.join("fork-perm-check.txt").exists(),
+        "denied bash command must not have executed in forked worktree"
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(10), ui)
+        .await
+        .expect("ui exit timeout")
+        .expect("ui join");
+    assert_eq!(code, 0);
+    let _ = crate::worktree::remove_worktree(&repo, &switched_cwd);
+}

@@ -197,7 +197,7 @@ pub async fn run_session_ui_with_input_options(
         cwd,
         definition.clone(),
         sampler.clone(),
-        permission.clone(),
+        permission.scoped_for_session(),
         resume_path,
         max_turns,
         wiring.clone(),

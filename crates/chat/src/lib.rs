@@ -155,6 +155,10 @@ pub enum ChatError {
     ActorClosed,
     #[error("chat state persistence failed: {0}")]
     PersistenceFailed(String),
+    #[error("chat state persistence failed: {0}")]
+    ForkCommittedNeedsRecovery(String),
+    #[error("chat state persistence failed: {0}")]
+    ForkTargetPresent(String),
     #[error("UnsupportedSchema: session JSONL schema version {found} exceeds supported version {supported}")]
     UnsupportedSchema { found: u32, supported: u32 },
     #[error("jsonl line {line} exceeds max {max} bytes (got {bytes}, kind=oversized)")]
@@ -175,6 +179,21 @@ pub enum ChatError {
     WriterActive,
     #[error("compact size exceeded")]
     SizeExceeded,
+}
+
+impl ChatError {
+    pub fn is_fork_published(&self) -> bool {
+        matches!(self, Self::ForkCommittedNeedsRecovery(_))
+    }
+
+    pub fn is_fork_confirmed_unpublished(&self) -> bool {
+        !matches!(
+            self,
+            Self::ForkCommittedNeedsRecovery(_)
+                | Self::ForkTargetPresent(_)
+                | Self::ActorClosed
+        )
+    }
 }
 
 pub type ChatResult<T> = Result<T, ChatError>;

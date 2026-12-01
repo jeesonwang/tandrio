@@ -859,7 +859,7 @@ impl SessionTransactions {
                     retire_intent(&path, "fork")
                 })();
                 finalized.map_err(|error| {
-                    invalid(&format!(
+                    ChatError::ForkCommittedNeedsRecovery(format!(
                         "fork {} committed; finalization needs recovery: {error}",
                         target.session_id
                     ))
@@ -877,7 +877,7 @@ impl SessionTransactions {
             Err(error) if published => {
                 // Publication happened. Keep its intent and bytes for recovery;
                 // callers must not report this as a definitely uncommitted copy.
-                Err(ChatError::PersistenceFailed(format!(
+                Err(ChatError::ForkCommittedNeedsRecovery(format!(
                     "fork {} committed; durability needs recovery: {error}",
                     target.session_id
                 )))
@@ -885,7 +885,9 @@ impl SessionTransactions {
             Err(error) if path.exists() => {
                 // No publication was performed by this transaction. Never erase
                 // a final file that appeared in spite of our cooperating lease.
-                Err(invalid(&format!("fork target changed without this transaction publishing; recovery required: {error}")))
+                Err(ChatError::ForkTargetPresent(format!(
+                    "fork target changed without this transaction publishing; recovery required: {error}"
+                )))
             }
             Err(error) => {
                 // Keep the intent whenever any artifact or stage cleanup is
@@ -1631,6 +1633,12 @@ mod transaction_boundary_tests {
             fault::fail(&destination, point);
             let error = transactions.fork(&id, target).await.err().unwrap();
             let published = point != fault::Point::BeforePublication;
+            assert_eq!(error.is_fork_published(), published, "{point:?}: {error}");
+            assert_eq!(
+                error.is_fork_confirmed_unpublished(),
+                !published,
+                "{point:?}: {error}"
+            );
             assert_eq!(destination.exists(), published, "{point:?}: {error}");
             assert_eq!(
                 intent_path(&destination, "fork").exists(),
