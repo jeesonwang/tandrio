@@ -490,3 +490,79 @@ model = "qwen3:8b"
         "small_model classifier should be called for Layer 3 bash (not Layer 1 write_file)"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_print_surfaces_invalid_small_model_warning_on_stderr_and_falls_back() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_tandrio"));
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let bash_marker = work.path().join("bash_allowed.txt");
+
+    let main_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_bash".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": format!("echo ok > {}", bash_marker.display())
+            })
+            .to_string(),
+        },
+        MockReply::Text(r#"{"verdict":"allow","reason":""}"#.into()),
+        MockReply::Text("finished".into()),
+    ])
+    .await;
+
+    let tandrio_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&tandrio_dir).unwrap();
+    std::fs::write(
+        tandrio_dir.join("config.toml"),
+        format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{main_url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+
+[small_model]
+provider = "nonexistent-provider"
+model = "qwen3:8b"
+"#,
+            main_url = main_mock.url,
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(&bin)
+        .current_dir(work.path())
+        .env("HOME", home.path())
+        .args(["-p", "--auto", "run echo ok"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "headless -p --auto with invalid [small_model] must fall back cleanly: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("finished"),
+        "headless -p --auto must print assistant reply: {stdout}"
+    );
+    assert!(
+        stderr.contains("warning:") && stderr.contains("[small_model]"),
+        "headless -p must surface invalid [small_model] warning on stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&bash_marker).unwrap().trim(),
+        "ok",
+        "fallback main_mock classifier allow must let bash run"
+    );
+}

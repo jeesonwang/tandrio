@@ -3,11 +3,12 @@ use std::time::Duration;
 use protocol::{ConversationItem, Temperature, ThinkingLevel};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tools::redact_sensitive_text;
+use tools::redact_and_bound;
 
 use super::{strip_markdown_code_fence, AuxCallOptions, AuxModelRole, AuxModelRouter};
 
 pub const DEFAULT_DIFFICULTY_TIMEOUT: Duration = Duration::from_secs(4);
+pub const MAX_DIFFICULTY_PROMPT_CHARS: usize = 4_000;
 const DIFFICULTY_MAX_OUTPUT_TOKENS: u32 = 32;
 
 const DIFFICULTY_SYSTEM_PROMPT: &str = "\
@@ -56,8 +57,12 @@ pub async fn classify_difficulty_with_timeout(
     if cancel.is_cancelled() {
         return None;
     }
-    let redacted = redact_sensitive_text(user_prompt);
-    let trimmed = redacted.trim();
+    let trimmed_input = user_prompt.trim();
+    if trimmed_input.is_empty() {
+        return None;
+    }
+    let bounded = redact_and_bound(trimmed_input, MAX_DIFFICULTY_PROMPT_CHARS);
+    let trimmed = bounded.text.trim();
     if trimmed.is_empty() {
         return None;
     }

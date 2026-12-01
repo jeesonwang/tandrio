@@ -7,8 +7,9 @@ use tokio_util::sync::CancellationToken;
 use tools::redact_sensitive_text;
 
 use super::{
-    char_boundary_index, extract_user_text_source, strip_markdown_code_fence, AuxCallOptions,
-    AuxModelRole, AuxModelRouter,
+    char_boundary_index, extract_user_text_source, strip_markdown_code_fence,
+    strip_system_reminder_blocks, strip_terminal_escapes, AuxCallOptions, AuxModelRole,
+    AuxModelRouter,
 };
 
 pub const DEFAULT_TITLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -229,6 +230,10 @@ fn strip_title_wrappers_once(s: &str) -> String {
         ('〈', '〉'),
         ('《', '》'),
     ] {
+        if t.starts_with(open) && t.ends_with(close) && matching_close_at_end(t, open, close) {
+            t = t[open.len_utf8()..t.len() - close.len_utf8()].trim();
+            continue;
+        }
         if t.starts_with(open) {
             if let Some(end_idx) = t.find(close) {
                 let inner_after = t[end_idx + close.len_utf8()..].trim();
@@ -270,6 +275,21 @@ fn strip_title_wrappers_once(s: &str) -> String {
     t.trim().to_string()
 }
 
+fn matching_close_at_end(s: &str, open: char, close: char) -> bool {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return idx + ch.len_utf8() == s.len();
+            }
+        }
+    }
+    false
+}
+
 pub fn is_prompt_example_echo(title: &str) -> bool {
     let normalized = normalize_for_echo_compare(title);
     if normalized.is_empty() {
@@ -286,66 +306,4 @@ fn normalize_for_echo_compare(s: &str) -> String {
     lower
         .trim_matches(|c: char| !c.is_alphanumeric())
         .to_string()
-}
-
-fn strip_terminal_escapes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if let Some(&next) = chars.peek() {
-                if next == '[' {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                    continue;
-                } else if next == ']' {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-            continue;
-        }
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn strip_system_reminder_blocks(raw: &str) -> String {
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let mut remaining = raw;
-    let mut out = String::with_capacity(raw.len());
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        let Some(start) = lower.find(OPEN) else {
-            out.push_str(remaining);
-            break;
-        };
-        out.push_str(&remaining[..start]);
-        let after_open = &remaining[start + OPEN.len()..];
-        let after_open_lower = after_open.to_ascii_lowercase();
-        if let Some(end) = after_open_lower.find(CLOSE) {
-            remaining = &after_open[end + CLOSE.len()..];
-        } else {
-            break;
-        }
-    }
-    out
 }

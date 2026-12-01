@@ -696,6 +696,34 @@ async fn resolve_turn_thinking_override(
     })
 }
 
+static AUTO_TITLE_DONE_SIGNALS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Notify>>>,
+> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn register_auto_title_done_signal(
+    session_path: std::path::PathBuf,
+) -> Arc<tokio::sync::Notify> {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    AUTO_TITLE_DONE_SIGNALS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(session_path, Arc::clone(&notify));
+    notify
+}
+
+fn notify_auto_title_done(session_path: &std::path::Path) {
+    let notify = AUTO_TITLE_DONE_SIGNALS.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_path)
+    });
+    if let Some(notify) = notify {
+        notify.notify_one();
+    }
+}
+
 async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     if !ctx.auto_title_enabled {
         return;
@@ -735,6 +763,7 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
         {
             let _ = chat.push_auto_title_if_unset(title, meta_count).await;
         }
+        notify_auto_title_done(&chat.path());
     });
 }
 

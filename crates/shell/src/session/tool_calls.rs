@@ -2562,6 +2562,7 @@ enum RemoteFastPath {
     Terminate(Box<Preflight>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum LiveAutoCheck {
     StillAllowed,
     ExplicitDenied(String),
@@ -2577,7 +2578,7 @@ fn check_live_auto_or_explicit_permission(
     if ctx.permission.bypass() {
         return LiveAutoCheck::StillAllowed;
     }
-    if let Some(grant) = grant {
+    let remembered = grant.and_then(|grant| {
         let scope = approval_scope(
             &ctx.executor_session_id,
             &ctx.cwd,
@@ -2585,20 +2586,21 @@ fn check_live_auto_or_explicit_permission(
             effective_name,
             grant.clone(),
         );
-        match ctx.permission.remembered_decision(&scope) {
-            Some(PermissionDecision::Deny) => {
-                return LiveAutoCheck::ExplicitDenied(
-                    "permission denied: remembered rejection".to_string(),
-                );
-            }
-            Some(PermissionDecision::Allow) => return LiveAutoCheck::StillAllowed,
-            _ => {}
-        }
+        ctx.permission.remembered_decision(&scope)
+    });
+    if matches!(remembered, Some(PermissionDecision::Deny)) {
+        return LiveAutoCheck::ExplicitDenied(
+            "permission denied: remembered rejection".to_string(),
+        );
+    }
+    if let Some(PolicyVerdict::Deny(reason)) = &evaluated.verdict {
+        return LiveAutoCheck::ExplicitDenied(format!("permission denied: {reason}"));
     }
     if matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
         return LiveAutoCheck::NeedsHumanPrompt;
     }
-    if ctx.permission.auto_approve()
+    if matches!(remembered, Some(PermissionDecision::Allow))
+        || ctx.permission.auto_approve()
         || matches!(evaluated.verdict, Some(PolicyVerdict::Allow))
         || grant.is_some_and(|g| ctx.permission.is_granted(g))
     {
@@ -9464,5 +9466,129 @@ pub(super) mod tests {
         let results = tool_results(&chat.items().await.unwrap());
         let last = results.last().expect("third bash result");
         assert!(last.contains('3'), "expected COUNT=3, got: {last}");
+    }
+
+    #[tokio::test]
+    async fn check_live_auto_or_explicit_permission_ask_beats_remembered_allow() {
+        struct RememberedMockPermission {
+            remembered: Option<PermissionDecision>,
+            auto: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl PermissionHandle for RememberedMockPermission {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                PermissionDecision::Deny
+            }
+
+            fn set_bypass(&self, _on: bool) {}
+            fn bypass(&self) -> bool {
+                false
+            }
+            fn set_accept_edits(&self, _on: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn set_auto_approve(&self, _on: bool) {}
+            fn auto_approve(&self) -> bool {
+                self.auto
+            }
+            fn grant(&self, _grant: PermissionGrant) {}
+            fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+                false
+            }
+            fn remembered_decision(
+                &self,
+                _scope: &tools::permission::ApprovalScope,
+            ) -> Option<PermissionDecision> {
+                self.remembered
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grant = PermissionGrant::Command {
+            command: "echo hi".into(),
+        };
+        let ask_eval = tools::PolicyEvaluation {
+            verdict: Some(tools::PolicyVerdict::Ask("confirm command".into())),
+            ask_matches: Vec::new(),
+        };
+        let allow_eval = tools::PolicyEvaluation {
+            verdict: Some(tools::PolicyVerdict::Allow),
+            ask_matches: Vec::new(),
+        };
+        let deny_eval = tools::PolicyEvaluation {
+            verdict: Some(tools::PolicyVerdict::Deny("forbidden".into())),
+            ask_matches: Vec::new(),
+        };
+        let none_eval = tools::PolicyEvaluation::default();
+
+        for auto in [false, true] {
+            let perm = Arc::new(RememberedMockPermission {
+                remembered: Some(PermissionDecision::Allow),
+                auto,
+            });
+            let (ctx, _chat, _rx) = turn_ctx_with_events(cwd.clone(), perm, empty_policy()).await;
+
+            assert_eq!(
+                super::check_live_auto_or_explicit_permission(
+                    &ctx,
+                    "bash",
+                    Some(&grant),
+                    &ask_eval
+                ),
+                super::LiveAutoCheck::NeedsHumanPrompt,
+                "auto={auto}: PolicyVerdict::Ask must beat remembered Allow"
+            );
+            assert_eq!(
+                super::check_live_auto_or_explicit_permission(
+                    &ctx,
+                    "bash",
+                    Some(&grant),
+                    &none_eval
+                ),
+                super::LiveAutoCheck::StillAllowed,
+                "auto={auto}: remembered Allow succeeds when no Ask/Deny verdict applies"
+            );
+            assert_eq!(
+                super::check_live_auto_or_explicit_permission(
+                    &ctx,
+                    "bash",
+                    Some(&grant),
+                    &allow_eval
+                ),
+                super::LiveAutoCheck::StillAllowed
+            );
+            assert!(matches!(
+                super::check_live_auto_or_explicit_permission(
+                    &ctx,
+                    "bash",
+                    Some(&grant),
+                    &deny_eval
+                ),
+                super::LiveAutoCheck::ExplicitDenied(_)
+            ));
+        }
+
+        let deny_perm = Arc::new(RememberedMockPermission {
+            remembered: Some(PermissionDecision::Deny),
+            auto: true,
+        });
+        let (deny_ctx, _chat, _rx) = turn_ctx_with_events(cwd, deny_perm, empty_policy()).await;
+        assert!(matches!(
+            super::check_live_auto_or_explicit_permission(
+                &deny_ctx,
+                "bash",
+                Some(&grant),
+                &ask_eval
+            ),
+            super::LiveAutoCheck::ExplicitDenied(_)
+        ));
     }
 }

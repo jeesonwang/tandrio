@@ -127,6 +127,12 @@ pub fn evaluate_workspace_edit_fast_path(
         });
     }
     let requested = edit_paths[0];
+    if requested.as_os_str().is_empty() {
+        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+            requested: requested.clone(),
+            reason: "empty edit access path".to_string(),
+        });
+    }
 
     let Some(target) = verified_target else {
         return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
@@ -176,6 +182,12 @@ fn evaluate_local_fast_path(
     tandrio_home: Option<&Path>,
     extra_protected_roots: &[PathBuf],
 ) -> FastPathOutcome {
+    if requested.as_os_str().is_empty() || verified_path.as_os_str().is_empty() {
+        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+            requested: requested.to_path_buf(),
+            reason: "empty edit target path".to_string(),
+        });
+    }
     let abs_requested = absolutize(cwd, requested);
     let abs_verified = absolutize(cwd, verified_path);
 
@@ -271,10 +283,7 @@ fn evaluate_remote_fast_path(
     }
 
     if let Some(ws) = workspace {
-        if !ws.namespace().is_empty()
-            && !identity.namespace.is_empty()
-            && identity.namespace != ws.namespace()
-        {
+        if !ws.namespace().is_empty() && identity.namespace != ws.namespace() {
             return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
                 requested: requested.to_path_buf(),
                 reason: "remote PathIdentity namespace mismatch".to_string(),
@@ -355,7 +364,7 @@ fn evaluate_remote_fast_path(
 }
 
 fn absolutize(cwd: &Path, path: &Path) -> PathBuf {
-    if path.as_os_str().is_empty() || path == Path::new(".") {
+    if path == Path::new(".") {
         cwd.to_path_buf()
     } else if path.is_absolute() {
         path.to_path_buf()

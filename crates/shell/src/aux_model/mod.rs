@@ -199,6 +199,8 @@ impl AuxLlmClient for SamplerAuxClient {
             }
             let config = sampler_config_from_route(route, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
                 .map_err(AuxLlmError::RequestFailed)?;
+            request.provider_scope = config.provider_scope.clone();
+            request.model = config.model.clone();
 
             sampler::complete_once(
                 self.sampler.client(),
@@ -405,6 +407,7 @@ impl AuxModelRouter {
 fn routes_match(a: &RouteSnapshot, b: &RouteSnapshot) -> bool {
     a.route_name == b.route_name
         && a.model_id == b.model_id
+        && a.endpoint.model == b.endpoint.model
         && a.endpoint.api_backend == b.endpoint.api_backend
         && a.endpoint.base_url == b.endpoint.base_url
 }
@@ -565,4 +568,66 @@ pub(crate) fn char_boundary_index(s: &str, max_chars: usize) -> usize {
     s.char_indices()
         .nth(max_chars)
         .map_or(s.len(), |(idx, _)| idx)
+}
+
+pub(crate) fn strip_terminal_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(&next) = chars.peek() {
+                if next == '[' {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                } else if next == ']' {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn strip_system_reminder_blocks(raw: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut remaining = raw;
+    let mut out = String::with_capacity(raw.len());
+    loop {
+        let lower = remaining.to_ascii_lowercase();
+        let Some(start) = lower.find(OPEN) else {
+            out.push_str(remaining);
+            break;
+        };
+        out.push_str(&remaining[..start]);
+        let after_open = &remaining[start + OPEN.len()..];
+        let after_open_lower = after_open.to_ascii_lowercase();
+        if let Some(end) = after_open_lower.find(CLOSE) {
+            remaining = &after_open[end + CLOSE.len()..];
+        } else {
+            break;
+        }
+    }
+    out
 }

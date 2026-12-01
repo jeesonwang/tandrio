@@ -8,8 +8,9 @@ use tools::classifier_input::{mask_sensitive_json, project_tool_call_classifier_
 use tools::{redact_sensitive_text, ClassifierProjection, FastPathEscalation, ToolSnapshot};
 
 use super::{
-    char_boundary_index, extract_user_text_source, strip_markdown_code_fence, AuxCallOptions,
-    AuxLlmError, AuxModelRole, AuxModelRouter,
+    char_boundary_index, extract_user_text_source, strip_markdown_code_fence,
+    strip_system_reminder_blocks, strip_terminal_escapes, AuxCallOptions, AuxLlmError,
+    AuxModelRole, AuxModelRouter,
 };
 
 pub const DEFAULT_STAGE1_DISTINCT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -277,7 +278,8 @@ pub fn build_classifier_transcript(
                 let Some(raw) = extract_user_text_source(user) else {
                     continue;
                 };
-                let redacted = redact_sensitive_text(&raw);
+                let without_reminders = strip_system_reminder_blocks(&raw);
+                let redacted = redact_sensitive_text(&without_reminders);
                 if !redacted.trim().is_empty() {
                     retained.push(RetainedTranscriptEntry::User(redacted));
                 }
@@ -482,7 +484,7 @@ pub fn sanitize_classifier_reason(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let mut stripped = raw.to_string();
+    let mut stripped = strip_terminal_escapes(raw);
     for _ in 0..MAX_TAG_STRIP_ROUNDS {
         let next = strip_innermost_angle_tags(&stripped);
         if next == stripped {

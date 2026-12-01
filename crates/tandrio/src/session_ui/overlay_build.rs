@@ -697,6 +697,8 @@ pub(crate) async fn apply_model_id(
         Ok(()) => {
             let label = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
             let label_changed = status.model != label;
+            let was_auto = status.effort_auto;
+            let was_thinking = status.thinking;
             if !same {
                 remember_resolved_model(catalog, status, &resolved);
             } else if endpoint_changed {
@@ -709,6 +711,9 @@ pub(crate) async fn apply_model_id(
                         &route.thinking_map,
                         status.thinking,
                     );
+                    if !status.reasoning {
+                        status.effort_auto = false;
+                    }
                 }
                 if label_changed {
                     status.model = label;
@@ -719,7 +724,11 @@ pub(crate) async fn apply_model_id(
             if !same || endpoint_changed {
                 refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
             }
-            if !same || label_changed {
+            if !same
+                || label_changed
+                || was_auto != status.effort_auto
+                || was_thinking != status.thinking
+            {
                 publish_model_footer(view, status, catalog);
             }
             view.set_context_window(status.context_window);

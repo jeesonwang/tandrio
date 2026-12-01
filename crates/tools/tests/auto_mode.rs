@@ -489,3 +489,111 @@ fn protected_write_paths_block_persistence_self_mod_all_skill_roots_and_symlink_
         }
     }
 }
+
+#[test]
+fn empty_remote_namespace_and_empty_edit_paths_fail_closed_as_unverifiable() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = temp.path().join("repo");
+    let cwd = repo_root.join("crates").join("app");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let in_cwd = cwd.join("src").join("main.rs");
+
+    let remote_repo = PathBuf::from("/nonexistent-remote-root-9f3a/workspace");
+    let remote_root = remote_repo.join("crates").join("app");
+    let remote_ws =
+        WorkspaceIdentity::new("remote-ns".to_string(), remote_root.clone(), vec![]).unwrap();
+    let remote_safe_cwd = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "remote-ns".to_string(),
+        logical_path: remote_root.join("src/lib.rs"),
+        verified: "remote-proof-1".to_string(),
+    };
+
+    // Remote PathIdentity with empty namespace fails closed whenever workspace namespace is non-empty.
+    let empty_ns_id = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: String::new(),
+        logical_path: remote_root.join("src/lib.rs"),
+        verified: "remote-proof-empty-ns".to_string(),
+    };
+    let empty_ns_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(remote_root.join("src/lib.rs"))],
+        Some(VerifiedEditTarget::Remote(&empty_ns_id)),
+        &remote_root,
+        Some(&remote_repo),
+        None,
+        &[],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            empty_ns_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "empty remote PathIdentity namespace must fail closed when workspace namespace is non-empty, got {empty_ns_outcome:?}"
+    );
+
+    // Empty requested / verified paths fail closed as UnverifiableTarget instead of resolving to cwd.
+    let empty_requested_local = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(PathBuf::new())],
+        Some(VerifiedEditTarget::Local(&in_cwd)),
+        &cwd,
+        Some(&repo_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            empty_requested_local,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "empty local requested path must escalate as UnverifiableTarget, got {empty_requested_local:?}"
+    );
+
+    let empty_verified_local = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(in_cwd.clone())],
+        Some(VerifiedEditTarget::Local(Path::new(""))),
+        &cwd,
+        Some(&repo_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            empty_verified_local,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "empty local verified_path must escalate as UnverifiableTarget, got {empty_verified_local:?}"
+    );
+
+    let empty_requested_remote = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(PathBuf::new())],
+        Some(VerifiedEditTarget::Remote(&remote_safe_cwd)),
+        &remote_root,
+        Some(&remote_repo),
+        None,
+        &[],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            empty_requested_remote,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "empty remote requested path must escalate as UnverifiableTarget, got {empty_requested_remote:?}"
+    );
+}

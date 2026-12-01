@@ -1766,6 +1766,7 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
         let chat_r = ChatStateHandle::spawn(base.join(format!("race_{name}.jsonl")), "sys".into())
             .await
             .unwrap();
+        let title_done = shell::session::turn::register_auto_title_done_signal(chat_r.path());
         let (sampler_r, _) = scripted_handle(vec![completed_text("ok")]);
         let wiring_r = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
@@ -1799,7 +1800,9 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
             .await
             .unwrap();
         title_release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        timeout(Duration::from_secs(5), title_done.notified())
+            .await
+            .expect("auto-title task must finish");
 
         let metas: Vec<SessionMetaItem> = h_r
             .items()

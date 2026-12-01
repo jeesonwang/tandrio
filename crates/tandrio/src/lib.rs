@@ -472,6 +472,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             return 2;
         }
     };
+    for warning in &cfg.catalog.warnings {
+        eprintln!("warning: {warning}");
+    }
 
     let permission = Arc::new(HeadlessPermission::new(cli.bypass));
     apply_cli_permission_flags(permission.as_ref(), &cli);

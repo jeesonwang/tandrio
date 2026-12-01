@@ -11810,6 +11810,162 @@ reasoning = false
     let _ = actor.await;
 }
 
+#[tokio::test]
+async fn tui_same_model_endpoint_change_to_non_reasoning_clears_effort_auto_and_refreshes_footer() {
+    use clap::Parser;
+    let initial_toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+reasoning = true
+[providers.models.thinking_level_map]
+low = "low"
+high = "high"
+"#;
+    let updated_toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://other.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+reasoning = false
+"#;
+
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.catalog = crate::config::load_config(
+        &crate::Cli::try_parse_from(["tandrio"]).unwrap(),
+        &crate::EnvSnapshot::default(),
+        Some(initial_toml),
+    )
+    .unwrap()
+    .catalog;
+    rt.status.route_name = "openai".into();
+    rt.status.model_id = "gpt-5".into();
+    rt.status.model = "gpt-5".into();
+    rt.status.reasoning = true;
+    rt.status.thinking = Some(protocol::ThinkingLevel::High);
+    rt.status.thinking_map = std::collections::BTreeMap::from([
+        (protocol::ThinkingLevel::Low, "low".into()),
+        (protocol::ThinkingLevel::High, "high".into()),
+    ]);
+    let initial_route = shell::RouteSnapshot {
+        route_name: "openai".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: Some("test-key".into()),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: 256_000,
+            max_completion_tokens: 8_192,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: true,
+        parallel_tool_calls: None,
+        startup_thinking: Some(protocol::ThinkingLevel::High),
+        thinking_map: rt.status.thinking_map.clone(),
+    };
+    *rt.route_memory.live.lock().unwrap() = initial_route.clone();
+    rt.route_memory
+        .set_routes(vec![initial_route], protocol::ThinkingLevel::High);
+
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::SetEffortAuto { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut view = TuiView::headless_for_test(100, 30);
+    rt.dispatch_input(InputEvent::Line("/effort auto".into()), &mut view)
+        .await;
+    assert!(rt.status.effort_auto);
+    view.draw().unwrap();
+    let before_buf: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        before_buf.contains("gpt-5 · auto"),
+        "footer must show auto before endpoint change: {before_buf}"
+    );
+
+    // Update catalog + available routes so `openai/gpt-5` points to a new endpoint
+    // with `reasoning: false`, keeping `route_name`, `model_id`, and label identical.
+    rt.catalog = crate::config::load_config(
+        &crate::Cli::try_parse_from(["tandrio"]).unwrap(),
+        &crate::EnvSnapshot::default(),
+        Some(updated_toml),
+    )
+    .unwrap()
+    .catalog;
+    let mut updated_route = rt.route_memory.live.lock().unwrap().clone();
+    updated_route.endpoint.base_url = "https://other.example.com/v1".into();
+    updated_route.reasoning = false;
+    updated_route.startup_thinking = None;
+    updated_route.thinking_map.clear();
+    rt.route_memory
+        .set_routes(vec![updated_route], protocol::ThinkingLevel::High);
+
+    rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
+        .await;
+    assert!(!rt.status.reasoning, "reasoning must update to false");
+    assert!(
+        !rt.status.effort_auto,
+        "same-model endpoint change to non-reasoning must clear effort_auto"
+    );
+    assert_eq!(rt.status.thinking, None);
+
+    view.draw().unwrap();
+    let after_buf: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        after_buf.contains("gpt-5") && !after_buf.contains("gpt-5 · auto"),
+        "footer must refresh and drop auto even when model label did not change: {after_buf}"
+    );
+
+    drop(rt);
+    let _ = actor.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_effort_auto_resets_across_empty_new_clear_and_session_replacements() {
     let storage_dir = tempfile::tempdir().unwrap();
