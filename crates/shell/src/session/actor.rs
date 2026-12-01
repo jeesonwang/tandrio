@@ -26,7 +26,7 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
-use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnFinished, TurnStart};
+use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnCancel, TurnFinished, TurnStart};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, ForkSnapshot, LiveRouteConfig, QueuedKind,
     QueuedPromptView, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
@@ -845,11 +845,7 @@ impl SessionActor {
     fn signal_cancel_worker(&mut self) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
-            if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
-                if let Some(request_id) = guard.as_ref() {
-                    self.turn_ctx.sampler.cancel(request_id);
-                }
-            }
+            self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
@@ -2792,11 +2788,15 @@ impl SessionActor {
             .as_ref()
             .map(|owner| owner.token.clone())
             .unwrap_or_default();
+        let turn_cancel = cancel.child_token();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             key.clone(),
             start_input,
-            cancel.clone(),
+            TurnCancel {
+                turn: turn_cancel.clone(),
+                compact: cancel.clone(),
+            },
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
             start_rx,
@@ -2807,6 +2807,7 @@ impl SessionActor {
             key,
             prompt_reply: Some(respond_to),
             cancel,
+            turn_cancel,
             _immediate_cancel: immediate,
             supervisor_join,
             worker_abort,
@@ -3402,8 +3403,7 @@ impl SessionActor {
             if !self.has_active_lease_for_running() {
                 self.apply_pending_send_now_order();
             }
-            let (tx, _rx) = oneshot::channel();
-            self.cancel_running(tx);
+            self.cancel_running_preserve_compact();
         } else if start_if_idle {
             self.move_queued_to_front(&prompt_id);
             self.start_next_queued().await;
@@ -3584,9 +3584,7 @@ impl SessionActor {
     fn cancel_running(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
-            if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
-                self.turn_ctx.sampler.cancel(&id);
-            }
+            self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
             run.cancel_acks.push(respond_to);
         } else {
@@ -3594,6 +3592,15 @@ impl SessionActor {
             self.cancel_skills_reload();
             let _ = respond_to.send(Vec::new());
             return;
+        }
+        self.cancel_skills_reload();
+    }
+
+    fn cancel_running_preserve_compact(&mut self) {
+        if let Some(run) = self.running.as_mut() {
+            run.turn_cancel.cancel();
+            self.turn_ctx.cancel_active_requests(false);
+            self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
     }
@@ -3900,11 +3907,7 @@ impl SessionActor {
             taint.note_turn_finished(&run.prompt_id);
         }
         run.cancel.cancel();
-        if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
-            if let Some(request_id) = guard.as_ref() {
-                self.turn_ctx.sampler.cancel(request_id);
-            }
-        }
+        self.turn_ctx.cancel_active_requests(true);
         self.turn_ctx.bridge.kill_foreground_bash();
         let defer_abort = self
             .active_leases

@@ -732,7 +732,7 @@ async fn compact_full_replace(
                 }
                 let request_id = uuid::Uuid::now_v7().to_string();
                 let current_guard =
-                    CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+                    CurrentRequestGuard::set(ctx.compact.active_request_id(), request_id.clone());
                 if summary_omitted {
                     emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
