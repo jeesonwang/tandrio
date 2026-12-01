@@ -1318,7 +1318,11 @@ async fn v1_compact_cancel_returns_stop_reason_cancelled() {
                 let counter = Arc::clone(&submits_factory);
                 tokio::spawn(async move {
                     loop {
-                        counter.store(probe.submits.load(Ordering::SeqCst), Ordering::SeqCst);
+                        let count = probe.submits.load(Ordering::SeqCst);
+                        counter.store(count, Ordering::SeqCst);
+                        if count >= 3 {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 });

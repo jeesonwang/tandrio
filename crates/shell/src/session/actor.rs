@@ -6305,7 +6305,11 @@ impl SessionActor {
         }
         if drop_queue {
             if quiet_drop {
-                state.quiet_cancel_batch = Some(self.quiet_drop_queue());
+                let dropped = self.quiet_drop_queue();
+                state
+                    .quiet_cancel_batch
+                    .get_or_insert_with(Vec::new)
+                    .extend(dropped);
             } else {
                 self.fail_queue(TurnOutcome::Cancelled);
                 state.quiet_cancel_batch = None;
@@ -6324,11 +6328,8 @@ impl SessionActor {
         state.cancel_acks.push(respond_to);
     }
 
-    async fn handle_nested_send_now(&mut self, state: &mut NestedLoopState, prompt_id: String) {
+    async fn handle_nested_send_now(&mut self, prompt_id: String) {
         self.queue_send_now(prompt_id, false).await;
-        if self.release_selected.is_some() {
-            state.cancelled_keep_queue = false;
-        }
     }
 }
 
@@ -6522,7 +6523,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.handle_nested_send_now(&mut nested, prompt_id).await;
+                        self.handle_nested_send_now(prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -6734,7 +6735,9 @@ impl SessionActor {
         self.commit_pending_config().await;
         self.drain_task_events();
         let _ = self.flush_idle_agent_inbox().await;
-        let start_next = !nested.cancelled_keep_queue || self.turn_ctx.resume_queue_after_cancel;
+        let start_next = self.release_selected.is_some()
+            || !nested.cancelled_keep_queue
+            || self.turn_ctx.resume_queue_after_cancel;
         self.start_released_queue(start_next).await;
         self.publish_queue_state();
         (false, report)
@@ -6914,7 +6917,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.handle_nested_send_now(&mut nested, prompt_id).await;
+                        self.handle_nested_send_now(prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -7142,7 +7145,9 @@ impl SessionActor {
             return clean || nested.mailbox_closed;
         }
         self.commit_pending_config().await;
-        let start_next = !nested.cancelled_keep_queue || self.turn_ctx.resume_queue_after_cancel;
+        let start_next = self.release_selected.is_some()
+            || !nested.cancelled_keep_queue
+            || self.turn_ctx.resume_queue_after_cancel;
         self.start_released_queue(start_next).await;
         self.publish_queue_state();
         false

@@ -104,8 +104,8 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     }
 }
 
-struct RecordingView {
-    inner: NullView,
+struct RecordingView<V: SessionView = NullView> {
+    inner: V,
     toasts: Arc<Mutex<Vec<String>>>,
     ticks: Arc<AtomicUsize>,
     terminal_events: Arc<AtomicUsize>,
@@ -124,6 +124,7 @@ struct RecordingView {
     skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
     hosted: bool,
     cancelling: Arc<AtomicUsize>,
+    cancelling_cleared: Arc<AtomicUsize>,
     toast_kinds: Arc<Mutex<Vec<ToastKind>>>,
     tasks_overlays: Arc<Mutex<Vec<Vec<tools::TaskRecordSnapshot>>>>,
     task_log_pages: Arc<Mutex<Vec<tools::TaskLogPage>>>,
@@ -135,10 +136,16 @@ struct RecordingView {
     changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
 }
 
-impl RecordingView {
+impl RecordingView<NullView> {
     fn new() -> Self {
+        Self::with_inner(NullView::default())
+    }
+}
+
+impl<V: SessionView> RecordingView<V> {
+    fn with_inner(inner: V) -> Self {
         Self {
-            inner: NullView::default(),
+            inner,
             toasts: Arc::new(Mutex::new(Vec::new())),
             ticks: Arc::new(AtomicUsize::new(0)),
             terminal_events: Arc::new(AtomicUsize::new(0)),
@@ -157,6 +164,7 @@ impl RecordingView {
             skill_echoes: Arc::new(Mutex::new(Vec::new())),
             hosted: false,
             cancelling: Arc::new(AtomicUsize::new(0)),
+            cancelling_cleared: Arc::new(AtomicUsize::new(0)),
             toast_kinds: Arc::new(Mutex::new(Vec::new())),
             tasks_overlays: Arc::new(Mutex::new(Vec::new())),
             task_log_pages: Arc::new(Mutex::new(Vec::new())),
@@ -170,7 +178,7 @@ impl RecordingView {
     }
 }
 
-impl SessionView for RecordingView {
+impl<V: SessionView> SessionView for RecordingView<V> {
     fn echo_user(&mut self, text: &str) {
         self.users.lock().expect("users").push(text.to_string());
         self.inner.echo_user(text);
@@ -213,6 +221,7 @@ impl SessionView for RecordingView {
         self.inner.set_cancelling();
     }
     fn clear_cancelling(&mut self) {
+        self.cancelling_cleared.fetch_add(1, Ordering::SeqCst);
         self.inner.clear_cancelling();
     }
     fn set_queue(&mut self, queue: &PromptQueueView) {
@@ -427,7 +436,7 @@ impl SessionView for RecordingView {
     }
 }
 
-impl TerminalEvents for RecordingView {
+impl<V: SessionView> TerminalEvents for RecordingView<V> {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
         self.terminal_events.fetch_add(1, Ordering::SeqCst);
         let _ = event;
@@ -11390,7 +11399,9 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let mut view = TuiView::headless_for_test(80, 24);
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    let systems = Arc::clone(&view.systems);
+    let cancelling_cleared = Arc::clone(&view.cancelling_cleared);
     let factory: SessionFactory = Arc::new(|_| Box::pin(async { std::future::pending().await }));
 
     let ui = tokio::spawn(async move {
@@ -11409,7 +11420,7 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
             &mut view,
         )
         .await;
-        (code, view)
+        (code, view.inner)
     });
 
     input_tx.send(InputEvent::Line("/compact".into())).unwrap();
@@ -11427,7 +11438,19 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
     .expect("compact cancel should be sent");
 
     let _ = open_tx.send(());
-    sleep(Duration::from_millis(80)).await;
+    timeout(Duration::from_secs(2), async {
+        while cancelling_cleared.load(Ordering::SeqCst) == 0
+            || !systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|msg| msg == "compact failed")
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("compact completion and cancelling clear should run before EOF");
     input_tx.send(InputEvent::Eof).unwrap();
 
     let (code, view) = timeout(Duration::from_secs(2), ui)
@@ -11435,6 +11458,7 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
         .expect("ui exit timed out")
         .expect("ui task");
     assert_eq!(code, 0);
+    assert_eq!(latch.cancel_count.load(Ordering::SeqCst), 1);
     assert!(
         !view.turn_status.animation_active(),
         "cancelling spinner must clear after manual compact cancel completes"
@@ -11481,5 +11505,127 @@ async fn manual_compact_prompt_submit_queues_without_echo_or_clearing_compacting
     assert!(
         status.contains("Compacting…"),
         "expected Compacting status, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_submit_then_ctrl_c_clears_unconfirmed() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    let (_tx, rx) = oneshot::channel();
+    rt.compact_rx = Some(rx);
+    let mut view = NullView::default();
+
+    rt.dispatch_input(InputEvent::Line("queued-before-state".into()), &mut view)
+        .await;
+    assert!(rt.queue.has_unconfirmed());
+
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+
+    assert!(
+        !rt.queue.has_unconfirmed(),
+        "Ctrl+C during manual compact must clear unconfirmed queue tracking immediately"
+    );
+    assert!(
+        rt.cancel_wait
+            .as_ref()
+            .is_some_and(|wait| wait.ack_clears_unconfirmed),
+        "CancelWait during manual compact must also clear unconfirmed on cancel ack"
+    );
+}
+
+#[tokio::test]
+async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_settled() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "session-queue-state-clear".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    let cancelling = Arc::clone(&view.cancelling);
+    let cancelling_cleared = Arc::clone(&view.cancelling_cleared);
+    let factory: SessionFactory = Arc::new(|_| Box::pin(async { std::future::pending().await }));
+
+    let actor = tokio::spawn(async move {
+        let _ = event_tx.send(SessionEvent::PromptQueueState {
+            running_prompt_id: Some("p1".into()),
+            running_key: None,
+            queued: Vec::new(),
+        });
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::Cancel { respond_to, .. } => {
+                    let _ = respond_to.send(Vec::new());
+                    // Deliberately emit idle PromptQueueState after Cancel ack resolves.
+                    let _ = event_tx.send(SessionEvent::PromptQueueState {
+                        running_prompt_id: None,
+                        running_key: None,
+                        queued: Vec::new(),
+                    });
+                }
+                SessionCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+
+    let ui = tokio::spawn(async move {
+        let code = run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await;
+        (code, view.inner)
+    });
+
+    // Wait until PromptQueueState { running_prompt_id: Some("p1") } is applied by UI loop.
+    timeout(Duration::from_secs(2), async {
+        input_tx.send(ctrl_c(false, None, None)).unwrap();
+        while cancelling.load(Ordering::SeqCst) == 0 {
+            // If Ctrl+C raced before PromptQueueState arrived, retry once PromptQueueState updates.
+            sleep(Duration::from_millis(5)).await;
+            if cancelling.load(Ordering::SeqCst) == 0 {
+                let _ = input_tx.send(ctrl_c(false, None, None));
+            }
+        }
+    })
+    .await
+    .expect("cancelling state should activate");
+
+    timeout(Duration::from_secs(2), async {
+        while cancelling_cleared.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("idle PromptQueueState should clear cancelling");
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    let _ = actor.await;
+    let (code, view) = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui exit timed out")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(
+        !view.turn_status.animation_active(),
+        "cancelling spinner must be cleared once PromptQueueState goes idle"
     );
 }

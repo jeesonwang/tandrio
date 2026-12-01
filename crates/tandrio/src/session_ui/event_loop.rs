@@ -459,6 +459,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     if matches!(event, SessionEvent::PromptQueueState { .. }) {
                         rt.queue.apply(&event);
                         view.set_queue(&rt.queue);
+                        maybe_clear_idle_cancelling(&rt, view);
                     }
                     if let SessionEvent::SkillInvocationUpdated {
                         prompt_id,
@@ -489,6 +490,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     view,
                                     ack_clears_unconfirmed,
                                 );
+                                maybe_clear_idle_cancelling(&rt, view);
                                 if exit_ack {
                                     maybe_enter_creating_from_cancel(
                                         &mut rt.replace_phase,

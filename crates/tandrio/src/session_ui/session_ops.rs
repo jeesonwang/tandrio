@@ -255,7 +255,7 @@ pub(crate) fn handle_ctrl_c(
             rx,
             restore,
             exit_ack,
-            ack_clears_unconfirmed: quiet_drop,
+            ack_clears_unconfirmed: drop_queue || quiet_drop,
         });
     }
     None

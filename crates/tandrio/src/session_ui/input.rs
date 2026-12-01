@@ -565,6 +565,7 @@ impl SessionRuntime {
                     .is_some_and(PermissionAsk::is_root_ask)
                     || self.queued_asks.iter().any(PermissionAsk::is_root_ask);
                 if self.compact_rx.is_some() {
+                    self.queue.clear_unconfirmed();
                     if queue_edit_aborted {
                         restore_edit_stash(view, &edit_stash);
                     }
