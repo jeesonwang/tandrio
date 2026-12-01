@@ -2957,6 +2957,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "bash-1".into(),
                 summary: command.into(),
                 display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {

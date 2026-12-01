@@ -458,6 +458,7 @@ fn edit_permission_preview(path: &str) -> tools::PermissionPreview {
         execution_owner: None,
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
         call_id: "edit-cancel".into(),
         summary: path.into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {

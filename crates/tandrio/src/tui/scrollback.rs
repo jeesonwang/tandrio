@@ -2561,6 +2561,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2662,6 +2663,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {

@@ -211,6 +211,7 @@ impl PermissionHandle for AcpPermission {
             source_agent_path: None,
             source_session_id: None,
             execution_owner: None,
+            classifier_reason: None,
         };
         self.request_preview(name, &preview, grant).await
     }

@@ -1,6 +1,7 @@
 mod agent_path;
 mod agents_md;
 mod anchored;
+pub mod auto_mode;
 mod backends;
 mod bridge;
 mod changes;
@@ -38,6 +39,10 @@ pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
     build_gitignore, format_agents_md_discovery_reminder, git_root,
     parse_agents_md_discovery_reminder, startup_dir_chain, AgentsMdTracker, AGENTS_MD_FILENAME,
+};
+pub use auto_mode::{
+    evaluate_workspace_edit_fast_path, is_auto_protected_write_path, is_auto_safe_tool,
+    FastPathEscalation, FastPathOutcome, VerifiedEditTarget, AUTO_SAFE_TOOLS,
 };
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,

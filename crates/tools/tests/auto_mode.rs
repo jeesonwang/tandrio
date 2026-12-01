@@ -1,0 +1,436 @@
+use std::path::{Path, PathBuf};
+
+use tools::{
+    evaluate_workspace_edit_fast_path, is_auto_protected_write_path, is_auto_safe_tool,
+    FastPathEscalation, FastPathOutcome, PathIdentity, ToolAccess, ToolOrigin, VerifiedEditTarget,
+    WorkspaceIdentity, AUTO_SAFE_TOOLS,
+};
+
+#[test]
+fn auto_safe_tools_excludes_mcp_bash_edits_and_agent_messaging() {
+    let expected_safe = [
+        "read_file",
+        "list_dir",
+        "grep",
+        "get_task_output",
+        "kill_task",
+        "load_skill",
+        "todo_write",
+        "ask_user",
+        "tool_search",
+        "list_agents",
+        "wait_agent",
+        "interrupt_agent",
+    ];
+    assert_eq!(AUTO_SAFE_TOOLS.len(), expected_safe.len());
+    for name in expected_safe {
+        assert!(
+            is_auto_safe_tool(name),
+            "expected {name} to be in AUTO_SAFE_TOOLS"
+        );
+    }
+
+    for excluded in [
+        "bash",
+        "write_file",
+        "edit_file",
+        "spawn_agent",
+        "send_agent_message",
+        "tool_call",
+        "read_mcp_resource",
+        "mcp__fs__read",
+    ] {
+        assert!(
+            !is_auto_safe_tool(excluded),
+            "expected {excluded} to be excluded from AUTO_SAFE_TOOLS"
+        );
+    }
+}
+
+#[test]
+fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots_or_unverifiable() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = temp.path().join("repo");
+    let cwd = repo_root.join("crates").join("app");
+    let sibling = repo_root.join("crates").join("core").join("src");
+    let extra_root = temp.path().join("extra");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(&extra_root).unwrap();
+
+    let in_cwd = cwd.join("src").join("main.rs");
+    let in_repo = sibling.join("lib.rs");
+    let in_extra = extra_root.join("note.txt");
+
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(in_cwd.clone())],
+            Some(VerifiedEditTarget::Local(&in_cwd)),
+            &cwd,
+            Some(&repo_root),
+            None,
+            &[],
+            None,
+            false,
+        ),
+        FastPathOutcome::Allow
+    );
+
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "edit_file",
+            &[
+                ToolAccess::Read(Some(in_repo.clone())),
+                ToolAccess::Edit(in_repo.clone()),
+            ],
+            Some(VerifiedEditTarget::Local(&in_repo)),
+            &cwd,
+            Some(&repo_root),
+            None,
+            &[],
+            None,
+            false,
+        ),
+        FastPathOutcome::Allow
+    );
+
+    // Extra writable roots outside repo must escalate as OutsideWorkspace.
+    let ws =
+        WorkspaceIdentity::new("local".to_string(), cwd.clone(), vec![extra_root.clone()]).unwrap();
+    let outside = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(in_extra.clone())],
+        Some(VerifiedEditTarget::Local(&in_extra)),
+        &cwd,
+        Some(&repo_root),
+        None,
+        &[],
+        Some(&ws),
+        false,
+    );
+    assert!(
+        matches!(
+            outside,
+            FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace { .. })
+        ),
+        "expected OutsideWorkspace, got {outside:?}"
+    );
+
+    // Missing verified target fails closed as UnverifiableTarget (local and remote).
+    let unverifiable_local = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(in_cwd.clone())],
+        None,
+        &cwd,
+        Some(&repo_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            unverifiable_local,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "expected UnverifiableTarget for local None, got {unverifiable_local:?}"
+    );
+
+    let unverifiable_remote = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "edit_file",
+        &[ToolAccess::Edit(PathBuf::from("/remote/repo/src/lib.rs"))],
+        None,
+        Path::new("/remote/repo"),
+        Some(Path::new("/remote/repo")),
+        None,
+        &[],
+        None,
+        true,
+    );
+    assert!(
+        matches!(
+            unverifiable_remote,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "expected UnverifiableTarget for remote None, got {unverifiable_remote:?}"
+    );
+
+    // MCP origin is NotApplicable.
+    let mcp_origin = ToolOrigin::Mcp {
+        server: "fs".to_string(),
+        tool: "write_file".to_string(),
+        config_fingerprint: "fp".to_string(),
+    };
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &mcp_origin,
+            "write_file",
+            &[ToolAccess::Edit(in_cwd.clone())],
+            Some(VerifiedEditTarget::Local(&in_cwd)),
+            &cwd,
+            Some(&repo_root),
+            None,
+            &[],
+            None,
+            false,
+        ),
+        FastPathOutcome::NotApplicable
+    );
+
+    // Remote mode checks identity.logical_path against WorkspaceIdentity::roots()
+    // and rejects remote protected paths without touching local fs.
+    let remote_root = PathBuf::from("/nonexistent-remote-root-9f3a/workspace");
+    let remote_ws =
+        WorkspaceIdentity::new("remote-ns".to_string(), remote_root.clone(), vec![]).unwrap();
+    let remote_safe = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "remote-ns".to_string(),
+        logical_path: remote_root.join("src/lib.rs"),
+        verified: "remote-proof-1".to_string(),
+    };
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "edit_file",
+            &[ToolAccess::Edit(remote_root.join("src/lib.rs"))],
+            Some(VerifiedEditTarget::Remote(&remote_safe)),
+            &remote_root,
+            Some(&remote_root),
+            None,
+            &[],
+            Some(&remote_ws),
+            true,
+        ),
+        FastPathOutcome::Allow
+    );
+
+    let remote_outside = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "remote-ns".to_string(),
+        logical_path: PathBuf::from("/nonexistent-remote-root-9f3a/other/file.rs"),
+        verified: "remote-proof-2".to_string(),
+    };
+    let remote_outside_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(remote_root.join("src/escape.rs"))],
+        Some(VerifiedEditTarget::Remote(&remote_outside)),
+        &remote_root,
+        Some(&remote_root),
+        None,
+        &[],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            remote_outside_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace { .. })
+        ),
+        "expected remote OutsideWorkspace, got {remote_outside_outcome:?}"
+    );
+
+    for rel_protected in [".git/hooks/pre-commit", ".agents/skills/a/SKILL.md"] {
+        let logical = remote_root.join(rel_protected);
+        let id = PathIdentity {
+            authority: "acp".to_string(),
+            namespace: "remote-ns".to_string(),
+            logical_path: logical.clone(),
+            verified: "remote-proof".to_string(),
+        };
+        let outcome = evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(logical)],
+            Some(VerifiedEditTarget::Remote(&id)),
+            &remote_root,
+            Some(&remote_root),
+            None,
+            &[],
+            Some(&remote_ws),
+            true,
+        );
+        assert!(
+            matches!(
+                outcome,
+                FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath { .. })
+            ),
+            "expected remote ProtectedPath for {rel_protected}, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn protected_write_paths_block_persistence_self_mod_all_skill_roots_and_symlink_escape() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let home_dir = temp.path().join("home");
+    let tandrio_home = temp.path().join("tandrio_home");
+    let custom_skill_root = temp.path().join("custom_skills");
+
+    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(repo.join(".tandrio/skills/a")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&tandrio_home).unwrap();
+    std::fs::create_dir_all(&custom_skill_root).unwrap();
+
+    let extra_roots = vec![custom_skill_root.clone()];
+    let protected_cases = [
+        repo.join(".git/hooks/pre-commit"),
+        repo.join(".husky/pre-commit"),
+        repo.join("package.json"),
+        repo.join(".npmrc"),
+        repo.join("Makefile"),
+        repo.join("GNUmakefile"),
+        repo.join("Justfile"),
+        repo.join(".justfile"),
+        repo.join("Taskfile.yml"),
+        repo.join(".github/workflows/ci.yml"),
+        repo.join("AGENTS.md"),
+        repo.join(".tandrio/config.toml"),
+        repo.join(".tandrio/skills/a/SKILL.md"),
+        repo.join(".agents/skills/a/SKILL.md"),
+        home_dir.join(".agents/skills/a/SKILL.md"),
+        tandrio_home.join("config.toml"),
+        custom_skill_root.join("SKILL.md"),
+        repo.join(".mcp.json"),
+    ];
+
+    for path in &protected_cases {
+        let rule = is_auto_protected_write_path(path, Some(&tandrio_home), &extra_roots);
+        assert!(
+            rule.is_some(),
+            "expected protected rule for {}",
+            path.display()
+        );
+
+        let outcome = evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(path.clone())],
+            Some(VerifiedEditTarget::Local(path)),
+            &repo,
+            Some(&repo),
+            Some(&tandrio_home),
+            &extra_roots,
+            None,
+            false,
+        );
+        match outcome {
+            FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                resolved,
+                rule: esc_rule,
+                ..
+            }) => {
+                assert_eq!(Some(esc_rule), rule);
+                assert!(!resolved.as_os_str().is_empty());
+            }
+            other => panic!(
+                "expected ProtectedPath escalation for {}, got {other:?}",
+                path.display()
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlink file pointing to ../.git/hooks/pre-commit
+        std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let file_link = repo.join("src/link.txt");
+        symlink("../.git/hooks/pre-commit", &file_link).unwrap();
+
+        let rule = is_auto_protected_write_path(&file_link, Some(&tandrio_home), &extra_roots);
+        assert!(
+            rule.is_some(),
+            "symlink to .git/hooks/pre-commit must be protected"
+        );
+        let link_outcome = evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(file_link.clone())],
+            Some(VerifiedEditTarget::Local(&file_link)),
+            &repo,
+            Some(&repo),
+            Some(&tandrio_home),
+            &extra_roots,
+            None,
+            false,
+        );
+        match link_outcome {
+            FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath { resolved, .. }) => {
+                assert!(
+                    resolved.ends_with(".git/hooks/pre-commit"),
+                    "resolved symlink target must expose .git/hooks/pre-commit, got {}",
+                    resolved.display()
+                );
+            }
+            other => panic!("expected ProtectedPath for symlink escape, got {other:?}"),
+        }
+
+        // 2. Symlink pointing outside workspace (/tmp/outside or temp outside dir)
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let ext_link = repo.join("src/ext");
+        symlink(&outside_dir, &ext_link).unwrap();
+        let ext_outcome = evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(ext_link.clone())],
+            Some(VerifiedEditTarget::Local(&ext_link)),
+            &repo,
+            Some(&repo),
+            Some(&tandrio_home),
+            &extra_roots,
+            None,
+            false,
+        );
+        assert!(
+            matches!(
+                ext_outcome,
+                FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace { .. })
+            ),
+            "expected OutsideWorkspace for external symlink, got {ext_outcome:?}"
+        );
+
+        // 3. Symlinked parent directory pointing to ../.tandrio for non-existent child settings.toml
+        let dir_link = repo.join("src/dir_link");
+        symlink("../.tandrio", &dir_link).unwrap();
+        let child = dir_link.join("settings.toml");
+        let child_rule = is_auto_protected_write_path(&child, Some(&tandrio_home), &extra_roots);
+        assert!(
+            child_rule.is_some(),
+            "non-existent child under symlinked .tandrio dir must be protected"
+        );
+        let child_outcome = evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(child.clone())],
+            Some(VerifiedEditTarget::Local(&child)),
+            &repo,
+            Some(&repo),
+            Some(&tandrio_home),
+            &extra_roots,
+            None,
+            false,
+        );
+        match child_outcome {
+            FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath { resolved, .. }) => {
+                assert!(
+                    resolved.ends_with(".tandrio/settings.toml"),
+                    "resolved path must expose .tandrio/settings.toml, got {}",
+                    resolved.display()
+                );
+            }
+            other => panic!("expected ProtectedPath for symlinked parent dir child, got {other:?}"),
+        }
+    }
+}

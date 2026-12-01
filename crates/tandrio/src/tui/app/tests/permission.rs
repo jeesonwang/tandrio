@@ -534,6 +534,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
         execution_owner: None,
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -635,6 +636,7 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
         execution_owner: None,
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -677,6 +679,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: "bash-1".into(),
             summary: (0..8)
                 .map(|i| format!("desc-line-{i}"))
@@ -714,6 +717,7 @@ fn permission_edit_preview_jk_scroll_transcript_not_options() {
         execution_owner: None,
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -1567,6 +1571,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             execution_owner: None,
             source_agent_path: Some("/root/build/recovery".into()),
             source_session_id: Some("sess-rec".into()),
+            classifier_reason: None,
         }),
         grant: Some(grant.clone()),
         reply: reply1,
@@ -1616,6 +1621,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             execution_owner: None,
             source_agent_path: Some("/root/review".into()),
             source_session_id: Some("sess-rev".into()),
+            classifier_reason: None,
         }),
         grant: None,
         reply: reply_rev,
@@ -1632,6 +1638,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             execution_owner: None,
             source_agent_path: Some("/root/build/recovery".into()),
             source_session_id: Some("sess-rec".into()),
+            classifier_reason: None,
         }),
         grant: None,
         reply: reply_rec2,

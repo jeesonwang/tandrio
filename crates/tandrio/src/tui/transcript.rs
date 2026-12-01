@@ -3509,6 +3509,7 @@ mod tests {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: "edit-1".into(),
             summary: "docs/CHANGELOG.md".into(),
             display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -3627,6 +3628,7 @@ mod tests {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: "edit-1".into(),
             summary: "src/main.rs".into(),
             display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -3677,6 +3679,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -3750,6 +3753,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -4193,6 +4197,7 @@ mod tests {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: call_id.into(),
             summary: summary.into(),
             display: Some(ToolDisplayData::Execute(ExecuteDisplay {
@@ -6012,6 +6017,7 @@ mod tests {
                 execution_owner: None,
                 source_agent_path: None,
                 source_session_id: None,
+                classifier_reason: None,
                 call_id: "c1".into(),
                 summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", "{}", "", false)),

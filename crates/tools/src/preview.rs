@@ -58,6 +58,7 @@ async fn permission_preview_checked(
         execution_owner: Some(ctx.execution_owner.clone()),
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
     }
 }
 
@@ -82,6 +83,7 @@ pub async fn permission_preview_for_checked(
             execution_owner: Some(ctx.execution_owner.clone()),
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
         };
     }
     permission_preview_checked(ctx, call_id, registered.tool.id(), args, checked).await
@@ -214,6 +216,7 @@ async fn edit_file_summary(ctx: &ToolContext, args: &Value) -> String {
         execution_owner: Some(ctx.execution_owner.clone()),
         source_agent_path: None,
         source_session_id: None,
+        classifier_reason: None,
     })
 }
 

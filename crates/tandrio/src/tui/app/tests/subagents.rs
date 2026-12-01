@@ -99,6 +99,7 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
             execution_owner: None,
             source_agent_path: Some(path.clone()),
             source_session_id: Some(deterministic_uuid(&path)),
+            classifier_reason: None,
         }),
         grant: None,
         reply,
@@ -564,6 +565,7 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
         },
     );
     v.apply_event(&SessionEvent::TurnEnded {
@@ -594,6 +596,7 @@ fn child_permission_stays_off_the_parent_transcript() {
             execution_owner: None,
             source_agent_path: Some("/root/aa11".into()),
             source_session_id: Some(deterministic_uuid("/root/aa11")),
+            classifier_reason: None,
         },
     );
     assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
@@ -619,6 +622,7 @@ fn child_permission_stays_off_the_parent_transcript() {
             execution_owner: None,
             source_agent_path: Some("/root/aa11".into()),
             source_session_id: Some(deterministic_uuid("/root/aa11")),
+            classifier_reason: None,
         },
     );
     v.permission_resolved(true);
@@ -3753,6 +3757,7 @@ fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
         },
     );
     v.draw().expect("draw with edit preview");
@@ -4008,6 +4013,7 @@ fn edit_preview_wheel_and_key_scroll_inside_subagent_view_do_not_scroll_parent()
             execution_owner: None,
             source_agent_path: Some(OPEN_AGENT.into()),
             source_session_id: Some(OPEN_AGENT_SID.into()),
+            classifier_reason: None,
         },
     );
     assert!(v.permission.as_ref().is_some_and(|p| p.edit_preview));

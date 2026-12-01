@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -320,6 +320,8 @@ pub struct PermissionPreview {
     pub source_agent_path: Option<String>,
     /// Originating session ID that asked, when the request is delegated.
     pub source_session_id: Option<String>,
+    /// Short sanitized reason when AUTO classifier escalates back to ask the user.
+    pub classifier_reason: Option<String>,
 }
 
 impl PermissionPreview {
@@ -332,6 +334,7 @@ impl PermissionPreview {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
         }
     }
 }
@@ -357,6 +360,10 @@ pub trait PermissionHandle: Send + Sync {
     fn bypass(&self) -> bool;
     fn set_accept_edits(&self, on: bool);
     fn accept_edits(&self) -> bool;
+    fn set_auto_approve(&self, _on: bool) {}
+    fn auto_approve(&self) -> bool {
+        false
+    }
     fn grant(&self, grant: PermissionGrant);
     fn is_granted(&self, grant: &PermissionGrant) -> bool;
     fn remembered_decision(&self, _scope: &ApprovalScope) -> Option<PermissionDecision> {
@@ -378,6 +385,15 @@ pub trait PermissionHandle: Send + Sync {
     fn clear_turn(&self, _owner: &ExecutionOwner, _generation: u64) {}
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicModeState {
+    Default = 0,
+    AcceptEdits = 1,
+    Auto = 2,
+    Bypass = 3,
+}
+
 #[derive(Clone, Copy)]
 enum HeadlessMode {
     AlwaysAllow,
@@ -385,8 +401,7 @@ enum HeadlessMode {
 }
 
 pub struct AtomicPermission {
-    bypass: AtomicBool,
-    accept_edits: AtomicBool,
+    mode_state: AtomicU8,
     grants: Mutex<HashSet<GrantKey>>,
     mode: HeadlessMode,
 }
@@ -394,8 +409,7 @@ pub struct AtomicPermission {
 impl AtomicPermission {
     pub fn deny_by_default() -> Self {
         Self {
-            bypass: AtomicBool::new(false),
-            accept_edits: AtomicBool::new(false),
+            mode_state: AtomicU8::new(AtomicModeState::Default as u8),
             grants: Mutex::new(HashSet::new()),
             mode: HeadlessMode::AlwaysDeny,
         }
@@ -403,10 +417,22 @@ impl AtomicPermission {
 
     pub fn allow_all() -> Self {
         Self {
-            bypass: AtomicBool::new(true),
-            accept_edits: AtomicBool::new(false),
+            mode_state: AtomicU8::new(AtomicModeState::Bypass as u8),
             grants: Mutex::new(HashSet::new()),
             mode: HeadlessMode::AlwaysAllow,
+        }
+    }
+
+    fn set_mode_flag(&self, target: AtomicModeState, on: bool) {
+        if on {
+            self.mode_state.store(target as u8, Ordering::SeqCst);
+        } else {
+            let _ = self.mode_state.compare_exchange(
+                target as u8,
+                AtomicModeState::Default as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
     }
 }
@@ -426,19 +452,27 @@ impl PermissionHandle for AtomicPermission {
     }
 
     fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
+        self.set_mode_flag(AtomicModeState::Bypass, on);
     }
 
     fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::Bypass as u8
     }
 
     fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
+        self.set_mode_flag(AtomicModeState::AcceptEdits, on);
     }
 
     fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
+        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::AcceptEdits as u8
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        self.set_mode_flag(AtomicModeState::Auto, on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::Auto as u8
     }
 
     fn grant(&self, grant: PermissionGrant) {
@@ -499,6 +533,7 @@ mod preview_compatibility_tests {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: "bash-1".into(),
             summary: "Run command".into(),
             display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
@@ -521,6 +556,7 @@ mod preview_compatibility_tests {
             execution_owner: None,
             source_agent_path: None,
             source_session_id: None,
+            classifier_reason: None,
             call_id: "edit-1".into(),
             summary: "a.txt".into(),
             display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {
@@ -555,5 +591,46 @@ mod preview_compatibility_tests {
             *legacy.0.lock().unwrap(),
             "a.txt\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n"
         );
+        assert!(!legacy.auto_approve());
+    }
+
+    #[test]
+    fn atomic_permission_mode_flags_are_mutually_exclusive() {
+        let perm = AtomicPermission::deny_by_default();
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+        assert!(!perm.auto_approve());
+
+        perm.set_accept_edits(true);
+        assert!(!perm.bypass());
+        assert!(perm.accept_edits());
+        assert!(!perm.auto_approve());
+
+        perm.set_auto_approve(true);
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+        assert!(perm.auto_approve());
+
+        // Clearing a non-matching flag must not clear the active Auto mode.
+        perm.set_accept_edits(false);
+        assert!(perm.auto_approve());
+        perm.set_bypass(false);
+        assert!(perm.auto_approve());
+
+        perm.set_bypass(true);
+        assert!(perm.bypass());
+        assert!(!perm.accept_edits());
+        assert!(!perm.auto_approve());
+
+        // Clearing matching flag resets to Default.
+        perm.set_bypass(false);
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+        assert!(!perm.auto_approve());
+
+        let allow = AtomicPermission::allow_all();
+        assert!(allow.bypass());
+        assert!(!allow.accept_edits());
+        assert!(!allow.auto_approve());
     }
 }
