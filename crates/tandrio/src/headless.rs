@@ -773,6 +773,10 @@ mod tests {
             self.inner.set_cancelling();
         }
 
+        fn clear_cancelling(&mut self) {
+            self.inner.clear_cancelling();
+        }
+
         fn set_queue(&mut self, queue: &crate::ui::PromptQueueView) {
             self.inner.set_queue(queue);
         }

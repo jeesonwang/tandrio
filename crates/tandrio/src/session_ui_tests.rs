@@ -212,6 +212,9 @@ impl SessionView for RecordingView {
         self.cancelling.fetch_add(1, Ordering::SeqCst);
         self.inner.set_cancelling();
     }
+    fn clear_cancelling(&mut self) {
+        self.inner.clear_cancelling();
+    }
     fn set_queue(&mut self, queue: &PromptQueueView) {
         *self.queue.lock().expect("queue") = queue.clone();
         self.inner.set_queue(queue);
@@ -11378,4 +11381,105 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
         .expect("ui join");
     assert_eq!(code, 0);
     let _ = crate::worktree::remove_worktree(&repo, &switched_cwd);
+}
+
+#[tokio::test]
+async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (handle, latch) = spawn_latched_compact_handle(open_rx);
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = TuiView::headless_for_test(80, 24);
+    let factory: SessionFactory = Arc::new(|_| Box::pin(async { std::future::pending().await }));
+
+    let ui = tokio::spawn(async move {
+        let code = run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await;
+        (code, view)
+    });
+
+    input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+    timeout(Duration::from_secs(2), latch.compact_started.notified())
+        .await
+        .expect("compact should start");
+
+    input_tx.send(ctrl_c(false, None, None)).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while latch.cancel_count.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("compact cancel should be sent");
+
+    let _ = open_tx.send(());
+    sleep(Duration::from_millis(80)).await;
+    input_tx.send(InputEvent::Eof).unwrap();
+
+    let (code, view) = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui exit timed out")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(
+        !view.turn_status.animation_active(),
+        "cancelling spinner must clear after manual compact cancel completes"
+    );
+    assert!(
+        view.turn_status
+            .line(std::time::Instant::now(), 80, None)
+            .is_none(),
+        "status line must be idle after manual compact cancel completes"
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_prompt_submit_queues_without_echo_or_clearing_compacting() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    let (_tx, rx) = oneshot::channel();
+    rt.compact_rx = Some(rx);
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.apply_event(&SessionEvent::OperationStarted {
+        operation: shell::SessionOperation::Compacting,
+    });
+
+    rt.dispatch_input(InputEvent::Line("queued-during-compact".into()), &mut view)
+        .await;
+
+    assert!(
+        rt.queue.running_prompt_id.is_none(),
+        "prompt submitted during manual compact must not be marked running: {:?}",
+        rt.queue.running_prompt_id
+    );
+    assert!(
+        rt.echoed.is_empty(),
+        "prompt submitted during manual compact must wait for PromptStarted before echoing"
+    );
+    assert!(rt.queue.has_unconfirmed());
+    let status = view
+        .turn_status
+        .line(std::time::Instant::now(), 80, None)
+        .expect("Compacting status must remain visible")
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect::<String>();
+    assert!(
+        status.contains("Compacting…"),
+        "expected Compacting status, got {status:?}"
+    );
 }

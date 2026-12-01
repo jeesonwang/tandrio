@@ -418,6 +418,11 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn clear_cancelling(&mut self) {
+        self.turn_status.clear_cancelling();
+        self.dirty = true;
+    }
+
     fn set_queue(&mut self, queue: &PromptQueueView) {
         let previous_ids: Vec<String> = self
             .queued

@@ -10250,3 +10250,284 @@ async fn send_now_remove_selected_then_reselect_during_preserved_compact_starts_
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn manual_compact_blocks_concurrent_turn_start_from_queue_edit_and_remove() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![completed_event(&compacted_summary("manual-nested"))],
+        },
+        completed_text("from-q1"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let q1_rx = send_prompt(&h, "Q1", "draft-1", FollowUpRoute::Queue);
+    let q2_rx = send_prompt(&h, "Q2", "draft-2", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q1".into(),
+    });
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "Q1".into(),
+        text: "edited-1".into(),
+        image_spans: Vec::new(),
+        drain: true,
+    });
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q2".into(),
+    });
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "Q2".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "queue edits/removals must not start turns while manual compact is active"
+    );
+
+    compact_release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), compact_rx)
+            .await
+            .expect("compact result timed out")
+            .unwrap(),
+        Ok(true)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), q2_rx)
+            .await
+            .expect("Q2 cancel timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), q1_rx)
+            .await
+            .expect("Q1 should run after manual compact completes")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q1".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn manual_compact_send_now_promotes_and_starts_selected_after_compact() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![completed_event(&compacted_summary("manual-send-now"))],
+        },
+        completed_text("from-q2"),
+        completed_text("from-q1"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let q1_rx = send_prompt(&h, "Q1", "first-queued", FollowUpRoute::Queue);
+    let q2_rx = send_prompt(&h, "Q2", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q1"
+            && queued[1].prompt_id == "Q2"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q1".into(),
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "Q2".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q2"
+            && queued[1].prompt_id == "Q1"
+    })
+    .await;
+
+    compact_release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), compact_rx)
+            .await
+            .expect("compact result timed out")
+            .unwrap(),
+        Ok(true)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), q2_rx)
+            .await
+            .expect("Q2 should start first after manual compact")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q2".into(),
+        }
+    );
+
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
+    assert_eq!(
+        timeout(Duration::from_secs(5), q1_rx)
+            .await
+            .expect("Q1 should run after edit abort")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q1".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn manual_compact_cancel_keep_queue_does_not_auto_start_queued() {
+    let compact_started = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        gated_until_cancel(compact_started.clone()),
+        completed_text("should-not-run"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let mut q_rx = send_prompt(&h, "Q1", "stay-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "Q1"
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), compact_rx)
+            .await
+            .expect("compact reply timed out")
+            .unwrap(),
+        Err("compact cancelled".into())
+    );
+    assert!(
+        timeout(Duration::from_millis(120), &mut q_rx)
+            .await
+            .is_err(),
+        "Cancel(drop_queue=false) during manual compact must keep Q1 queued without starting"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_then_cancel_keep_queue_during_preserved_compact_aborts_compact_without_starting_selected(
+) {
+    let compact_started = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            gated_until_cancel(compact_started.clone()),
+            completed_text("should-not-run"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let mut w_rx = send_prompt(&h, "W", "stay-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A should cancel")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(120), &mut w_rx)
+            .await
+            .is_err(),
+        "Cancel(drop_queue=false) after Send now must abort compact without starting W"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let items = chat.items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")),
+        "aborted compaction must preserve original history"
+    );
+    h.send(SessionCommand::Shutdown);
+}

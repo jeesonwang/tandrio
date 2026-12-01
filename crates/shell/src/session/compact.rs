@@ -182,6 +182,7 @@ pub async fn compact_chat(
             kind: CompactFailKind::Transient,
         });
     }
+    let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     let super::events::DisplayAllocation {
         id,
         source,
@@ -214,7 +215,6 @@ pub async fn compact_chat(
         });
     }
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
-    let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     let result = compact_full_replace(
         ctx,
         cancel,
@@ -990,7 +990,9 @@ async fn compact_full_replace(
     ctx.bridge
         .restore_agents_md_reminded(agents_paths_to_restore(&committed, agents_paths));
     ctx.emit_usage().await;
-    let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
+    let after_tokens = estimated_context_tokens(ctx, tools, extension_context)
+        .await
+        .unwrap_or(request_tokens);
     Ok(CompactOutcome::Compacted {
         before_tokens,
         after_tokens,

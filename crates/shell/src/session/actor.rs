@@ -172,6 +172,8 @@ pub(crate) struct SessionActor {
     client_insert_pending: bool,
     phase: CoreTurnPhase,
     holding_release: Option<String>,
+    /// True while a nested `poll_rewind` or `run_manual_compact` event loop is active.
+    nested_operation_active: bool,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
     local_finish: Option<LocalFinish>,
@@ -274,6 +276,7 @@ impl SessionActor {
             client_insert_pending: false,
             phase: CoreTurnPhase::Idle,
             holding_release: None,
+            nested_operation_active: false,
             release_starts_queue: false,
             release_selected: None,
             released_turns: HashSet::new(),
@@ -774,7 +777,10 @@ impl SessionActor {
     }
 
     fn sampler_gate_closed(&self) -> bool {
-        self.running.is_some() || self.holding_release.is_some() || self.local_hold.is_some()
+        self.running.is_some()
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.nested_operation_active
     }
 
     fn admit_steer_target(&self, expected: &TurnKey) -> bool {
@@ -2825,6 +2831,9 @@ impl SessionActor {
     }
 
     async fn start_released_queue(&mut self, start: bool) {
+        if self.nested_operation_active {
+            return;
+        }
         let selected = self.release_selected.take();
         if !start {
             return;
@@ -2896,7 +2905,11 @@ impl SessionActor {
     }
 
     async fn start_next_queued(&mut self) {
-        if self.waiting_user || self.holding_release.is_some() || self.local_hold.is_some() {
+        if self.waiting_user
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.nested_operation_active
+        {
             return;
         }
         if self.turn_ctx.sampling_blocked {
@@ -2951,7 +2964,11 @@ impl SessionActor {
     }
 
     async fn maybe_start_next(&mut self) {
-        if self.holding_release.is_some() || self.local_hold.is_some() || self.waiting_user {
+        if self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.waiting_user
+            || self.nested_operation_active
+        {
             return;
         }
         if self.queue_edit_hold.is_none() && self.running.is_none() {
@@ -3006,6 +3023,7 @@ impl SessionActor {
             || !self.queued.is_empty()
             || self.queue_edit_hold.is_some()
             || self.cancel_episode.is_some()
+            || self.nested_operation_active
             || self.exit_after_transition
             || self.shutdown_finished
             || self.local_teardown_done
@@ -3427,6 +3445,12 @@ impl SessionActor {
                 self.apply_pending_send_now_order();
             }
             self.cancel_running_preserve_compact();
+        } else if self.nested_operation_active {
+            if self.release_selected.is_none() {
+                self.move_queued_to_front(&prompt_id);
+                self.release_selected = Some(prompt_id);
+                self.publish_queue_state();
+            }
         } else if start_if_idle {
             if self.holding_release.is_some() {
                 if self.release_selected.is_none() {
@@ -3573,6 +3597,14 @@ impl SessionActor {
             self.queue_edit_hold = None;
         }
         if self.running.is_none() {
+            if self.holding_release.is_some() {
+                self.release_selected = None;
+                self.release_starts_queue = if drop_queue {
+                    false
+                } else {
+                    self.turn_ctx.resume_queue_after_cancel
+                };
+            }
             match &self.local_finish {
                 Some(LocalFinish::Pending(cancel)) => cancel.cancel(),
                 Some(LocalFinish::Published) => {}
@@ -3594,6 +3626,19 @@ impl SessionActor {
             return;
         }
         self.close_admission();
+        if !drop_queue {
+            if let Some(run) = self.running.as_mut() {
+                if matches!(
+                    run.pending,
+                    Some(PendingTurnTransition::QueueSendNow { .. })
+                ) {
+                    run.pending = Some(PendingTurnTransition::Cancel {
+                        drop_queue: false,
+                        quiet_drop: false,
+                    });
+                }
+            }
+        }
         self.merge_running_pending(PendingTurnTransition::Cancel {
             drop_queue,
             quiet_drop,
@@ -6203,7 +6248,91 @@ impl SessionActor {
         );
         self.publish_live_config();
     }
+}
 
+struct NestedLoopState {
+    cancel: CancellationToken,
+    include_compact: bool,
+    cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    quiet_cancel_batch: Option<Vec<RestoredQueueItem>>,
+    shutting_down: bool,
+    mailbox_closed: bool,
+    delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    cancelled_keep_queue: bool,
+}
+
+impl NestedLoopState {
+    fn new(cancel: CancellationToken, include_compact: bool) -> Self {
+        Self {
+            cancel,
+            include_compact,
+            cancel_acks: Vec::new(),
+            quiet_cancel_batch: None,
+            shutting_down: false,
+            mailbox_closed: false,
+            delete_reply: None,
+            cancelled_keep_queue: false,
+        }
+    }
+}
+
+impl SessionActor {
+    fn handle_nested_shutdown(&mut self, state: &mut NestedLoopState) {
+        state.shutting_down = true;
+        self.release_selected = None;
+        self.fail_queue(TurnOutcome::Cancelled);
+        self.publish_queue_state();
+        state.cancel.cancel();
+        if state.include_compact {
+            self.turn_ctx.cancel_active_requests(true);
+        }
+    }
+
+    fn handle_nested_cancel(
+        &mut self,
+        state: &mut NestedLoopState,
+        drop_queue: bool,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        self.coordinator
+            .lock()
+            .unwrap()
+            .set_auto_wake_suppressed(true);
+        self.release_selected = None;
+        if let Some(LocalFinish::Pending(local_cancel)) = &self.local_finish {
+            local_cancel.cancel();
+        }
+        if drop_queue {
+            if quiet_drop {
+                state.quiet_cancel_batch = Some(self.quiet_drop_queue());
+            } else {
+                self.fail_queue(TurnOutcome::Cancelled);
+                state.quiet_cancel_batch = None;
+            }
+            self.publish_queue_state();
+        } else {
+            self.queue_edit_hold = None;
+            state.cancelled_keep_queue = true;
+            self.publish_queue_state();
+        }
+        self.cancel_extension_op();
+        state.cancel.cancel();
+        if state.include_compact {
+            self.turn_ctx.cancel_active_requests(true);
+        }
+        state.cancel_acks.push(respond_to);
+    }
+
+    async fn handle_nested_send_now(&mut self, state: &mut NestedLoopState, prompt_id: String) {
+        self.queue_send_now(prompt_id, false).await;
+        if self.release_selected.is_some() {
+            state.cancelled_keep_queue = false;
+        }
+    }
+}
+
+impl SessionActor {
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
         let ctx = self.turn_ctx.clone();
         let current = self.current_route_memory();
@@ -6245,14 +6374,11 @@ impl SessionActor {
             (report, bind, origin)
         };
         tokio::pin!(work);
-        let mut cancel_acks = Vec::new();
-        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
-        let mut shutting_down = false;
-        let mut mailbox_closed = false;
-        let mut delete_reply = None;
+        let mut nested = NestedLoopState::new(cancel.clone(), false);
         let mut pending_efforts = Vec::new();
 
         let mut fork_snapshots = Vec::new();
+        self.nested_operation_active = true;
         let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
@@ -6261,41 +6387,29 @@ impl SessionActor {
                         self.handle_task_event_sync(event);
                     }
                 }
-                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
                     None => {
-                        mailbox_closed = true;
-                        cancel.cancel();
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        nested.mailbox_closed = true;
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Shutdown) => {
-                        cancel.cancel();
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
                         self.note_shutdown_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
                     }
                     Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
                         self.note_shutdown_with_report_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
@@ -6323,7 +6437,7 @@ impl SessionActor {
                             execution_permit,
                             accept,
                             true,
-                            shutting_down,
+                            nested.shutting_down,
                         )
                         .await;
                     }
@@ -6382,18 +6496,7 @@ impl SessionActor {
                         quiet_drop,
                         respond_to,
                     }) => {
-                        if drop_queue {
-                            if quiet_drop {
-                                quiet_cancel_batch = Some(self.quiet_drop_queue());
-                            } else {
-                                self.fail_queue(TurnOutcome::Cancelled);
-                                quiet_cancel_batch = None;
-                            }
-                            self.publish_queue_state();
-                        }
-                        self.cancel_extension_op();
-                        cancel.cancel();
-                        cancel_acks.push(respond_to);
+                        self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id).await;
@@ -6419,7 +6522,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false).await;
+                        self.handle_nested_send_now(&mut nested, prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -6437,8 +6540,8 @@ impl SessionActor {
                         reason,
                     }) => {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            cancel.cancel();
-                            shutting_down = true;
+                            nested.cancel.cancel();
+                            nested.shutting_down = true;
                         }
                     }
                     #[cfg(feature = "test-local-accepted")]
@@ -6504,11 +6607,8 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
-                        delete_reply = Some(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        nested.delete_reply = Some(respond_to);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
@@ -6600,10 +6700,11 @@ impl SessionActor {
                 },
             }
         };
+        self.nested_operation_active = false;
         for respond_to in fork_snapshots {
             self.answer_fork_snapshot(respond_to).await;
         }
-        if !shutting_down {
+        if !nested.shutting_down {
             if let Some(bind) = bind {
                 self.apply_route_bind(bind, origin);
             }
@@ -6616,16 +6717,16 @@ impl SessionActor {
             }
         }
 
-        let batch = quiet_cancel_batch.unwrap_or_default();
-        for ack in cancel_acks {
+        let batch = nested.quiet_cancel_batch.unwrap_or_default();
+        for ack in nested.cancel_acks {
             let _ = ack.send(batch.clone());
         }
-        if shutting_down {
-            if let Some(reply) = delete_reply {
+        if nested.shutting_down {
+            if let Some(reply) = nested.delete_reply {
                 self.delete_reply = Some(reply);
             }
             let clean = self.shutdown_session().await;
-            return (clean || mailbox_closed, report);
+            return (clean || nested.mailbox_closed, report);
         }
         if report.message == "rewound" {
             self.refresh_live_epoch().await;
@@ -6633,7 +6734,8 @@ impl SessionActor {
         self.commit_pending_config().await;
         self.drain_task_events();
         let _ = self.flush_idle_agent_inbox().await;
-        self.maybe_start_next().await;
+        let start_next = !nested.cancelled_keep_queue || self.turn_ctx.resume_queue_after_cancel;
+        self.start_released_queue(start_next).await;
         self.publish_queue_state();
         (false, report)
     }
@@ -6665,13 +6767,10 @@ impl SessionActor {
             sampling.as_ref(),
         );
         tokio::pin!(work);
-        let mut cancel_acks = Vec::new();
-        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
-        let mut shutting_down = false;
-        let mut mailbox_closed = false;
-        let mut delete_reply = None;
+        let mut nested = NestedLoopState::new(cancel.clone(), true);
 
         let mut fork_snapshots = Vec::new();
+        self.nested_operation_active = true;
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
@@ -6680,45 +6779,29 @@ impl SessionActor {
                         self.handle_task_event_sync(event);
                     }
                 }
-                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
                     None => {
-                        mailbox_closed = true;
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        nested.mailbox_closed = true;
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Shutdown) => {
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
-                        shutting_down = true;
                         self.note_shutdown_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
                     }
                     Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
-                        shutting_down = true;
                         self.note_shutdown_with_report_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
@@ -6746,7 +6829,7 @@ impl SessionActor {
                             execution_permit,
                             accept,
                             true,
-                            shutting_down,
+                            nested.shutting_down,
                         )
                         .await;
                     }
@@ -6805,19 +6888,7 @@ impl SessionActor {
                         quiet_drop,
                         respond_to,
                     }) => {
-                        if drop_queue {
-                            if quiet_drop {
-                                quiet_cancel_batch = Some(self.quiet_drop_queue());
-                            } else {
-                                self.fail_queue(TurnOutcome::Cancelled);
-                                quiet_cancel_batch = None;
-                            }
-                            self.publish_queue_state();
-                        }
-                        self.cancel_extension_op();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
-                        cancel_acks.push(respond_to);
+                        self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id).await;
@@ -6843,7 +6914,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false).await;
+                        self.handle_nested_send_now(&mut nested, prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -6861,8 +6932,8 @@ impl SessionActor {
                         reason,
                     }) => {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            shutting_down = true;
-                            cancel.cancel();
+                            nested.shutting_down = true;
+                            nested.cancel.cancel();
                             self.turn_ctx.cancel_active_requests(true);
                         }
                     }
@@ -6929,12 +7000,8 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
-                        shutting_down = true;
-                        delete_reply = Some(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        nested.delete_reply = Some(respond_to);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
@@ -7025,6 +7092,7 @@ impl SessionActor {
                 },
             }
         };
+        self.nested_operation_active = false;
 
         for respond_to in fork_snapshots {
             self.answer_fork_snapshot(respond_to).await;
@@ -7057,24 +7125,25 @@ impl SessionActor {
             }) => Err(format_unconfirmed(id, message, terminal_undelivered)),
             Err(error) => Err(error.to_string()),
         };
-        if !shutting_down {
+        if !nested.shutting_down {
             let _ = self.flush_idle_agent_inbox().await;
         }
         let _ = respond_to.send(command_result);
-        let batch = quiet_cancel_batch.unwrap_or_default();
-        for ack in cancel_acks {
+        let batch = nested.quiet_cancel_batch.unwrap_or_default();
+        for ack in nested.cancel_acks {
             let _ = ack.send(batch.clone());
         }
 
-        if shutting_down {
-            if let Some(reply) = delete_reply {
+        if nested.shutting_down {
+            if let Some(reply) = nested.delete_reply {
                 self.delete_reply = Some(reply);
             }
             let clean = self.shutdown_session().await;
-            return clean || mailbox_closed;
+            return clean || nested.mailbox_closed;
         }
         self.commit_pending_config().await;
-        self.maybe_start_next().await;
+        let start_next = !nested.cancelled_keep_queue || self.turn_ctx.resume_queue_after_cancel;
+        self.start_released_queue(start_next).await;
         self.publish_queue_state();
         false
     }
@@ -7315,7 +7384,10 @@ impl SessionActor {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                         continue;
                     }
-                    if self.running.is_some() || !self.queued.is_empty() {
+                    if self.running.is_some()
+                        || self.holding_release.is_some()
+                        || !self.queued.is_empty()
+                    {
                         let _ = respond_to
                             .send(Err("a turn or queued prompt is already pending".into()));
                         continue;
@@ -7329,7 +7401,10 @@ impl SessionActor {
                         let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
                         continue;
                     }
-                    if self.running.is_some() || !self.queued.is_empty() {
+                    if self.running.is_some()
+                        || self.holding_release.is_some()
+                        || !self.queued.is_empty()
+                    {
                         let _ = respond_to.send(RewindReport::error(
                             "a turn or queued prompt is already pending",
                         ));

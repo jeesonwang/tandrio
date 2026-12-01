@@ -290,6 +290,9 @@ impl CommandExecutor {
             } else {
                 "nothing to compact".into()
             })),
+            Ok(Err(error)) if error == "compact cancelled" => {
+                Err(ProtocolError::new(ProtocolError::REQUEST_CANCELLED, error))
+            }
             Ok(Err(error)) => Err(ProtocolError::invalid_request(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }

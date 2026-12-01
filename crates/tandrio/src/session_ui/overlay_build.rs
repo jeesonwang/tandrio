@@ -1094,6 +1094,7 @@ pub(crate) fn submit_skill_turn(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
     echoed: &mut HashSet<String>,
+    compact_running: bool,
     view: &mut dyn SessionView,
     name: String,
     args: String,
@@ -1102,17 +1103,17 @@ pub(crate) fn submit_skill_turn(
 ) {
     let submitted =
         handle.submit_skill_with_images(name.clone(), args, original_input.clone(), image_spans);
-    let busy = queue.busy();
+    let busy = queue.busy() || compact_running;
     if !busy {
         view.echo_skill_user(&submitted.prompt_id, &name, &original_input);
         view.begin_turn();
         echoed.insert(submitted.prompt_id.clone());
+        queue.mark_submitted(submitted.prompt_id.clone());
     }
     let prompt_id = submitted.prompt_id.clone();
     tokio::spawn(async move {
         let _ = submitted.completion.await;
     });
-    queue.mark_submitted(prompt_id.clone());
     queue.note_unconfirmed(prompt_id);
     view.set_queue(queue);
 }
@@ -1435,6 +1436,7 @@ pub(crate) fn try_invoke_skill(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
     echoed: &mut HashSet<String>,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
@@ -1461,6 +1463,7 @@ pub(crate) fn try_invoke_skill(
                 handle,
                 queue,
                 echoed,
+                compact_rx.is_some(),
                 view,
                 invoke_name,
                 args,

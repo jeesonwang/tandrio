@@ -1294,3 +1294,85 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
         "foreground busy must not stay taken: {after} {queued} {during}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_compact_cancel_returns_stop_reason_cancelled() {
+    let submits = Arc::new(AtomicU32::new(0));
+    let submits_factory = Arc::clone(&submits);
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path().to_path_buf();
+    let factory: Arc<dyn acp::SessionFactory> = Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root }).with_sampler_factory(
+            move || {
+                let (handle, probe) = sampler::scripted_handle(vec![
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("one", vec![]),
+                    }]),
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("two", vec![]),
+                    }]),
+                    ScriptedResponse::HangUntilCancel,
+                ]);
+                let counter = Arc::clone(&submits_factory);
+                tokio::spawn(async move {
+                    loop {
+                        counter.store(probe.submits.load(Ordering::SeqCst), Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                handle
+            },
+        ),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first = rig.call("session/prompt", prompt(&session, "alpha")).await;
+    assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
+    let second = rig.call("session/prompt", prompt(&session, "beta")).await;
+    assert_eq!(second["result"]["stopReason"], "end_turn", "{second}");
+
+    rig.begin_call_id(
+        "compact-cancel",
+        "session/prompt",
+        prompt(&session, "/compact"),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while submits.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("compact summarizer sample should start");
+
+    rig.notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    let cancelled = rig.wait_id("compact-cancel").await;
+    assert!(
+        cancelled.get("error").is_none(),
+        "cancelled v1 /compact must not return invalid_request: {cancelled}"
+    );
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+}

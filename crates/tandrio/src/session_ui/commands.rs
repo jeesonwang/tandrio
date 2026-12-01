@@ -412,7 +412,7 @@ impl SessionRuntime {
                     view.system(reject_rewind_message(true), SystemKind::Error);
                     return None;
                 }
-                let busy = self.queue.busy();
+                let busy = self.queue.busy() || self.compact_rx.is_some();
                 if !busy {
                     view.echo_user(&text);
                     view.begin_turn();
@@ -420,8 +420,8 @@ impl SessionRuntime {
                 let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(force_steer));
                 if !busy {
                     self.echoed.insert(prompt_id.clone());
+                    self.queue.mark_submitted(prompt_id.clone());
                 }
-                self.queue.mark_submitted(prompt_id.clone());
                 self.queue.note_unconfirmed(prompt_id);
                 view.set_queue(&self.queue);
             }
@@ -660,6 +660,7 @@ impl SessionRuntime {
                     &self.handle,
                     &mut self.queue,
                     &mut self.echoed,
+                    &self.compact_rx,
                     &self.rewind_rx,
                     &self.skills_cache,
                     view,
@@ -765,6 +766,7 @@ impl SessionRuntime {
                             &self.handle,
                             &mut self.queue,
                             &mut self.echoed,
+                            &self.compact_rx,
                             &self.rewind_rx,
                             &self.skills_cache,
                             view,
@@ -810,6 +812,7 @@ impl SessionRuntime {
                     &self.handle,
                     &mut self.queue,
                     &mut self.echoed,
+                    &self.compact_rx,
                     &self.rewind_rx,
                     &self.skills_cache,
                     view,
@@ -826,6 +829,7 @@ impl SessionRuntime {
                             &self.handle,
                             &mut self.queue,
                             &mut self.echoed,
+                            &self.compact_rx,
                             &self.rewind_rx,
                             &self.skills_cache,
                             view,
@@ -857,7 +861,7 @@ impl SessionRuntime {
             view.system(reject_rewind_message(true), SystemKind::Error);
             return;
         }
-        let busy = self.queue.busy();
+        let busy = self.queue.busy() || self.compact_rx.is_some();
         if !busy {
             view.echo_user(&text);
             view.begin_turn();
@@ -870,8 +874,8 @@ impl SessionRuntime {
         );
         if !busy {
             self.echoed.insert(prompt_id.clone());
+            self.queue.mark_submitted(prompt_id.clone());
         }
-        self.queue.mark_submitted(prompt_id.clone());
         self.queue.note_unconfirmed(prompt_id);
         view.set_queue(&self.queue);
     }

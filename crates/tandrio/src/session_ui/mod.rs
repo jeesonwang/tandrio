@@ -719,6 +719,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &[disabled],
             &mut view,
@@ -746,6 +747,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &[ready],
             &mut view,
@@ -909,6 +911,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &skills,
             &mut view,
@@ -1037,6 +1040,9 @@ mod tests {
         }
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
+        }
+        fn clear_cancelling(&mut self) {
+            self.inner.clear_cancelling();
         }
         fn set_queue(&mut self, queue: &PromptQueueView) {
             self.inner.set_queue(queue);

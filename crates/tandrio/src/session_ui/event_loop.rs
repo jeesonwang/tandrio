@@ -93,6 +93,18 @@ fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionV
     view.set_queue(queue);
 }
 
+fn maybe_clear_idle_cancelling(rt: &SessionRuntime, view: &mut dyn SessionView) {
+    if rt.cancel_wait.is_none()
+        && rt.replace_phase.is_none()
+        && rt.queue.running_prompt_id.is_none()
+        && rt.compact_rx.is_none()
+        && rt.mcp_rx.is_none()
+        && rt.skills_rx.is_none()
+    {
+        view.clear_cancelling();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
     handle: SessionHandle,
@@ -526,6 +538,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             view,
                         );
                     }
+                    maybe_clear_idle_cancelling(&rt, view);
                     if let Some(code) = apply_after_cancel(
                         &mut rt.after_cancel,
                         &rt.handle,
@@ -551,6 +564,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
                     Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
                 }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             mcp = async {
                 match rt.mcp_rx.as_mut() {
@@ -583,6 +597,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         &mcp_tools_map(&rt.handle),
                     );
                 }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             skills = async {
                 match rt.skills_rx.as_mut() {
@@ -610,6 +625,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     },
                     result,
                 );
+                maybe_clear_idle_cancelling(&rt, view);
             },
             skill_toggle = async {
                 match rt.skill_toggle_rx.as_mut() {
