@@ -2830,7 +2830,9 @@ impl SessionActor {
             return;
         }
         if let Some(selected) = selected {
-            if self.move_queued_to_front(&selected) {
+            if self.queue_edit_hold.as_deref() != Some(selected.as_str())
+                && self.move_queued_to_front(&selected)
+            {
                 self.start_next_queued().await;
             }
         } else {
@@ -2914,6 +2916,9 @@ impl SessionActor {
         if !turn_request_spans_ok(&next.request) {
             self.queued.push_front(next);
             return;
+        }
+        if self.queue_edit_hold.as_deref() == Some(next.prompt_id.as_str()) {
+            self.queue_edit_hold = None;
         }
         if let Some(index) = next.persisted_prompt_index {
             let started = self.start_turn_input(
@@ -6658,12 +6663,14 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                         shutting_down = true;
@@ -6671,6 +6678,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
@@ -6681,6 +6689,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
@@ -6778,6 +6787,7 @@ impl SessionActor {
                         }
                         self.cancel_extension_op();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
@@ -6824,6 +6834,7 @@ impl SessionActor {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
                             shutting_down = true;
                             cancel.cancel();
+                            self.turn_ctx.cancel_active_requests(true);
                         }
                     }
                     #[cfg(feature = "test-local-accepted")]
@@ -6894,6 +6905,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
