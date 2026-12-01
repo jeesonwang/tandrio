@@ -214,10 +214,31 @@ impl AuxLlmClient for SamplerAuxClient {
     }
 }
 
+struct UnavailableAuxClient;
+
+#[async_trait]
+impl AuxLlmClient for UnavailableAuxClient {
+    async fn complete(
+        &self,
+        _route: &RouteSnapshot,
+        _request: ConversationRequest,
+        _options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, AuxLlmError> {
+        if cancel.is_cancelled() {
+            return Err(AuxLlmError::Cancelled);
+        }
+        Err(AuxLlmError::UnauthorizedOrDisabled(
+            "aux model unavailable in idle or test context".into(),
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct AuxModelRouter {
     small_model: SmallModelRoute,
     main_route: MainRouteReader,
+    live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
     content_budget: Option<Arc<ContentBudget>>,
     client: Arc<dyn AuxLlmClient>,
@@ -234,10 +255,66 @@ impl AuxModelRouter {
         Self {
             small_model,
             main_route,
+            live_slot: None,
             sampling_access,
             content_budget,
             client,
         }
+    }
+
+    pub fn with_live_slot(mut self, slot: Arc<std::sync::Mutex<RouteSnapshot>>) -> Self {
+        self.live_slot = Some(slot);
+        self
+    }
+
+    pub fn sync_live_slot(&self, snapshot: &RouteSnapshot) {
+        if let Some(slot) = &self.live_slot {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = snapshot.clone();
+        }
+    }
+
+    pub(crate) fn unavailable_stub() -> Self {
+        let fallback = RouteSnapshot {
+            route_name: "stub".into(),
+            model_id: "unavailable".into(),
+            endpoint: sampler::EndpointUpdate {
+                base_url: String::new(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: protocol::AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: "unavailable".into(),
+                context_window: 0,
+                max_completion_tokens: 0,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: false,
+                accepts_images: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+            },
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: std::collections::BTreeMap::new(),
+            parallel_tool_calls: None,
+        };
+        let slot = Arc::new(std::sync::Mutex::new(fallback.clone()));
+        Self::new(
+            SmallModelRoute::UnavailableInConnection {
+                provider: "stub".into(),
+                model: "unavailable".into(),
+            },
+            Arc::new(move || fallback.clone()),
+            None,
+            None,
+            Arc::new(UnavailableAuxClient),
+        )
+        .with_live_slot(slot)
     }
 
     pub fn with_sampler(
@@ -264,6 +341,9 @@ impl AuxModelRouter {
     }
 
     pub fn main_route(&self) -> RouteSnapshot {
+        if let Some(slot) = &self.live_slot {
+            return slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        }
         (self.main_route)()
     }
 
@@ -277,9 +357,9 @@ impl AuxModelRouter {
 
     pub fn resolve_route(&self, _role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
         match &self.small_model {
-            SmallModelRoute::Unconfigured => Ok(((self.main_route)(), false)),
+            SmallModelRoute::Unconfigured => Ok((self.main_route(), false)),
             SmallModelRoute::Available(small) => {
-                let main = (self.main_route)();
+                let main = self.main_route();
                 let distinct = !routes_match(small, &main);
                 Ok((small.clone(), distinct))
             }
@@ -420,7 +500,19 @@ fn map_one_shot_error(err: OneShotSamplingError) -> AuxLlmError {
 }
 
 pub(crate) fn extract_user_text_source(user: &UserItem) -> Option<String> {
-    if let Some(skill) = &user.skill_invocation {
+    extract_user_text_parts(
+        &user.content,
+        user.skill_invocation.as_ref(),
+        user.user_authored_text.as_deref(),
+    )
+}
+
+pub(crate) fn extract_user_text_parts(
+    content: &str,
+    skill_invocation: Option<&protocol::SkillInvocationDisplay>,
+    user_authored_text: Option<&str>,
+) -> Option<String> {
+    if let Some(skill) = skill_invocation {
         let orig = skill.original_input.trim();
         let name = skill.name.trim();
         if !orig.is_empty() {
@@ -434,14 +526,14 @@ pub(crate) fn extract_user_text_source(user: &UserItem) -> Option<String> {
         }
         return None;
     }
-    if let Some(authored) = &user.user_authored_text {
+    if let Some(authored) = user_authored_text {
         if !authored.trim().is_empty() {
-            return Some(authored.clone());
+            return Some(authored.to_string());
         }
         return None;
     }
-    if !user.content.trim().is_empty() {
-        return Some(user.content.clone());
+    if !content.trim().is_empty() {
+        return Some(content.to_string());
     }
     None
 }

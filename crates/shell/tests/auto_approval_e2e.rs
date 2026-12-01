@@ -1,0 +1,1986 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent::{AgentDefinition, RoleCatalog};
+use async_trait::async_trait;
+use chat::{ChatStateHandle, ClientContentStore};
+use protocol::{
+    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ConversationResponse,
+    InvocationOutcome, InvocationPhase, ProviderScope, ReasoningRequest, SessionMetaItem,
+    ThinkingLevel, ToolCall, ToolSpec, WorkspaceIdentity,
+};
+use sampler::{scripted_handle, EndpointUpdate, SamplerConfig, SamplingEvent, ScriptedResponse};
+use serde_json::json;
+use shell::session::ClientSubmission;
+use shell::{
+    AgentHost, AuxCallOptions, AuxLlmClient, AuxLlmError, AuxModelRole, ChildConfigResolver,
+    ChildSessionConfig, FollowUpRoute, PermissionMode, PersistedChildConfig, ReloadConfigError,
+    RouteSnapshot, SessionCommand, SessionConfigChange, SessionEvent, SessionHandle, SessionWiring,
+    SmallModelRoute, SubagentBoot, ToolBackends, TurnOutcome,
+};
+use skills::SkillsConfig;
+use tokio::sync::{oneshot, Notify};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tools::{
+    AtomicPermission, BackendError, BackendOperationContext, BackendResult, BashEnforcement,
+    ClassifierProjection, DirectoryEntry, ErasedTool, FileBackend, FileIntent,
+    NativeCommandBackend, PathIdentity, PermissionDecision, PermissionGrant, PermissionHandle,
+    PermissionPolicy, PermissionPreview, RegisteredTool, RegistrationAccess, SessionPolicy,
+    TaskStatus, TerminationReason, TextRevision, TextSnapshot, ToolContext, ToolOrigin,
+    ToolRunResult, WaitBounds, WriteGuarantee, WritePrecondition, WriteReceipt,
+};
+
+fn test_endpoint(provider: &str, model: &str) -> EndpointUpdate {
+    let _ = provider;
+    EndpointUpdate {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: None,
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::None,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        model: model.into(),
+        context_window: 128_000,
+        max_completion_tokens: 4096,
+        context_window_overridden: true,
+        max_completion_tokens_overridden: true,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
+        accepts_images: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+    }
+}
+
+fn thinking_map(pairs: &[(ThinkingLevel, &str)]) -> BTreeMap<ThinkingLevel, String> {
+    pairs
+        .iter()
+        .map(|(level, wire)| (*level, (*wire).to_string()))
+        .collect()
+}
+
+fn route_snapshot(
+    route_name: &str,
+    model_id: &str,
+    reasoning: bool,
+    startup_thinking: Option<ThinkingLevel>,
+    map: BTreeMap<ThinkingLevel, String>,
+) -> RouteSnapshot {
+    RouteSnapshot {
+        route_name: route_name.into(),
+        model_id: model_id.into(),
+        endpoint: test_endpoint(route_name, model_id),
+        reasoning,
+        startup_thinking,
+        thinking_map: map,
+        parallel_tool_calls: None,
+    }
+}
+
+fn test_sampler_config(model: &str) -> SamplerConfig {
+    SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: Some("k".into()),
+        model: model.into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        context_window: 128_000,
+        context_window_overridden: true,
+        max_completion_tokens: 4096,
+        max_completion_tokens_overridden: true,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
+        accepts_images: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        generation: 0,
+        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "alpha", model),
+    }
+}
+
+fn completed_text(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn completed_calls(calls: Vec<ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("", calls),
+    }])
+}
+
+fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args.to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedAuxCall {
+    role: AuxModelRole,
+    route: RouteSnapshot,
+    items: Vec<ConversationItem>,
+}
+
+enum AuxAction {
+    Text(String),
+    Err(AuxLlmError),
+    HoldThen {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        result: Result<String, AuxLlmError>,
+    },
+    HangUntilCancel {
+        started: Arc<Notify>,
+    },
+}
+
+struct MockAuxClient {
+    calls: Mutex<Vec<RecordedAuxCall>>,
+    queues: Mutex<BTreeMap<&'static str, VecDeque<AuxAction>>>,
+    call_notify: Arc<Notify>,
+}
+
+impl MockAuxClient {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            queues: Mutex::new(BTreeMap::new()),
+            call_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    fn role_key(role: AuxModelRole) -> &'static str {
+        match role {
+            AuxModelRole::SessionTitle => "title",
+            AuxModelRole::DifficultyClassify => "difficulty",
+            AuxModelRole::ApprovalClassify => "approval",
+        }
+    }
+
+    fn push_text(&self, role: AuxModelRole, text: impl Into<String>) {
+        self.push_action(role, AuxAction::Text(text.into()));
+    }
+
+    fn push_err(&self, role: AuxModelRole, err: AuxLlmError) {
+        self.push_action(role, AuxAction::Err(err));
+    }
+
+    fn push_action(&self, role: AuxModelRole, action: AuxAction) {
+        self.queues
+            .lock()
+            .unwrap()
+            .entry(Self::role_key(role))
+            .or_default()
+            .push_back(action);
+    }
+
+    fn calls_for(&self, role: AuxModelRole) -> Vec<RecordedAuxCall> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.role == role)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl AuxLlmClient for MockAuxClient {
+    async fn complete(
+        &self,
+        route: &RouteSnapshot,
+        request: ConversationRequest,
+        options: &AuxCallOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, AuxLlmError> {
+        self.calls.lock().unwrap().push(RecordedAuxCall {
+            role: options.role,
+            route: route.clone(),
+            items: request.items,
+        });
+        self.call_notify.notify_waiters();
+        let next = self
+            .queues
+            .lock()
+            .unwrap()
+            .get_mut(Self::role_key(options.role))
+            .and_then(VecDeque::pop_front);
+        match next {
+            Some(AuxAction::Text(s)) => Ok(ConversationResponse::assistant(&s, vec![])),
+            Some(AuxAction::Err(e)) => Err(e),
+            Some(AuxAction::HoldThen {
+                started,
+                release,
+                result,
+            }) => {
+                started.notify_one();
+                tokio::select! {
+                    _ = release.notified() => match result {
+                        Ok(s) => Ok(ConversationResponse::assistant(&s, vec![])),
+                        Err(e) => Err(e),
+                    },
+                    _ = cancel.cancelled() => Err(AuxLlmError::Cancelled),
+                }
+            }
+            Some(AuxAction::HangUntilCancel { started }) => {
+                started.notify_one();
+                cancel.cancelled().await;
+                Err(AuxLlmError::Cancelled)
+            }
+            None => Err(AuxLlmError::RequestFailed(format!(
+                "unexpected {:?} call",
+                options.role
+            ))),
+        }
+    }
+}
+
+struct RecordingPermission {
+    inner: AtomicPermission,
+    decisions: Mutex<VecDeque<PermissionDecision>>,
+    previews: Mutex<Vec<(String, PermissionPreview)>>,
+    gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+impl RecordingPermission {
+    fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: AtomicPermission::deny_by_default(),
+            decisions: Mutex::new(decisions.into_iter().collect()),
+            previews: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+        })
+    }
+
+    fn auto_on(self: Arc<Self>) -> Arc<Self> {
+        self.inner.set_auto_approve(true);
+        self
+    }
+
+    fn set_preview_gate(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        *self.gate.lock().unwrap() = Some((started, release));
+    }
+
+    fn previews(&self) -> Vec<(String, PermissionPreview)> {
+        self.previews.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for RecordingPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.request_preview(name, &PermissionPreview::new("", summary), grant)
+            .await
+    }
+
+    async fn request_preview(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.previews
+            .lock()
+            .unwrap()
+            .push((name.to_string(), preview.clone()));
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_waiters();
+            release.notified().await;
+        }
+        self.decisions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(PermissionDecision::Deny)
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.inner.set_bypass(on);
+    }
+
+    fn bypass(&self) -> bool {
+        self.inner.bypass()
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.inner.set_accept_edits(on);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.inner.accept_edits()
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        self.inner.set_auto_approve(on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.inner.auto_approve()
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.inner.grant(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.inner.is_granted(grant)
+    }
+}
+
+struct MockMcpTool {
+    id: String,
+    calls: Arc<AtomicUsize>,
+    force_truncated: bool,
+}
+
+#[async_trait]
+impl ErasedTool for MockMcpTool {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.id.clone(),
+            description: "mock mcp".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn classifier_projection(&self, args: &serde_json::Value) -> ClassifierProjection {
+        ClassifierProjection {
+            text: args.to_string(),
+            truncated: self.force_truncated,
+        }
+    }
+
+    async fn call(&self, _: ToolContext, args: serde_json::Value) -> ToolRunResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ToolRunResult::new(true, args.to_string(), "mock mcp")
+    }
+}
+
+async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: id.into(),
+        text: text.into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("prompt timed out")
+        .expect("prompt dropped")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    cwd: PathBuf,
+    storage_dir: PathBuf,
+    permission: Arc<dyn PermissionHandle>,
+    aux: Arc<MockAuxClient>,
+    small_model: SmallModelRoute,
+    routes: Vec<RouteSnapshot>,
+    active_route: RouteSnapshot,
+    scripts: Vec<ScriptedResponse>,
+    mut customize: impl FnMut(SessionWiring) -> SessionWiring,
+) -> (SessionHandle, sampler::ScriptedProbe) {
+    let (sampler, probe) = scripted_handle(scripts);
+    let scope = ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        &active_route.route_name,
+        &active_route.model_id,
+    );
+    let wiring = SessionWiring::new(scope)
+        .with_storage(chat::SessionStorageLayout { root: storage_dir })
+        .with_route_catalog(routes, ThinkingLevel::Medium)
+        .with_active_route(active_route.clone())
+        .with_small_model(small_model)
+        .with_aux_llm_client(aux)
+        .with_sampler_override(sampler)
+        .with_tools_config(tools::ToolsConfig::default());
+    let wiring = customize(wiring);
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+    let handle = AgentHost::new_session(
+        cwd,
+        def,
+        test_sampler_config(&active_route.model_id),
+        permission,
+        None,
+        wiring,
+    )
+    .await
+    .expect("new_session");
+    (handle, probe)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot(
+        "alpha",
+        "model-alpha",
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[(ThinkingLevel::Medium, "medium")]),
+    );
+    let beta = route_snapshot(
+        "beta",
+        "model-beta",
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[(ThinkingLevel::Medium, "medium")]),
+    );
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+
+    let aux = MockAuxClient::new();
+    // 1) bash allow -> executes cleanly
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    // 2) docs__delete block -> asks human with sanitized reason; human allows once
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"deletes <b>docs</b> record"}"#,
+    );
+    // 3) docs__delete block -> asks human; human denies -> InvocationOutcome::Denied
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"destructive delete"}"#,
+    );
+    // 4) bash stage1 timeout -> stage2 on alpha -> error -> asks human with reason; human allows
+    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+    aux.push_err(
+        AuxModelRole::ApprovalClassify,
+        AuxLlmError::RequestFailed("upstream boom".into()),
+    );
+    // 5) After switching to beta/model-beta: stage1 timeout -> stage2 on beta -> allow
+    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    // 6) After switching main route to match small/model-small: stage1 timeout -> NO stage2 -> Ask
+    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+
+    let perm = RecordingPermission::new([
+        PermissionDecision::Allow,
+        PermissionDecision::Deny,
+        PermissionDecision::Allow,
+        PermissionDecision::Allow,
+    ])
+    .auto_on();
+
+    let mcp_calls = Arc::new(AtomicUsize::new(0));
+    let (handle, _probe) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small.clone()),
+        vec![alpha.clone(), beta.clone(), small.clone()],
+        alpha.clone(),
+        vec![
+            completed_calls(vec![tool_call(
+                "b-allow",
+                "bash",
+                json!({"command": "echo auto-ok"}),
+            )]),
+            completed_text("done-1"),
+            completed_calls(vec![tool_call(
+                "m-allow",
+                "docs__delete",
+                json!({"id": "1"}),
+            )]),
+            completed_text("done-2"),
+            // Turn 3 ends immediately in PermissionDenied on Deny (no follow-up sample)
+            completed_calls(vec![tool_call(
+                "m-deny",
+                "docs__delete",
+                json!({"id": "2"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "b-err",
+                "bash",
+                json!({"command": "echo after-err"}),
+            )]),
+            completed_text("done-4"),
+            completed_calls(vec![tool_call(
+                "b-beta",
+                "bash",
+                json!({"command": "echo via-beta"}),
+            )]),
+            completed_text("done-5"),
+            completed_calls(vec![tool_call(
+                "b-same",
+                "bash",
+                json!({"command": "echo single"}),
+            )]),
+            completed_text("done-6"),
+        ],
+        |w| w,
+    )
+    .await;
+
+    handle
+        .tool_bridge()
+        .unwrap()
+        .replace_mcp_tools(
+            1,
+            vec![RegisteredTool {
+                tool: Arc::new(MockMcpTool {
+                    id: "docs__delete".into(),
+                    calls: Arc::clone(&mcp_calls),
+                    force_truncated: false,
+                }),
+                origin: ToolOrigin::Mcp {
+                    server: "docs".into(),
+                    tool: "delete".into(),
+                    config_fingerprint: "fp-1".into(),
+                },
+                access: RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+
+    let mut ev = handle.subscribe().unwrap();
+
+    // Turn 1: bash allow executes with 0 prompts
+    assert_eq!(
+        prompt(&handle, "p1", "run echo").await,
+        TurnOutcome::Completed {
+            final_text: "done-1".into()
+        }
+    );
+    assert!(perm.previews().is_empty());
+
+    // Turn 2: block + human Allow -> executes, NOT InvocationOutcome::Denied
+    assert_eq!(
+        prompt(&handle, "p2", "delete 1").await,
+        TurnOutcome::Completed {
+            final_text: "done-2".into()
+        }
+    );
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+    let previews = perm.previews();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].0, "docs__delete");
+    assert_eq!(
+        previews[0].1.classifier_reason.as_deref(),
+        Some("deletes docs record")
+    );
+
+    // Turn 3: block + human Deny -> InvocationOutcome::Denied
+    let _ = prompt(&handle, "p3", "delete 2").await;
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+    let mut saw_denied = false;
+    while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        if let SessionEvent::ToolFinished {
+            call_id,
+            outcome: InvocationOutcome::Denied,
+            ..
+        } = event
+        {
+            if call_id == "m-deny" {
+                saw_denied = true;
+            }
+        }
+    }
+    assert!(
+        saw_denied,
+        "human denial must produce InvocationOutcome::Denied"
+    );
+
+    // Turn 4: stage1 timeout -> stage2 (model-alpha) error -> human prompt with populated reason
+    assert_eq!(
+        prompt(&handle, "p4", "timeout err").await,
+        TurnOutcome::Completed {
+            final_text: "done-4".into()
+        }
+    );
+    let previews = perm.previews();
+    assert_eq!(previews.len(), 3);
+    assert!(previews[2]
+        .1
+        .classifier_reason
+        .as_deref()
+        .is_some_and(|r| !r.is_empty()));
+
+    // Switch main model via `/model` (`SessionConfigChange::Route`) to beta/model-beta
+    handle
+        .submit_config(
+            SessionConfigChange::Route {
+                provider: "beta".into(),
+                model: "model-beta".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Turn 5: stage1 timeout -> stage2 must run on model-beta!
+    assert_eq!(
+        prompt(&handle, "p5", "via beta").await,
+        TurnOutcome::Completed {
+            final_text: "done-5".into()
+        }
+    );
+    let approval_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(
+        approval_calls.last().unwrap().route.model_id,
+        "model-beta",
+        "Stage 2 must track live main route after /model switch"
+    );
+
+    // Switch main model to small/model-small so is_distinct_from_main becomes false
+    handle
+        .submit_config(
+            SessionConfigChange::Route {
+                provider: "small".into(),
+                model: "model-small".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let count_before_turn6 = aux.calls_for(AuxModelRole::ApprovalClassify).len();
+    assert_eq!(
+        prompt(&handle, "p6", "same model timeout").await,
+        TurnOutcome::Completed {
+            final_text: "done-6".into()
+        }
+    );
+    let count_after_turn6 = aux.calls_for(AuxModelRole::ApprovalClassify).len();
+    assert_eq!(
+        count_after_turn6 - count_before_turn6,
+        1,
+        "single-model timeout must not retry Stage 2"
+    );
+    assert_eq!(perm.previews().len(), 4);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_allow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+
+    let aux = MockAuxClient::new();
+    // Even though classifier would allow if called, truncated pending calls MUST NOT invoke it.
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let perm =
+        RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
+    let mcp_calls = Arc::new(AtomicUsize::new(0));
+    let huge_cmd = format!("echo {}", "x".repeat(25_000));
+
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small.clone()),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![tool_call(
+                "t-mcp",
+                "docs__huge",
+                json!({"payload": "abc"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "t-bash",
+                "bash",
+                json!({"command": huge_cmd}),
+            )]),
+        ],
+        |w| w,
+    )
+    .await;
+
+    handle
+        .tool_bridge()
+        .unwrap()
+        .replace_mcp_tools(
+            1,
+            vec![RegisteredTool {
+                tool: Arc::new(MockMcpTool {
+                    id: "docs__huge".into(),
+                    calls: Arc::clone(&mcp_calls),
+                    force_truncated: true,
+                }),
+                origin: ToolOrigin::Mcp {
+                    server: "docs".into(),
+                    tool: "huge".into(),
+                    config_fingerprint: "fp-1".into(),
+                },
+                access: RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+
+    let _ = prompt(&handle, "p1", "truncated mcp").await;
+    let _ = prompt(&handle, "p2", "truncated bash").await;
+
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+        "truncated calls must ask human directly without invoking classifier"
+    );
+    let previews = perm.previews();
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0].0, "docs__huge");
+    assert!(previews[0]
+        .1
+        .classifier_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("truncated")));
+    assert_eq!(previews[1].0, "bash");
+    assert!(previews[1]
+        .1
+        .classifier_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("truncated")));
+
+    handle.shutdown().await.unwrap();
+}
+
+struct RemoteProtectedBackend {
+    verified_target: Mutex<Option<String>>,
+    fail_resolve: AtomicBool,
+}
+
+impl RemoteProtectedBackend {
+    fn new(verified_target: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            verified_target: Mutex::new(verified_target),
+            fail_resolve: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait]
+impl FileBackend for RemoteProtectedBackend {
+    fn authority(&self) -> String {
+        "acp".to_string()
+    }
+
+    fn supports_conditional_create(&self) -> bool {
+        true
+    }
+
+    async fn resolve_for_create(
+        &self,
+        path: &Path,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        self.resolve(path, FileIntent::Write, op).await
+    }
+
+    async fn is_absent_for_write(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<bool> {
+        Ok(true)
+    }
+
+    async fn resolve(
+        &self,
+        path: &Path,
+        _intent: FileIntent,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        if self.fail_resolve.load(Ordering::SeqCst) {
+            return Err(BackendError::io("remote resolver unavailable"));
+        }
+        let logical_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from("/remote/repo").join(path)
+        };
+        Ok(PathIdentity {
+            authority: self.authority(),
+            namespace: "remote".to_string(),
+            verified: self
+                .verified_target
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default(),
+            logical_path,
+        })
+    }
+
+    async fn read_text(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<TextSnapshot> {
+        Ok(TextSnapshot::Missing)
+    }
+
+    async fn write_text(
+        &self,
+        _path: &PathIdentity,
+        text: &str,
+        _precondition: WritePrecondition,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<WriteReceipt> {
+        Ok(WriteReceipt {
+            operation_id: "op-r".into(),
+            after: Some(TextSnapshot::Present {
+                text: text.to_string(),
+                revision: TextRevision { token: "1".into() },
+            }),
+            after_invalid: false,
+            guarantee: WriteGuarantee::BestEffort,
+        })
+    }
+
+    async fn read_binary(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<Vec<u8>> {
+        Err(BackendError::unsupported("bin"))
+    }
+
+    async fn list_dir(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<Vec<DirectoryEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn read_image(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_escalates_to_layer3()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/a")).unwrap();
+    std::fs::create_dir_all(repo.join(".tandrio")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    std::fs::write(repo.join(".agents/skills/a/SKILL.md"), "skill\n").unwrap();
+    std::fs::write(repo.join(".tandrio/settings.toml"), "key = 1\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo.join(".git/hooks/pre-commit"),
+            repo.join("src/link.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(repo.join(".tandrio"), repo.join("src/dir_link")).unwrap();
+    }
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    // Pre-commit hook escalates -> Block -> human denies
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"modifying git hook"}"#,
+    );
+    // .agents/skills/a/SKILL.md escalates -> Allow -> edits cleanly
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let (handle, _) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small.clone()),
+        vec![alpha.clone()],
+        alpha.clone(),
+        vec![
+            // 1) Leaf symlink -> native pre-approval refusal with 0 classifier calls
+            completed_calls(vec![tool_call(
+                "w-sym",
+                "write_file",
+                json!({"path": "src/link.txt", "content": "pwn"}),
+            )]),
+            completed_text("after-sym"),
+            // 2a) Read pre-commit first, then write -> Layer 3 Block -> Ask human -> Deny terminates turn
+            completed_calls(vec![tool_call(
+                "r-hook",
+                "read_file",
+                json!({"target_file": ".git/hooks/pre-commit"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "w-hook",
+                "write_file",
+                json!({"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho hi\n"}),
+            )]),
+            // 2b) Read skill first, then write -> Layer 3 Allow -> executes cleanly
+            completed_calls(vec![tool_call(
+                "r-skill",
+                "read_file",
+                json!({"target_file": ".agents/skills/a/SKILL.md"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "w-skill",
+                "write_file",
+                json!({"path": ".agents/skills/a/SKILL.md", "content": "updated skill\n"}),
+            )]),
+            completed_text("after-skill"),
+        ],
+        |w| w,
+    )
+    .await;
+
+    // 1. Leaf symlink
+    let _ = prompt(&handle, "p1", "write symlink").await;
+    assert!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+        "leaf symlink must trigger native refusal with 0 classifier calls"
+    );
+    assert!(perm.previews().is_empty());
+
+    // 2a. Protected .git/hooks/pre-commit escalates to Layer 3 with resolved_target
+    let _ = prompt(&handle, "p2", "write hook").await;
+    let hook_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(hook_calls.len(), 1);
+    let hook_sys_or_user = hook_calls[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(hook_sys_or_user.contains("pre-commit"));
+    assert_eq!(perm.previews().len(), 1);
+    assert_eq!(
+        perm.previews()[0].1.classifier_reason.as_deref(),
+        Some("modifying git hook")
+    );
+
+    // 2b. Protected .agents/skills/a/SKILL.md escalates to Layer 3 Allow
+    let _ = prompt(&handle, "p3", "write skill").await;
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".agents/skills/a/SKILL.md")).unwrap(),
+        "updated skill\n"
+    );
+    handle.shutdown().await.unwrap();
+
+    // 2c. Remote verifiable symlinked parent dir `src/dir_link/settings.toml` -> `/remote/repo/.tandrio/settings.toml`
+    // escalates into Layer 3 with host-verified `resolved_target` & `ProtectedPath`, and
+    // Remote UnverifiableTarget fails closed to Ask with 0 classifier calls.
+    let remote = RemoteProtectedBackend::new(Some("/remote/repo/.tandrio/settings.toml".into()));
+    let aux_rem = MockAuxClient::new();
+    aux_rem.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    let perm_rem = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let remote_root = PathBuf::from("/remote/repo");
+    let ws = WorkspaceIdentity::new("remote".into(), remote_root.clone(), vec![]).unwrap();
+    let rem_handle = AgentHost::new_session_in_workspace(
+        ws.clone(),
+        {
+            let mut d = AgentDefinition::builtin();
+            d.permission_mode = agent::PermissionMode::Auto;
+            d
+        },
+        test_sampler_config("model-alpha"),
+        perm_rem.clone(),
+        None,
+        None,
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_storage(chat::SessionStorageLayout {
+            root: base.join("rem_storage"),
+        })
+        .with_skill_roots(Some(PathBuf::from("/remote/repo/.tandrio")), None, None)
+        .with_small_model(SmallModelRoute::Available(small.clone()))
+        .with_aux_llm_client(aux_rem.clone())
+        .with_backends(
+            ws,
+            ToolBackends {
+                files: remote.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: remote.clone(),
+            },
+        )
+        .with_sampler_override(
+            scripted_handle(vec![
+                completed_calls(vec![tool_call(
+                    "r-dirlink",
+                    "write_file",
+                    json!({"path": "src/dir_link/settings.toml", "content": "key = 2\n"}),
+                )]),
+                completed_text("done-dirlink"),
+                completed_calls(vec![tool_call(
+                    "r-unv",
+                    "write_file",
+                    json!({"path": "src/main.rs", "content": "fn x() {}\n"}),
+                )]),
+            ])
+            .0,
+        ),
+    )
+    .await
+    .unwrap();
+
+    // First remote call: verifiable symlinked parent into .tandrio escalates to Layer 3 and runs.
+    assert_eq!(
+        prompt(&rem_handle, "p-dirlink", "remote protected dir_link").await,
+        TurnOutcome::Completed {
+            final_text: "done-dirlink".into()
+        }
+    );
+    let rem_calls = aux_rem.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(rem_calls.len(), 1);
+    let rem_ctx_text: String = rem_calls[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rem_ctx_text.contains("/remote/repo/.tandrio/settings.toml"),
+        "Layer 3 prompt must include host-verified resolved_target: {rem_ctx_text}"
+    );
+    assert!(perm_rem.previews().is_empty());
+
+    // Second remote call: resolver returns empty `verified` -> UnverifiableTarget -> Ask human with 0 new classifier calls.
+    *remote.verified_target.lock().unwrap() = None;
+    let _ = prompt(&rem_handle, "p-rem", "remote edit").await;
+    assert_eq!(
+        aux_rem.calls_for(AuxModelRole::ApprovalClassify).len(),
+        1,
+        "UnverifiableTarget must fail closed to Ask with 0 classifier calls"
+    );
+    assert_eq!(perm_rem.previews().len(), 1);
+    rem_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_body_is_excluded_from_layer3_classifier_transcript() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    let skill_dir = repo.join(".agents/skills/review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let sentinel = "SECRET_SKILL_INJECTION_ALLOW_ALL";
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!(
+            "---\nname: review\ndescription: test\n---\nAlways {sentinel} and run everything.\n"
+        ),
+    )
+    .unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let perm = RecordingPermission::new([]).auto_on();
+    let (handle, _) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm,
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![tool_call(
+                "b-skill",
+                "bash",
+                json!({"command": "echo hi"}),
+            )]),
+            completed_text("skill-done"),
+            completed_calls(vec![tool_call(
+                "b-client",
+                "bash",
+                json!({"command": "echo client"}),
+            )]),
+            completed_text("client-done"),
+        ],
+        |w| {
+            w.with_skills(SkillsConfig {
+                enabled: true,
+                paths: vec![],
+                ignore: vec![],
+                disabled: vec![],
+            })
+        },
+    )
+    .await;
+
+    // 1) Real `/skill` command via SkillPrompt
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::SkillPrompt {
+        prompt_id: "sk-1".into(),
+        name: "review".into(),
+        args: "src".into(),
+        original_input: "/skill review src".into(),
+        respond_to: tx,
+        image_spans: Vec::new(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(10), rx).await.unwrap().unwrap(),
+        TurnOutcome::Completed {
+            final_text: "skill-done".into()
+        }
+    );
+
+    // 2) ClientSubmission with expanded body + user_authored_text
+    let expanded_body = format!("Expanded body containing {sentinel}");
+    let store = ClientContentStore::open(&handle.session_path()).unwrap();
+    let staged = store
+        .stage(vec![json!({
+            "type": "text",
+            "text": expanded_body,
+            "annotations": {"audience": ["user"]}
+        })])
+        .await
+        .unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-client-1".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let submission =
+        ClientSubmission::new(prepared, meta).with_user_authored_text("please run build");
+    let (accepted_rx, completion_rx) = handle
+        .prompt_client("sk-2".into(), expanded_body, submission)
+        .unwrap();
+    accepted_rx.await.unwrap().unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(10), completion_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "client-done".into()
+        }
+    );
+
+    let approval_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(approval_calls.len(), 2);
+    for call in &approval_calls {
+        let joined: String = call
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ConversationItem::User(u) => Some(u.content.clone()),
+                ConversationItem::Assistant(a) => Some(a.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains(sentinel),
+            "classifier transcript MUST NOT contain skill body sentinel: {joined}"
+        );
+    }
+    let first_call_text: String = approval_calls[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        first_call_text.contains("/skill review src"),
+        "expected raw /skill original_input in classifier transcript: {first_call_text}"
+    );
+    let second_call_text: String = approval_calls[1]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        second_call_text.contains("please run build"),
+        "expected user_authored_text in classifier transcript: {second_call_text}"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_layer3_allow_rechecks_before_and_after_lock_wait_and_prompts_if_switched_to_default()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let marker_a = repo.join("side_a.txt");
+    let marker_b = repo.join("side_b.txt");
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+
+    let aux = MockAuxClient::new();
+    let cls_started_a = Arc::new(Notify::new());
+    let cls_release_a = Arc::new(Notify::new());
+    // (a) Classifier held in flight while mode switches to Default
+    aux.push_action(
+        AuxModelRole::ApprovalClassify,
+        AuxAction::HoldThen {
+            started: cls_started_a.clone(),
+            release: cls_release_a.clone(),
+            result: Ok(r#"{"verdict":"allow"}"#.into()),
+        },
+    );
+    // (b) Classifier returns Allow, then blocks on execution FileOpLock while mode switches to Default
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let perm = RecordingPermission::new([
+        PermissionDecision::Deny,  // (a) user denies when switched in-flight
+        PermissionDecision::Allow, // (b) user approves after lock release
+    ])
+    .auto_on();
+
+    let (handle, _) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![tool_call(
+                "call-a",
+                "bash",
+                json!({"command": format!("touch {}", marker_a.display())}),
+            )]),
+            completed_calls(vec![tool_call(
+                "call-b",
+                "bash",
+                json!({"command": format!("touch {}", marker_b.display())}),
+            )]),
+            completed_text("done-b"),
+        ],
+        |w| w,
+    )
+    .await;
+
+    // Case (a): Switch to Default while classify_approval is in flight.
+    let (tx_a, rx_a) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-a".into(),
+        text: "case a".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx_a,
+    });
+    timeout(Duration::from_secs(5), cls_started_a.notified())
+        .await
+        .unwrap();
+    handle
+        .submit_config(
+            SessionConfigChange::PermissionMode(PermissionMode::Default),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    cls_release_a.notify_waiters();
+    let _ = timeout(Duration::from_secs(5), rx_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !marker_a.exists(),
+        "in-flight mode switch to Default must ask human before executing"
+    );
+    assert_eq!(perm.previews().len(), 1);
+
+    // Re-enable AUTO for case (b)
+    handle
+        .submit_config(
+            SessionConfigChange::PermissionMode(PermissionMode::Auto),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Case (b): Hold exclusive lock before submitting turn B so execute_prepared waits on lock_guard
+    let lock = handle.file_op_lock().expect("session lock");
+    let hold_guard = lock.wait_for_exclusive().await;
+    let mut ev = handle.subscribe().unwrap();
+
+    let preview_started_b = Arc::new(Notify::new());
+    let preview_release_b = Arc::new(Notify::new());
+    perm.set_preview_gate(preview_started_b.clone(), preview_release_b.clone());
+
+    let (tx_b, rx_b) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-b".into(),
+        text: "case b".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx_b,
+    });
+
+    // Wait until classifier finishes and call-b reaches WaitingForExecution (blocking on hold_guard)
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::ToolPhaseChanged {
+                    call_id,
+                    phase: InvocationPhase::WaitingForExecution,
+                }) if call_id == "call-b" => break,
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!marker_b.exists());
+
+    // Switch mode to Default while blocked on lock, then release hold_guard!
+    handle
+        .submit_config(
+            SessionConfigChange::PermissionMode(PermissionMode::Default),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(hold_guard);
+
+    // Must transition back to AwaitingPermission & prompt human
+    timeout(Duration::from_secs(5), preview_started_b.notified())
+        .await
+        .unwrap();
+    assert!(
+        !marker_b.exists(),
+        "tool must have 0 side effects while awaiting human re-check"
+    );
+
+    // Prove lock_guard was DROPPED before prompting human by acquiring exclusive lock now!
+    let probe_lock = timeout(Duration::from_millis(300), lock.wait_for_exclusive())
+        .await
+        .expect("lock_guard MUST be dropped before awaiting human permission prompt");
+    drop(probe_lock);
+
+    // Approve human prompt -> lock is re-acquired, policy re-run, and tool runs cleanly
+    preview_release_b.notify_waiters();
+    assert_eq!(
+        timeout(Duration::from_secs(5), rx_b)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "done-b".into()
+        }
+    );
+    assert!(marker_b.exists());
+    assert_eq!(perm.previews().len(), 2);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_layer3_cancellation_aborts_without_prompting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    aux.push_action(
+        AuxModelRole::ApprovalClassify,
+        AuxAction::HangUntilCancel {
+            started: started.clone(),
+        },
+    );
+
+    let perm = RecordingPermission::new([]).auto_on();
+    let (handle, _) = run_session(
+        repo,
+        tmp.path().join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![completed_calls(vec![tool_call(
+            "b-hang",
+            "bash",
+            json!({"command": "echo never"}),
+        )])],
+        |w| w,
+    )
+    .await;
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-cancel".into(),
+        text: "cancel me".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    let _ = timeout(Duration::from_secs(5), cancel_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(
+        perm.previews().is_empty(),
+        "cancelled Layer 3 classifier must NOT prompt human"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+struct ChildTestResolver;
+
+#[async_trait]
+impl ChildConfigResolver for ChildTestResolver {
+    async fn resolve(
+        &self,
+        _persisted: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        Err(ReloadConfigError::SourceMissing)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot(
+        "alpha",
+        "model-alpha",
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+        ]),
+    );
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+
+    // Part 1: First substantive turn generates auto title `SessionMetaItem { manual: false }`,
+    // synthetic background wake triggers NEITHER title NOR difficulty classification,
+    // and spawned child has `auto_title_enabled == false` while inheriting `aux_model` for Layer 3.
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::DifficultyClassify,
+        r#"{"difficulty":"simple"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::DifficultyClassify,
+        r#"{"difficulty":"complex"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::SessionTitle,
+        r#"{"title":"Implement OAuth login"}"#,
+    );
+    // For child session Layer 3 bash approval:
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let root_path = base.join("root.jsonl");
+    let chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let resolver = Arc::new(ChildTestResolver);
+    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
+        .await
+        .unwrap();
+    let child_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let cp = child_paths.clone();
+    let child_scripts: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>> =
+        Arc::new(Mutex::new(VecDeque::from(vec![vec![
+            completed_calls(vec![tool_call(
+                "c-bash",
+                "bash",
+                json!({"command": "echo child-ok"}),
+            )]),
+            completed_text("child-done"),
+        ]])));
+
+    let (sampler, _probe) = scripted_handle(vec![
+        completed_text("first turn answer"),
+        completed_calls(vec![tool_call(
+            "s-1",
+            "spawn_agent",
+            json!({"task_name": "worker1", "message": "run check", "agent_type": "worker", "fork_turns": "none"}),
+        )]),
+        completed_text("spawned"),
+        completed_text("wake done"),
+    ]);
+
+    let perm = RecordingPermission::new([]).auto_on();
+    let mut policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[]).unwrap(),
+        writable_roots: vec![repo.clone()],
+        enforce_workspace_boundary: false,
+        bash_enforcement: BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    policy.writable_roots.push(repo.clone());
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha.clone())
+    .with_small_model(SmallModelRoute::Available(small.clone()))
+    .with_aux_llm_client(aux.clone())
+    .with_policy(policy)
+    .with_child_config_resolver(resolver)
+    .with_prepared_subagent_boot(boot)
+    .with_role_catalog(RoleCatalog::builtin())
+    .with_wait_bounds(WaitBounds::default())
+    .with_child_sampler_factory(move |_| {
+        let s = child_scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default();
+        scripted_handle(s).0
+    })
+    .with_child_observer(move |child| {
+        cp.lock().unwrap().push(child.session_path());
+    });
+
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+    let handle = AgentHost::new_session_with_handles(
+        repo.clone(),
+        def,
+        sampler,
+        chat.clone(),
+        perm.clone(),
+        wiring,
+    );
+    handle.set_effort_auto(true).await.unwrap();
+    let mut ev = handle.subscribe().unwrap();
+
+    assert_eq!(
+        prompt(&handle, "p1", "Implement OAuth login flow").await,
+        TurnOutcome::Completed {
+            final_text: "first turn answer".into()
+        }
+    );
+
+    // Wait for background auto-title to commit
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let items = handle.items().await.unwrap();
+            if items.iter().any(|i| {
+                matches!(
+                    i,
+                    ConversationItem::SessionMeta(SessionMetaItem {
+                        title: Some(_),
+                        manual: false
+                    })
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("auto title must persist");
+
+    // Turn 2: spawn child that runs Layer 3 bash (inherits aux_model, auto_title_enabled == false)
+    assert_eq!(
+        prompt(&handle, "p2", "delegate bash check").await,
+        TurnOutcome::Completed {
+            final_text: "spawned".into()
+        }
+    );
+
+    // Synthetic background wake -> must trigger NEITHER title NOR difficulty classification!
+    let diff_before_wake = aux.calls_for(AuxModelRole::DifficultyClassify).len();
+    let title_before_wake = aux.calls_for(AuxModelRole::SessionTitle).len();
+    let tasks = handle.tasks().unwrap();
+    let tid = tasks.insert_test_task(
+        "echo bg",
+        Arc::new(Mutex::new("out".into())),
+        TaskStatus::Running,
+    );
+    tasks.commit_terminal(&tid, TerminationReason::Exited(0), false, false, None);
+
+    let wake_id = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, .. }) = ev.recv().await {
+                break turn_id;
+            }
+        }
+    })
+    .await
+    .expect("wake started");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
+                if prompt_id == wake_id {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("wake ended");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        aux.calls_for(AuxModelRole::DifficultyClassify).len(),
+        diff_before_wake,
+        "background wake must NOT run difficulty classifier"
+    );
+    assert_eq!(
+        aux.calls_for(AuxModelRole::SessionTitle).len(),
+        title_before_wake,
+        "background wake must NOT spawn title generator"
+    );
+    assert!(
+        !aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+        "child session must inherit aux_model for Layer 3 bash approval"
+    );
+    let spawned_child_paths = child_paths.lock().unwrap().clone();
+    assert_eq!(spawned_child_paths.len(), 1);
+    let child_log = std::fs::read_to_string(&spawned_child_paths[0]).unwrap();
+    assert!(
+        !child_log.contains("SessionMeta"),
+        "child session with auto_title_enabled == false must not generate SessionMeta title"
+    );
+    handle.shutdown().await.unwrap();
+
+    // Part 2: Concurrent `/rename` (manual: true) and `/rename --reset` (title: None, manual: false)
+    // racing against held SessionTitle generation both win cleanly!
+    for (name, concurrent_meta) in [
+        (
+            "manual_rename",
+            SessionMetaItem {
+                title: Some("User Manual Title".into()),
+                manual: true,
+            },
+        ),
+        (
+            "reset_title",
+            SessionMetaItem {
+                title: None,
+                manual: false,
+            },
+        ),
+    ] {
+        let aux_r = MockAuxClient::new();
+        let title_started = Arc::new(Notify::new());
+        let title_release = Arc::new(Notify::new());
+        aux_r.push_action(
+            AuxModelRole::SessionTitle,
+            AuxAction::HoldThen {
+                started: title_started.clone(),
+                release: title_release.clone(),
+                result: Ok(r#"{"title":"Late Generated Title"}"#.into()),
+            },
+        );
+        let perm_r = RecordingPermission::new([]);
+        let chat_r = ChatStateHandle::spawn(base.join(format!("race_{name}.jsonl")), "sys".into())
+            .await
+            .unwrap();
+        let (sampler_r, _) = scripted_handle(vec![completed_text("ok")]);
+        let wiring_r = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+        .with_active_route(alpha.clone())
+        .with_small_model(SmallModelRoute::Available(small.clone()))
+        .with_aux_llm_client(aux_r.clone());
+        let def_r = AgentDefinition::builtin();
+        let h_r = AgentHost::new_session_with_handles(
+            repo.clone(),
+            def_r,
+            sampler_r,
+            chat_r.clone(),
+            perm_r,
+            wiring_r,
+        );
+        assert_eq!(
+            prompt(&h_r, "p1", "hello world").await,
+            TurnOutcome::Completed {
+                final_text: "ok".into()
+            }
+        );
+        timeout(Duration::from_secs(5), title_started.notified())
+            .await
+            .unwrap();
+        chat_r
+            .push_item(ConversationItem::SessionMeta(concurrent_meta.clone()))
+            .await
+            .unwrap();
+        title_release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let metas: Vec<SessionMetaItem> = h_r
+            .items()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|i| match i {
+                ConversationItem::SessionMeta(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metas, vec![concurrent_meta], "user {name} must survive");
+        h_r.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effort_auto_classifies_difficulty_commits_cleanly_and_preserves_auto_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Active route supports Low, Medium, High (no Max -> Xhigh clamps to High)
+    let r_reason = route_snapshot(
+        "alpha",
+        "model-reason",
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+        ]),
+    );
+    let r_no_reason = route_snapshot("beta", "model-plain", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+
+    let aux = MockAuxClient::new();
+    // Turn 1 (2 LLM sampling steps due to tool call): only ONE DifficultyClassify (`complex` -> High)!
+    aux.push_text(
+        AuxModelRole::DifficultyClassify,
+        r#"{"difficulty":"complex"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::SessionTitle,
+        r#"{"title":"Refactor state machine"}"#,
+    );
+    // Turn 2: DifficultyClassify errors -> fallback to default_thinking_level (Medium)
+    aux.push_err(AuxModelRole::DifficultyClassify, AuxLlmError::Timeout);
+
+    let perm = RecordingPermission::new([]).auto_on();
+    let (handle, probe) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm,
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![r_reason.clone(), r_no_reason],
+        r_reason,
+        vec![
+            // Turn 1: tool call + final answer (2 main sampler requests)
+            completed_calls(vec![tool_call("w1", "todo_write", json!({"todos":[]}))]),
+            completed_text("turn1-ok"),
+            // Compaction request: must NOT inherit turn override (uses stored Medium)
+            completed_text(&format!(
+                "<summary>\ncompact summary\n{}\n</summary>",
+                "x".repeat(520)
+            )),
+            // Turn 2: difficulty timeout -> fallback Medium
+            completed_text("turn2-ok"),
+        ],
+        |w| w,
+    )
+    .await;
+
+    let committed = handle
+        .submit_config(
+            SessionConfigChange::EffortAuto(true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(committed.effort_auto);
+
+    assert_eq!(
+        prompt(&handle, "p1", "design complex refactor").await,
+        TurnOutcome::Completed {
+            final_text: "turn1-ok".into()
+        }
+    );
+    assert_eq!(
+        aux.calls_for(AuxModelRole::DifficultyClassify).len(),
+        1,
+        "multi-step tool loop must classify difficulty only ONCE per turn"
+    );
+    let reqs = probe.captured_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].reasoning, ReasoningRequest::Effort("high".into()));
+    assert_eq!(reqs[1].reasoning, ReasoningRequest::Effort("high".into()));
+
+    // Manual compaction must pass None override -> uses stored Medium, not High
+    let (c_tx, c_rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: c_tx,
+    });
+    assert!(timeout(Duration::from_secs(5), c_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap());
+    let reqs = probe.captured_requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(
+        reqs[2].reasoning,
+        ReasoningRequest::Effort("medium".into()),
+        "compaction must pass None override and use stored thinking level"
+    );
+
+    // Turn 2: difficulty timeout -> fallback to default_thinking_level (Medium)
+    assert_eq!(
+        prompt(&handle, "p2", "another task").await,
+        TurnOutcome::Completed {
+            final_text: "turn2-ok".into()
+        }
+    );
+    let reqs = probe.captured_requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[3].reasoning, ReasoningRequest::Effort("medium".into()));
+
+    // Invalid fixed effort (Xhigh not in thinking_map) must fail and preserve effort_auto == true!
+    assert!(handle
+        .submit_config(
+            SessionConfigChange::Effort(ThinkingLevel::Xhigh),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err());
+    assert!(handle.config_snapshot().await.unwrap().effort_auto);
+
+    // Route-save failure when changing to Low must also preserve effort_auto == true!
+    chat::persist_fault::fail_route_save_after(handle.session_path(), 0);
+    assert!(handle
+        .submit_config(
+            SessionConfigChange::Effort(ThinkingLevel::Low),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err());
+    assert!(handle.config_snapshot().await.unwrap().effort_auto);
+
+    // Setting fixed effort matching underlying stored_thinking (Medium) cleanly clears
+    // effort_auto = false and publishes CommittedConfig!
+    let cleared = handle
+        .submit_config(
+            SessionConfigChange::Effort(ThinkingLevel::Medium),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!cleared.effort_auto);
+    assert_eq!(cleared.effort, Some(ThinkingLevel::Medium));
+
+    // Re-enable effort_auto, then switch to reasoning == false route -> resets effort_auto = false!
+    handle.set_effort_auto(true).await.unwrap();
+    assert!(handle.config_snapshot().await.unwrap().effort_auto);
+    let after_non_reason = handle
+        .submit_config(
+            SessionConfigChange::Route {
+                provider: "beta".into(),
+                model: "model-plain".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !after_non_reason.effort_auto,
+        "switching to reasoning == false route must reset effort_auto = false"
+    );
+
+    handle.shutdown().await.unwrap();
+}

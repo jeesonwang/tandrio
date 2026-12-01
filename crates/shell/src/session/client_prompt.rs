@@ -11,6 +11,7 @@ pub struct ClientSubmission {
     prepared: PreparedContent,
     meta: ClientMessageMeta,
     turn_cancel: Option<tokio_util::sync::CancellationToken>,
+    user_authored_text: Option<String>,
 }
 
 impl ClientSubmission {
@@ -19,7 +20,14 @@ impl ClientSubmission {
             prepared,
             meta,
             turn_cancel: None,
+            user_authored_text: None,
         }
+    }
+
+    /// Carry the original user-authored prompt text (pre-skill expansion) for auxiliary models.
+    pub fn with_user_authored_text(mut self, text: impl Into<String>) -> Self {
+        self.user_authored_text = Some(text.into());
+        self
     }
 
     /// Carry the original client turn cancellation through queued actor work.
@@ -41,8 +49,10 @@ impl ClientSubmission {
         self.prepared.content_ref()
     }
 
-    pub(crate) fn into_parts(self) -> (PreparedContent, ClientMessageMeta) {
-        (self.prepared, self.meta)
+    pub(crate) fn into_parts_with_authored(
+        self,
+    ) -> (PreparedContent, ClientMessageMeta, Option<String>) {
+        (self.prepared, self.meta, self.user_authored_text)
     }
 
     pub fn reclaim(self) {
@@ -78,7 +88,7 @@ mod budget_tests {
         let budget = protocol::ContentBudget::new(10, 1000);
         let submission = ClientSubmission::new(prepared, meta)
             .with_content_reservation(budget.try_reserve(1, 100).unwrap());
-        let (prepared, meta) = submission.into_parts();
+        let (prepared, meta, user_authored_text) = submission.into_parts_with_authored();
         let pause = chat::client_insert_fault::arm_prefix_pause(&path);
         let writer = chat.clone();
         let append = tokio::spawn(async move {
@@ -92,7 +102,7 @@ mod budget_tests {
                         created_at: None,
                         interjection: false,
                         client_message: None,
-                        user_authored_text: None,
+                        user_authored_text,
                     },
                     prepared,
                     meta,

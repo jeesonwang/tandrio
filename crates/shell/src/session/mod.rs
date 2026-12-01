@@ -478,6 +478,10 @@ pub struct TurnCtx {
     pub repo_root: Option<std::path::PathBuf>,
     /// Whether automatic session titling is enabled for this session (`true` for root, `false` for child).
     pub auto_title_enabled: bool,
+    /// Shared auxiliary-model router for Layer 3 approval, auto-title, and difficulty classification.
+    pub aux_model: Arc<crate::aux_model::AuxModelRouter>,
+    /// Shared `/effort auto` toggle (`AtomicBool` because `TurnCtx` is cloned across turns).
+    pub effort_auto: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct RunningTurn {
@@ -536,6 +540,14 @@ impl TurnCtx {
 
     pub fn idle_current_turn_id() -> Arc<Mutex<Option<String>>> {
         Arc::new(Mutex::new(None))
+    }
+
+    pub fn idle_aux_model() -> Arc<crate::aux_model::AuxModelRouter> {
+        Arc::new(crate::aux_model::AuxModelRouter::unavailable_stub())
+    }
+
+    pub fn idle_effort_auto() -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
     }
 
     pub fn effective_policy(&self) -> SessionPolicy {

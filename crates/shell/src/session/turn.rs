@@ -624,11 +624,13 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
 pub(crate) fn stamp_reasoning(
     request: &mut protocol::RequestBuilder,
     ctx: &TurnCtx,
+    thinking_override: Option<ThinkingLevel>,
 ) -> Result<(), protocol::BudgetExceeded> {
     if !ctx.reasoning {
         return request.set_reasoning(&ReasoningRequest::Omit);
     }
-    let level = *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner());
+    let level =
+        thinking_override.or_else(|| *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner()));
     let Some(level) = level else {
         return request.set_reasoning(&ReasoningRequest::Omit);
     };
@@ -640,6 +642,100 @@ pub(crate) fn stamp_reasoning(
     } else {
         request.set_reasoning_effort(effort, ctx.provider_scope.backend == ApiBackend::Messages)
     }
+}
+
+async fn resolve_turn_thinking_override(
+    ctx: &TurnCtx,
+    prompt_index: Option<u64>,
+    prompt_text_fallback: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Option<ThinkingLevel>, TurnOutcome> {
+    if !ctx.reasoning || !ctx.effort_auto.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let supported: Vec<ThinkingLevel> = ctx.thinking_map.keys().copied().collect();
+    let fallback = protocol::clamp_thinking_level(ctx.default_thinking_level, &supported);
+    let difficulty_prompt = if let Some(text) = prompt_text_fallback {
+        Some(text)
+    } else if let Some(idx) = prompt_index {
+        let items = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TurnOutcome::Cancelled),
+            res = ctx.chat.items() => res.ok(),
+        };
+        if cancel.is_cancelled() {
+            return Err(TurnOutcome::Cancelled);
+        }
+        items.and_then(|snap| {
+            snap.iter().rev().find_map(|item| match item {
+                ConversationItem::User(u) if u.prompt_index == Some(idx) => {
+                    crate::aux_model::extract_user_text_source(u)
+                }
+                _ => None,
+            })
+        })
+    } else {
+        None
+    };
+    let Some(prompt_text) = difficulty_prompt else {
+        return Ok(fallback);
+    };
+    let classified = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(TurnOutcome::Cancelled),
+        res = crate::aux_model::classify_difficulty(&ctx.aux_model, &prompt_text, cancel) => res,
+    };
+    if cancel.is_cancelled() {
+        return Err(TurnOutcome::Cancelled);
+    }
+    Ok(match classified {
+        Some(diff) => {
+            protocol::clamp_thinking_level(diff.to_thinking_level(), &supported).or(fallback)
+        }
+        None => fallback,
+    })
+}
+
+async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
+    if !ctx.auto_title_enabled {
+        return;
+    }
+    if matches!(
+        ctx.aux_model.small_model(),
+        crate::aux_model::SmallModelRoute::UnavailableInConnection { .. }
+    ) {
+        return;
+    }
+    let Ok(snapshot) = ctx.chat.items().await else {
+        return;
+    };
+    let mut meta_count = 0usize;
+    let mut has_blocking_meta = false;
+    for item in snapshot.iter() {
+        if let ConversationItem::SessionMeta(meta) = item {
+            meta_count += 1;
+            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                has_blocking_meta = true;
+            }
+        }
+    }
+    if has_blocking_meta
+        || crate::aux_model::title::build_title_conversation_excerpt(&snapshot).is_none()
+    {
+        return;
+    }
+    let owned_items: Vec<ConversationItem> = snapshot.to_vec();
+    drop(snapshot);
+    let aux = Arc::clone(&ctx.aux_model);
+    let chat = ctx.chat.clone();
+    let cancel = CancellationToken::new();
+    tokio::spawn(async move {
+        if let Some(title) =
+            crate::aux_model::generate_session_title(&aux, &owned_items, &cancel).await
+        {
+            let _ = chat.push_auto_title_if_unset(title, meta_count).await;
+        }
+    });
 }
 
 pub(crate) fn stamp_parallel_tool_calls(request: &mut protocol::RequestBuilder, ctx: &TurnCtx) {
@@ -784,6 +880,32 @@ pub(crate) async fn process_conversation_turn(
     target: TurnKey,
     sampling: Option<SamplingPermit>,
 ) -> TurnOutcome {
+    let is_background_wake = input.is_background_wake;
+    let outcome = process_conversation_turn_inner(
+        input,
+        cancel,
+        compact_cancel,
+        ctx.clone(),
+        exec,
+        target,
+        sampling,
+    )
+    .await;
+    if matches!(outcome, TurnOutcome::Completed { .. }) && !is_background_wake {
+        maybe_spawn_auto_title(&ctx).await;
+    }
+    outcome
+}
+
+async fn process_conversation_turn_inner(
+    input: PreparedTurnInput,
+    cancel: CancellationToken,
+    compact_cancel: CancellationToken,
+    ctx: TurnCtx,
+    exec: TurnExecution,
+    target: TurnKey,
+    sampling: Option<SamplingPermit>,
+) -> TurnOutcome {
     if let Err(outcome) = super::file_read_history::ensure_file_reads_restored(&ctx, &cancel).await
     {
         return outcome;
@@ -863,6 +985,39 @@ pub(crate) async fn process_conversation_turn(
     if !ctx.bridge.tasks.running_snapshots().is_empty() {
         ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
     }
+    let difficulty_prompt_in_memory = if !input.is_background_wake
+        && input.persisted_prompt_index.is_none()
+        && ctx.reasoning
+        && ctx.effort_auto.load(Ordering::Relaxed)
+    {
+        crate::aux_model::extract_user_text_parts(
+            &input.content,
+            input.skill_invocation.as_ref(),
+            None,
+        )
+    } else {
+        None
+    };
+    let turn_thinking_override = if !input.is_background_wake {
+        match resolve_turn_thinking_override(
+            &ctx,
+            if input.persisted_prompt_index.is_some() {
+                prompt_index
+            } else {
+                None
+            },
+            difficulty_prompt_in_memory,
+            &cancel,
+        )
+        .await
+        {
+            Ok(level) => level,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
+
     ctx.compact.begin_prompt();
     let attached = if !input.is_background_wake {
         let attached = attach_for_turn(&ctx, &cancel, &input.content).await;
@@ -1077,7 +1232,12 @@ pub(crate) async fn process_conversation_turn(
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
-        if stamp_reasoning(&mut req, &ctx).is_err() {
+        let effective_override = ctx
+            .effort_auto
+            .load(Ordering::Relaxed)
+            .then_some(turn_thinking_override)
+            .flatten();
+        if stamp_reasoning(&mut req, &ctx, effective_override).is_err() {
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
@@ -3535,6 +3695,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -3754,6 +3916,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent2 =
             agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
@@ -3908,6 +4072,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent3 =
             agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
@@ -4044,6 +4210,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4381,6 +4549,8 @@ mod tests {
                 protected_skill_roots: Vec::new(),
                 repo_root: None,
                 auto_title_enabled: false,
+                aux_model: super::TurnCtx::idle_aux_model(),
+                effort_auto: super::TurnCtx::idle_effort_auto(),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -4567,6 +4737,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4833,6 +5005,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4973,6 +5147,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())

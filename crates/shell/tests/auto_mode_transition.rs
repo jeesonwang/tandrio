@@ -529,6 +529,8 @@ async fn make_turn_ctx(
         protected_skill_roots,
         repo_root,
         auto_title_enabled: true,
+        aux_model: TurnCtx::idle_aux_model(),
+        effort_auto: TurnCtx::idle_effort_auto(),
     };
     (ctx, chat, rx)
 }

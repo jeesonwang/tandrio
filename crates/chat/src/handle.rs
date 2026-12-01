@@ -784,6 +784,22 @@ impl ChatStateHandle {
         self.push(item).await
     }
 
+    pub async fn push_auto_title_if_unset(
+        &self,
+        title: String,
+        expected_meta_count: usize,
+    ) -> ChatResult<bool> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PushAutoTitleIfUnset {
+                title,
+                expected_meta_count,
+                reply: reply_tx,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        reply_rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     /// Persist one client user item, then return its receipt.
     ///
     /// `prepared` stays armed until this call proves the user row was not
@@ -2653,5 +2669,125 @@ mod tests {
         let again = chat.image_store().expect("successful open stays cached");
         assert!(std::sync::Arc::ptr_eq(&opened, &again));
         assert!(image_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn push_auto_title_if_unset_respects_manual_rename_existing_title_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_title.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+
+        let p1 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("hello".into(), p1)
+            .await
+            .unwrap();
+
+        // Stale expected_meta_count is rejected cleanly without mutating history.
+        assert!(!chat
+            .push_auto_title_if_unset("Should Be Rejected".into(), 1)
+            .await
+            .unwrap());
+
+        // Matching expected_meta_count with no blocking SessionMeta commits once.
+        assert!(chat
+            .push_auto_title_if_unset("Initial Auto Title".into(), 0)
+            .await
+            .unwrap());
+
+        // Re-attempting with the same stale count or even updated count is rejected because
+        // a non-empty auto title already exists.
+        assert!(!chat
+            .push_auto_title_if_unset("Duplicate Auto Title".into(), 0)
+            .await
+            .unwrap());
+        assert!(!chat
+            .push_auto_title_if_unset("Overwrite Existing Auto".into(), 1)
+            .await
+            .unwrap());
+
+        // Manual rename committed concurrently causes late auto-title (stale or fresh count) to fail.
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Manual Title".into()),
+            manual: true,
+        }))
+        .await
+        .unwrap();
+        assert!(!chat
+            .push_auto_title_if_unset("Late Auto Overwrite".into(), 0)
+            .await
+            .unwrap());
+        assert!(!chat
+            .push_auto_title_if_unset("Late Auto Overwrite 2".into(), 2)
+            .await
+            .unwrap());
+
+        // Fresh session simulating `/rename --reset` committed while title generation is in flight.
+        let reset_path = dir.path().join("auto_title_reset.jsonl");
+        let reset_chat = ChatStateHandle::spawn(reset_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let r1 = reset_chat.reserve_prompt_index().await.unwrap();
+        reset_chat
+            .push_indexed_user_message("fix auth".into(), r1)
+            .await
+            .unwrap();
+        // Before `/rename --reset`, snapshot expected_meta_count == 0.
+        let snapshot_meta_count = reset_chat
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::SessionMeta(_)))
+            .count();
+        assert_eq!(snapshot_meta_count, 0);
+
+        // User runs `/rename --reset` while background generation runs.
+        reset_chat
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+            }))
+            .await
+            .unwrap();
+
+        // Late auto-title with pre-reset snapshot count MUST return Ok(false).
+        assert!(!reset_chat
+            .push_auto_title_if_unset("Stale Auto After Reset".into(), snapshot_meta_count)
+            .await
+            .unwrap());
+
+        // Whitespace-only auto title also returns Ok(false).
+        assert!(!reset_chat
+            .push_auto_title_if_unset("   ".into(), 1)
+            .await
+            .unwrap());
+
+        let items = chat.items().await.unwrap();
+        let titles: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some((meta.title.clone(), meta.manual)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                (Some("Initial Auto Title".to_string()), false),
+                (Some("Manual Title".to_string()), true),
+            ]
+        );
+
+        let reset_items = reset_chat.items().await.unwrap();
+        let reset_titles: Vec<_> = reset_items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some((meta.title.clone(), meta.manual)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reset_titles, vec![(None, false)]);
     }
 }

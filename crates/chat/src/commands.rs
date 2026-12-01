@@ -323,4 +323,9 @@ pub(crate) enum ChatCommand {
     ExcludedPromptIndexes {
         reply: oneshot::Sender<ChatResult<BTreeSet<u64>>>,
     },
+    PushAutoTitleIfUnset {
+        title: String,
+        expected_meta_count: usize,
+        reply: oneshot::Sender<ChatResult<bool>>,
+    },
 }

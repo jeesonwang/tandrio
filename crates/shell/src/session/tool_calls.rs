@@ -375,8 +375,17 @@ struct BashReadOnlyProof {
     shell_exports: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalOrigin {
+    ExplicitOrStatic,
+    AutoClassifier,
+}
+
 struct PreparedCall {
     automatic_only: bool,
+    approval_origin: ApprovalOrigin,
+    recheck_preview: Option<tools::PermissionPreview>,
+    recheck_grant: Option<tools::PermissionGrant>,
     approved_target: Option<std::path::PathBuf>,
     create_only: bool,
     reads: BatchFileReads,
@@ -709,7 +718,9 @@ async fn classify_builtin_bash_lock_key(
         shell_cwd: state_cwd.clone(),
         shell_exports: state_exports,
     };
-    if logical || !ctx.bridge.commands().is_native() || ahead_mutation == AheadMutation::FileWriteOnly
+    if logical
+        || !ctx.bridge.commands().is_native()
+        || ahead_mutation == AheadMutation::FileWriteOnly
     {
         return Some(
             if tools::is_shell_command_read_only_ast(
@@ -2541,8 +2552,69 @@ async fn await_preview_permission(
 
 enum RemoteFastPath {
     Allow,
-    Escalate,
+    Escalate {
+        escalation: tools::FastPathEscalation,
+        resolved_target: Option<std::path::PathBuf>,
+    },
+    Unverifiable {
+        reason: String,
+    },
     Terminate(Box<Preflight>),
+}
+
+enum LiveAutoCheck {
+    StillAllowed,
+    ExplicitDenied(String),
+    NeedsHumanPrompt,
+}
+
+fn check_live_auto_or_explicit_permission(
+    ctx: &TurnCtx,
+    effective_name: &str,
+    grant: Option<&tools::PermissionGrant>,
+    evaluated: &PolicyEvaluation,
+) -> LiveAutoCheck {
+    if ctx.permission.bypass() {
+        return LiveAutoCheck::StillAllowed;
+    }
+    if let Some(grant) = grant {
+        let scope = approval_scope(
+            &ctx.executor_session_id,
+            &ctx.cwd,
+            Some(ctx.executor_session_id.as_str()),
+            effective_name,
+            grant.clone(),
+        );
+        match ctx.permission.remembered_decision(&scope) {
+            Some(PermissionDecision::Deny) => {
+                return LiveAutoCheck::ExplicitDenied(
+                    "permission denied: remembered rejection".to_string(),
+                );
+            }
+            Some(PermissionDecision::Allow) => return LiveAutoCheck::StillAllowed,
+            _ => {}
+        }
+    }
+    if matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
+        return LiveAutoCheck::NeedsHumanPrompt;
+    }
+    if ctx.permission.auto_approve()
+        || matches!(evaluated.verdict, Some(PolicyVerdict::Allow))
+        || grant.is_some_and(|g| ctx.permission.is_granted(g))
+    {
+        LiveAutoCheck::StillAllowed
+    } else {
+        LiveAutoCheck::NeedsHumanPrompt
+    }
+}
+
+fn sanitize_reason_or_default(raw: &str, fallback: &str) -> String {
+    let clean = crate::aux_model::approval::sanitize_classifier_reason(raw);
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2561,7 +2633,9 @@ async fn evaluate_remote_edit_fast_path_in_preflight(
         _ => None,
     });
     let (Some(path), None) = (edit_paths.next(), edit_paths.next()) else {
-        return RemoteFastPath::Escalate;
+        return RemoteFastPath::Unverifiable {
+            reason: "edit path could not be verified".to_string(),
+        };
     };
     if cancel.is_cancelled() {
         return RemoteFastPath::Terminate(Box::new(Preflight::Cancelled));
@@ -2600,7 +2674,14 @@ async fn evaluate_remote_edit_fast_path_in_preflight(
                 .with_mcp_identity(&registered.origin, args, false),
             )));
         }
-        Err(_) => return RemoteFastPath::Escalate,
+        Err(err) => {
+            return RemoteFastPath::Unverifiable {
+                reason: sanitize_reason_or_default(
+                    &format!("remote target verification failed: {}", err.user_message()),
+                    "remote target verification failed",
+                ),
+            };
+        }
     };
     match tools::evaluate_workspace_edit_fast_path(
         &registered.origin,
@@ -2615,9 +2696,25 @@ async fn evaluate_remote_edit_fast_path_in_preflight(
         true,
     ) {
         tools::FastPathOutcome::Allow => RemoteFastPath::Allow,
-        tools::FastPathOutcome::NotApplicable | tools::FastPathOutcome::Escalate(_) => {
-            RemoteFastPath::Escalate
+        tools::FastPathOutcome::Escalate(tools::FastPathEscalation::UnverifiableTarget {
+            reason,
+            ..
+        }) => RemoteFastPath::Unverifiable {
+            reason: sanitize_reason_or_default(&reason, "remote target could not be verified"),
+        },
+        tools::FastPathOutcome::Escalate(
+            ref esc @ (tools::FastPathEscalation::ProtectedPath { ref resolved, .. }
+            | tools::FastPathEscalation::OutsideWorkspace { ref resolved, .. }),
+        ) => {
+            let resolved_target = Some(resolved.clone());
+            RemoteFastPath::Escalate {
+                escalation: esc.clone(),
+                resolved_target,
+            }
         }
+        tools::FastPathOutcome::NotApplicable => RemoteFastPath::Unverifiable {
+            reason: "remote edit target could not be classified".to_string(),
+        },
     }
 }
 
@@ -2870,44 +2967,226 @@ async fn preflight_one(
         None
     };
     let create_only = checked == Some(tools::EditPrecondition::Missing);
-    let preview =
+    let mut preview =
         permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
             .await;
     let summary = preview.summary.clone();
-    let decision = if admission.automatic(ctx, &effective_name) {
-        PermissionDecision::Allow
+    let (decision, approval_origin) = if admission.automatic(ctx, &effective_name) {
+        (PermissionDecision::Allow, ApprovalOrigin::ExplicitOrStatic)
     } else if automatic_only {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
-    } else {
-        let remote_allowed = if ctx.permission.auto_approve()
-            && !ctx.permission.bypass()
-            && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
-            && logical
-            && registered.origin == ToolOrigin::Builtin
-            && is_edit_tool(registered.tool.id())
-        {
-            match evaluate_remote_edit_fast_path_in_preflight(
-                &tool_ctx,
-                &effective_name,
-                registered,
-                args,
-                accesses,
-                create_only,
-                ctx,
-                cancel,
-            )
-            .await
-            {
-                RemoteFastPath::Allow => true,
-                RemoteFastPath::Escalate => false,
-                RemoteFastPath::Terminate(preflight) => return *preflight,
+    } else if ctx.permission.auto_approve()
+        && !ctx.permission.bypass()
+        && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+    {
+        let mut fast_allow = false;
+        let mut unverifiable_reason: Option<String> = None;
+        let mut resolved_target: Option<std::path::PathBuf> = None;
+        let mut fast_path_escalation: Option<tools::FastPathEscalation> = None;
+
+        if registered.origin == ToolOrigin::Builtin && is_edit_tool(registered.tool.id()) {
+            if logical {
+                match evaluate_remote_edit_fast_path_in_preflight(
+                    &tool_ctx,
+                    &effective_name,
+                    registered,
+                    args,
+                    accesses,
+                    create_only,
+                    ctx,
+                    cancel,
+                )
+                .await
+                {
+                    RemoteFastPath::Allow => fast_allow = true,
+                    RemoteFastPath::Escalate {
+                        escalation,
+                        resolved_target: target,
+                    } => {
+                        resolved_target = target;
+                        fast_path_escalation = Some(escalation);
+                    }
+                    RemoteFastPath::Unverifiable { reason } => {
+                        unverifiable_reason = Some(reason);
+                    }
+                    RemoteFastPath::Terminate(preflight) => return *preflight,
+                }
+            } else {
+                let verified = admission
+                    .approved_target
+                    .as_deref()
+                    .map(tools::VerifiedEditTarget::Local);
+                match tools::evaluate_workspace_edit_fast_path(
+                    &registered.origin,
+                    registered.tool.id(),
+                    accesses,
+                    verified,
+                    &ctx.cwd,
+                    ctx.repo_root.as_deref(),
+                    ctx.tandrio_home.as_deref(),
+                    &ctx.protected_skill_roots,
+                    ctx.workspace.as_ref(),
+                    false,
+                ) {
+                    tools::FastPathOutcome::Allow => fast_allow = true,
+                    tools::FastPathOutcome::Escalate(
+                        tools::FastPathEscalation::UnverifiableTarget { reason, .. },
+                    ) => {
+                        unverifiable_reason = Some(sanitize_reason_or_default(
+                            &reason,
+                            "target path could not be verified",
+                        ));
+                    }
+                    tools::FastPathOutcome::Escalate(
+                        ref esc @ (tools::FastPathEscalation::ProtectedPath { ref resolved, .. }
+                        | tools::FastPathEscalation::OutsideWorkspace {
+                            ref resolved, ..
+                        }),
+                    ) => {
+                        resolved_target = Some(resolved.clone());
+                        fast_path_escalation = Some(esc.clone());
+                    }
+                    tools::FastPathOutcome::NotApplicable => {}
+                }
             }
+        }
+
+        if fast_allow {
+            (PermissionDecision::Allow, ApprovalOrigin::ExplicitOrStatic)
+        } else if let Some(reason) = unverifiable_reason {
+            preview.classifier_reason = Some(reason);
+            (
+                await_preview_permission(
+                    ctx,
+                    cancel,
+                    display_id,
+                    &effective_name,
+                    &preview,
+                    admission.grant.clone(),
+                )
+                .await,
+                ApprovalOrigin::ExplicitOrStatic,
+            )
         } else {
-            false
-        };
-        if remote_allowed {
-            PermissionDecision::Allow
-        } else {
+            let projection = registered.tool.classifier_projection(args);
+            if projection.truncated {
+                preview.classifier_reason =
+                    Some("tool arguments truncated; manual review required".to_string());
+                (
+                    await_preview_permission(
+                        ctx,
+                        cancel,
+                        display_id,
+                        &effective_name,
+                        &preview,
+                        admission.grant.clone(),
+                    )
+                    .await,
+                    ApprovalOrigin::ExplicitOrStatic,
+                )
+            } else {
+                let verdict = {
+                    let items = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Preflight::Cancelled,
+                        res = ctx.chat.items() => res,
+                    };
+                    if cancel.is_cancelled() {
+                        return Preflight::Cancelled;
+                    }
+                    match items {
+                        Ok(items) => {
+                            let pending = crate::aux_model::PendingApprovalContext {
+                                tool_name: &effective_name,
+                                classifier_input: &projection.text,
+                                truncated: projection.truncated,
+                                resolved_target: resolved_target.as_deref(),
+                                fast_path_escalation: fast_path_escalation.as_ref(),
+                            };
+                            crate::aux_model::classify_approval(
+                                &ctx.aux_model,
+                                &items,
+                                tools,
+                                pending,
+                                cancel,
+                            )
+                            .await
+                        }
+                        Err(err) => crate::aux_model::ApprovalVerdict::Block {
+                            reason: sanitize_reason_or_default(
+                                &format!("approval classifier could not read history: {err}"),
+                                "approval classifier unavailable",
+                            ),
+                            unavailable: true,
+                            stage: crate::aux_model::ClassifierStage::Small,
+                        },
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return Preflight::Cancelled;
+                }
+                match verdict {
+                    crate::aux_model::ApprovalVerdict::Allow => {
+                        match check_live_auto_or_explicit_permission(
+                            ctx,
+                            &effective_name,
+                            admission.grant.as_ref(),
+                            &admission.evaluated,
+                        ) {
+                            LiveAutoCheck::StillAllowed => {
+                                (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
+                            }
+                            LiveAutoCheck::ExplicitDenied(reason) => {
+                                return Preflight::Ready(
+                                    ExecutedCall::terminal(
+                                        &effective_name,
+                                        InvocationOutcome::Denied,
+                                        reason,
+                                    )
+                                    .with_mcp_identity(
+                                        &registered.origin,
+                                        args,
+                                        false,
+                                    ),
+                                );
+                            }
+                            LiveAutoCheck::NeedsHumanPrompt => (
+                                await_preview_permission(
+                                    ctx,
+                                    cancel,
+                                    display_id,
+                                    &effective_name,
+                                    &preview,
+                                    admission.grant.clone(),
+                                )
+                                .await,
+                                ApprovalOrigin::ExplicitOrStatic,
+                            ),
+                        }
+                    }
+                    crate::aux_model::ApprovalVerdict::Block { reason, .. } => {
+                        let clean = sanitize_reason_or_default(&reason, "");
+                        if !clean.is_empty() {
+                            preview.classifier_reason = Some(clean);
+                        }
+                        (
+                            await_preview_permission(
+                                ctx,
+                                cancel,
+                                display_id,
+                                &effective_name,
+                                &preview,
+                                admission.grant.clone(),
+                            )
+                            .await,
+                            ApprovalOrigin::ExplicitOrStatic,
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        (
             await_preview_permission(
                 ctx,
                 cancel,
@@ -2916,8 +3195,9 @@ async fn preflight_one(
                 &preview,
                 admission.grant.clone(),
             )
-            .await
-        }
+            .await,
+            ApprovalOrigin::ExplicitOrStatic,
+        )
     };
 
     let CallAdmission {
@@ -2935,20 +3215,15 @@ async fn preflight_one(
     match decision {
         PermissionDecision::Allow | PermissionDecision::AllowSession => {
             if matches!(decision, PermissionDecision::AllowSession) {
-                if let Some(g) = grant {
+                if let Some(g) = grant.clone() {
                     ctx.permission.grant(g);
                 }
             }
             let (lock_key, bash_readonly_proof) =
                 if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
-                    let Some(classified) = classify_builtin_bash_lock_key(
-                        ctx,
-                        &args,
-                        logical,
-                        ahead_mutation,
-                        cancel,
-                    )
-                    .await
+                    let Some(classified) =
+                        classify_builtin_bash_lock_key(ctx, &args, logical, ahead_mutation, cancel)
+                            .await
                     else {
                         return Preflight::Cancelled;
                     };
@@ -2959,8 +3234,17 @@ async fn preflight_one(
                         None,
                     )
                 };
+            let (recheck_preview, recheck_grant) =
+                if approval_origin == ApprovalOrigin::AutoClassifier {
+                    (Some(preview), grant)
+                } else {
+                    (None, None)
+                };
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
+                approval_origin,
+                recheck_preview,
+                recheck_grant,
                 approved_target,
                 create_only,
                 reads: reads.clone(),
@@ -3008,20 +3292,97 @@ async fn execute_prepared(
 ) -> ExecutedCall {
     let name = prepared.effective_name.clone();
     let call_id = prepared.display_id.clone();
-    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-        call_id: call_id.clone(),
-        phase: InvocationPhase::WaitingForExecution,
-    });
-    let mut lock_guard = match pending_lock {
-        Some(pending) => tokio::select! {
-            _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
-            guard = pending.wait() => Some(guard),
-        },
-        None => None,
+    let mut approval_origin = prepared.approval_origin;
+    let mut pending_lock = pending_lock;
+    let mut lock_guard = loop {
+        let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+            call_id: call_id.clone(),
+            phase: InvocationPhase::WaitingForExecution,
+        });
+        let guard = match pending_lock.take() {
+            Some(pending) => tokio::select! {
+                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
+                guard = pending.wait() => Some(guard),
+            },
+            None => None,
+        };
+        if cancel.is_cancelled() {
+            return cancelled_execution(&name, &prepared.origin, &prepared.args);
+        }
+        if approval_origin != ApprovalOrigin::AutoClassifier {
+            break guard;
+        }
+        let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
+        let check_policy = operation_policy(&ctx, standalone);
+        let (check_eval, denied) =
+            evaluate_effective_policy(&check_policy, &name, &prepared.accesses, &ctx.cwd);
+        if let Some(reason) = denied {
+            return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                .with_mcp_identity(&prepared.origin, &prepared.args, false);
+        }
+        match check_live_auto_or_explicit_permission(
+            &ctx,
+            &name,
+            prepared.recheck_grant.as_ref(),
+            &check_eval,
+        ) {
+            LiveAutoCheck::StillAllowed => break guard,
+            LiveAutoCheck::ExplicitDenied(reason) => {
+                return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                    .with_mcp_identity(&prepared.origin, &prepared.args, false);
+            }
+            LiveAutoCheck::NeedsHumanPrompt => {
+                drop(guard);
+                let Some(ref preview) = prepared.recheck_preview else {
+                    return ExecutedCall::terminal(
+                        &name,
+                        InvocationOutcome::Denied,
+                        user_rejected_message(&name),
+                    )
+                    .with_mcp_identity(&prepared.origin, &prepared.args, false);
+                };
+                match await_preview_permission(
+                    &ctx,
+                    &cancel,
+                    &call_id,
+                    &name,
+                    preview,
+                    prepared.recheck_grant.clone(),
+                )
+                .await
+                {
+                    PermissionDecision::Allow => {
+                        approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        pending_lock =
+                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+                    }
+                    PermissionDecision::AllowSession => {
+                        if let Some(g) = prepared.recheck_grant.clone() {
+                            ctx.permission.grant(g);
+                        }
+                        approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        pending_lock =
+                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+                    }
+                    PermissionDecision::Deny => {
+                        return ExecutedCall::terminal(
+                            &name,
+                            InvocationOutcome::Denied,
+                            user_rejected_message(&name),
+                        )
+                        .with_mcp_identity(
+                            &prepared.origin,
+                            &prepared.args,
+                            false,
+                        );
+                    }
+                    PermissionDecision::Cancelled => {
+                        return cancelled_execution(&name, &prepared.origin, &prepared.args);
+                    }
+                }
+            }
+        }
     };
-    if cancel.is_cancelled() {
-        return cancelled_execution(&name, &prepared.origin, &prepared.args);
-    }
 
     let mut effective_read_only_bash = name == "bash"
         && matches!(prepared.origin, ToolOrigin::Builtin)
@@ -5309,6 +5670,8 @@ pub(super) mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: TurnCtx::idle_aux_model(),
+            effort_auto: TurnCtx::idle_effort_auto(),
         };
         (ctx, chat, rx)
     }
@@ -8596,16 +8959,7 @@ pub(super) mod tests {
             "diff.external in shell_state.cwd must downgrade git diff --cached to Exclusive"
         );
         assert_eq!(
-            bash_lock_key(
-                "c4b",
-                "git diff",
-                &ctx,
-                &cancel,
-                &tools,
-                &reads,
-                &reviewed
-            )
-            .await,
+            bash_lock_key("c4b", "git diff", &ctx, &cancel, &tools, &reads, &reviewed).await,
             super::MutationLockKey::Exclusive,
             "working-tree git diff must classify Exclusive"
         );
@@ -8967,15 +9321,9 @@ pub(super) mod tests {
         let (backend, mut spawns_rx) = MockCommandBackend::new();
         let backend = Arc::new(backend);
         let permission = Arc::new(AtomicPermission::allow_all());
-        let (ctx, _chat, _event_rx) = turn_ctx_with_backends(
-            cwd.clone(),
-            permission,
-            None,
-            backend,
-            lock.clone(),
-            true,
-        )
-        .await;
+        let (ctx, _chat, _event_rx) =
+            turn_ctx_with_backends(cwd.clone(), permission, None, backend, lock.clone(), true)
+                .await;
 
         let tools_snap = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);

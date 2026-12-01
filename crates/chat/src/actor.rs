@@ -967,6 +967,24 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::PushAutoTitleIfUnset {
+                title,
+                expected_meta_count,
+                reply,
+            } => {
+                let _ = reply.send(
+                    push_auto_title_if_unset(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        title,
+                        expected_meta_count,
+                    )
+                    .await,
+                );
+            }
             ChatCommand::PushToolResultWithBinding {
                 item,
                 binding,
@@ -2083,6 +2101,46 @@ async fn push(
     }
     let prepared_item = items.prepare_item(item, true)?;
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
+}
+
+async fn push_auto_title_if_unset(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    title: String,
+    expected_meta_count: usize,
+) -> ChatResult<bool> {
+    rewind_blocked(rewind_pause)?;
+    if let Some(msg) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if title.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut meta_count = 0usize;
+    let mut has_blocking_meta = false;
+    for item in items.iter() {
+        if let ConversationItem::SessionMeta(meta) = item {
+            meta_count += 1;
+            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                has_blocking_meta = true;
+            }
+        }
+    }
+    if meta_count != expected_meta_count || has_blocking_meta {
+        return Ok(false);
+    }
+    let prepared_item = items.prepare_item(
+        ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some(title),
+            manual: false,
+        }),
+        true,
+    )?;
+    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await?;
+    Ok(true)
 }
 
 async fn push_tool_result_with_binding(

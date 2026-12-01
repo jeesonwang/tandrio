@@ -22,6 +22,7 @@ pub enum SessionConfigChange {
         model: String,
     },
     Effort(ThinkingLevel),
+    EffortAuto(bool),
     PermissionMode(PermissionMode),
     AutoCompactThreshold(u8),
     /// Replace route rows for the providers in `routes` without changing the
@@ -37,6 +38,7 @@ pub struct CommittedConfig {
     pub route: RouteSnapshot,
     pub routes: Vec<RouteSnapshot>,
     pub effort: Option<ThinkingLevel>,
+    pub effort_auto: bool,
     pub mode: PermissionMode,
     pub context_window: u64,
     pub max_output: u32,

@@ -114,6 +114,8 @@ pub struct SessionWiring {
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    small_model: crate::aux_model::SmallModelRoute,
+    aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
 }
 
 impl SessionWiring {
@@ -169,11 +171,23 @@ impl SessionWiring {
             sampling_access: None,
             disabled_providers: None,
             inbox_drainer: None,
+            small_model: crate::aux_model::SmallModelRoute::Unconfigured,
+            aux_llm_client: None,
         }
     }
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
         self.sampling_access = Some(access);
+        self
+    }
+
+    pub fn with_small_model(mut self, small_model: crate::aux_model::SmallModelRoute) -> Self {
+        self.small_model = small_model;
+        self
+    }
+
+    pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
+        self.aux_llm_client = Some(client);
         self
     }
 
@@ -618,6 +632,38 @@ fn collect_protected_skill_roots(roots: &DiscoveryRoots, config: &SkillsConfig) 
     out
 }
 
+fn build_aux_model_router(
+    small_model: crate::aux_model::SmallModelRoute,
+    live_slot: Arc<Mutex<RouteSnapshot>>,
+    sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    content_budget: Option<Arc<protocol::ContentBudget>>,
+    client_override: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
+) -> Arc<crate::aux_model::AuxModelRouter> {
+    let slot_reader = Arc::clone(&live_slot);
+    let main_route: crate::aux_model::MainRouteReader = Arc::new(move || {
+        slot_reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    });
+    let client: Arc<dyn crate::aux_model::AuxLlmClient> = client_override.unwrap_or_else(|| {
+        Arc::new(crate::aux_model::SamplerAuxClient::new(
+            sampling_access.clone(),
+            content_budget.clone(),
+        ))
+    });
+    Arc::new(
+        crate::aux_model::AuxModelRouter::new(
+            small_model,
+            main_route,
+            sampling_access,
+            content_budget,
+            client,
+        )
+        .with_live_slot(live_slot),
+    )
+}
+
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
@@ -752,6 +798,42 @@ fn finish_session(
     )));
     let root_wait_bounds = wiring.wait_bounds;
     let root_max_resident = wiring.max_resident_subagents;
+    let aux_live_slot = match &boot.live_route {
+        Some(live) => Arc::new(Mutex::new(
+            live.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )),
+        None => {
+            let endpoint = in_effect_endpoint(&sampler, boot.state.accepts_images);
+            let placeholder = RouteSnapshot {
+                route_name: boot.state.route_name.clone(),
+                model_id: boot.state.provider_scope.model.clone(),
+                parallel_tool_calls: endpoint.parallel_tool_calls,
+                endpoint: endpoint.clone(),
+                reasoning: boot.state.reasoning,
+                startup_thinking: boot.state.thinking,
+                thinking_map: boot.state.thinking_map.clone(),
+            };
+            let slot = Arc::new(Mutex::new(placeholder));
+            let slot_opt = Some(Arc::clone(&slot));
+            publish_in_effect(
+                &slot_opt,
+                &boot.routes,
+                boot.startup_route.as_ref(),
+                &boot.state,
+                endpoint,
+            );
+            slot
+        }
+    };
+    let aux_model = build_aux_model_router(
+        wiring.small_model,
+        aux_live_slot,
+        wiring.sampling_access,
+        event_tx.budget(),
+        wiring.aux_llm_client,
+    );
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -804,6 +886,8 @@ fn finish_session(
         protected_skill_roots,
         repo_root,
         auto_title_enabled: true,
+        aux_model,
+        effort_auto: TurnCtx::idle_effort_auto(),
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(
@@ -977,6 +1061,9 @@ pub(crate) struct ChildSessionWiring {
     pub inherited: Option<SessionInheritance>,
     pub tandrio_home: Option<PathBuf>,
     pub protected_skill_roots: Vec<PathBuf>,
+    pub sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    pub small_model: crate::aux_model::SmallModelRoute,
+    pub aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
 }
 
 pub(crate) fn finish_child_session(
@@ -1120,6 +1207,13 @@ fn finish_child_session_inner(
         tools::git_root(&config.cwd)
     };
 
+    let aux_model = build_aux_model_router(
+        child_wiring.small_model,
+        Arc::new(Mutex::new(config.route.clone())),
+        child_wiring.sampling_access,
+        delivery.budget().cloned(),
+        child_wiring.aux_llm_client,
+    );
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -1167,6 +1261,8 @@ fn finish_child_session_inner(
         protected_skill_roots,
         repo_root,
         auto_title_enabled: false,
+        aux_model,
+        effort_auto: TurnCtx::idle_effort_auto(),
     };
     let mut prepared = session::prepare_session(
         agent,
@@ -1770,7 +1866,8 @@ fn build_child_factory_from_wiring(
         .with_delivery(wiring.delivery_policy.clone())
         .with_resident_budget(wiring.resident_budget.clone())
         .with_tandrio_home(handle.tandrio_home().map(Path::to_path_buf))
-        .with_protected_skill_roots(handle.protected_skill_roots().to_vec());
+        .with_protected_skill_roots(handle.protected_skill_roots().to_vec())
+        .with_small_model(wiring.small_model.clone());
     if let Some(inherited) = handle.inheritance() {
         factory = factory.with_inherited(inherited);
     }
@@ -1782,6 +1879,9 @@ fn build_child_factory_from_wiring(
     }
     if let Some(access) = wiring.sampling_access.clone() {
         factory = factory.with_sampling_access(access);
+    }
+    if let Some(client) = wiring.aux_llm_client.clone() {
+        factory = factory.with_aux_llm_client(client);
     }
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));

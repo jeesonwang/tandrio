@@ -270,6 +270,8 @@ pub struct ChildSessionFactory {
     session_log_limit_bytes: Option<u64>,
     tandrio_home: Option<PathBuf>,
     protected_skill_roots: Vec<PathBuf>,
+    small_model: crate::aux_model::SmallModelRoute,
+    aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
 }
 
 impl ChildSessionFactory {
@@ -289,6 +291,8 @@ impl ChildSessionFactory {
             session_log_limit_bytes: None,
             tandrio_home: None,
             protected_skill_roots: Vec::new(),
+            small_model: crate::aux_model::SmallModelRoute::Unconfigured,
+            aux_llm_client: None,
         }
     }
 
@@ -299,6 +303,16 @@ impl ChildSessionFactory {
 
     pub fn with_protected_skill_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.protected_skill_roots = roots;
+        self
+    }
+
+    pub fn with_small_model(mut self, small_model: crate::aux_model::SmallModelRoute) -> Self {
+        self.small_model = small_model;
+        self
+    }
+
+    pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
+        self.aux_llm_client = Some(client);
         self
     }
 
@@ -874,6 +888,9 @@ impl ChildSessionFactory {
                 inherited: self.inherited.clone(),
                 tandrio_home: self.tandrio_home.clone(),
                 protected_skill_roots: self.protected_skill_roots.clone(),
+                sampling_access: self.sampling_access.clone(),
+                small_model: self.small_model.clone(),
+                aux_llm_client: self.aux_llm_client.clone(),
             },
         );
         *handle

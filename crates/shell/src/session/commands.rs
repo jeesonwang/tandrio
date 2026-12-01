@@ -413,6 +413,10 @@ pub enum SessionCommand {
         level: ThinkingLevel,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SetEffortAuto {
+        enabled: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     ReplaceRoutes {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,

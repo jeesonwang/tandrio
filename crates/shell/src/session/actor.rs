@@ -1120,7 +1120,7 @@ impl SessionActor {
                 return;
             }
         };
-        let (prepared, meta) = client_submission.into_parts();
+        let (prepared, meta, user_authored_text) = client_submission.into_parts_with_authored();
         let item = protocol::UserItem {
             content: input.content,
             images: super::commands::image_refs_in_span_order(queue_request_parts(&request).1),
@@ -1129,7 +1129,7 @@ impl SessionActor {
             created_at: None,
             interjection: false,
             client_message: None,
-            user_authored_text: None,
+            user_authored_text,
         };
         match self
             .turn_ctx
@@ -1594,7 +1594,7 @@ impl SessionActor {
         };
         let local_cancel = (queued.local_only && !queued.release_to_turn)
             .then(|| submission.turn_cancel().unwrap_or_default());
-        let (prepared, meta) = submission.into_parts();
+        let (prepared, meta, user_authored_text) = submission.into_parts_with_authored();
         let item = protocol::UserItem {
             content: text,
             images: super::commands::image_refs_in_span_order(&image_spans),
@@ -1603,7 +1603,7 @@ impl SessionActor {
             created_at: None,
             interjection: false,
             client_message: None,
-            user_authored_text: None,
+            user_authored_text,
         };
         match self
             .turn_ctx
@@ -4751,6 +4751,7 @@ impl SessionActor {
             SessionCommand::SetRoute { respond_to, .. }
             | SessionCommand::SetModel { respond_to, .. }
             | SessionCommand::SetEffort { respond_to, .. }
+            | SessionCommand::SetEffortAuto { respond_to, .. }
             | SessionCommand::SetSkillEnabled { respond_to, .. }
             | SessionCommand::Reconnect { respond_to, .. }
             | SessionCommand::Reload { respond_to, .. }
@@ -5230,6 +5231,7 @@ impl SessionActor {
             },
             routes,
             effort: self.stored_thinking(),
+            effort_auto: self.turn_ctx.effort_auto.load(Ordering::Relaxed),
             mode,
             context_window: self.turn_ctx.sampler.context_window(),
             max_output: self.turn_ctx.sampler.max_completion_tokens(),
@@ -5576,6 +5578,12 @@ impl SessionActor {
                     rx.await
                         .unwrap_or_else(|_| Err("configuration commit failed".into()))
                 }
+                super::SessionConfigChange::EffortAuto(enabled) => {
+                    let (tx, rx) = oneshot::channel();
+                    self.apply_set_effort_auto(enabled, tx).await;
+                    rx.await
+                        .unwrap_or_else(|_| Err("configuration commit failed".into()))
+                }
                 super::SessionConfigChange::PermissionMode(mode) => {
                     let stored = super::config_commit::StoredConfig {
                         mode,
@@ -5845,11 +5853,15 @@ impl SessionActor {
         publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
         self.turn_ctx.thinking_map = snapshot.thinking_map;
         self.turn_ctx.reasoning = snapshot.reasoning;
+        if !snapshot.reasoning {
+            self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
+        }
         self.turn_ctx.accepts_images = accepts_images;
         self.store_thinking(thinking);
         self.turn_ctx.route_name = snapshot.route_name;
         self.turn_ctx.provider_scope = scope;
         self.turn_ctx.sampling_blocked = false;
+        self.sync_aux_live_slot();
         self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
         if let Some(refresh) = refresh {
@@ -5969,12 +5981,17 @@ impl SessionActor {
             let _ = respond_to.send(Err("does not support reasoning".into()));
             return;
         }
-        if self.stored_thinking() == Some(level) {
-            let _ = respond_to.send(Ok(()));
-            return;
-        }
         if !self.turn_ctx.thinking_map.contains_key(&level) {
             let _ = respond_to.send(Err("unknown effort".into()));
+            return;
+        }
+        let was_auto = self.turn_ctx.effort_auto.load(Ordering::Relaxed);
+        if self.stored_thinking() == Some(level) {
+            if was_auto {
+                self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
+                self.publish_effort_live();
+            }
+            let _ = respond_to.send(Ok(()));
             return;
         }
         let saved = protocol::RouteItem {
@@ -5986,10 +6003,31 @@ impl SessionActor {
             let _ = respond_to.send(Err("route save failed".into()));
             return;
         }
+        self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
         self.store_thinking(Some(level));
         // The new last row names this sampler's provider and model, so the
         // disk route and the sampler are aligned again.
         self.turn_ctx.sampling_blocked = false;
+        self.publish_effort_live();
+        let _ = respond_to.send(Ok(()));
+    }
+
+    async fn apply_set_effort_auto(
+        &mut self,
+        enabled: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.route_publication_unconfirmed {
+            let _ = respond_to.send(Err(
+                "route publication unconfirmed; reselect the route".into()
+            ));
+            return;
+        }
+        if enabled && !self.turn_ctx.reasoning {
+            let _ = respond_to.send(Err("does not support reasoning".into()));
+            return;
+        }
+        self.turn_ctx.effort_auto.store(enabled, Ordering::Relaxed);
         self.publish_effort_live();
         let _ = respond_to.send(Ok(()));
     }
@@ -6182,11 +6220,23 @@ impl SessionActor {
         )
     }
 
+    fn sync_aux_live_slot(&self) {
+        let snapshot = if let Some(slot) = &self.turn_ctx.live_route {
+            slot.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        } else {
+            self.effective_route()
+        };
+        self.turn_ctx.aux_model.sync_live_slot(&snapshot);
+    }
+
     fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
         self.turn_ctx.reasoning = bind.state.reasoning;
+        if !self.turn_ctx.reasoning {
+            self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
+        }
         self.turn_ctx.thinking_map = bind.state.thinking_map;
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked =
@@ -6194,6 +6244,8 @@ impl SessionActor {
         if !bind.sampling_blocked {
             self.bind_provider_origin(origin);
             self.publish_bound_live();
+        } else {
+            self.sync_aux_live_slot();
         }
         for text in bind.notices {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice { text });
@@ -6209,6 +6261,7 @@ impl SessionActor {
             &state,
             in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
         );
+        self.sync_aux_live_slot();
     }
 
     fn publish_effort_live(&self) {
@@ -6221,6 +6274,7 @@ impl SessionActor {
             in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
             &self.turn_ctx.sampler.model(),
         );
+        self.sync_aux_live_slot();
         self.publish_live_config();
     }
 
@@ -6270,7 +6324,11 @@ impl SessionActor {
         let mut shutting_down = false;
         let mut mailbox_closed = false;
         let mut delete_reply = None;
-        let mut pending_efforts = Vec::new();
+        enum PendingEffortChange {
+            Fixed(protocol::ThinkingLevel, oneshot::Sender<Result<(), String>>),
+            Auto(bool, oneshot::Sender<Result<(), String>>),
+        }
+        let mut pending_efforts: Vec<PendingEffortChange> = Vec::new();
 
         let mut fork_snapshots = Vec::new();
         let (report, bind, origin) = loop {
@@ -6540,7 +6598,13 @@ impl SessionActor {
                     }
                     Some(SessionCommand::SetEffort { level, respond_to }) => {
                         // Append is rejected while rewind holds the file. Apply after bind.
-                        pending_efforts.push((level, respond_to));
+                        pending_efforts.push(PendingEffortChange::Fixed(level, respond_to));
+                    }
+                    Some(SessionCommand::SetEffortAuto {
+                        enabled,
+                        respond_to,
+                    }) => {
+                        pending_efforts.push(PendingEffortChange::Auto(enabled, respond_to));
                     }
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
@@ -6627,11 +6691,22 @@ impl SessionActor {
             if let Some(bind) = bind {
                 self.apply_route_bind(bind, origin);
             }
-            for (level, respond_to) in pending_efforts {
-                self.apply_set_effort(level, respond_to).await;
+            for pending in pending_efforts {
+                match pending {
+                    PendingEffortChange::Fixed(level, respond_to) => {
+                        self.apply_set_effort(level, respond_to).await;
+                    }
+                    PendingEffortChange::Auto(enabled, respond_to) => {
+                        self.apply_set_effort_auto(enabled, respond_to).await;
+                    }
+                }
             }
         } else {
-            for (_, respond_to) in pending_efforts {
+            for pending in pending_efforts {
+                let respond_to = match pending {
+                    PendingEffortChange::Fixed(_, respond_to)
+                    | PendingEffortChange::Auto(_, respond_to) => respond_to,
+                };
                 let _ = respond_to.send(Err("session shut down".into()));
             }
         }
@@ -6966,6 +7041,12 @@ impl SessionActor {
                     }
                     Some(SessionCommand::SetEffort { level, respond_to }) => {
                         self.apply_set_effort(level, respond_to).await;
+                    }
+                    Some(SessionCommand::SetEffortAuto {
+                        enabled,
+                        respond_to,
+                    }) => {
+                        self.apply_set_effort_auto(enabled, respond_to).await;
                     }
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
@@ -7555,6 +7636,12 @@ impl SessionActor {
                 }
                 Some(SessionCommand::SetEffort { level, respond_to }) => {
                     self.apply_set_effort(level, respond_to).await;
+                }
+                Some(SessionCommand::SetEffortAuto {
+                    enabled,
+                    respond_to,
+                }) => {
+                    self.apply_set_effort_auto(enabled, respond_to).await;
                 }
                 Some(SessionCommand::ReplaceRoutes {
                     routes,
@@ -9216,6 +9303,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: TurnCtx::idle_aux_model(),
+            effort_auto: TurnCtx::idle_effort_auto(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9474,6 +9563,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: TurnCtx::idle_aux_model(),
+            effort_auto: TurnCtx::idle_effort_auto(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9608,6 +9699,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: TurnCtx::idle_aux_model(),
+            effort_auto: TurnCtx::idle_effort_auto(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9796,6 +9889,8 @@ mod tests {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            aux_model: TurnCtx::idle_aux_model(),
+            effort_auto: TurnCtx::idle_effort_auto(),
         };
         let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
             .tools(bridge)

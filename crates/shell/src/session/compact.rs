@@ -716,7 +716,7 @@ async fn compact_full_replace(
             let budget = ctx.events.budget();
             let mut request = protocol::RequestBuilder::adopt(request, budget.as_ref())
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            super::turn::stamp_reasoning(&mut request, ctx)
+            super::turn::stamp_reasoning(&mut request, ctx, None)
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
             if let Some(permit) = permit {
                 request

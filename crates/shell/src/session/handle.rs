@@ -2033,9 +2033,7 @@ impl SessionHandle {
         transactions: chat::SessionTransactions,
         target: chat::SessionDescriptor,
     ) -> Result<chat::ForkedSession, String> {
-        self.fork_handle()?
-            .fork_history(transactions, target)
-            .await
+        self.fork_handle()?.fork_history(transactions, target).await
     }
 
     pub async fn prepare_delete(&self) -> Result<chat::DeleteGuard, String> {
@@ -2203,6 +2201,15 @@ impl SessionHandle {
             respond_to: tx,
         });
         self.receipt(rx, "set_effort", false).await?
+    }
+
+    pub async fn set_effort_auto(&self, enabled: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetEffortAuto {
+            enabled,
+            respond_to: tx,
+        });
+        self.receipt(rx, "set_effort_auto", false).await?
     }
 
     pub fn set_auto_compact_threshold(&self, percent: u8) {

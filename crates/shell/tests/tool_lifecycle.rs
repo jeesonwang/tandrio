@@ -364,6 +364,8 @@ async fn turn_ctx(
         protected_skill_roots: Vec::new(),
         repo_root: None,
         auto_title_enabled: false,
+        aux_model: TurnCtx::idle_aux_model(),
+        effort_auto: TurnCtx::idle_effort_auto(),
     };
     (ctx, chat, rx)
 }
