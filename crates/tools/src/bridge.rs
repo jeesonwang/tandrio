@@ -894,6 +894,13 @@ impl ToolBridge {
             .callable_tool_names()
     }
 
+    pub fn dropped_without_bridge(&self) -> std::collections::BTreeSet<String> {
+        self.registry
+            .read()
+            .expect("tool registry")
+            .dropped_without_bridge()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.registry.read().expect("tool registry").contains(name)
     }

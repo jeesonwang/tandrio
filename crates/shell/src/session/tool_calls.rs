@@ -8,10 +8,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    format_agents_md_discovery_reminder, grant_for_registered_mode, history_summary, is_auto_allow,
-    is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for_checked,
-    resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
+    format_agents_md_discovery_reminder, format_session_display_path,
+    grant_for_registered_mode_with_home, history_summary_with_home, is_auto_allow, is_edit_tool,
+    mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
+    parse_agents_md_discovery_reminder, permission::approval_scope,
+    permission_preview_for_checked_target, resolve_session_path, skill_header_summary,
+    skill_status_label, started_display_for_with_home, started_display_with_home,
     truncate_head_tail, ApprovedAccessSet, EditOpKind, ExecutionOwner, FileOpLockReleaser,
     FileReadEvidence, FileReadPathMode, FileReadState, LoadSkillTool, McpResultPreview,
     PendingFileOpLock, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
@@ -709,7 +711,9 @@ async fn classify_builtin_bash_lock_key(
         shell_cwd: state_cwd.clone(),
         shell_exports: state_exports,
     };
-    if logical || !ctx.bridge.commands().is_native() || ahead_mutation == AheadMutation::FileWriteOnly
+    if logical
+        || !ctx.bridge.commands().is_native()
+        || ahead_mutation == AheadMutation::FileWriteOnly
     {
         return Some(
             if tools::is_shell_command_read_only_ast(
@@ -748,9 +752,20 @@ async fn classify_builtin_bash_lock_key(
     }
 }
 
+#[cfg(test)]
 fn mutation_lock_key(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
+    args: &serde_json::Value,
+    remote: bool,
+) -> MutationLockKey {
+    mutation_lock_key_with_home(tool, cwd, None, args, remote)
+}
+
+fn mutation_lock_key_with_home(
+    tool: &RegisteredTool,
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     remote: bool,
 ) -> MutationLockKey {
@@ -762,12 +777,13 @@ fn mutation_lock_key(
             env: Some(Vec::new()),
         }
     });
-    mutation_lock_key_with_probe(tool, cwd, args, remote, bash_probe)
+    mutation_lock_key_with_probe(tool, cwd, session_home, args, remote, bash_probe)
 }
 
 fn mutation_lock_key_with_probe(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     remote: bool,
     bash_probe: Result<tools::GitConfigProbe<'_>, ()>,
@@ -775,11 +791,13 @@ fn mutation_lock_key_with_probe(
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
-            "read_file" => lock_shared_path_key(cwd, args, &["target_file"], remote),
-            "list_dir" => lock_shared_path_key(cwd, args, &["target_directory"], remote),
+            "read_file" => lock_shared_path_key(cwd, session_home, args, &["target_file"], remote),
+            "list_dir" => {
+                lock_shared_path_key(cwd, session_home, args, &["target_directory"], remote)
+            }
             "grep" => {
                 let path = match args.get("path").and_then(serde_json::Value::as_str) {
-                    Some(raw) if !raw.is_empty() => resolve_path(cwd, raw),
+                    Some(raw) if !raw.is_empty() => resolve_session_path(cwd, session_home, raw),
                     _ => cwd.to_path_buf(),
                 };
                 let normalized = if remote {
@@ -789,8 +807,10 @@ fn mutation_lock_key_with_probe(
                 };
                 MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned())
             }
-            "write_file" => lock_write_path_key(cwd, args, &["path"], remote),
-            "edit_file" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
+            "write_file" => lock_write_path_key(cwd, session_home, args, &["path"], remote),
+            "edit_file" => {
+                lock_write_path_key(cwd, session_home, args, &["file_path", "path"], remote)
+            }
             "bash" if matches!(tool.origin, ToolOrigin::Builtin) => {
                 let Ok(probe) = bash_probe else {
                     return MutationLockKey::Exclusive;
@@ -815,6 +835,7 @@ fn mutation_lock_key_with_probe(
 
 fn lock_shared_path_key(
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     keys: &[&str],
     remote: bool,
@@ -822,7 +843,7 @@ fn lock_shared_path_key(
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
             if !raw.is_empty() || *key == "target_directory" {
-                let path = resolve_path(cwd, raw);
+                let path = resolve_session_path(cwd, session_home, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
                 } else {
@@ -837,6 +858,7 @@ fn lock_shared_path_key(
 
 fn lock_write_path_key(
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     keys: &[&str],
     remote: bool,
@@ -844,7 +866,7 @@ fn lock_write_path_key(
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
             if !raw.is_empty() {
-                let path = resolve_path(cwd, raw);
+                let path = resolve_session_path(cwd, session_home, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
                 } else {
@@ -1790,11 +1812,18 @@ fn emit_prepared(
         }
         None => (call.name.clone(), tools.get(&call.name), parsed_raw),
     };
+    let session_home = ctx.extensions.discovery_roots().home;
     let display = match (registered.as_ref(), parsed.as_ref()) {
-        (Some(registered), Some(args)) => {
-            started_display_for(&registered.origin, &prepared_name, args)
+        (Some(registered), Some(args)) => started_display_for_with_home(
+            &registered.origin,
+            &ctx.cwd,
+            session_home.as_deref(),
+            &prepared_name,
+            args,
+        ),
+        (_, Some(args)) => {
+            started_display_with_home(&ctx.cwd, session_home.as_deref(), &prepared_name, args)
         }
-        (_, Some(args)) => started_display(&prepared_name, args),
         _ => None,
     };
     let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
@@ -1803,8 +1832,10 @@ fn emit_prepared(
         skill_header_summary(&skill.name, tools::SKILL_STATUS_LOADING)
     } else {
         match &parsed {
-            Some(args) => history_summary(&ctx.cwd, &prepared_name, args)
-                .unwrap_or_else(|| prepared_name.clone()),
+            Some(args) => {
+                history_summary_with_home(&ctx.cwd, session_home.as_deref(), &prepared_name, args)
+                    .unwrap_or_else(|| prepared_name.clone())
+            }
             None => prepared_name.clone(),
         }
     };
@@ -1883,11 +1914,16 @@ impl SelectedCall {
             return None;
         }
         let logical = logical_operation(ctx, false);
-        let key = mutation_lock_key(&tool, &ctx.cwd, &args, logical);
+        let session_home = ctx.extensions.discovery_roots().home;
+        let key =
+            mutation_lock_key_with_home(&tool, &ctx.cwd, session_home.as_deref(), &args, logical);
         // A split editor reads lexical aliases while disk writes lock canonical paths.
-        let editor =
-            (!logical && reads.mode == FileReadPathMode::Logical && logical_operation(ctx, true))
-                .then(|| mutation_lock_key(&tool, &ctx.cwd, &args, true));
+        let editor = (!logical
+            && reads.mode == FileReadPathMode::Logical
+            && logical_operation(ctx, true))
+        .then(|| {
+            mutation_lock_key_with_home(&tool, &ctx.cwd, session_home.as_deref(), &args, true)
+        });
         Some((key, editor))
     }
 }
@@ -2479,8 +2515,9 @@ fn classify_call(
         })?;
         (call.name.clone(), registered, raw_args, false)
     };
+    let session_home = ctx.extensions.discovery_roots().home;
     let prepared = registered
-        .prepare_access(&ctx.cwd, args.clone())
+        .prepare_access_with_home(&ctx.cwd, session_home.as_deref(), args.clone())
         .map_err(|error| {
             let raw_msg = error.to_string();
             let message = if bridged_via_tool_call
@@ -2546,7 +2583,13 @@ fn classify_call(
             tool: registered.tool.id().to_owned(),
             path: path.to_string_lossy().into_owned(),
         }),
-        None => grant_for_registered_mode(&ctx.cwd, &registered, &args, logical),
+        None => grant_for_registered_mode_with_home(
+            &ctx.cwd,
+            session_home.as_deref(),
+            &registered,
+            &args,
+            logical,
+        ),
     };
     let remembered = grant.as_ref().map(|grant| {
         let scope = approval_scope(
@@ -2655,10 +2698,12 @@ async fn preflight_one(
         };
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
             Ok(tools::EditPrecondition::Missing) if op == EditOpKind::EditFile => {
+                let display_path =
+                    format_session_display_path(&ctx.cwd, tool_ctx.home_dir.as_deref(), path);
                 return Preflight::Ready(ExecutedCall::terminal(
                     &effective_name,
                     InvocationOutcome::Failed,
-                    format!("failed to read {}: not found", path.display()),
+                    format!("failed to read {display_path}: not found"),
                 ));
             }
             Ok(checked) => Some(checked),
@@ -2675,9 +2720,15 @@ async fn preflight_one(
         None
     };
     let create_only = checked == Some(tools::EditPrecondition::Missing);
-    let preview =
-        permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
-            .await;
+    let preview = permission_preview_for_checked_target(
+        &tool_ctx,
+        display_id,
+        registered,
+        args,
+        checked.as_ref(),
+        admission.approved_target.as_deref(),
+    )
+    .await;
     let summary = preview.summary.clone();
     let decision = if admission.automatic(ctx, &effective_name) {
         PermissionDecision::Allow
@@ -2718,21 +2769,22 @@ async fn preflight_one(
             }
             let (lock_key, bash_readonly_proof) =
                 if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "bash" {
-                    let Some(classified) = classify_builtin_bash_lock_key(
-                        ctx,
-                        &args,
-                        logical,
-                        ahead_mutation,
-                        cancel,
-                    )
-                    .await
+                    let Some(classified) =
+                        classify_builtin_bash_lock_key(ctx, &args, logical, ahead_mutation, cancel)
+                            .await
                     else {
                         return Preflight::Cancelled;
                     };
                     classified
                 } else {
                     (
-                        mutation_lock_key(&registered, &ctx.cwd, &args, logical),
+                        mutation_lock_key_with_home(
+                            &registered,
+                            &ctx.cwd,
+                            tool_ctx.home_dir.as_deref(),
+                            &args,
+                            logical,
+                        ),
                         None,
                     )
                 };
@@ -2895,7 +2947,14 @@ async fn execute_prepared(
         (effective_policy, prepared.evaluated)
     };
     let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
-    let started = started_display_for(&prepared.origin, &name, &prepared.args);
+    let session_home = ctx.extensions.discovery_roots().home;
+    let started = started_display_for_with_home(
+        &prepared.origin,
+        &ctx.cwd,
+        session_home.as_deref(),
+        &name,
+        &prepared.args,
+    );
     let started_summary = if let Some(ToolDisplayData::Mcp(mcp)) = &started {
         mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
     } else if let Some(ToolDisplayData::Skill(skill)) = &started {
@@ -3405,6 +3464,9 @@ pub(crate) fn guarded_context(
         );
     if let Some(workspace) = &ctx.workspace {
         context = context.with_workspace(workspace.clone());
+    }
+    if let Some(home) = ctx.extensions.discovery_roots().home {
+        context = context.with_home_dir(Some(home));
     }
     if let Some(ledger) = &ctx.changes {
         context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
@@ -6482,6 +6544,36 @@ pub(super) mod tests {
             );
         }
 
+        // 8. $HOME and ~/ paths share the exact same path lock identity.
+        let home = std::path::Path::new("/tmp/tandrio-lock-home-test");
+        let write_home_key = super::mutation_lock_key_with_home(
+            &edit_file,
+            cwd,
+            Some(home),
+            &serde_json::json!({"file_path": "$HOME/same.txt"}),
+            true,
+        );
+        let read_tilde_key = super::mutation_lock_key_with_home(
+            &read_file,
+            cwd,
+            Some(home),
+            &serde_json::json!({"target_file": "~/same.txt"}),
+            true,
+        );
+        let expected_path = home.join("same.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            write_home_key,
+            super::MutationLockKey::WritePath(expected_path.clone())
+        );
+        assert_eq!(
+            read_tilde_key,
+            super::MutationLockKey::SharedPath(expected_path.clone())
+        );
+        assert!(tools::file_paths_overlap(
+            std::path::Path::new(&expected_path),
+            std::path::Path::new(&expected_path)
+        ));
+
         // Iterate ToolBridge::mvp().tool_definitions() PLUS explicit companion list
         // asserting all hit explicit expected classifications rather than _ => Exclusive
         let mvp_defs = ToolBridge::mvp().tool_definitions();
@@ -8369,16 +8461,7 @@ pub(super) mod tests {
             "diff.external in shell_state.cwd must downgrade git diff --cached to Exclusive"
         );
         assert_eq!(
-            bash_lock_key(
-                "c4b",
-                "git diff",
-                &ctx,
-                &cancel,
-                &tools,
-                &reads,
-                &reviewed
-            )
-            .await,
+            bash_lock_key("c4b", "git diff", &ctx, &cancel, &tools, &reads, &reviewed).await,
             super::MutationLockKey::Exclusive,
             "working-tree git diff must classify Exclusive"
         );
@@ -8740,15 +8823,9 @@ pub(super) mod tests {
         let (backend, mut spawns_rx) = MockCommandBackend::new();
         let backend = Arc::new(backend);
         let permission = Arc::new(AtomicPermission::allow_all());
-        let (ctx, _chat, _event_rx) = turn_ctx_with_backends(
-            cwd.clone(),
-            permission,
-            None,
-            backend,
-            lock.clone(),
-            true,
-        )
-        .await;
+        let (ctx, _chat, _event_rx) =
+            turn_ctx_with_backends(cwd.clone(), permission, None, backend, lock.clone(), true)
+                .await;
 
         let tools_snap = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);

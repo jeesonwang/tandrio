@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::backends::{DirectoryEntryKind, TextSnapshot};
-use crate::paths::resolve_path;
+use crate::paths::{format_session_display_path, resolve_session_path, scrub_home_dir_text};
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{
@@ -412,7 +412,7 @@ impl Tool for GrepTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let root = match args.path.as_deref() {
-            Some(path) => resolve_path(&ctx.cwd, path),
+            Some(path) => resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), path),
             None => ctx.cwd.clone(),
         };
         if ctx
@@ -448,12 +448,13 @@ async fn run_local_grep_with_program(
     reap_timeout: Duration,
     reaper: &BoundedGrepReaper<tokio::process::Child>,
 ) -> ToolRunResult {
+    let display_root = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), root);
     let meta = match std::fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return ToolRunResult::new(
                 false,
-                format!("path not found: {}", root.display()),
+                format!("path not found: {display_root}"),
                 "grep failed",
             );
         }
@@ -473,7 +474,7 @@ async fn run_local_grep_with_program(
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return ToolRunResult::new(
                     false,
-                    format!("path not found: {}", root.display()),
+                    format!("path not found: {display_root}"),
                     "grep failed",
                 );
             }
@@ -488,11 +489,7 @@ async fn run_local_grep_with_program(
     } else {
         None
     };
-    let stdin_label = stdin_file.as_ref().map(|_| {
-        args.path
-            .clone()
-            .unwrap_or_else(|| search_arg(&ctx.cwd, root, args.path.as_deref()))
-    });
+    let stdin_label = stdin_file.as_ref().map(|_| display_root.clone());
 
     if !reaper.has_capacity() {
         return ToolRunResult::new(
@@ -551,7 +548,7 @@ async fn run_local_grep_with_program(
         cmd.arg("-");
         cmd.stdin(Stdio::from(file));
     } else {
-        cmd.arg(search_arg(&ctx.cwd, root, args.path.as_deref()));
+        cmd.arg(search_arg(&ctx.cwd, root));
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped())
@@ -660,6 +657,7 @@ async fn run_local_grep_with_program(
     if let Some(label) = stdin_label.as_deref() {
         stdout = relabel_stdin(&stdout, label);
     }
+    stdout = scrub_home_dir_text(&stdout, ctx.home_dir.as_deref());
     let stderr = String::from_utf8_lossy(&stderr);
     let code = status.code().unwrap_or(-1);
     if (code == 1 && stdout.is_empty())
@@ -671,9 +669,10 @@ async fn run_local_grep_with_program(
         return no_matches();
     }
     if code == 2 {
+        let scrubbed_stderr = scrub_home_dir_text(stderr.trim(), ctx.home_dir.as_deref());
         return ToolRunResult::new(
             false,
-            format!("Error calling tool: {} (exit 2)", stderr.trim()),
+            format!("Error calling tool: {scrubbed_stderr} (exit 2)"),
             "grep failed",
         );
     }
@@ -698,7 +697,11 @@ async fn run_local_grep_with_program(
     } else {
         format!("{match_count} matches")
     };
-    let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
+    let redacted_scope = args.path.as_deref().map(|_| display_root.clone());
+    let scope = redacted_scope
+        .as_deref()
+        .or(args.glob.as_deref())
+        .unwrap_or(".");
     ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
         SearchDisplay {
             pattern: clamp_display_text(&args.pattern, MAX_DISPLAY_BYTES),
@@ -1388,10 +1391,14 @@ async fn remote_grep(
                     None => match remote_read(ctx, &path, deadline).await? {
                         TextSnapshot::Present { text, .. } => text,
                         TextSnapshot::Missing => {
+                            let display_missing = format_session_display_path(
+                                &ctx.cwd,
+                                ctx.home_dir.as_deref(),
+                                &path,
+                            );
                             return Err(RemoteGrepError::failure(format!(
-                                "failed to read {}: file not found",
-                                path.display()
-                            )))
+                                "failed to read {display_missing}: file not found"
+                            )));
                         }
                     },
                 };
@@ -1411,14 +1418,14 @@ async fn remote_grep(
                     continue;
                 };
                 let label = if explicit_root {
-                    args.path
-                        .clone()
-                        .unwrap_or_else(|| search_arg(&ctx.cwd, &root, args.path.as_deref()))
+                    format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root)
                 } else {
                     let relative = path
                         .strip_prefix(&root)
                         .map_err(|_| RemoteGrepError::failure("remote search path left root"))?;
-                    PathBuf::from(search_arg(&ctx.cwd, &root, args.path.as_deref()))
+                    let base =
+                        format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root);
+                    PathBuf::from(base)
                         .join(relative)
                         .to_string_lossy()
                         .into_owned()
@@ -1448,6 +1455,7 @@ async fn remote_grep(
     if output.is_empty() {
         return Ok(no_matches());
     }
+    output = scrub_home_dir_text(&output, ctx.home_dir.as_deref());
     let (prompt_text, match_count, truncated) = format_content_output(
         &output,
         output_line_limit(head_limit),
@@ -1458,7 +1466,14 @@ async fn remote_grep(
     } else {
         format!("{match_count} matches")
     };
-    let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
+    let redacted_scope = args
+        .path
+        .as_deref()
+        .map(|_| format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root));
+    let scope = redacted_scope
+        .as_deref()
+        .or(args.glob.as_deref())
+        .unwrap_or(".");
     Ok(
         ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
             SearchDisplay {
@@ -1530,15 +1545,21 @@ fn relabel_stdin(stdout: &str, label: &str) -> String {
         .join("\n")
 }
 
-fn search_arg(cwd: &Path, root: &Path, raw: Option<&str>) -> String {
-    if let Some(raw) = raw {
-        return raw.to_string();
+fn search_arg(cwd: &Path, root: &Path) -> String {
+    let norm_cwd = crate::paths::normalize_lexically(cwd);
+    let norm_root = crate::paths::normalize_lexically(root);
+    if let Ok(rel) = norm_root.strip_prefix(&norm_cwd) {
+        return if rel.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            rel.to_string_lossy().replace('\\', "/")
+        };
     }
-    root.strip_prefix(cwd)
-        .ok()
-        .filter(|rel| !rel.as_os_str().is_empty())
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| ".".into())
+    if norm_root.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        root.to_string_lossy().into_owned()
+    }
 }
 
 fn ripgrep_deny_globs(pattern: &str, cwd: &Path, root: &Path) -> Vec<String> {
@@ -2157,6 +2178,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = grep
             .run(
@@ -2225,6 +2247,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = GrepTool
             .run(
@@ -2328,6 +2351,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -2391,6 +2415,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = GrepTool
             .run(
@@ -2454,6 +2479,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
 
         let result = GrepTool
@@ -2519,6 +2545,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
 
         let result = GrepTool
@@ -2602,6 +2629,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let walked = GrepTool
             .run(

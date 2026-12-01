@@ -835,11 +835,7 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         _owner: &ExecutionOwner,
     ) -> Option<TrackedWorkspaceWrite> {
-        self.try_begin_tracked_key(
-            local_file_key(authority, device, inode),
-            operation_id,
-            None,
-        )
+        self.try_begin_tracked_key(local_file_key(authority, device, inode), operation_id, None)
     }
 
     /// Reserve a local file identity pinned to an open descriptor so unlinked
@@ -918,11 +914,7 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         _owner: &ExecutionOwner,
     ) {
-        self.note_unconfirmed_key(
-            local_file_key(authority, device, inode),
-            operation_id,
-            None,
-        );
+        self.note_unconfirmed_key(local_file_key(authority, device, inode), operation_id, None);
     }
 
     pub fn note_unconfirmed_local_file_pinned(
@@ -1749,7 +1741,10 @@ mod tests {
         let r1 = mgr.wait_for_shared_read().await;
 
         let w = mgr.reserve_exclusive();
-        assert!(!w.is_ready(), "queued writer must wait behind shared reader");
+        assert!(
+            !w.is_ready(),
+            "queued writer must wait behind shared reader"
+        );
         let (w_acquired_tx, mut w_acquired_rx) = oneshot::channel();
         let h_w = tokio::spawn(async move {
             let _g_w = w.wait().await;
@@ -1788,7 +1783,10 @@ mod tests {
             let w3 = mgr.reserve_exclusive();
             assert!(!w3.is_ready());
             let upg1 = r1.upgrade_to_exclusive();
-            assert!(!upg1.is_ready(), "must wait while r2 still holds shared read");
+            assert!(
+                !upg1.is_ready(),
+                "must wait while r2 still holds shared read"
+            );
 
             let order = Arc::new(std::sync::Mutex::new(Vec::new()));
             let order_u1 = order.clone();

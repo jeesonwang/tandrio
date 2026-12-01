@@ -13,10 +13,7 @@ use chat::{
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::{estimate_request_token_budget, SamplingPermit};
 use tokio_util::sync::CancellationToken;
-use tools::{
-    parse_agents_md_discovery_reminder, workspace_display_path, TaskRecordSnapshot,
-    AGENTS_MD_FILENAME,
-};
+use tools::{parse_agents_md_discovery_reminder, TaskRecordSnapshot, AGENTS_MD_FILENAME};
 
 use super::events::{CompactionSummaryOp, CompactionTerminal};
 use super::turn::{drain_sample, fail_content_budget, CurrentRequestGuard, SampleOut};
@@ -1165,10 +1162,10 @@ pub fn format_runtime_compaction_reminder(
 }
 
 async fn recent_file_labels(ctx: &TurnCtx) -> Vec<String> {
+    let home = ctx.extensions.discovery_roots().home;
     let mut labels = Vec::new();
     for path in ctx.rewind.recently_touched_paths().await {
-        let raw = path.to_string_lossy();
-        let label = workspace_display_path(&ctx.cwd, raw.as_ref());
+        let label = tools::format_session_display_path(&ctx.cwd, home.as_deref(), &path);
         if !label.is_empty() {
             labels.push(label);
         }

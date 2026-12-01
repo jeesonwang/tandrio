@@ -26,6 +26,7 @@ pub struct DiscoveryRoots {
 struct ScanRoot {
     path: PathBuf,
     source: String,
+    model_source: String,
     priority: u32,
 }
 
@@ -46,7 +47,7 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        if let Err(error) = collect_from_root(root, &mut candidates, &mut diagnostics) {
+        if let Err(error) = collect_from_root(root, roots, &mut candidates, &mut diagnostics) {
             diagnostics.push(skill_error_diagnostic(&root.path, error));
         }
     }
@@ -67,7 +68,7 @@ pub async fn discover_with(
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        match collect_from_source(source, root, &mut candidates, &mut diagnostics).await {
+        match collect_from_source(source, root, roots, &mut candidates, &mut diagnostics).await {
             Ok(()) => {}
             Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
             Err(error) => diagnostics.push(skill_error_diagnostic(&root.path, error)),
@@ -79,6 +80,7 @@ pub async fn discover_with(
 async fn collect_from_source(
     source: &dyn DiscoverySource,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -164,7 +166,15 @@ async fn collect_from_source(
                 continue;
             }
         };
-        ingest_bytes(&file, &root.path, root, &bytes, candidates, diagnostics)?;
+        ingest_bytes(
+            &file,
+            &root.path,
+            root,
+            roots,
+            &bytes,
+            candidates,
+            diagnostics,
+        )?;
     }
     Ok(())
 }
@@ -216,6 +226,7 @@ fn ingest_bytes(
     path: &Path,
     trust_root: &Path,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     bytes: &[u8],
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
@@ -254,11 +265,13 @@ fn ingest_bytes(
     match parse_skill_with_diagnostics(path, text, hash_bytes(bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
+            info.model_source = root.model_source.clone();
             info.path = path.to_path_buf();
             info.base_directory = path
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.to_path_buf());
+            info.model_base_directory = format_skill_model_dir(&info.base_directory, roots);
             let relative = path
                 .strip_prefix(trust_root)
                 .map(path_to_unix)
@@ -300,20 +313,27 @@ fn collect_scan_roots(
     for layer in project_layers(&roots.cwd, roots.git_root.as_deref(), remote) {
         push_root(
             &mut out,
+            roots,
             layer.join(".tandrio").join("skills"),
             &mut priority,
         );
         push_root(
             &mut out,
+            roots,
             layer.join(".agents").join("skills"),
             &mut priority,
         );
     }
     if let Some(user_dir) = &roots.user_dir {
-        push_root(&mut out, user_dir.join("skills"), &mut priority);
+        push_root(&mut out, roots, user_dir.join("skills"), &mut priority);
     }
     if let Some(home) = &roots.home {
-        push_root(&mut out, home.join(".agents").join("skills"), &mut priority);
+        push_root(
+            &mut out,
+            roots,
+            home.join(".agents").join("skills"),
+            &mut priority,
+        );
     }
     let base = roots
         .config_dir
@@ -322,18 +342,59 @@ fn collect_scan_roots(
         .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        push_root(&mut out, path, &mut priority);
+        push_root(&mut out, roots, path, &mut priority);
     }
     Ok(out)
 }
 
-fn push_root(out: &mut Vec<ScanRoot>, path: PathBuf, priority: &mut u32) {
+fn push_root(out: &mut Vec<ScanRoot>, roots: &DiscoveryRoots, path: PathBuf, priority: &mut u32) {
+    let model_source = format_skill_model_dir(&path, roots);
     out.push(ScanRoot {
         source: path.display().to_string(),
+        model_source,
         path,
         priority: *priority,
     });
     *priority += 1;
+}
+
+pub fn format_skill_model_dir(path: &Path, roots: &DiscoveryRoots) -> String {
+    let norm = normalize_lexical(path);
+    if !roots.cwd.as_os_str().is_empty() {
+        if let Some(rel) = strip_relative_root(&norm, path, &roots.cwd) {
+            return if rel.is_empty() { ".".to_string() } else { rel };
+        }
+    }
+    if let Some(home) = &roots.home {
+        if !home.as_os_str().is_empty() {
+            if let Some(rel) = strip_relative_root(&norm, path, home) {
+                return if rel.is_empty() {
+                    "$HOME".to_string()
+                } else {
+                    format!("$HOME/{rel}")
+                };
+            }
+        }
+    }
+    norm.to_string_lossy().replace('\\', "/")
+}
+
+fn strip_relative_root(norm_path: &Path, raw_path: &Path, root: &Path) -> Option<String> {
+    let norm_root = normalize_lexical(root);
+    if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+        return Some(path_to_unix(rel));
+    }
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
+            return Some(path_to_unix(rel));
+        }
+        if let Ok(canon_path) = fs::canonicalize(raw_path) {
+            if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
+                return Some(path_to_unix(rel));
+            }
+        }
+    }
+    None
 }
 
 fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
@@ -419,6 +480,7 @@ fn is_ignored(canonical: &Path, ignore: &[PathBuf]) -> bool {
 
 fn collect_from_root(
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -448,7 +510,14 @@ fn collect_from_root(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| canonical.clone());
-        ingest_file(&canonical, &trust_root, root, candidates, diagnostics)?;
+        ingest_file(
+            &canonical,
+            &trust_root,
+            root,
+            roots,
+            candidates,
+            diagnostics,
+        )?;
         return Ok(());
     }
 
@@ -458,7 +527,7 @@ fn collect_from_root(
 
     let trust_root = fs::canonicalize(&root.path).map_err(|err| io_error(&root.source, err))?;
     for file in walk_skill_files(&trust_root, &root.source)? {
-        ingest_file(&file, &trust_root, root, candidates, diagnostics)?;
+        ingest_file(&file, &trust_root, root, roots, candidates, diagnostics)?;
     }
     Ok(())
 }
@@ -505,6 +574,7 @@ fn ingest_file(
     path: &Path,
     trust_root: &Path,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -550,11 +620,13 @@ fn ingest_file(
     match parse_skill_with_diagnostics(&canonical, text, hash_bytes(&bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
+            info.model_source = root.model_source.clone();
             info.path = canonical.clone();
             info.base_directory = canonical
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| canonical.clone());
+            info.model_base_directory = format_skill_model_dir(&info.base_directory, roots);
             let relative = canonical
                 .strip_prefix(trust_root)
                 .map(path_to_unix)

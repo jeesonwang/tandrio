@@ -39,8 +39,12 @@ pub(crate) fn is_git_repo(cwd: &Path) -> bool {
 }
 
 fn allocate_bucket(worktree_base: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(worktree_base)
-        .map_err(|err| format!("cannot create worktree base {}: {err}", worktree_base.display()))?;
+    fs::create_dir_all(worktree_base).map_err(|err| {
+        format!(
+            "cannot create worktree base {}: {err}",
+            worktree_base.display()
+        )
+    })?;
     for _ in 0..32 {
         let hex = uuid::Uuid::now_v7().simple().to_string();
         let short = &hex[hex.len().saturating_sub(8)..];
@@ -164,7 +168,10 @@ fn git_common_dir(source_root: &Path) -> Result<PathBuf, String> {
 fn parse_gitdir_file(path: &Path) -> Option<PathBuf> {
     let content = fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
-    let target_raw = trimmed.strip_prefix("gitdir:").map(str::trim).unwrap_or(trimmed);
+    let target_raw = trimmed
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
     if target_raw.is_empty() {
         return None;
     }
@@ -277,8 +284,9 @@ fn find_worktree_admin_dirs(
 
 pub(crate) fn remove_worktree(source_root: &Path, worktree_root: &Path) -> Result<(), String> {
     let git_remove_result = match worktree_root.to_str() {
-        Some(root_arg) => git_stdout(source_root, &["worktree", "remove", "--force", root_arg])
-            .map(|_| ()),
+        Some(root_arg) => {
+            git_stdout(source_root, &["worktree", "remove", "--force", root_arg]).map(|_| ())
+        }
         None => Err("worktree path is not valid UTF-8".to_string()),
     };
 
@@ -392,7 +400,10 @@ mod tests {
         assert!(!created.root.exists());
         assert!(!bucket.exists(), "empty bucket should be removed");
         let list = git_stdout(&repo, &["worktree", "list", "--porcelain"]).unwrap();
-        assert!(!list.contains(&created.root.display().to_string()), "{list}");
+        assert!(
+            !list.contains(&created.root.display().to_string()),
+            "{list}"
+        );
     }
 
     #[test]

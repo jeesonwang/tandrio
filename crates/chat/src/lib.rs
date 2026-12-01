@@ -79,8 +79,8 @@ pub use session_preview::{
     TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{
-    attach_extension_context, estimate_items_tokens,
-    estimate_items_tokens_with_extension_context, TokenLedger,
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
+    TokenLedger,
 };
 
 use std::sync::Arc;
@@ -189,9 +189,7 @@ impl ChatError {
     pub fn is_fork_confirmed_unpublished(&self) -> bool {
         !matches!(
             self,
-            Self::ForkCommittedNeedsRecovery(_)
-                | Self::ForkTargetPresent(_)
-                | Self::ActorClosed
+            Self::ForkCommittedNeedsRecovery(_) | Self::ForkTargetPresent(_) | Self::ActorClosed
         )
     }
 }

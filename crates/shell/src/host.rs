@@ -481,6 +481,13 @@ fn build_agent_and_bridge(
         }
     }
     let bridge = Arc::new(bridge);
+    let dropped_without_bridge = bridge.dropped_without_bridge();
+    if !dropped_without_bridge.is_empty() {
+        tracing::warn!(
+            tools = ?dropped_without_bridge,
+            "dropped over-budget tools because tool_search/tool_call bridge is unavailable"
+        );
+    }
     let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
     let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
     let fallback_route = wiring

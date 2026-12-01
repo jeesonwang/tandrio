@@ -3221,7 +3221,10 @@ pub(crate) fn session_policy_for_workspace(
     })
 }
 
-pub(crate) fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+pub(crate) fn resolve_writable_roots(
+    cwd: &Path,
+    roots: &[PathBuf],
+) -> Result<Vec<PathBuf>, ConfigError> {
     let cwd = canonicalize_nearest_existing(cwd)
         .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
     roots
@@ -4451,7 +4454,11 @@ id = "gpt-5"
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[[providers]]\nid = \"openai\"\napi_key = \"secret\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "[[providers]]\nid = \"openai\"\napi_key = \"secret\"\n",
+        )
+        .unwrap();
         write_top_level_string(&path, "theme", "terminal").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("theme = \"terminal\""));

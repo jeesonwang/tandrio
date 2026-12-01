@@ -232,7 +232,10 @@ impl<V: SessionView> SessionView for RecordingView<V> {
         self.inner.set_model(model);
     }
     fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
-        self.headers.lock().expect("headers").push(cwd.to_path_buf());
+        self.headers
+            .lock()
+            .expect("headers")
+            .push(cwd.to_path_buf());
         self.inner.set_header(branch, cwd);
     }
     fn bind_changes(&mut self, session_id: &str) {
@@ -625,7 +628,9 @@ fn review_skill() -> SkillInfo {
         description: "Review the diff.".into(),
         path: PathBuf::from("/repo/.tandrio/skills/review/SKILL.md"),
         base_directory: PathBuf::from("/repo/.tandrio/skills/review"),
+        model_base_directory: ".tandrio/skills/review".into(),
         source: "/repo/.tandrio/skills".into(),
+        model_source: ".tandrio/skills".into(),
         hash: "h".into(),
         enabled: true,
         user_invocable: true,
@@ -10686,7 +10691,11 @@ async fn fork_command_forks_live_session_in_place_preserves_source_and_initializ
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     let source_bytes_before = std::fs::read(&h.source_path).unwrap();
     let initial_bound = h.bound_changes.lock().unwrap().len();
@@ -10723,7 +10732,9 @@ async fn fork_command_forks_live_session_in_place_preserves_source_and_initializ
 
     let systems = h.systems.lock().unwrap().clone();
     assert!(
-        systems.iter().any(|msg| msg.contains(&h.source_id) && msg.contains("Forked from")),
+        systems
+            .iter()
+            .any(|msg| msg.contains(&h.source_id) && msg.contains("Forked from")),
         "expected fork confirmation citing {}: {systems:?}",
         h.source_id
     );
@@ -10761,7 +10772,11 @@ async fn fork_without_title_inherits_source_title() {
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/rename Original Title".into()))
@@ -10829,7 +10844,11 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     let initial_bound = h.bound_changes.lock().unwrap().len();
     h.input_tx
@@ -10865,11 +10884,9 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     let src_head = String::from_utf8_lossy(&fork_git(&repo, &["rev-parse", "HEAD"]).stdout)
         .trim()
         .to_string();
-    let wt_head = String::from_utf8_lossy(
-        &fork_git(&switched_cwd, &["rev-parse", "HEAD"]).stdout,
-    )
-    .trim()
-    .to_string();
+    let wt_head = String::from_utf8_lossy(&fork_git(&switched_cwd, &["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
     assert_eq!(src_head, wt_head);
 
     let systems = h.systems.lock().unwrap().clone();
@@ -10903,7 +10920,11 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork Picked title".into()))
@@ -11021,7 +11042,11 @@ async fn fork_rejects_busy_turn_without_cancelling() {
     )
     .await;
 
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn finished cleanly").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "turn finished cleanly",
+    )
+    .await;
     assert_eq!(h.bound_changes.lock().unwrap().len(), 1);
 
     finish_fork_harness(h).await;
@@ -11051,7 +11076,9 @@ async fn fork_rejects_running_background_task() {
         false,
     )
     .await;
-    h.input_tx.send(InputEvent::Line("start bg".into())).unwrap();
+    h.input_tx
+        .send(InputEvent::Line("start bg".into()))
+        .unwrap();
     wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 done").await;
 
     h.input_tx
@@ -11082,7 +11109,11 @@ async fn fork_worktree_flag_outside_git_repo_errors() {
 
     let h = spawn_fork_session(cwd, &storage_root, vec![completed_text("hello")], false).await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork --worktree".into()))
@@ -11120,7 +11151,11 @@ async fn fork_rolls_back_worktree_when_fork_history_fails() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     // Remove the backing session file so `fork_history` fails after worktree creation.
     std::fs::remove_file(&h.source_path).unwrap();
@@ -11171,7 +11206,11 @@ async fn fork_picker_cancel_leaves_session_unchanged() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx.send(InputEvent::Line("/fork".into())).unwrap();
     wait_fork_cond(
@@ -11213,7 +11252,11 @@ async fn fork_into_worktree_from_untracked_subdir_errors_and_rolls_back() {
     )
     .await;
     h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
 
     h.input_tx
         .send(InputEvent::Line("/fork --worktree".into()))
@@ -11370,7 +11413,9 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     let switched_cwd = headers.lock().unwrap().last().unwrap().clone();
 
     // Turn 3: forked session must prompt again instead of reusing source AllowSession grant.
-    input_tx.send(InputEvent::Line("run in fork".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("run in fork".into()))
+        .unwrap();
     wait_fork_cond(
         || permission_ask.lock().unwrap().is_some(),
         "forked session must prompt for bash again",
@@ -11519,7 +11564,8 @@ async fn manual_compact_submit_then_ctrl_c_clears_unconfirmed() {
         .await;
     assert!(rt.queue.has_unconfirmed());
 
-    rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
 
     assert!(
         !rt.queue.has_unconfirmed(),

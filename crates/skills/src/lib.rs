@@ -9,7 +9,7 @@ mod types;
 
 pub use catalog::SkillCatalog;
 pub use config::SkillsConfig;
-pub use discovery::{discover, discover_with, DiscoveryRoots};
+pub use discovery::{discover, discover_with, format_skill_model_dir, DiscoveryRoots};
 pub use load::{
     load_prepared, load_prepared_from, load_skill, prepare_skill_call, PreparedSkillCall,
 };

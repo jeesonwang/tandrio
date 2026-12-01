@@ -395,7 +395,7 @@ async fn auto_mode_defers_bulk_mcp_and_preserves_over_16kb_search_output() {
     ]);
 
     // Search with `max_results: 20` on 30 candidates to verify hard clamping, then `select:mcp__docs__echo`.
-    let select_list: Vec<String> = (0..30).map(|i| format!("bulk_a__t{i:03}")).collect();
+    let select_list: Vec<String> = (0..30).map(|i| format!("bulk_b__t{i:03}")).collect();
     let select_query = format!("select:{}", select_list.join(","));
 
     let (sampler, probe) = scripted_handle(vec![
@@ -419,8 +419,8 @@ async fn auto_mode_defers_bulk_mcp_and_preserves_over_16kb_search_output() {
             "",
             vec![call(
                 "c-call-echo",
-                "tool_call",
-                json!({"name": "docs__echo", "arguments": {"text": "auto-catalog-ok"}}),
+                "docs__echo",
+                json!({"text": "auto-catalog-ok"}),
             )],
         ),
         completed_text("done"),
@@ -451,8 +451,8 @@ async fn auto_mode_defers_bulk_mcp_and_preserves_over_16kb_search_output() {
 
     let requests = probe.captured_requests();
     let req0_tools = request_tool_names(&requests[0]);
-    assert!(!req0_tools.contains("docs__echo"));
-    assert!(!req0_tools.contains("bulk_a__t000"));
+    assert!(req0_tools.contains("docs__echo"));
+    assert!(req0_tools.contains("bulk_a__t000"));
     assert!(!req0_tools.contains("bulk_b__t000"));
     assert!(request_system_content(&requests[0]).contains("<deferred_tools>"));
     let wire_bytes: usize = requests[0]

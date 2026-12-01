@@ -13,8 +13,8 @@ use tools::{
     truncate_deferred_summary, AgentControl, AgentInterruptResult, AgentListResult,
     AgentMessageMode, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult,
     KillOutcome, RegisteredTool, RegistrationAccess, SubagentError, TaskLogPage,
-    TaskRecordSnapshot, ToolBridge, ToolContext, ToolNameResolution, ToolOrigin, ToolRunResult,
-    ToolScope, ToolsConfig, ToolsLoadMode, TreeCleanupReport, WaitBounds,
+    TaskRecordSnapshot, Tool, ToolBridge, ToolContext, ToolNameResolution, ToolOrigin,
+    ToolRunResult, ToolScope, ToolsConfig, ToolsLoadMode, TreeCleanupReport, WaitBounds,
     MAX_DEFERRED_TOOL_DESC_BYTES, TOOL_DOCS_PER_TOOL_CAP_BYTES, TOOL_DOCS_TOTAL_BUDGET_BYTES,
     TOOL_EXTERNAL_DESC_CAP_BYTES,
 };
@@ -1063,27 +1063,47 @@ fn deferred_reminder_escapes_xml_case_variants_and_strips_cr_ansi_bidi() {
 
 #[test]
 fn incomplete_bridge_enforces_byte_budgets_and_hides_orphan_bridge_tools() {
+    let mut unprunable_props = serde_json::Map::new();
+    for i in 0..400 {
+        unprunable_props.insert(
+            format!("very_long_property_name_{i:04}_{}", "k".repeat(20)),
+            json!({"type": "string"}),
+        );
+    }
+    let unprunable_schema = json!({"type": "object", "properties": unprunable_props});
     for excluded in ["tool_search", "tool_call"] {
         let bridge = ToolBridge::mvp()
             .with_tool_scope(ToolScope::Exclude(BTreeSet::from([excluded.to_string()])));
         bridge
             .replace_mcp_tools(
                 1,
-                vec![mcp_stub(
-                    "docs",
-                    "huge",
-                    "huge schema",
-                    large_schema(12_000),
-                    "fp-huge",
-                    "huge",
-                )],
+                vec![
+                    mcp_stub(
+                        "docs",
+                        "pruned",
+                        "pruned schema",
+                        large_schema(12_000),
+                        "fp-pruned",
+                        "pruned",
+                    ),
+                    mcp_stub(
+                        "docs",
+                        "huge",
+                        "huge schema",
+                        unprunable_schema.clone(),
+                        "fp-huge",
+                        "huge",
+                    ),
+                ],
             )
             .unwrap();
         let snap = bridge.snapshot();
         let names: BTreeSet<String> = snap.definitions().into_iter().map(|s| s.name).collect();
         assert!(!names.contains("tool_search"), "{names:?}");
         assert!(!names.contains("tool_call"), "{names:?}");
+        assert!(names.contains("docs__pruned"), "{names:?}");
         assert!(!names.contains("docs__huge"), "{names:?}");
+        assert!(snap.dropped_without_bridge().contains("docs__huge"));
         assert!(snap.deferred_summaries().is_empty());
     }
 }
@@ -1285,4 +1305,235 @@ fn tool_snapshot_caches_plan_surface_across_repeated_queries() {
         1,
         "ToolSnapshot must cache ToolSurfacePlan after first computation"
     );
+}
+
+#[tokio::test]
+async fn deferred_catalog_caps_at_16kb_without_dangling_headers_and_preserves_search() {
+    struct NamedDefTool {
+        id: &'static str,
+        desc: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl Tool for NamedDefTool {
+        type Args = serde_json::Value;
+        type Output = ToolRunResult;
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn description(&self) -> &'static str {
+            self.desc
+        }
+        fn should_defer(&self) -> bool {
+            true
+        }
+        async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+            ToolRunResult::new(true, "ok", "ok")
+        }
+    }
+
+    let bridge = ToolBridge::mvp()
+        .with_tools_config(tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog));
+    let mut mcp_tools = Vec::new();
+    for idx in 0..220 {
+        let name: &'static str =
+            Box::leak(format!("srv_{:02}__tool_{:03}", idx / 20, idx).into_boxed_str());
+        let desc: &'static str =
+            Box::leak(format!("tool number {idx} {}", "a".repeat(120)).into_boxed_str());
+        let server = format!("srv_{:02}", idx / 20);
+        mcp_tools.push(RegisteredTool {
+            tool: Arc::new(tools::ToolAdapter(NamedDefTool { id: name, desc })),
+            origin: ToolOrigin::Mcp {
+                server,
+                tool: format!("tool_{idx:03}"),
+                config_fingerprint: "fp".into(),
+            },
+            access: RegistrationAccess::Mcp,
+        });
+    }
+    bridge.replace_mcp_tools(1, mcp_tools).unwrap();
+    let snap = bridge.snapshot();
+    let reminder = snap.render_deferred_tools_reminder();
+    assert!(
+        reminder.len() <= tools::MAX_DEFERRED_CATALOG_BYTES,
+        "len={}",
+        reminder.len()
+    );
+    assert!(
+        reminder.contains("more deferred tool(s) across"),
+        "{reminder}"
+    );
+    assert!(reminder.ends_with("</deferred_tools>"), "{reminder}");
+    for line in reminder.lines() {
+        if line.starts_with("#### ") {
+            // Confirm no dangling #### server header without a following tool bullet
+            let pos = reminder.find(line).unwrap() + line.len();
+            let after = reminder[pos..].trim_start();
+            assert!(after.starts_with("- \""), "dangling header {line}: {after}");
+        }
+    }
+    let found = bridge
+        .call(
+            ctx_for(&bridge),
+            "tool_search",
+            serde_json::json!({"query": "tool_219"}),
+            "c1",
+        )
+        .await;
+    assert!(found.ok);
+    assert!(found.prompt_text.contains("srv_10__tool_219"), "{found:?}");
+}
+
+#[test]
+fn no_bridge_prunes_schema_preserving_description_param_and_reports_dropped() {
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct ArgsWithDescription {
+        #[schemars(description = "A very detailed parameter doc")]
+        description: String,
+    }
+    struct HeavyRecoverable {
+        desc: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl Tool for HeavyRecoverable {
+        type Args = ArgsWithDescription;
+        type Output = ToolRunResult;
+        fn id(&self) -> &'static str {
+            "heavy_ok"
+        }
+        fn description(&self) -> &'static str {
+            self.desc
+        }
+        fn should_defer(&self) -> bool {
+            true
+        }
+        async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+            ToolRunResult::new(true, "ok", "ok")
+        }
+    }
+    struct HugePropSchema;
+    #[async_trait::async_trait]
+    impl Tool for HugePropSchema {
+        type Args = serde_json::Value;
+        type Output = ToolRunResult;
+        fn id(&self) -> &'static str {
+            "huge_drop"
+        }
+        fn description(&self) -> &'static str {
+            "big"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            let mut props = serde_json::Map::new();
+            for i in 0..400 {
+                props.insert(
+                    format!("very_long_property_name_{i:04}_{}", "k".repeat(20)),
+                    serde_json::json!({"type": "string"}),
+                );
+            }
+            serde_json::json!({"type": "object", "properties": props})
+        }
+        async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+            ToolRunResult::new(true, "ok", "ok")
+        }
+    }
+
+    let mut bridge = ToolBridge::new();
+    bridge.register(HeavyRecoverable {
+        desc: Box::leak("d".repeat(11_000).into_boxed_str()),
+    });
+    bridge.register(HugePropSchema);
+    let snap = bridge.snapshot();
+    assert!(!snap.is_bridge_available());
+
+    let heavy_spec = snap
+        .definitions()
+        .into_iter()
+        .find(|s| s.name == "heavy_ok")
+        .expect("pruned heavy tool should fit");
+    assert!(heavy_spec.description.len() <= tools::TOOL_EXTERNAL_DESC_CAP_BYTES);
+    assert!(
+        heavy_spec.parameters["properties"]
+            .get("description")
+            .is_some(),
+        "real parameter named description must stay: {}",
+        heavy_spec.parameters
+    );
+    assert!(
+        heavy_spec.parameters["properties"]["description"]
+            .get("description")
+            .is_none(),
+        "non-semantic parameter description should be stripped"
+    );
+    assert!(snap.dropped_without_bridge().contains("huge_drop"));
+}
+
+#[test]
+fn cap_external_inline_description_stays_within_200_bytes_and_auto_degrades_per_server() {
+    let long_desc = "α".repeat(300);
+    let capped = cap_external_inline_description(
+        "very_long_server__extremely_long_tool_name_1234567890",
+        &long_desc,
+    );
+    assert!(
+        capped.len() <= tools::TOOL_EXTERNAL_DESC_CAP_BYTES,
+        "len={}: {capped}",
+        capped.len()
+    );
+
+    struct BigMcp(&'static str, usize);
+    #[async_trait::async_trait]
+    impl Tool for BigMcp {
+        type Args = serde_json::Value;
+        type Output = ToolRunResult;
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "d"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            let mut props = serde_json::Map::new();
+            for i in 0..self.1 {
+                props.insert(
+                    format!("field_{i:04}"),
+                    serde_json::json!({"type": "string"}),
+                );
+            }
+            serde_json::json!({"type": "object", "properties": props})
+        }
+        async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+            ToolRunResult::new(true, "ok", "ok")
+        }
+    }
+
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![
+                RegisteredTool {
+                    tool: Arc::new(tools::ToolAdapter(BigMcp("alpha__huge", 500))),
+                    origin: ToolOrigin::Mcp {
+                        server: "alpha".into(),
+                        tool: "huge".into(),
+                        config_fingerprint: "fp-a".into(),
+                    },
+                    access: RegistrationAccess::Mcp,
+                },
+                RegisteredTool {
+                    tool: Arc::new(tools::ToolAdapter(BigMcp("beta__tiny", 1))),
+                    origin: ToolOrigin::Mcp {
+                        server: "beta".into(),
+                        tool: "tiny".into(),
+                        config_fingerprint: "fp-b".into(),
+                    },
+                    access: RegistrationAccess::Mcp,
+                },
+            ],
+        )
+        .unwrap();
+    let snap = bridge.snapshot();
+    assert!(snap.is_deferred_and_hidden("alpha__huge"));
+    assert!(!snap.is_deferred_and_hidden("beta__tiny"));
+    assert!(snap.definitions().iter().any(|s| s.name == "beta__tiny"));
 }

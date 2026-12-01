@@ -21,7 +21,9 @@ fn skill(name: &str, enabled: bool, user_invocable: bool) -> SkillInfo {
         description: format!("{name} skill"),
         path: PathBuf::from(format!("/skills/{name}/SKILL.md")),
         base_directory: PathBuf::from(format!("/skills/{name}")),
+        model_base_directory: format!("/skills/{name}"),
         source: "user".into(),
+        model_source: "user".into(),
         hash: "abc".into(),
         enabled,
         user_invocable,
@@ -347,9 +349,7 @@ async fn commands_and_skills_refresh() {
     );
     assert_eq!(probes.calls(), 0);
 
-    let fork = rig
-        .call("session/prompt", prompt(&session, "/fork"))
-        .await;
+    let fork = rig.call("session/prompt", prompt(&session, "/fork")).await;
     assert!(fork.get("error").is_none(), "{fork}");
     let fork_text = wait_text(&mut rig, "use session/fork to fork this session").await;
     wait_idle_after_user(&mut rig, &session, "/fork").await;

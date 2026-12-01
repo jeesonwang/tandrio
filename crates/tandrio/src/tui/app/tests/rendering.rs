@@ -121,7 +121,11 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
                     .cloned()
                     .expect("effort overlay must expose row_hits");
                 v.handle_crossterm(mouse_down(hit.x, hit.y));
-                let state = v.overlays.effort.as_ref().expect("effort overlay stays open");
+                let state = v
+                    .overlays
+                    .effort
+                    .as_ref()
+                    .expect("effort overlay stays open");
                 assert_eq!(state.selected, idx);
             }
             OverlayOpen::Copy { .. } => {

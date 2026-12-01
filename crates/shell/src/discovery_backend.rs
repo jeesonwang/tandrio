@@ -230,7 +230,7 @@ pub async fn read_agents_markdown(
         cancel: cancel.clone(),
         phase: ReadGuardPhase::Preview,
     };
-    let mut chunks = Vec::new();
+    let mut entries = Vec::new();
     let mut paths = Vec::new();
     for dir in &allowed {
         let requested = dir.join(AGENTS_MD_FILENAME);
@@ -244,11 +244,17 @@ pub async fn read_agents_markdown(
             if !agent_file_allowed(&path, &allowed) {
                 continue;
             }
-            chunks.push(format!("{}\n{text}", path.display()));
+            entries.push((path.clone(), text));
             paths.push(path);
         }
     }
-    (chunks.join("\n\n"), paths, allowed)
+    let formatted = tools::format_startup_agents_md(
+        &roots.cwd,
+        roots.home.as_deref(),
+        &entries,
+        tools::STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    );
+    (formatted, paths, allowed)
 }
 
 fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots) -> Vec<PathBuf> {

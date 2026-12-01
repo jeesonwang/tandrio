@@ -1995,9 +1995,7 @@ impl SessionHandle {
         transactions: chat::SessionTransactions,
         target: chat::SessionDescriptor,
     ) -> Result<chat::ForkedSession, String> {
-        self.fork_handle()?
-            .fork_history(transactions, target)
-            .await
+        self.fork_handle()?.fork_history(transactions, target).await
     }
 
     pub async fn prepare_delete(&self) -> Result<chat::DeleteGuard, String> {

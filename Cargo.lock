@@ -3024,6 +3024,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tools",
+ "tracing",
  "uuid",
 ]
 

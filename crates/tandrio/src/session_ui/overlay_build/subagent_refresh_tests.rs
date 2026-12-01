@@ -168,10 +168,13 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
         unselected.reload_spec.credential_refs,
         before.creation_config.credential_refs
     );
-    let mut unselected_new = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut unselected_new = timeout(
+        Duration::from_secs(5),
+        factory(SessionOpenTarget::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let unselected_new_handle = unselected_new.guard.take().unwrap();
     let unselected_new_snapshot = unselected_new_handle.snapshot_for_subagent().await.unwrap();
     timeout(Duration::from_secs(5), unselected_new_handle.delete())
@@ -254,10 +257,13 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     ));
 
     // `/new` consumes the same captured factory after the parent is replaced.
-    let mut created = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut created = timeout(
+        Duration::from_secs(5),
+        factory(SessionOpenTarget::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let new_handle = created.guard.take().unwrap();
     let from_new = new_handle.snapshot_for_subagent().await.unwrap();
     let from_new_saved: PersistedChildConfig =
@@ -502,10 +508,13 @@ command = "/original-mcp-command"
         "/model changes provider routes while the existing MCP runtime stays in effect"
     );
     assert_ne!(rebound.reload_spec.mcp, updated_cfg.subagent_origins().mcp);
-    let mut fresh = timeout(Duration::from_secs(5), factory(SessionOpenTarget::default()))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut fresh = timeout(
+        Duration::from_secs(5),
+        factory(SessionOpenTarget::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let fresh_handle = fresh.guard.take().unwrap();
     let inherited = fresh_handle.snapshot_for_subagent().await.unwrap();
     timeout(Duration::from_secs(5), fresh_handle.delete())

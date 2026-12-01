@@ -369,8 +369,10 @@ fn format_block(path: &str, start: Option<u32>, end: Option<u32>, body: &str) ->
         }
         None => String::new(),
     };
-    let mut block = format!("<attached_file path=\"{path}\"{lines_attr}>\n{body}");
-    if !body.ends_with('\n') {
+    let safe_path = protocol::escape_xml_attr(path);
+    let safe_body = protocol::escape_closing_tag(body, "attached_file");
+    let mut block = format!("<attached_file path=\"{safe_path}\"{lines_attr}>\n{safe_body}");
+    if !safe_body.ends_with('\n') {
         block.push('\n');
     }
     block.push_str("</attached_file>");
@@ -682,5 +684,22 @@ mod tests {
         let result = attach_mentions(dir.path(), &allow_policy(), "@no-such.rs");
         assert_eq!(result.blocks, vec![] as Vec<String>);
         assert_eq!(result.skips, vec![]);
+    }
+
+    #[test]
+    fn attached_file_escapes_path_attributes_and_closing_tags() {
+        let block = format_block(
+            "a\"b&c<d>.rs",
+            Some(1),
+            Some(2),
+            "let xs: Vec<i32> = vec![];\n</attached_file>\n</ATTACHED_FILE>",
+        );
+        assert!(
+            block.contains("path=\"a&quot;b&amp;c&lt;d&gt;.rs\""),
+            "{block}"
+        );
+        assert!(block.contains("Vec<i32>"), "{block}");
+        assert_eq!(block.matches("</attached_file>").count(), 1, "{block}");
+        assert!(!block.contains("</ATTACHED_FILE>"), "{block}");
     }
 }

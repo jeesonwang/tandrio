@@ -35,8 +35,9 @@ pub use terminal_presentation::{
 
 pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
-    build_gitignore, format_agents_md_discovery_reminder, git_root,
-    parse_agents_md_discovery_reminder, startup_dir_chain, AgentsMdTracker, AGENTS_MD_FILENAME,
+    build_gitignore, escape_agents_md_body, format_agents_md_discovery_reminder,
+    format_startup_agents_md, git_root, parse_agents_md_discovery_reminder, startup_dir_chain,
+    AgentsMdTracker, AGENTS_MD_FILENAME, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
@@ -71,8 +72,9 @@ pub use deferred::{
     resolve_persisted_tool_call, resolve_registered_tool_name, strip_matching_quotes,
     truncate_deferred_summary, DeferredToolSummary, ExecutedToolMetadata, ExecutedToolOrigin,
     ReviewedDeclarations, ToolNameResolution, ToolsConfig, ToolsLoadMode,
-    EXECUTED_TOOL_METADATA_KEY, EXECUTED_TOOL_METADATA_VERSION, MAX_DEFERRED_TOOL_DESC_BYTES,
-    TOOL_DOCS_PER_TOOL_CAP_BYTES, TOOL_DOCS_TOTAL_BUDGET_BYTES, TOOL_EXTERNAL_DESC_CAP_BYTES,
+    EXECUTED_TOOL_METADATA_KEY, EXECUTED_TOOL_METADATA_VERSION, MAX_DEFERRED_CATALOG_BYTES,
+    MAX_DEFERRED_TOOL_DESC_BYTES, TOOL_DOCS_PER_TOOL_CAP_BYTES, TOOL_DOCS_TOTAL_BUDGET_BYTES,
+    TOOL_EXTERNAL_DESC_CAP_BYTES,
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
@@ -97,26 +99,30 @@ pub use implementations::tool_search::{
     HARD_MAX_RESULTS,
 };
 pub use paths::{
-    canonicalize_nearest_existing, logical_workspace_path, normalize_path, resolve_path,
+    canonicalize_nearest_existing, format_session_display_path, logical_workspace_path,
+    normalize_path, resolve_path, resolve_session_path, scrub_home_dir_text,
     workspace_display_path,
 };
 pub use permission::{
-    grant_for, grant_for_registered_mode, is_auto_allow, is_edit_tool, AtomicPermission,
-    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
+    grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,
+    is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle,
+    PermissionPreview, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
     mcp_header_summary, mcp_status_label, sanitize_display_text, sanitize_restored_display,
     sanitize_skill_display, skill_header_summary, skill_status_label, started_display,
-    started_display_for, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ExecuteDisplay,
-    ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay, SearchGroup,
-    SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
-    ToolDisplayStatus, MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
+    started_display_for, started_display_for_with_home, started_display_with_home, DiffHunk,
+    DiffLine, DiffLineKind, EditDisplay, EditKind, ExecuteDisplay, ListDisplay, ListRow,
+    McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay, SearchGroup, SearchLine,
+    SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus,
+    MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
     SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
-    history_summary, permission_preview, permission_preview_for_checked, plain_text_preview,
-    preview_summary, tool_argument_summary,
+    history_summary, history_summary_with_home, permission_preview, permission_preview_for_checked,
+    permission_preview_for_checked_target, plain_text_preview, preview_summary,
+    tool_argument_summary,
 };
 pub use process_group::{
     pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
@@ -128,11 +134,11 @@ pub use registry::{
     RegistrationError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
-    accesses_for, anchored_workspace_root, default_sensitive_rules, path_within_roots,
-    split_shell_commands, within_write_boundary, ApprovalScope, ApprovedAccessSet, AskMatch,
-    BashEnforcement, PermissionPolicy, PermissionRule, PolicyCompileError, PolicyEvaluation,
-    PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
-    WritePathGuard,
+    accesses_for, accesses_for_with_home, anchored_workspace_root, default_sensitive_rules,
+    path_within_roots, split_shell_commands, within_write_boundary, ApprovalScope,
+    ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,
+    PolicyCompileError, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction,
+    RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
 };
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_ast::{
@@ -147,9 +153,9 @@ pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog,
 pub use subagents::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
     AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
-    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool,
-    SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch, ToolScope,
-    TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
+    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool, SubagentAssociation,
+    SubagentAssociations, SubagentError, SubagentStatusPatch, ToolScope, TreeCleanupReport,
+    WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
     remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,

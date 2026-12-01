@@ -81,6 +81,7 @@ async fn replay_uses_observed_batch_binding_for_reused_call_id() {
 fn scope() -> ReplayScope<'static> {
     ReplayScope {
         cwd: Path::new("/workspace"),
+        session_home: None,
         workspace: None,
         path_mode: FileReadPathMode::Logical,
         native_fallback: false,
@@ -266,11 +267,7 @@ async fn cold_replay_preserves_edit_file_read_state() {
                     serde_json::json!({"file_path":"f","old_string":"old","new_string":"new"}),
                 )],
             ),
-            ConversationItem::ToolResult(result(
-                "updated f",
-                None,
-                with_proof.then_some(&proof),
-            )),
+            ConversationItem::ToolResult(result("updated f", None, with_proof.then_some(&proof))),
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.jsonl");
@@ -294,11 +291,7 @@ async fn cold_replay_preserves_edit_file_read_state() {
         };
         let restored = replay_file_reads(&bundle, &scope, FileReadReplayMode::Cold, &retained);
         let entry = restored.0[0].get(&key).expect("restored read baseline");
-        assert_eq!(
-            entry.digest,
-            file_read_digest("new"),
-            "proof={with_proof}"
-        );
+        assert_eq!(entry.digest, file_read_digest("new"), "proof={with_proof}");
         assert!(entry.full_read, "proof={with_proof}");
         chat.shutdown_history().await.unwrap();
     }
@@ -1022,6 +1015,7 @@ async fn replay_rejects_mcp_write_file_from_server_named_mcp_and_accepts_bridged
     let bundle = chat.working_replay_bundle(false).await.unwrap().0;
     let replay_scope = ReplayScope {
         cwd: dir.path(),
+        session_home: None,
         workspace: None,
         path_mode: FileReadPathMode::Native,
         native_fallback: true,
@@ -1103,4 +1097,130 @@ async fn replay_rejects_mcp_write_file_from_server_named_mcp_and_accepts_bridged
         .expect("bridged READ_FILE must restore read evidence");
     assert!(entry.full_read);
     assert_eq!(entry.digest, file_read_digest("hello\n"));
+}
+
+#[tokio::test]
+async fn home_path_read_replay_handles_legacy_physical_display_and_literal_home_non_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(cwd.join("$HOME")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("legacy.txt"), "legacy-content\n").unwrap();
+    std::fs::write(home.join("foo.txt"), "home-foo\n").unwrap();
+    std::fs::write(cwd.join("$HOME/foo.txt"), "ws-literal-home\n").unwrap();
+
+    let scope = ReplayScope {
+        cwd: &cwd,
+        session_home: Some(home.clone()),
+        workspace: None,
+        path_mode: FileReadPathMode::Native,
+        native_fallback: false,
+    };
+
+    // 1. Pre-upgrade legacy JSONL where ReadDisplay.path stores physical path while FileReadEvidence exists.
+    let home_legacy_path = home.join("legacy.txt");
+    let legacy_key = scope.key("$HOME/legacy.txt").unwrap();
+    let legacy_proof = FileReadEvidence::Read {
+        key: legacy_key.clone(),
+        digest: file_read_digest("legacy-content\n"),
+        total_lines: 1,
+        covered_range: Some(1..=1),
+        truncated_for_context: false,
+    };
+    let legacy_display = ToolDisplayData::Read(tools::ReadDisplay {
+        path: home_legacy_path.to_string_lossy().into_owned(),
+        content: "legacy-content".into(),
+        truncated: false,
+        start_line: 1,
+        total_lines: 1,
+    });
+    let chat = chat::ChatStateHandle::spawn(tmp.path().join("legacy.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "r-legacy".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"target_file": home_legacy_path.to_string_lossy()})
+                .to_string(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let mut legacy_res = result(
+        "1|legacy-content",
+        Some(legacy_display),
+        Some(&legacy_proof),
+    );
+    legacy_res.tool_call_id = "r-legacy".into();
+    chat.push_item(ConversationItem::ToolResult(legacy_res))
+        .await
+        .unwrap();
+
+    // 2. Old JSONL literal "$HOME/foo.txt" without FileReadEvidence must NOT forge <home>/foo.txt proof.
+    chat.push_item(ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "w-literal".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "$HOME/foo.txt", "content": "ws-literal-home\n"})
+                .to_string(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let mut write_res = result("wrote 1 lines to $HOME/foo.txt", None, None);
+    write_res.tool_call_id = "w-literal".into();
+    chat.push_item(ConversationItem::ToolResult(write_res))
+        .await
+        .unwrap();
+
+    let bundle = chat.working_replay_bundle(false).await.unwrap().0;
+    let candidates = replay_file_reads(
+        &bundle,
+        &scope,
+        FileReadReplayMode::Cold,
+        &vec![true; bundle.items.len()],
+    );
+    let restored = &candidates.0[0];
+    assert!(
+        restored.contains_key(&legacy_key),
+        "legacy physical ReadDisplay.path must still restore proof"
+    );
+    let home_foo_key = scope.key("$HOME/foo.txt").unwrap();
+    assert!(
+        !restored.contains_key(&home_foo_key),
+        "legacy write without proof must NOT forge read proof for <home>/foo.txt"
+    );
+
+    // 3. open_edit_keys must return BOTH home and workspace-literal candidates for mid-turn stripping.
+    let mid_chat = chat::ChatStateHandle::spawn(tmp.path().join("mid.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    mid_chat
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "open-1".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({"file_path": "$HOME/foo.txt", "old_string": "a", "new_string": "b"}).to_string(),
+            }],
+        ))
+        .await
+        .unwrap();
+    let mid_turn_bundle = mid_chat.working_replay_bundle(false).await.unwrap().0;
+    let open_keys = open_edit_keys(&mid_turn_bundle, &scope);
+    assert!(open_keys.contains(&home_foo_key), "{open_keys:?}");
+    let ws_literal_key = tools::admissible_track_key(
+        &cwd,
+        None,
+        FileReadPathMode::Native,
+        &cwd.join("$HOME/foo.txt"),
+        false,
+    )
+    .unwrap();
+    assert!(open_keys.contains(&ws_literal_key), "{open_keys:?}");
 }

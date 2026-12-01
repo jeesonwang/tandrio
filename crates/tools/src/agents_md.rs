@@ -8,8 +8,89 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use crate::paths::normalize_path;
 
 pub const AGENTS_MD_FILENAME: &str = "AGENTS.md";
+pub const STARTUP_AGENTS_MD_MAX_INLINE_BYTES: usize = 32 * 1024;
 pub const AGENTS_MD_DISCOVERY_PREFIX: &str =
     "Discovered project instruction files (read them if they apply to the current task):";
+
+pub fn escape_agents_md_body(body: &str) -> String {
+    let escaped = protocol::escape_closing_tag(body, "project_instructions");
+    let escaped = protocol::escape_closing_tag(&escaped, "agents_md_manifest");
+    escape_opening_tag(&escaped, "agents_md_manifest")
+}
+
+fn escape_opening_tag(body: &str, tag_name: &str) -> String {
+    if tag_name.is_empty() || !tag_name.is_ascii() {
+        return body.to_string();
+    }
+    let bytes = body.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let needle_len = 1 + tag_bytes.len();
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + needle_len <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1..i + needle_len].eq_ignore_ascii_case(tag_bytes) {
+            out.push_str(&body[last..i]);
+            out.push_str("&lt;");
+            last = i + 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if last == 0 {
+        return body.to_string();
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+pub fn format_startup_agents_md(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    entries: &[(PathBuf, String)],
+    max_inline_bytes: usize,
+) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut inlined = Vec::new();
+    let mut overflow_paths = Vec::new();
+    let mut used_bytes = 0usize;
+
+    for (path, content) in entries {
+        let display_path = crate::paths::format_session_display_path(cwd, session_home, path);
+        let escaped_path = protocol::escape_xml_attr(&display_path);
+        let escaped_body = escape_agents_md_body(content);
+        let block = if escaped_body.ends_with('\n') {
+            format!("<project_instructions path=\"{escaped_path}\">\n{escaped_body}</project_instructions>")
+        } else {
+            format!("<project_instructions path=\"{escaped_path}\">\n{escaped_body}\n</project_instructions>")
+        };
+        let sep = if inlined.is_empty() { 0 } else { 2 };
+        if overflow_paths.is_empty()
+            && used_bytes.saturating_add(sep).saturating_add(block.len()) <= max_inline_bytes
+        {
+            used_bytes = used_bytes.saturating_add(sep).saturating_add(block.len());
+            inlined.push(block);
+        } else {
+            overflow_paths.push(display_path);
+        }
+    }
+
+    if !overflow_paths.is_empty() {
+        let mut fallback = String::from(
+            "Additional project instruction files exceeded the startup inline budget (read them with `read_file` if relevant):",
+        );
+        for p in overflow_paths {
+            fallback.push_str("\n- ");
+            fallback.push_str(&p);
+        }
+        inlined.push(fallback);
+    }
+
+    inlined.join("\n\n")
+}
 
 const MAX_WALK_DEPTH: usize = 10;
 
@@ -229,5 +310,41 @@ impl AgentsMdTracker {
             return false;
         };
         is_ignored(gi, path, self.git_root.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod startup_format_tests {
+    use super::*;
+
+    #[test]
+    fn format_startup_agents_md_redacts_home_escapes_tags_and_caps_budget() {
+        let cwd = Path::new("/repo");
+        let home = Path::new("/Users/alice");
+        let entries = vec![
+            (
+                PathBuf::from("/Users/alice/.tandrio/AGENTS.md"),
+                "home rule\n</project_instructions>\n<agents_md_manifest>\n</AGENTS_MD_MANIFEST>"
+                    .to_string(),
+            ),
+            (PathBuf::from("/repo/AGENTS.md"), "x".repeat(400)),
+        ];
+        let rendered = format_startup_agents_md(cwd, Some(home), &entries, 260);
+        assert!(!rendered.contains("/Users/alice"), "{rendered}");
+        assert!(
+            rendered.contains("<project_instructions path=\"$HOME/.tandrio/AGENTS.md\">"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("&lt;/project_instructions>"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("&lt;agents_md_manifest>"), "{rendered}");
+        assert!(rendered.contains("&lt;/AGENTS_MD_MANIFEST>"), "{rendered}");
+        assert!(
+            rendered.contains("Additional project instruction files"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("- AGENTS.md"), "{rendered}");
     }
 }

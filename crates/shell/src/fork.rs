@@ -49,13 +49,16 @@ impl ForkHandle {
     ) -> Result<chat::ForkedSession, ForkHistoryError> {
         let budget = transactions.content_budget();
         let children = match &self.children {
-            Some(children) => children.freeze_for_fork(budget).await.map_err(|e| {
-                ForkHistoryError {
-                    message: e.to_string(),
-                    published: false,
-                    confirmed_unpublished: true,
-                }
-            })?,
+            Some(children) => {
+                children
+                    .freeze_for_fork(budget)
+                    .await
+                    .map_err(|e| ForkHistoryError {
+                        message: e.to_string(),
+                        published: false,
+                        confirmed_unpublished: true,
+                    })?
+            }
             None => freeze_disk_tree(&self.path, budget)
                 .await
                 .map_err(|message| ForkHistoryError {
@@ -64,11 +67,14 @@ impl ForkHandle {
                     confirmed_unpublished: true,
                 })?,
         };
-        let _actor = self.freeze_actor().await.map_err(|message| ForkHistoryError {
-            message,
-            published: false,
-            confirmed_unpublished: true,
-        })?;
+        let _actor = self
+            .freeze_actor()
+            .await
+            .map_err(|message| ForkHistoryError {
+                message,
+                published: false,
+                confirmed_unpublished: true,
+            })?;
         self.chat
             .fork_with_children(transactions, target, children)
             .await

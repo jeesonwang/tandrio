@@ -885,7 +885,10 @@ fn local_git_config_probe_checks_diff_external_fsmonitor_includes_and_env() {
     let target = tempfile::tempdir().unwrap();
     init_temp_git_repo(target.path());
     assert!(!is_shell_command_read_only_ast(
-        &format!("cd {} && git --no-optional-locks status", target.path().display()),
+        &format!(
+            "cd {} && git --no-optional-locks status",
+            target.path().display()
+        ),
         GitConfigProbe::LocalDir {
             cwd: repo.path(),
             env: Some(Vec::new()),
@@ -1068,7 +1071,11 @@ fn git_diff_driver_textconv_and_command_downgrade_readonly_commands() {
     }
 
     // Global diff.<driver>.textconv via GIT_CONFIG_GLOBAL also downgrades diff --cached, log, show, and blame.
-    fs::write(&global_cfg, "[diff \"globaldoc\"]\n\ttextconv = /bin/true\n").unwrap();
+    fs::write(
+        &global_cfg,
+        "[diff \"globaldoc\"]\n\ttextconv = /bin/true\n",
+    )
+    .unwrap();
     for cmd in [
         "git diff --cached",
         "git log -p",

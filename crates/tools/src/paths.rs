@@ -13,6 +13,140 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+pub fn resolve_session_path(cwd: &Path, session_home: Option<&Path>, raw: &str) -> PathBuf {
+    if raw.is_empty() || raw == "." {
+        return cwd.to_path_buf();
+    }
+    if let Some(home) = session_home {
+        if !home.as_os_str().is_empty() {
+            if matches!(raw, "~" | "$HOME" | "${HOME}") {
+                return home.to_path_buf();
+            }
+            if let Some(rest) = raw
+                .strip_prefix("~/")
+                .or_else(|| raw.strip_prefix("$HOME/"))
+                .or_else(|| raw.strip_prefix("${HOME}/"))
+            {
+                return if rest.is_empty() {
+                    home.to_path_buf()
+                } else {
+                    home.join(rest)
+                };
+            }
+        }
+    }
+    resolve_path(cwd, raw)
+}
+
+pub fn format_session_display_path(cwd: &Path, session_home: Option<&Path>, path: &Path) -> String {
+    let resolved = if path.as_os_str().is_empty() {
+        cwd.to_path_buf()
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let norm = normalize_lexically(&resolved);
+    if norm.as_os_str().is_empty() {
+        return ".".to_string();
+    }
+    if !cwd.as_os_str().is_empty() {
+        if let Some(rel) = strip_relative_to_root(&norm, &resolved, cwd) {
+            return if rel.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                path_to_unix(&rel)
+            };
+        }
+    }
+    if let Some(home) = session_home {
+        if !home.as_os_str().is_empty() {
+            if let Some(rel) = strip_relative_to_root(&norm, &resolved, home) {
+                return if rel.as_os_str().is_empty() {
+                    "$HOME".to_string()
+                } else {
+                    format!("$HOME/{}", path_to_unix(&rel))
+                };
+            }
+        }
+    }
+    path_to_unix(&norm)
+}
+
+pub fn scrub_home_dir_text(text: &str, session_home: Option<&Path>) -> String {
+    let Some(home) = session_home else {
+        return text.to_string();
+    };
+    if home.as_os_str().is_empty() {
+        return text.to_string();
+    }
+    let mut candidates = Vec::new();
+    let push_candidate = |out: &mut Vec<String>, p: &Path| {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']).to_string();
+        if !trimmed.is_empty() && trimmed != "/" && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    };
+    push_candidate(&mut candidates, &normalize_lexically(home));
+    push_candidate(&mut candidates, home);
+    if let Ok(canon) = std::fs::canonicalize(home) {
+        push_candidate(&mut candidates, &canon);
+    }
+    if candidates.is_empty() {
+        return text.to_string();
+    }
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+    let mut out = text.to_string();
+    for needle in candidates {
+        out = replace_home_prefix_boundary(&out, &needle);
+    }
+    out
+}
+
+fn replace_home_prefix_boundary(input: &str, needle: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let boundary_ok = after
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.'));
+        out.push_str(&rest[..idx]);
+        if boundary_ok {
+            out.push_str("$HOME");
+        } else {
+            out.push_str(needle);
+        }
+        rest = after;
+    }
+    if rest.len() == input.len() {
+        return input.to_string();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_relative_to_root(norm_path: &Path, raw_path: &Path, root: &Path) -> Option<PathBuf> {
+    let norm_root = normalize_lexically(root);
+    if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
+            return Some(rel.to_path_buf());
+        }
+        if let Ok(canon_path) = std::fs::canonicalize(raw_path) {
+            if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
+                return Some(rel.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
     if raw.is_empty() {
         return String::new();

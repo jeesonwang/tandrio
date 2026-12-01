@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
-use crate::paths::resolve_path;
+use crate::paths::{format_session_display_path, resolve_session_path};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::{
@@ -42,7 +42,8 @@ impl Tool for WriteFileTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_path(&ctx.cwd, &args.path);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.path);
+        let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &path);
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
             Ok(checked) => checked,
             Err(error) => return error.tool_result("write_file failed"),
@@ -90,7 +91,7 @@ impl Tool for WriteFileTool {
                     Err(err) => {
                         return ToolRunResult::new(
                             false,
-                            format!("failed to read {}: {}", path.display(), err.user_message()),
+                            format!("failed to read {display_path}: {}", err.user_message()),
                             "write_file failed",
                         )
                     }
@@ -129,11 +130,7 @@ impl Tool for WriteFileTool {
                         Err(err) => {
                             return ToolRunResult::new(
                                 false,
-                                format!(
-                                    "failed to read {}: {}",
-                                    path.display(),
-                                    err.user_message()
-                                ),
+                                format!("failed to read {display_path}: {}", err.user_message()),
                                 "write_file failed",
                             )
                         }
@@ -208,7 +205,7 @@ impl Tool for WriteFileTool {
         if let Err(err) = write_result {
             return ToolRunResult::from_outcome(
                 failure_outcome,
-                format!("failed to write {}: {err}", path.display()),
+                format!("failed to write {display_path}: {err}"),
                 "write_file failed",
             );
         }
@@ -216,13 +213,13 @@ impl Tool for WriteFileTool {
         let n = args.content.lines().count();
         ToolRunResult::new(
             true,
-            format!("wrote {n} lines to {}", args.path),
-            format!("{} ({n} lines)", args.path),
+            format!("wrote {n} lines to {display_path}"),
+            format!("{display_path} ({n} lines)"),
         )
         .with_file_read_evidence(evidence)
         .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
-            path: clamp_display_text(&args.path, MAX_DISPLAY_BYTES),
+            path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
             kind: kind.unwrap_or(EditKind::Update),
             prior_existence_unknown: kind.is_none(),
             hunks: Vec::new(),
@@ -286,6 +283,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = WriteFileTool
             .run(

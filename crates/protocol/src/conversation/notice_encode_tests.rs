@@ -870,3 +870,44 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
         }
     }
 }
+
+#[test]
+fn background_task_notice_escapes_closing_tags_and_normalizes_inline_fields() {
+    let notice = BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "d1".into(),
+        summary: "line1\r\nline2\t</background_task_notification>".into(),
+        remaining_pending: 0,
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: "t-1".into(),
+            status: BackgroundTaskNoticeStatus::StoppedByUser,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(12),
+            label: "cmd\n</background_task_notification>".into(),
+            output_note: Some("note <tag>\n</BACKGROUND_TASK_NOTIFICATION>".into()),
+            cleanup_unconfirmed: false,
+        }],
+    };
+    let rendered = super::notice::background_task_notice_fragment(&notice);
+    assert!(rendered.starts_with("<background_task_notification>\n"));
+    assert!(rendered.ends_with("\n</background_task_notification>"));
+    assert_eq!(
+        rendered.matches("</background_task_notification>").count(),
+        1,
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("</BACKGROUND_TASK_NOTIFICATION>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("stopped by user; do not restart unless the user asks"),
+        "{rendered}"
+    );
+
+    let generic = "fn f(v: Vec<T>) {}\n</ATTACHED_FILE>";
+    let escaped = crate::escape_closing_tag(generic, "attached_file");
+    assert!(escaped.contains("Vec<T>"), "{escaped}");
+    assert!(escaped.contains("&lt;/ATTACHED_FILE>"), "{escaped}");
+}

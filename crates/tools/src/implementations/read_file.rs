@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::{resolve_path, workspace_display_path};
+use crate::paths::{format_session_display_path, resolve_session_path};
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ReadDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -65,7 +65,7 @@ impl Tool for ReadFileTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_path(&ctx.cwd, &args.target_file);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_file);
         if ctx
             .read_guard
             .as_ref()
@@ -74,7 +74,11 @@ impl Tool for ReadFileTool {
             return permission_denied("");
         }
         if let Some(observer) = ctx.snapshot.as_ref() {
-            let _ = observer.capture_read(&ctx.cwd, &args.target_file);
+            let _ = observer.capture_read_with_home(
+                &ctx.cwd,
+                ctx.home_dir.as_deref(),
+                &args.target_file,
+            );
         }
         let (bytes, revision) = match ctx.read_binary_snapshot(&path).await {
             Ok(bytes) => (bytes, None),
@@ -87,25 +91,27 @@ impl Tool for ReadFileTool {
                     }
                     Ok(crate::TextSnapshot::Missing) => {
                         return failed_read(
+                            ctx,
                             &path,
                             std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
                         );
                     }
                     Err(err) => {
-                        return failed_read(&path, std::io::Error::other(err.user_message()));
+                        return failed_read(ctx, &path, std::io::Error::other(err.user_message()));
                     }
                 }
             }
-            Err(err) => return failed_read(&path, std::io::Error::other(err.user_message())),
+            Err(err) => return failed_read(ctx, &path, std::io::Error::other(err.user_message())),
         };
         if image_magic(&bytes) {
-            return image_read_result(ctx, &args.target_file, &bytes);
+            return image_read_result(ctx, &path, &bytes);
         }
         let raw_bytes_len = bytes.len() as u64;
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(err) => {
                 return failed_read(
+                    ctx,
                     &path,
                     std::io::Error::new(std::io::ErrorKind::InvalidData, err),
                 )
@@ -115,10 +121,11 @@ impl Tool for ReadFileTool {
     }
 }
 
-fn failed_read(path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
+fn failed_read(ctx: &ToolContext, path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
+    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
     ToolRunResult::new(
         false,
-        format!("failed to read {}: {err}", path.display()),
+        format!("failed to read {display_path}: {err}"),
         "read_file failed",
     )
 }
@@ -159,7 +166,7 @@ fn text_read_result(
     let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
     let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
     let start_line = if start < end { start + 1 } else { 0 };
-    let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
+    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
 
     let evidence = ctx
         .file_read_key(path)
@@ -200,12 +207,12 @@ fn text_read_result(
     }))
 }
 
-fn image_read_result(ctx: &ToolContext, raw_path: &str, bytes: &[u8]) -> ToolRunResult {
+fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) -> ToolRunResult {
     let fitted = match protocol::fit_image(bytes) {
         Ok(fitted) => fitted,
         Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
     };
-    let display_path = workspace_display_path(&ctx.cwd, raw_path);
+    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
         fitted.mime, fitted.decoded_width, fitted.decoded_height
@@ -351,6 +358,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let read = ReadFileTool
             .run(
@@ -420,6 +428,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -535,6 +544,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -584,6 +594,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -668,6 +679,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = GrepTool
             .run(
@@ -744,6 +756,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = ReadFileTool
             .run(
@@ -807,6 +820,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -875,6 +889,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = ReadFileTool
             .run(

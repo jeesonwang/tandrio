@@ -102,7 +102,7 @@ impl SkillCatalog {
                 "<skill>\n<name>{}</name>\n<description>{}</description>\n<source>{}</source>\n</skill>\n",
                 escape_listing_field(&skill.name),
                 escape_listing_field(&skill.description),
-                escape_listing_field(&skill.source),
+                escape_listing_field(&skill.model_source),
             );
             if out.len().saturating_add(entry.len()) > MAX_MODEL_LISTING_BYTES {
                 return Err(SkillError::Limit(format!(
@@ -147,7 +147,9 @@ mod tests {
             description: description.into(),
             path: PathBuf::from(format!("/{name}/SKILL.md")),
             base_directory: PathBuf::from(format!("/{name}")),
+            model_base_directory: format!("/{name}"),
             source: "project".into(),
+            model_source: "project".into(),
             hash: "h".into(),
             enabled,
             user_invocable: true,

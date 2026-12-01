@@ -1975,9 +1975,7 @@ mod tests {
     use std::sync::Arc;
 
     use protocol::{AgentMessageDraft, AgentMessageKind, AgentTurnStatus};
-    use tools::{
-        AgentMessageMode, AgentSpawnResult, AgentStatus, ForkTurns, SubagentError,
-    };
+    use tools::{AgentMessageMode, AgentSpawnResult, AgentStatus, ForkTurns, SubagentError};
 
     use super::{
         CachedOpResult, IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, ResidentRuntime,

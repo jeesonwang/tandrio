@@ -172,8 +172,11 @@ fn probe_login_shell_path() -> Option<OsString> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let (status, bytes) =
-        run_command_bounded(&mut cmd, GIT_CONFIG_PROBE_TIMEOUT, MAX_GIT_CONFIG_OUTPUT_BYTES)?;
+    let (status, bytes) = run_command_bounded(
+        &mut cmd,
+        GIT_CONFIG_PROBE_TIMEOUT,
+        MAX_GIT_CONFIG_OUTPUT_BYTES,
+    )?;
     if !status.success() || bytes.is_empty() {
         return None;
     }
@@ -311,8 +314,8 @@ fn run_command_bounded(
                 if now >= read_deadline {
                     break;
                 }
-                let remaining_ms = (read_deadline - now).as_millis().clamp(1, i32::MAX as u128)
-                    as libc::c_int;
+                let remaining_ms =
+                    (read_deadline - now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLIN | libc::POLLHUP,
@@ -444,9 +447,7 @@ fn run_command_bounded(
 }
 
 fn is_diff_driver_key(key: &str, suffix: &str) -> bool {
-    key.starts_with("diff.")
-        && key.ends_with(suffix)
-        && key.len() > "diff.".len() + suffix.len()
+    key.starts_with("diff.") && key.ends_with(suffix) && key.len() > "diff.".len() + suffix.len()
 }
 
 fn get_local_git_config_risk(
@@ -481,9 +482,11 @@ fn get_local_git_config_risk(
     cmd.env_remove("GIT_CONFIG");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
-    let Some((status, bytes)) =
-        run_command_bounded(&mut cmd, GIT_CONFIG_PROBE_TIMEOUT, MAX_GIT_CONFIG_OUTPUT_BYTES)
-    else {
+    let Some((status, bytes)) = run_command_bounded(
+        &mut cmd,
+        GIT_CONFIG_PROBE_TIMEOUT,
+        MAX_GIT_CONFIG_OUTPUT_BYTES,
+    ) else {
         return PROBE_FAILED;
     };
 
@@ -517,17 +520,16 @@ fn get_local_git_config_risk(
         effective.insert(key, (scope, value));
     }
 
-    let effective_value = |key: &str| -> Option<&str> {
-        effective.get(key).map(|(_, value)| value.trim())
-    };
+    let effective_value =
+        |key: &str| -> Option<&str> { effective.get(key).map(|(_, value)| value.trim()) };
 
     let diff_external = effective_value("diff.external").is_some_and(|v| !v.is_empty());
-    let diff_command = effective.iter().any(|(key, (_, value))| {
-        is_diff_driver_key(key, ".command") && !value.trim().is_empty()
-    });
-    let diff_textconv = effective.iter().any(|(key, (_, value))| {
-        is_diff_driver_key(key, ".textconv") && !value.trim().is_empty()
-    });
+    let diff_command = effective
+        .iter()
+        .any(|(key, (_, value))| is_diff_driver_key(key, ".command") && !value.trim().is_empty());
+    let diff_textconv = effective
+        .iter()
+        .any(|(key, (_, value))| is_diff_driver_key(key, ".textconv") && !value.trim().is_empty());
     let fsmonitor = effective_value("core.fsmonitor").is_some_and(|v| {
         !v.is_empty()
             && !matches!(
@@ -698,19 +700,15 @@ mod tests {
         }
 
         assert!(
-            !session_git_matches_trusted_with_login_path(
-                &[],
-                &trusted_git,
-                || Some(login_dir.as_os_str().to_os_string()),
-            ),
+            !session_git_matches_trusted_with_login_path(&[], &trusted_git, || Some(
+                login_dir.as_os_str().to_os_string()
+            ),),
             "mismatching login shell PATH must fail closed"
         );
         assert!(
-            session_git_matches_trusted_with_login_path(
-                &[],
-                &trusted_git,
-                || Some(trusted_dir.as_os_str().to_os_string()),
-            ),
+            session_git_matches_trusted_with_login_path(&[], &trusted_git, || Some(
+                trusted_dir.as_os_str().to_os_string()
+            ),),
             "matching login shell PATH must be accepted"
         );
     }

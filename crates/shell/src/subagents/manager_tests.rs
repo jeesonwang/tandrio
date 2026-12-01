@@ -19,8 +19,6 @@ use tools::{
     SubagentError, WaitBounds,
 };
 
-use crate::subagents::inbox::DeliveryTiming;
-use crate::subagents::tree::{IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, TreeNode, TreeState};
 use super::{
     AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate, WaitTestHooks,
 };
@@ -29,8 +27,12 @@ use crate::subagents::config::{
     ChildConfigResolver, ChildSessionConfig, PersistedChildConfig, ReloadConfigError,
 };
 use crate::subagents::factory::ChildSessionFactory;
+use crate::subagents::inbox::DeliveryTiming;
 use crate::subagents::store::SubagentStore;
 use crate::subagents::taint::{TurnEffectKind, TurnEffectState};
+use crate::subagents::tree::{
+    IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, TreeNode, TreeState,
+};
 use crate::subagents::SubagentBoot;
 use crate::SpawnPause;
 use crate::{AgentHost, SessionCommand, SessionHandle, SessionWiring};
@@ -10995,8 +10997,7 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
     assert_eq!(shut_wait, Err(SubagentError::ShuttingDown));
     let tomb_wait = h.manager.wait_agent("tomb-caller", None, &cancel).await;
     assert!(matches!(tomb_wait, Err(SubagentError::Runtime(_))));
-    let tomb_reserve =
-        TreeState::reserve_path(&h.manager.shared.tree, "tomb-caller", "leaf");
+    let tomb_reserve = TreeState::reserve_path(&h.manager.shared.tree, "tomb-caller", "leaf");
     assert!(matches!(tomb_reserve, Err(SubagentError::Runtime(_))));
 
     // mark_reload_failed must skip already-Shutdown nodes.
@@ -11100,12 +11101,8 @@ async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
             body: format!("body-{id}"),
             truncated: false,
         };
-        let s1 = node
-            .inbox
-            .enqueue(mk_draft("msg-1"), DeliveryTiming::Note);
-        let s2 = node
-            .inbox
-            .enqueue(mk_draft("msg-2"), DeliveryTiming::Note);
+        let s1 = node.inbox.enqueue(mk_draft("msg-1"), DeliveryTiming::Note);
+        let s2 = node.inbox.enqueue(mk_draft("msg-2"), DeliveryTiming::Note);
         (s1, s2)
     };
 

@@ -814,9 +814,13 @@ async fn execute_fork_replace(
         WorktreeRollbackGuard(None)
     };
 
-    finalize_fork_with_worktree(created_guard, src_cwd, layout, factory, |transactions, target| {
-        fork_handle.fork_history_detailed(transactions, target)
-    })
+    finalize_fork_with_worktree(
+        created_guard,
+        src_cwd,
+        layout,
+        factory,
+        |transactions, target| fork_handle.fork_history_detailed(transactions, target),
+    )
     .await
 }
 
@@ -1361,9 +1365,8 @@ mod tests {
             source_root: root.join("missing-repo"),
             head_sha: "deadbeef".into(),
         }));
-        let factory: super::SessionFactory = std::sync::Arc::new(|_| {
-            Box::pin(async { Err("unused".to_string()) })
-        });
+        let factory: super::SessionFactory =
+            std::sync::Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
         let err = super::finalize_fork_with_worktree(
             guard,
             root.clone(),
@@ -1420,8 +1423,8 @@ mod tests {
         let layout = chat::SessionStorageLayout { root: root.clone() };
         let src_dir = root.join("src-repo");
         std::fs::create_dir_all(&src_dir).unwrap();
-        let src_ws = protocol::WorkspaceIdentity::new("native".into(), src_dir.clone(), Vec::new())
-            .unwrap();
+        let src_ws =
+            protocol::WorkspaceIdentity::new("native".into(), src_dir.clone(), Vec::new()).unwrap();
         let src_session_dir = layout.session_dir(&src_ws).unwrap();
         std::fs::create_dir_all(&src_session_dir).unwrap();
         let src_id = uuid::Uuid::now_v7().to_string();
@@ -1430,13 +1433,10 @@ mod tests {
             "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
             src_dir.display()
         );
-        let chat = chat::ChatStateHandle::spawn_with_environment(
-            src_path,
-            "sys".into(),
-            Some(env_ctx),
-        )
-        .await
-        .unwrap();
+        let chat =
+            chat::ChatStateHandle::spawn_with_environment(src_path, "sys".into(), Some(env_ctx))
+                .await
+                .unwrap();
 
         let wt_root = root.join("wt-inflight-drop");
         std::fs::create_dir_all(&wt_root).unwrap();

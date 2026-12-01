@@ -44,12 +44,13 @@ impl LoadSkillTool {
         if let Some(source) = &ctx.discovery {
             return match skills::load_prepared_from(&prepared, source.as_ref()).await {
                 Ok(loaded) => loaded_result(loaded, &args),
-                Err(err) => skill_fail(err),
+                Err(err) => skill_fail(err, ctx.home_dir.as_deref()),
             };
         }
+        let home_dir = ctx.home_dir.clone();
         match tokio::task::spawn_blocking(move || load_prepared(&prepared)).await {
             Ok(Ok(loaded)) => loaded_result(loaded, &args),
-            Ok(Err(err)) => skill_fail(err),
+            Ok(Err(err)) => skill_fail(err, home_dir.as_deref()),
             Err(err) => ToolRunResult::new(
                 false,
                 format!("skill load failed: {err}"),
@@ -86,7 +87,7 @@ impl Tool for LoadSkillTool {
             InvocationSource::Model,
         ) {
             Ok(prepared) => Self::run_prepared(ctx, prepared).await,
-            Err(err) => skill_fail(err),
+            Err(err) => skill_fail(err, ctx.home_dir.as_deref()),
         }
     }
 }
@@ -95,12 +96,12 @@ fn loaded_result(loaded: LoadedSkill, args: &str) -> ToolRunResult {
     let (args_preview, _) = bounded_display_text(args);
     let (body_preview, body_truncated) = bounded_display_text(&loaded.raw_markdown);
     let summary = skill_header_summary(&loaded.name, "");
+    let name_attr = protocol::escape_xml_attr(&loaded.name);
+    let source_attr = protocol::escape_xml_attr(&loaded.model_source);
+    let base_dir_attr = protocol::escape_xml_attr(&loaded.model_base_directory);
+    let body = protocol::escape_closing_tag(&loaded.content, "loaded_skill");
     let prompt_text = format!(
-        "Skill: {}\nSource: {}\nBase directory: {}\n\n{}",
-        loaded.name,
-        loaded.source,
-        loaded.base_directory.display(),
-        loaded.content
+        "<loaded_skill name=\"{name_attr}\" source=\"{source_attr}\" base_directory=\"{base_dir_attr}\">\n{body}\n</loaded_skill>"
     );
     ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Skill(
         SkillDisplay {
@@ -115,12 +116,12 @@ fn loaded_result(loaded: LoadedSkill, args: &str) -> ToolRunResult {
     ))
 }
 
-fn skill_fail(err: SkillError) -> ToolRunResult {
+fn skill_fail(err: SkillError, home_dir: Option<&std::path::Path>) -> ToolRunResult {
     let outcome = if matches!(err, SkillError::Cancelled) {
         protocol::InvocationOutcome::Cancelled
     } else {
         protocol::InvocationOutcome::Failed
     };
-    let message = err.to_string();
+    let message = crate::paths::scrub_home_dir_text(&err.to_string(), home_dir);
     ToolRunResult::from_outcome(outcome, message.clone(), message)
 }

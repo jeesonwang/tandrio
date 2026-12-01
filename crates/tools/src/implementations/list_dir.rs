@@ -1,12 +1,12 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::{resolve_path, workspace_display_path};
+use crate::paths::{format_session_display_path, resolve_session_path};
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ListDisplay, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 
@@ -51,7 +51,8 @@ impl Tool for ListDirTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let root = resolve_path(&ctx.cwd, &args.target_directory);
+        let root = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_directory);
+        let summary_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root);
         if ctx
             .read_guard
             .as_ref()
@@ -61,17 +62,17 @@ impl Tool for ListDirTool {
         }
         let authority = ctx.file_backend().authority();
         if authority != "native" && authority != "local" {
-            return list_via_backend(ctx, &args, &root).await;
+            return list_via_backend(ctx, &args, &root, &summary_path).await;
         }
         if !root.is_dir() {
             return ToolRunResult::new(
                 false,
-                format!("not a directory: {}", root.display()),
+                format!("not a directory: {summary_path}"),
                 "list_dir failed",
             );
         }
 
-        let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
+        let display_path = compute_display_path(ctx, &args.target_directory, &root);
         let (mut tree, truncated) = build_tree(&root, ctx);
         let entry_count = tree.files.len().saturating_add(tree.subdirs.len());
         let (body, rows) = budget_expand(
@@ -83,11 +84,10 @@ impl Tool for ListDirTool {
         );
         let trimmed_body = body.trim_end();
         let prompt_text = if trimmed_body.is_empty() {
-            format!("- {}/", display_path.display())
+            format!("- {display_path}/")
         } else {
-            format!("- {}/\n{trimmed_body}", display_path.display())
+            format!("- {display_path}/\n{trimmed_body}")
         };
-        let summary_path = workspace_display_path(&ctx.cwd, &args.target_directory);
         let noun = if entry_count == 1 { "entry" } else { "entries" };
         let summary = if truncated || prompt_text.contains("too large to list fully") {
             format!("{summary_path} (truncated) ({entry_count} {noun})")
@@ -105,13 +105,18 @@ impl Tool for ListDirTool {
     }
 }
 
-async fn list_via_backend(ctx: &ToolContext, args: &ListDirArgs, root: &Path) -> ToolRunResult {
+async fn list_via_backend(
+    ctx: &ToolContext,
+    args: &ListDirArgs,
+    root: &Path,
+    summary_path: &str,
+) -> ToolRunResult {
     let entries = match ctx.list_backend_dir(root).await {
         Ok(entries) => entries,
         Err(err) => {
             return ToolRunResult::new(
                 false,
-                format!("failed to list {}: {}", root.display(), err.user_message()),
+                format!("failed to list {summary_path}: {}", err.user_message()),
                 "list_dir failed",
             );
         }
@@ -135,33 +140,38 @@ async fn list_via_backend(ctx: &ToolContext, args: &ListDirArgs, root: &Path) ->
     }
     names.sort();
     let entry_count = names.len();
-    let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
+    let display_path = compute_display_path(ctx, &args.target_directory, root);
     let body = names
         .iter()
         .map(|name| format!("  - {name}"))
         .collect::<Vec<_>>()
         .join("\n");
     let prompt_text = if body.is_empty() {
-        format!("- {}/", display_path.display())
+        format!("- {display_path}/")
     } else {
-        format!("- {}/\n{body}", display_path.display())
+        format!("- {display_path}/\n{body}")
     };
-    let summary_path = workspace_display_path(&ctx.cwd, &args.target_directory);
     let noun = if entry_count == 1 { "entry" } else { "entries" };
     ToolRunResult::new(
         true,
         prompt_text,
         format!("{summary_path} ({entry_count} {noun})"),
     )
+    .with_display(ToolDisplayData::List(ListDisplay {
+        root: clamp_display_text(summary_path, MAX_DISPLAY_BYTES),
+        rows: Vec::new(),
+        entry_count,
+        truncated: false,
+    }))
 }
 
-fn compute_display_path(display_base: &Path, target: &str) -> PathBuf {
-    let t = target.trim().trim_start_matches("./");
-    if t.is_empty() || t == "." {
-        display_base.to_path_buf()
+fn compute_display_path(ctx: &ToolContext, target: &str, root: &Path) -> String {
+    let resolved = if target.trim().is_empty() || target.trim() == "." {
+        ctx.cwd.clone()
     } else {
-        display_base.join(t)
-    }
+        root.to_path_buf()
+    };
+    format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &resolved)
 }
 
 fn blocked(ctx: &ToolContext, path: &Path) -> bool {
@@ -622,6 +632,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let listed = ListDirTool
             .run(
@@ -690,6 +701,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
 
         let listed = ListDirTool

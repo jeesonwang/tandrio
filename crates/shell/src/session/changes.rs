@@ -4566,7 +4566,16 @@ mod tests {
             "{snap:?}"
         );
         assert!(snap.files.is_empty());
-        assert!(commit(&resumed, &cwd, "new.txt", "hello\n", call("forked", "t1", "w1")).await);
+        assert!(
+            commit(
+                &resumed,
+                &cwd,
+                "new.txt",
+                "hello\n",
+                call("forked", "t1", "w1")
+            )
+            .await
+        );
         let snap = settled(&resumed).await;
         assert_eq!(file(&snap, "new.txt").status, FileChangeStatus::Added);
     }

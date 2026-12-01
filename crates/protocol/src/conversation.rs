@@ -742,8 +742,8 @@ impl fmt::Display for ProviderStateError {
 pub mod notice;
 
 pub use notice::{
-    agent_message_fragment, background_task_notice_fragment, normalize_notices,
-    turn_aborted_fragment,
+    agent_message_fragment, background_task_notice_fragment, escape_closing_tag, escape_xml_attr,
+    normalize_notices, sanitize_notice_inline, turn_aborted_fragment,
 };
 
 #[derive(Default)]

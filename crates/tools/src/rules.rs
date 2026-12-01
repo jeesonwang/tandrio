@@ -4,9 +4,7 @@ use std::sync::Arc;
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
-use crate::paths::{
-    canonicalize_nearest_existing, normalize_lexically, path_to_unix, resolve_path,
-};
+use crate::paths::{canonicalize_nearest_existing, normalize_lexically, path_to_unix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1205,17 +1203,32 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
 }
 
 pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<ToolAccess> {
+    accesses_for_with_home(cwd, None, tool, args)
+}
+
+pub fn accesses_for_with_home(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Vec<ToolAccess> {
     match tool {
         "write_file" => args
             .get("path")
             .and_then(|v| v.as_str())
-            .map(|p| vec![ToolAccess::Edit(resolve_path(cwd, p))])
+            .map(|p| {
+                vec![ToolAccess::Edit(crate::paths::resolve_session_path(
+                    cwd,
+                    session_home,
+                    p,
+                ))]
+            })
             .unwrap_or_default(),
         "edit_file" => args
             .get("file_path")
             .and_then(|v| v.as_str())
             .map(|p| {
-                let path = resolve_path(cwd, p);
+                let path = crate::paths::resolve_session_path(cwd, session_home, p);
                 vec![ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)]
             })
             .unwrap_or_default(),
@@ -1228,17 +1241,29 @@ pub fn accesses_for(cwd: &Path, tool: &str, args: &serde_json::Value) -> Vec<Too
         "read_file" => args
             .get("target_file")
             .and_then(|v| v.as_str())
-            .map(|p| vec![ToolAccess::Read(Some(resolve_path(cwd, p)))])
+            .map(|p| {
+                vec![ToolAccess::Read(Some(crate::paths::resolve_session_path(
+                    cwd,
+                    session_home,
+                    p,
+                )))]
+            })
             .unwrap_or_default(),
         "list_dir" => args
             .get("target_directory")
             .and_then(|v| v.as_str())
-            .map(|p| vec![ToolAccess::Read(Some(resolve_path(cwd, p)))])
+            .map(|p| {
+                vec![ToolAccess::Read(Some(crate::paths::resolve_session_path(
+                    cwd,
+                    session_home,
+                    p,
+                )))]
+            })
             .unwrap_or_default(),
         "grep" => vec![ToolAccess::Read(
             args.get("path")
                 .and_then(|v| v.as_str())
-                .map(|p| resolve_path(cwd, p)),
+                .map(|p| crate::paths::resolve_session_path(cwd, session_home, p)),
         )],
         _ => vec![],
     }

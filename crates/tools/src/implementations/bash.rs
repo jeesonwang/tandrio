@@ -299,10 +299,7 @@ fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolO
 const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
 
 enum LogSink {
-    Buffer {
-        bytes: Vec<u8>,
-        dropped: u64,
-    },
+    Buffer { bytes: Vec<u8>, dropped: u64 },
     Attached(Arc<TaskRegistry>, String),
 }
 

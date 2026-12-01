@@ -293,11 +293,7 @@ fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem
 }
 
 fn responses_req(items: Vec<ConversationItem>) -> ConversationRequest {
-    ConversationRequest::new(
-        scope(ApiBackend::Responses, "test", "gpt-5"),
-        items,
-        vec![],
-    )
+    ConversationRequest::new(scope(ApiBackend::Responses, "test", "gpt-5"), items, vec![])
 }
 
 #[test]

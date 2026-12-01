@@ -504,6 +504,13 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
         }
     }
     let bridge = Arc::new(bridge);
+    let dropped_without_bridge = bridge.dropped_without_bridge();
+    if !dropped_without_bridge.is_empty() {
+        tracing::warn!(
+            tools = ?dropped_without_bridge,
+            "dropped over-budget tools in subagent because tool_search/tool_call bridge is unavailable"
+        );
+    }
     let mut caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())

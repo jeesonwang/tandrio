@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
-use tools::{git_root, startup_dir_chain, AGENTS_MD_FILENAME};
+use tools::{
+    format_startup_agents_md, git_root, startup_dir_chain, AGENTS_MD_FILENAME,
+    STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+};
 
 use crate::config::{AgentDefinition, PromptMode};
 use crate::roles::AgentCapabilities;
@@ -28,20 +31,26 @@ pub fn collect_agents_md(cwd: &Path) -> String {
 }
 
 pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> String {
-    let mut chunks = Vec::new();
+    let mut entries = Vec::new();
     if let Some(dir) = user_dir {
-        push_agents_chunk(&mut chunks, &dir.join(AGENTS_MD_FILENAME));
+        push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
     }
     let (_git_root, dirs) = startup_dir_chain(cwd);
     for dir in dirs {
-        push_agents_chunk(&mut chunks, &dir.join(AGENTS_MD_FILENAME));
+        push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
     }
-    chunks.join("\n\n")
+    let session_home = dirs::home_dir();
+    format_startup_agents_md(
+        cwd,
+        session_home.as_deref(),
+        &entries,
+        STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    )
 }
 
-fn push_agents_chunk(chunks: &mut Vec<String>, path: &Path) {
-    if let Ok(content) = fs::read_to_string(path) {
-        chunks.push(format!("{}\n{}", path.display(), content));
+fn push_agents_entry(entries: &mut Vec<(PathBuf, String)>, path: PathBuf) {
+    if let Ok(content) = fs::read_to_string(&path) {
+        entries.push((path, content));
     }
 }
 

@@ -45,9 +45,7 @@ mod runtime;
 mod session_ops;
 
 pub(crate) use crate::ui::UiOperation;
-pub use crate::ui::{
-    ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission,
-};
+pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};
 #[cfg(test)]
 pub(crate) use crate::ui::{RewindPick, SkillsOverlayItem};
 pub use shell::{QueuedKind, QueuedPromptView};
@@ -607,7 +605,9 @@ mod tests {
             description: "Review the diff.".into(),
             path: PathBuf::from("/repo/.tandrio/skills/review/SKILL.md"),
             base_directory: PathBuf::from("/repo/.tandrio/skills/review"),
+            model_base_directory: ".tandrio/skills/review".into(),
             source: "/repo/.tandrio/skills".into(),
+            model_source: ".tandrio/skills".into(),
             hash: "h".into(),
             enabled: true,
             user_invocable: true,
@@ -1965,7 +1965,10 @@ id = "gpt-5"
                 .clone()
         };
         assert_eq!(url_of("default", "gpt-5"), "https://override.example/v1");
-        assert_eq!(url_of("default", "gpt-5-mini"), "https://override.example/v1");
+        assert_eq!(
+            url_of("default", "gpt-5-mini"),
+            "https://override.example/v1"
+        );
         assert_eq!(url_of("openai", "gpt-5"), "https://named.example/v1");
         let startup = routes
             .iter()

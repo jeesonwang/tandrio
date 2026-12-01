@@ -207,7 +207,7 @@ async fn invoke_through_permission(
 
 #[tokio::test]
 async fn bridge_loads_skill_body_and_base_directory() {
-    let (tmp, bridge, path) = loader_bridge();
+    let (tmp, bridge, _path) = loader_bridge();
     let out = bridge
         .call(
             test_ctx(tmp.path()),
@@ -220,10 +220,22 @@ async fn bridge_loads_skill_body_and_base_directory() {
     assert_eq!(out.summary, "Skill review");
     assert!(out.prompt_text.contains("Review the diff."));
     assert!(out.prompt_text.contains("HEAD~1"));
-    assert!(out.prompt_text.contains("Base directory:"));
-    assert!(out
-        .prompt_text
-        .contains(&path.parent().unwrap().display().to_string()));
+    assert!(
+        out.prompt_text.contains("<loaded_skill "),
+        "{}",
+        out.prompt_text
+    );
+    assert!(
+        out.prompt_text
+            .contains("base_directory=\".tandrio/skills/review\""),
+        "{}",
+        out.prompt_text
+    );
+    assert!(
+        !out.prompt_text.contains(&tmp.path().display().to_string()),
+        "workspace prefix must not leak: {}",
+        out.prompt_text
+    );
     match out.display {
         Some(ToolDisplayData::Skill(display)) => {
             assert_eq!(display.name, "review");
@@ -652,4 +664,122 @@ async fn tool_scope_denies_load_skill_before_prepare_and_survives_refresh() {
     assert!(scoped.snapshot().get("load_skill").is_none());
     assert!(!scoped.contains("load_skill"));
     chmod_file(&path, 0o644);
+}
+
+#[tokio::test]
+async fn user_home_skill_redacts_all_outlets_and_supports_home_read_file() {
+    use tools::implementations::read_file::{ReadFileArgs, ReadFileTool};
+    use tools::Tool;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("workspace");
+    let home = tmp.path().join("alice_home");
+    let skill_dir = home.join(".agents").join("skills").join("guide-skill");
+    let refs_dir = skill_dir.join("references");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&refs_dir).unwrap();
+    fs::write(refs_dir.join("guide.md"), "GUIDE-CONTENT").unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    fs::write(
+        &skill_md,
+        "---\nname: guide-skill\ndescription: Guide helper\n---\nInspect ${SKILL_DIR}/references/guide.md\n",
+    )
+    .unwrap();
+
+    let catalog = Arc::new(
+        discover(
+            &DiscoveryRoots {
+                cwd: cwd.clone(),
+                git_root: None,
+                user_dir: None,
+                home: Some(home.clone()),
+                config_dir: None,
+            },
+            &SkillsConfig::default(),
+        )
+        .unwrap(),
+    );
+    let listing = catalog.model_listing().unwrap();
+    let home_str = home.to_string_lossy();
+    assert!(!listing.contains(home_str.as_ref()), "{listing}");
+    assert!(listing.contains("$HOME/.agents/skills"), "{listing}");
+
+    let mut bridge = ToolBridge::mvp();
+    bridge.register_skill_loader(Arc::clone(&catalog));
+    let ctx = test_ctx(&cwd).with_home_dir(Some(home.clone()));
+    let loaded = bridge
+        .call(
+            ctx.clone(),
+            "load_skill",
+            serde_json::json!({"name": "guide-skill"}),
+            "c1",
+        )
+        .await;
+    assert!(loaded.ok, "{}", loaded.prompt_text);
+    assert!(
+        !loaded.prompt_text.contains(home_str.as_ref()),
+        "{}",
+        loaded.prompt_text
+    );
+    assert!(
+        loaded
+            .prompt_text
+            .contains("Inspect $HOME/.agents/skills/guide-skill/references/guide.md"),
+        "{}",
+        loaded.prompt_text
+    );
+
+    for raw in [
+        "$HOME/.agents/skills/guide-skill/references/guide.md",
+        "~/.agents/skills/guide-skill/references/guide.md",
+    ] {
+        let out = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: raw.into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(out.ok, "{raw}: {}", out.prompt_text);
+        assert!(out.prompt_text.contains("GUIDE-CONTENT"));
+        assert!(!out.summary.contains(home_str.as_ref()), "{}", out.summary);
+    }
+
+    let missing_out = ReadFileTool
+        .run(
+            &ctx,
+            ReadFileArgs {
+                target_file: "$HOME/.agents/skills/guide-skill/references/missing.md".into(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await;
+    assert!(!missing_out.ok);
+    assert!(
+        !missing_out.prompt_text.contains(home_str.as_ref()),
+        "{}",
+        missing_out.prompt_text
+    );
+
+    // Delete SKILL.md and ensure load_skill Io error also scrubs home_dir.
+    fs::remove_file(&skill_md).unwrap();
+    let fail = bridge
+        .call(
+            ctx,
+            "load_skill",
+            serde_json::json!({"name": "guide-skill"}),
+            "c2",
+        )
+        .await;
+    assert!(!fail.ok);
+    assert!(
+        !fail.prompt_text.contains(home_str.as_ref()),
+        "{}",
+        fail.prompt_text
+    );
+    assert!(fail.prompt_text.contains("$HOME/"), "{}", fail.prompt_text);
 }
