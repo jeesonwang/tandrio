@@ -6323,6 +6323,7 @@ mod tests {
             skill_invocation: Some(invocation),
             created_at: None,
             interjection: false,
+            user_authored_text: None,
         })
     }
 
@@ -6840,6 +6841,7 @@ mod tests {
                 skill_invocation: None,
                 created_at: Some(raw.clone()),
                 interjection: false,
+                user_authored_text: None,
             }),
             ConversationItem::Assistant(protocol::AssistantItem {
                 content: "hello".into(),

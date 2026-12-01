@@ -130,6 +130,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -184,6 +185,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -217,6 +219,7 @@ fn empty_id_only_reasoning_is_skipped() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -277,6 +280,7 @@ fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
         skill_invocation: None,
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     })
 }
 
@@ -726,4 +730,13 @@ fn legacy_function_call_requires_adjacent_reasoning_for_item_id_replay() {
     let call = encode_call(items);
     assert_eq!(call["call_id"], "c1");
     assert!(call.get("id").is_none());
+}
+
+#[test]
+fn responses_encodes_temperature_when_set() {
+    let unset = encode_responses(&sample_req("{}", "")).unwrap();
+    assert!(unset.get("temperature").is_none());
+
+    let set = encode_responses(&sample_req("{}", "").with_temperature(Temperature::ZERO)).unwrap();
+    assert_eq!(set["temperature"], serde_json::json!(0.0));
 }

@@ -18,6 +18,7 @@ fn user_item(content: &str) -> UserItem {
         created_at: None,
         interjection: false,
         client_message: None,
+        user_authored_text: None,
     }
 }
 

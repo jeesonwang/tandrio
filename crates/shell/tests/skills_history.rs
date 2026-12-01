@@ -533,6 +533,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         skill_invocation: Some(sample_invocation()),
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     });
     chat.push_item(user.clone()).await.unwrap();
     chat.push_assistant(AssistantItem {
@@ -641,6 +642,7 @@ async fn user_slash_keeps_full_content_and_uses_saved_snapshot() {
         skill_invocation: Some(sample_invocation()),
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     }))
     .await
     .unwrap();

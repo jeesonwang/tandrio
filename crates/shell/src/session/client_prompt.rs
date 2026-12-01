@@ -92,6 +92,7 @@ mod budget_tests {
                         created_at: None,
                         interjection: false,
                         client_message: None,
+                        user_authored_text: None,
                     },
                     prepared,
                     meta,

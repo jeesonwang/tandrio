@@ -877,6 +877,7 @@ pub(crate) async fn process_conversation_turn(
                     skill_invocation: input.skill_invocation,
                     created_at: None,
                     interjection: false,
+                    user_authored_text: None,
                 }))
                 .await
             {

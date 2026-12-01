@@ -211,6 +211,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -246,6 +247,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -276,6 +278,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -313,6 +316,7 @@ fn unsigned_thinking_replays_as_text_before_the_answer() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -357,6 +361,7 @@ fn redacted_thinking_replays_before_tool_use() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -399,6 +404,7 @@ fn foreign_redacted_thinking_is_not_leaked() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -468,6 +474,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -508,6 +515,7 @@ fn user_images_encode_as_content_parts() {
             skill_invocation: None,
             created_at: None,
             interjection: false,
+            user_authored_text: None,
         })],
         tools: vec![],
         model: "claude-test".into(),
@@ -517,6 +525,7 @@ fn user_images_encode_as_content_parts() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();
@@ -540,6 +549,7 @@ fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
         skill_invocation: None,
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     })
 }
 
@@ -1052,4 +1062,39 @@ fn assistant_phase_is_ignored_in_messages_wire_encoding() {
         !rendered.contains(r#""phase""#),
         "messages wire encoding must ignore phase: {rendered}"
     );
+}
+
+#[test]
+fn messages_encodes_temperature_unless_adaptive_thinking() {
+    let base = || {
+        make_req(
+            "claude-sonnet-4-5",
+            vec![ConversationItem::user("hi")],
+            vec![],
+        )
+    };
+
+    let unset = encode_messages(&base()).unwrap();
+    assert!(unset.get("temperature").is_none());
+
+    let omit = encode_messages(&base().with_temperature(Temperature::ZERO)).unwrap();
+    assert_eq!(omit["temperature"], serde_json::json!(0.0));
+
+    let disabled = encode_messages(
+        &base()
+            .with_reasoning(ReasoningRequest::MessagesDisabled)
+            .with_temperature(Temperature::ZERO),
+    )
+    .unwrap();
+    assert_eq!(disabled["temperature"], serde_json::json!(0.0));
+
+    let adaptive = encode_messages(
+        &base()
+            .with_reasoning(ReasoningRequest::MessagesAdaptive {
+                effort: "low".into(),
+            })
+            .with_temperature(Temperature::ZERO),
+    )
+    .unwrap();
+    assert!(adaptive.get("temperature").is_none());
 }

@@ -787,6 +787,7 @@ async fn session_route_base_url_changes_provider_scope() {
             skill_invocation: None,
             created_at: None,
             interjection: false,
+            user_authored_text: None,
         }))
         .await
         .unwrap();

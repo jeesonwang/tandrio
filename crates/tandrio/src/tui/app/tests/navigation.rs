@@ -1911,6 +1911,7 @@ fn user_skill_is_foldable_and_replace_items_clears_focus() {
         }),
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     })]);
     assert!(v.selection.is_none(), "rewind/replace must clear focus");
     assert!(v.anchor.is_none());

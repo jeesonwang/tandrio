@@ -39,6 +39,7 @@ async fn fixture() -> (tempfile::TempDir, ChatStateHandle, u64) {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         },
         prepared,
         meta,
@@ -132,6 +133,7 @@ async fn sample_scope_and_interjection_keep_actual_execution_boundary() {
             created_at: None,
             interjection: true,
             client_message: None,
+            user_authored_text: None,
         }))
         .await
         .unwrap();

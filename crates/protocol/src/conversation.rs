@@ -230,6 +230,9 @@ pub struct UserItem {
     /// Stable client identity and private content pointer. Not model input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message: Option<ClientMessageMeta>,
+    /// Original user-authored text (e.g. slash command invocation) before expansion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_authored_text: Option<String>,
 }
 
 /// Durable presentation identity of this exact native row. Never model input.
@@ -537,6 +540,28 @@ pub enum ReasoningRequest {
     MessagesDisabled,
 }
 
+/// Validated sampling temperature in `0.0..=2.0`, stored as IEEE-754 bits
+/// (with `-0.0` normalized to `+0.0`) so `ConversationRequest` retains `Eq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Temperature(u32);
+
+impl Temperature {
+    pub const ZERO: Self = Self(0);
+
+    pub fn new(value: f32) -> Option<Self> {
+        if value.is_finite() && (0.0..=2.0).contains(&value) {
+            let normalized = if value == 0.0 { 0.0 } else { value };
+            Some(Self(normalized.to_bits()))
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_f32(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationRequest {
     pub items: Vec<ConversationItem>,
@@ -558,6 +583,9 @@ pub struct ConversationRequest {
     /// Caller-requested parallel tool call execution. Not part of persisted JSONL.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub parallel_tool_calls: Option<bool>,
+    /// Caller-requested sampling temperature. Not part of persisted JSONL.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub temperature: Option<Temperature>,
 }
 
 impl ConversationRequest {
@@ -585,6 +613,7 @@ impl ConversationRequest {
             image_root: None,
             reasoning: ReasoningRequest::Omit,
             parallel_tool_calls: None,
+            temperature: None,
         }
     }
 
@@ -601,6 +630,11 @@ impl ConversationRequest {
 
     pub fn with_reasoning(mut self, reasoning: ReasoningRequest) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+
+    pub fn with_temperature(mut self, temperature: Temperature) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 }
@@ -1217,6 +1251,7 @@ impl ConversationItem {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -1228,6 +1263,7 @@ impl ConversationItem {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         })
     }
     pub fn interjection_user(content: impl Into<String>) -> Self {
@@ -1239,6 +1275,7 @@ impl ConversationItem {
             created_at: None,
             interjection: true,
             client_message: None,
+            user_authored_text: None,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -2067,5 +2104,48 @@ mod tests {
             assert_eq!(ids.call_id, stored);
             assert_eq!(ids.item_id, None);
         }
+    }
+
+    #[test]
+    fn temperature_validation_bounds_and_negative_zero() {
+        assert_eq!(Temperature::new(0.0), Some(Temperature::ZERO));
+        assert_eq!(Temperature::new(-0.0), Some(Temperature::ZERO));
+        assert_eq!(Temperature::ZERO.as_f32(), 0.0);
+        assert!(Temperature::new(2.0).is_some());
+        assert_eq!(Temperature::new(2.0).unwrap().as_f32(), 2.0);
+        assert!(Temperature::new(-0.1).is_none());
+        assert!(Temperature::new(2.1).is_none());
+        assert!(Temperature::new(f32::NAN).is_none());
+        assert!(Temperature::new(f32::INFINITY).is_none());
+        assert!(Temperature::new(f32::NEG_INFINITY).is_none());
+    }
+
+    #[test]
+    fn user_item_user_authored_text_is_backward_compatible() {
+        let legacy: UserItem = serde_json::from_str(r#"{"content":"hi"}"#).unwrap();
+        assert_eq!(legacy.user_authored_text, None);
+
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized.contains("user_authored_text"),
+            "None user_authored_text must be omitted: {serialized}"
+        );
+
+        let with_text: UserItem =
+            serde_json::from_str(r#"{"content":"expanded","user_authored_text":"/review"}"#)
+                .unwrap();
+        assert_eq!(with_text.user_authored_text.as_deref(), Some("/review"));
+        let roundtrip = serde_json::to_value(&with_text).unwrap();
+        assert_eq!(roundtrip["user_authored_text"], "/review");
+    }
+
+    #[test]
+    fn conversation_request_temperature_defaults_and_is_not_serialized() {
+        let line = r#"{"items":[],"tools":[],"model":"m","provider_scope":{"backend":"messages","provider_id":"anthropic","model":"m"}}"#;
+        let req: ConversationRequest = serde_json::from_str(line).unwrap();
+        assert_eq!(req.temperature, None);
+
+        let encoded = serde_json::to_value(req.with_temperature(Temperature::ZERO)).unwrap();
+        assert!(encoded.get("temperature").is_none());
     }
 }

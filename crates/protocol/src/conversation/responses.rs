@@ -207,6 +207,9 @@ pub fn encode_responses_with_options(
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
         body["reasoning"]["effort"] = json!(effort);
     }
+    if let Some(temperature) = req.temperature {
+        body["temperature"] = json!(temperature.as_f32());
+    }
     super::charge_encoded_value(&body)?;
     Ok(body)
 }

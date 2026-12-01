@@ -162,6 +162,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
                 skill_invocation: None,
                 created_at: None,
                 interjection: true,
+                user_authored_text: None,
             }),
         ];
         match ctx

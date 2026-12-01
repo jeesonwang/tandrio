@@ -169,6 +169,11 @@ pub fn encode_messages_with_options(
         }
         ReasoningRequest::Omit | ReasoningRequest::Effort(_) => {}
     }
+    if let Some(temperature) = req.temperature {
+        if !matches!(req.reasoning, ReasoningRequest::MessagesAdaptive { .. }) {
+            body["temperature"] = json!(temperature.as_f32());
+        }
+    }
     apply_cache_control(&mut body);
     super::charge_encoded_value(&body)?;
     Ok(body)

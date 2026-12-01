@@ -344,6 +344,7 @@ mod tests {
             skill_invocation: None,
             created_at: None,
             interjection: false,
+            user_authored_text: None,
         })
     }
 
@@ -641,6 +642,7 @@ mod tests {
             skill_invocation: None,
             created_at: Some(created_at.into()),
             interjection: false,
+            user_authored_text: None,
         })
     }
 

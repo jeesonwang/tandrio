@@ -6265,6 +6265,7 @@ diff --git a/script.sql b/script.sql
             }),
             created_at: None,
             interjection: false,
+            user_authored_text: None,
         })]);
         assert_eq!(t.entries().len(), 2);
         let painted = render_entry_painted(&t.entries()[0], 80);

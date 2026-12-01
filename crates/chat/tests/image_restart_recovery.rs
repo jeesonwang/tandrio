@@ -40,6 +40,7 @@ fn user_item_with_images(content: &str, images: Vec<ImageRef>) -> UserItem {
         created_at: None,
         interjection: false,
         client_message: None,
+        user_authored_text: None,
     }
 }
 

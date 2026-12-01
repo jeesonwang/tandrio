@@ -12,6 +12,7 @@ fn user_with_images(content: &str, paths: &[&str]) -> ConversationItem {
         skill_invocation: None,
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     })
 }
 

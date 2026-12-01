@@ -1104,6 +1104,7 @@ impl SessionActor {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         };
         match self
             .turn_ctx
@@ -1577,6 +1578,7 @@ impl SessionActor {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         };
         match self
             .turn_ctx
@@ -4382,6 +4384,7 @@ impl SessionActor {
                         skill_invocation: None,
                         created_at: None,
                         interjection: false,
+                        user_authored_text: None,
                     }))
                     .await?;
                 Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))

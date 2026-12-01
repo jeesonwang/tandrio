@@ -1200,6 +1200,7 @@ mod tests {
                 created_at: None,
                 interjection: false,
                 client_message: None,
+                user_authored_text: None,
             }),
             ConversationItem::assistant(
                 "",
@@ -1338,6 +1339,7 @@ mod tests {
                 created_at: None,
                 interjection: false,
                 client_message: None,
+                user_authored_text: None,
             })];
             let err = copy_inherited_images_nofollow(&mut bad_items, &parent_jsonl, &child_img_dir)
                 .unwrap_err();
@@ -1659,6 +1661,7 @@ mod tests {
                 created_at: None,
                 interjection: false,
                 client_message: None,
+                user_authored_text: None,
             }),
             ConversationItem::assistant(
                 "",
@@ -2049,6 +2052,7 @@ mod tests {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         })];
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2101,6 +2105,7 @@ mod tests {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         })];
 
         let err = copy_inherited_images_nofollow(&mut items, &parent_jsonl, &child_img_dir)
@@ -2142,6 +2147,7 @@ mod tests {
             created_at: None,
             interjection: false,
             client_message: None,
+            user_authored_text: None,
         })];
 
         let err = copy_inherited_images_nofollow(&mut items, &parent_jsonl, &child_img_dir)

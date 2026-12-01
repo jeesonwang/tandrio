@@ -252,6 +252,7 @@ fn opaque_items_are_skipped_entirely() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -286,6 +287,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -351,6 +353,7 @@ fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
         skill_invocation: None,
         created_at: None,
         interjection: false,
+        user_authored_text: None,
     })
 }
 
@@ -650,6 +653,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
+        temperature: None,
     };
     let messages = encode_chat_completions(&req).unwrap()["messages"].clone();
     assert_eq!(messages.as_array().unwrap().len(), 3);
@@ -748,4 +752,14 @@ fn assistant_phase_is_ignored_in_chat_completions_wire_encoding() {
         !rendered.contains(r#""phase""#),
         "chat completions wire encoding must ignore phase: {rendered}"
     );
+}
+
+#[test]
+fn chat_completions_encodes_temperature_when_set() {
+    let unset = encode_chat_completions(&sample_req("{}")).unwrap();
+    assert!(unset.get("temperature").is_none());
+
+    let set =
+        encode_chat_completions(&sample_req("{}").with_temperature(Temperature::ZERO)).unwrap();
+    assert_eq!(set["temperature"], serde_json::json!(0.0));
 }

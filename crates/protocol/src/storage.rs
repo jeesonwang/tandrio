@@ -80,7 +80,8 @@ pub fn item_heap_bytes(item: &ConversationItem, copying: bool) -> usize {
         ConversationItem::User(v) => {
             let mut bytes = text(&v.content, copying)
                 .saturating_add(images(&v.images, v.images.capacity(), copying))
-                .saturating_add(optional(&v.created_at, copying));
+                .saturating_add(optional(&v.created_at, copying))
+                .saturating_add(optional(&v.user_authored_text, copying));
             if let Some(s) = &v.skill_invocation {
                 bytes = bytes.saturating_add(
                     [
