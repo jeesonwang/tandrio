@@ -32,8 +32,9 @@ impl Drop for PermissionWaitGuard {
 /// Scoped permission wrapper for child agents.
 ///
 /// Session grants (`AllowSession`) stay isolated to this child's local `grants` set,
-/// mode setters (`set_bypass`, `set_accept_edits`) are no-ops so children cannot mutate
-/// the root, while `bypass`/`accept_edits` reads delegate live from `inner`.
+/// mode setters (`set_bypass`, `set_accept_edits`, `set_auto_approve`) are no-ops so
+/// children cannot mutate the root, while `bypass`/`accept_edits`/`auto_approve` reads
+/// delegate live from `inner`.
 pub struct ChildPermissionHandle {
     inner: Arc<dyn PermissionHandle>,
     agent_path: String,
@@ -129,6 +130,12 @@ impl PermissionHandle for ChildPermissionHandle {
         self.inner.accept_edits()
     }
 
+    fn set_auto_approve(&self, _on: bool) {}
+
+    fn auto_approve(&self) -> bool {
+        self.inner.auto_approve()
+    }
+
     fn grant(&self, grant: PermissionGrant) {
         self.grants
             .lock()
@@ -199,6 +206,7 @@ mod tests {
         decision: PermissionDecision,
         bypass: AtomicBool,
         accept_edits: AtomicBool,
+        auto_approve: AtomicBool,
         grants: Mutex<Vec<PermissionGrant>>,
         last_preview: Mutex<Option<PermissionPreview>>,
         gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
@@ -210,6 +218,7 @@ mod tests {
                 decision,
                 bypass: AtomicBool::new(false),
                 accept_edits: AtomicBool::new(false),
+                auto_approve: AtomicBool::new(false),
                 grants: Mutex::new(Vec::new()),
                 last_preview: Mutex::new(None),
                 gate: Mutex::new(None),
@@ -279,6 +288,14 @@ mod tests {
 
         fn accept_edits(&self) -> bool {
             self.accept_edits.load(Ordering::SeqCst)
+        }
+
+        fn set_auto_approve(&self, on: bool) {
+            self.auto_approve.store(on, Ordering::SeqCst);
+        }
+
+        fn auto_approve(&self) -> bool {
+            self.auto_approve.load(Ordering::SeqCst)
         }
 
         fn grant(&self, grant: PermissionGrant) {

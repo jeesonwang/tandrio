@@ -154,6 +154,10 @@ async fn loader_ctx(
         live_root_policy: None,
         caller_taint: None,
         event_correlation: None,
+        tandrio_home: None,
+        protected_skill_roots: Vec::new(),
+        repo_root: None,
+        auto_title_enabled: false,
     };
     (ctx, chat, session_path, rx)
 }

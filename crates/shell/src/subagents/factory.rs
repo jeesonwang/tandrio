@@ -268,6 +268,8 @@ pub struct ChildSessionFactory {
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     task_log_limit_bytes: Option<u64>,
     session_log_limit_bytes: Option<u64>,
+    tandrio_home: Option<PathBuf>,
+    protected_skill_roots: Vec<PathBuf>,
 }
 
 impl ChildSessionFactory {
@@ -285,7 +287,19 @@ impl ChildSessionFactory {
             disabled_providers: None,
             task_log_limit_bytes: None,
             session_log_limit_bytes: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
         }
+    }
+
+    pub fn with_tandrio_home(mut self, tandrio_home: Option<PathBuf>) -> Self {
+        self.tandrio_home = tandrio_home;
+        self
+    }
+
+    pub fn with_protected_skill_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.protected_skill_roots = roots;
+        self
     }
 
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
@@ -858,6 +872,8 @@ impl ChildSessionFactory {
                 session_log_limit_bytes: self.session_log_limit_bytes,
                 delivery,
                 inherited: self.inherited.clone(),
+                tandrio_home: self.tandrio_home.clone(),
+                protected_skill_roots: self.protected_skill_roots.clone(),
             },
         );
         *handle

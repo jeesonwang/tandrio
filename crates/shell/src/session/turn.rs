@@ -3531,6 +3531,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -3746,6 +3750,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent2 =
             agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
@@ -3896,6 +3904,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent3 =
             agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
@@ -4028,6 +4040,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4361,6 +4377,10 @@ mod tests {
                 caller_taint: None,
                 event_correlation: None,
                 workspace: None,
+                tandrio_home: None,
+                protected_skill_roots: Vec::new(),
+                repo_root: None,
+                auto_title_enabled: false,
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -4543,6 +4563,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4805,6 +4829,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4941,6 +4969,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())

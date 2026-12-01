@@ -357,6 +357,7 @@ fn parse_permission_mode(name: &str) -> Result<PermissionMode, String> {
     match name {
         "default" => Ok(PermissionMode::Default),
         "accept_edits" => Ok(PermissionMode::AcceptEdits),
+        "auto" => Ok(PermissionMode::Auto),
         "bypass_permissions" => Ok(PermissionMode::BypassPermissions),
         other => Err(format!("unknown permission mode: {other}")),
     }
@@ -373,6 +374,7 @@ fn permission_mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept_edits",
+        PermissionMode::Auto => "auto",
         PermissionMode::BypassPermissions => "bypass_permissions",
     }
 }
@@ -446,6 +448,20 @@ mod tests {
                 .is_none(),
             "reloaded layered policy must preserve strict meet revocation on src/other.rs"
         );
+    }
+
+    #[test]
+    fn permission_mode_roundtrip_includes_auto() {
+        for (name, expected) in [
+            ("default", PermissionMode::Default),
+            ("accept_edits", PermissionMode::AcceptEdits),
+            ("auto", PermissionMode::Auto),
+            ("bypass_permissions", PermissionMode::BypassPermissions),
+        ] {
+            let parsed = parse_permission_mode(name).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(permission_mode_name(parsed), name);
+        }
     }
 
     #[test]

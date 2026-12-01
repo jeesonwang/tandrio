@@ -12,6 +12,7 @@ pub const CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED: &str =
 pub enum PermissionMode {
     Default,
     AcceptEdits,
+    Auto,
     Bypass,
 }
 #[derive(Clone, Debug)]

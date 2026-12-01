@@ -42,6 +42,31 @@ use crate::subagents::{
 
 const EXTENSION_BUSY: &str = "busy";
 
+fn apply_permission_mode(permission: &dyn tools::PermissionHandle, mode: super::PermissionMode) {
+    match mode {
+        super::PermissionMode::Bypass => {
+            permission.set_bypass(true);
+            permission.set_accept_edits(false);
+            permission.set_auto_approve(false);
+        }
+        super::PermissionMode::Auto => {
+            permission.set_auto_approve(true);
+            permission.set_bypass(false);
+            permission.set_accept_edits(false);
+        }
+        super::PermissionMode::AcceptEdits => {
+            permission.set_accept_edits(true);
+            permission.set_bypass(false);
+            permission.set_auto_approve(false);
+        }
+        super::PermissionMode::Default => {
+            permission.set_bypass(false);
+            permission.set_accept_edits(false);
+            permission.set_auto_approve(false);
+        }
+    }
+}
+
 struct ClientSkillRequest {
     prompt_id: String,
     name: String,
@@ -5181,6 +5206,8 @@ impl SessionActor {
     ) -> super::CommittedConfig {
         let mode = if self.turn_ctx.permission.bypass() {
             super::PermissionMode::Bypass
+        } else if self.turn_ctx.permission.auto_approve() {
+            super::PermissionMode::Auto
         } else if self.turn_ctx.permission.accept_edits() {
             super::PermissionMode::AcceptEdits
         } else {
@@ -5470,12 +5497,7 @@ impl SessionActor {
             compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
         };
         let mut result = self.save_config_state(stored).await.map(|()| {
-            self.turn_ctx
-                .permission
-                .set_bypass(mode == super::PermissionMode::Bypass);
-            self.turn_ctx
-                .permission
-                .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
+            apply_permission_mode(self.turn_ctx.permission.as_ref(), mode);
             self.config_revision = self.config_revision.wrapping_add(1);
             self.fill_config_notification(&mut notification);
             notification.config().clone()
@@ -5561,12 +5583,7 @@ impl SessionActor {
                     };
                     match self.save_config_state(stored).await {
                         Ok(()) => {
-                            self.turn_ctx
-                                .permission
-                                .set_bypass(mode == super::PermissionMode::Bypass);
-                            self.turn_ctx
-                                .permission
-                                .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
+                            apply_permission_mode(self.turn_ctx.permission.as_ref(), mode);
                             Ok(())
                         }
                         Err(error) => Err(error),
@@ -7088,12 +7105,7 @@ impl SessionActor {
                 Ok(bytes) => {
                     match serde_json::from_slice::<super::config_commit::StoredConfig>(&bytes) {
                         Ok(config) => {
-                            self.turn_ctx
-                                .permission
-                                .set_bypass(config.mode == super::PermissionMode::Bypass);
-                            self.turn_ctx.permission.set_accept_edits(
-                                config.mode == super::PermissionMode::AcceptEdits,
-                            );
+                            apply_permission_mode(self.turn_ctx.permission.as_ref(), config.mode);
                             self.turn_ctx
                                 .sampler
                                 .set_auto_compact_threshold_percent(config.compact_threshold);
@@ -9200,6 +9212,10 @@ mod tests {
                 tool_call_id: None,
             }),
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9454,6 +9470,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9584,6 +9604,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9768,6 +9792,10 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
             .tools(bridge)

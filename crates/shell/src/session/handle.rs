@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -712,6 +712,10 @@ pub struct SessionHandle {
     tasks_coordinator: Arc<Mutex<super::SessionTaskCoordinator>>,
     live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
     caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
+    tandrio_home: Option<PathBuf>,
+    protected_skill_roots: Vec<PathBuf>,
+    repo_root: Option<PathBuf>,
+    auto_title_enabled: bool,
 }
 
 /// Cloneable control handle to a live session (without taking ownership of `event_rx`).
@@ -946,7 +950,41 @@ impl SessionHandle {
             tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
             live_root_policy: None,
             caller_taint: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         }
+    }
+
+    pub(crate) fn with_auto_context(
+        mut self,
+        tandrio_home: Option<PathBuf>,
+        protected_skill_roots: Vec<PathBuf>,
+        repo_root: Option<PathBuf>,
+        auto_title_enabled: bool,
+    ) -> Self {
+        self.tandrio_home = tandrio_home;
+        self.protected_skill_roots = protected_skill_roots;
+        self.repo_root = repo_root;
+        self.auto_title_enabled = auto_title_enabled;
+        self
+    }
+
+    pub fn tandrio_home(&self) -> Option<&Path> {
+        self.tandrio_home.as_deref()
+    }
+
+    pub fn protected_skill_roots(&self) -> &[PathBuf] {
+        &self.protected_skill_roots
+    }
+
+    pub fn repo_root(&self) -> Option<&Path> {
+        self.repo_root.as_deref()
+    }
+
+    pub fn auto_title_enabled(&self) -> bool {
+        self.auto_title_enabled
     }
 
     pub(crate) fn with_workspace(mut self, workspace: protocol::WorkspaceIdentity) -> Self {

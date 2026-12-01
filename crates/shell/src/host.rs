@@ -580,6 +580,44 @@ fn open_task_log_store(
     }
 }
 
+fn expand_skill_path(raw: &str, home: Option<&Path>, base: &Path) -> Option<PathBuf> {
+    if raw == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.map(|h| h.join(rest));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(base.join(path))
+    }
+}
+
+fn collect_protected_skill_roots(roots: &DiscoveryRoots, config: &SkillsConfig) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    if let Some(home) = &roots.home {
+        push_unique(home.join(".agents").join("skills"));
+    }
+    let base = roots
+        .config_dir
+        .as_deref()
+        .or(roots.user_dir.as_deref())
+        .unwrap_or(roots.cwd.as_path());
+    for raw in &config.paths {
+        if let Some(path) = expand_skill_path(raw, roots.home.as_deref(), base) {
+            push_unique(path);
+        }
+    }
+    out
+}
+
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
@@ -594,6 +632,7 @@ fn finish_session(
 ) -> crate::session::PreparedSession {
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
+        PermissionMode::Auto => permission.set_auto_approve(true),
         PermissionMode::AcceptEdits => permission.set_accept_edits(true),
         PermissionMode::Default => {}
     }
@@ -614,9 +653,18 @@ fn finish_session(
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
+    let is_remote = wiring.workspace.as_ref().map_or_else(
+        || wiring.policy.policy.uses_remote_paths(),
+        |workspace| !matches!(workspace.namespace(), "native" | "local"),
+    );
+    let repo_root = if is_remote {
+        None
+    } else {
+        tools::git_root(&cwd)
+    };
     let subagents_enabled = wiring.subagents_enabled;
     let mcp_servers = wiring.mcp_servers.clone();
-    let extensions = {
+    let (extensions, tandrio_home, protected_skill_roots) = {
         let explicit_discovery = wiring.backends.as_ref().is_some_and(|backends| {
             crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
         });
@@ -670,6 +718,9 @@ fn finish_session(
             Some(mcp) => ExtensionOps::from_runtime(mcp),
             None => wiring.extension_ops,
         };
+        let tandrio_home = runtime.discovery_roots.user_dir.clone();
+        let protected_skill_roots =
+            collect_protected_skill_roots(&runtime.discovery_roots, &runtime.skills_config);
         ops.configure_skills(
             runtime.skills_config,
             runtime.discovery_roots,
@@ -678,7 +729,7 @@ fn finish_session(
         if !explicit_discovery {
             ops.publish_skills(&built.bridge);
         }
-        ops
+        (ops, tandrio_home, protected_skill_roots)
     };
     let log_config = tools::TaskLogConfig {
         task_limit_bytes: wiring
@@ -749,6 +800,10 @@ fn finish_session(
             turn_id: None,
             tool_call_id: None,
         }),
+        tandrio_home,
+        protected_skill_roots,
+        repo_root,
+        auto_title_enabled: true,
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(
@@ -920,6 +975,8 @@ pub(crate) struct ChildSessionWiring {
     pub session_log_limit_bytes: Option<u64>,
     pub delivery: EventDeliveryPolicy,
     pub inherited: Option<SessionInheritance>,
+    pub tandrio_home: Option<PathBuf>,
+    pub protected_skill_roots: Vec<PathBuf>,
 }
 
 pub(crate) fn finish_child_session(
@@ -1041,6 +1098,27 @@ fn finish_child_session_inner(
     } else {
         config.routes.clone()
     };
+    let is_remote = inherited.as_ref().map_or_else(
+        || config.policy.policy.uses_remote_paths(),
+        |item| !matches!(item.workspace.namespace(), "native" | "local"),
+    );
+    let tandrio_home = config
+        .discovery_roots
+        .user_dir
+        .clone()
+        .or(child_wiring.tandrio_home);
+    let mut protected_skill_roots =
+        collect_protected_skill_roots(&config.discovery_roots, &config.skills);
+    for root in child_wiring.protected_skill_roots {
+        if !protected_skill_roots.contains(&root) {
+            protected_skill_roots.push(root);
+        }
+    }
+    let repo_root = if is_remote {
+        None
+    } else {
+        tools::git_root(&config.cwd)
+    };
 
     let turn_ctx = TurnCtx {
         sampler,
@@ -1085,6 +1163,10 @@ fn finish_child_session_inner(
         live_root_policy: child_wiring.live_root_policy,
         caller_taint: child_wiring.caller_taint,
         event_correlation: child_wiring.event_correlation,
+        tandrio_home,
+        protected_skill_roots,
+        repo_root,
+        auto_title_enabled: false,
     };
     let mut prepared = session::prepare_session(
         agent,
@@ -1686,7 +1768,9 @@ fn build_child_factory_from_wiring(
         .with_changes_if_absent(handle.changes_ledger())
         .with_task_log_limits(wiring.task_log_limit_bytes, wiring.session_log_limit_bytes)
         .with_delivery(wiring.delivery_policy.clone())
-        .with_resident_budget(wiring.resident_budget.clone());
+        .with_resident_budget(wiring.resident_budget.clone())
+        .with_tandrio_home(handle.tandrio_home().map(Path::to_path_buf))
+        .with_protected_skill_roots(handle.protected_skill_roots().to_vec());
     if let Some(inherited) = handle.inheritance() {
         factory = factory.with_inherited(inherited);
     }

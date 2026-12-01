@@ -6,6 +6,7 @@ pub enum SlashCommand {
     Exit,
     AlwaysApprove,
     AcceptEdits,
+    Auto,
     New,
     Clear,
     Delete,
@@ -70,6 +71,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/exit" | "/quit" => SlashCommand::Exit,
             "/always-approve" => SlashCommand::AlwaysApprove,
             "/accept-edits" => SlashCommand::AcceptEdits,
+            "/auto" => SlashCommand::Auto,
             "/new" if parts.next().is_none() => SlashCommand::New,
             "/new" => SlashCommand::InvalidUsage {
                 command: "/new",
@@ -181,6 +183,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "exit",
     "always-approve",
     "accept-edits",
+    "auto",
     "new",
     "clear",
     "delete",
@@ -392,6 +395,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("always-approve", "Toggle bypass permission mode", None),
     ("accept-edits", "Toggle accept-edits permission mode", None),
+    ("auto", "Toggle auto permission mode", None),
     ("new", "Create a new session", None),
     ("clear", "Create a new session", None),
     (
@@ -454,6 +458,7 @@ mod tests {
             ("/quit ignored", "Exit"),
             ("/always-approve ignored", "AlwaysApprove"),
             ("/accept-edits ignored", "AcceptEdits"),
+            ("/auto ignored", "Auto"),
             ("/rewind ignored", "Rewind"),
         ] {
             let ParsedInput::Slash(command) = parse_input(line) else {
@@ -531,6 +536,7 @@ mod tests {
                 "exit",
                 "always-approve",
                 "accept-edits",
+                "auto",
                 "new",
                 "clear",
                 "delete",

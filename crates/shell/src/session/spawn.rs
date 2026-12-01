@@ -108,7 +108,13 @@ pub(crate) fn prepare_session(
     .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone())
     .with_live_root_policy(turn_ctx.live_root_policy.clone())
-    .with_caller_taint(turn_ctx.caller_taint.clone());
+    .with_caller_taint(turn_ctx.caller_taint.clone())
+    .with_auto_context(
+        turn_ctx.tandrio_home.clone(),
+        turn_ctx.protected_skill_roots.clone(),
+        turn_ctx.repo_root.clone(),
+        turn_ctx.auto_title_enabled,
+    );
     if let Some(workspace) = workspace {
         handle = handle
             .with_workspace(workspace.clone())

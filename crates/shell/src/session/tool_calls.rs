@@ -1605,6 +1605,49 @@ pub async fn execute_tool_calls(
     execute_tool_calls_with_batch(calls, None, ctx, cancel, tools).await
 }
 
+#[doc(hidden)]
+pub fn call_is_automatic_for_test(
+    call: &ToolCall,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+) -> Result<bool, String> {
+    let reviewed = tools::ReviewedDeclarations::default();
+    let admission = classify_call(call, ctx, tools, &reviewed, None)
+        .map_err(|err| format!("{:?}: {}", err.outcome, err.content))?;
+    Ok(admission.automatic(ctx, &admission.effective_name))
+}
+
+#[doc(hidden)]
+pub async fn preflight_automatic_only_for_test(
+    call: &ToolCall,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+) -> Result<(), (InvocationOutcome, String)> {
+    let reads = committed_reads(ctx);
+    let reviewed = tools::ReviewedDeclarations::default();
+    match preflight_one(
+        call,
+        &call.id,
+        ctx,
+        cancel,
+        tools,
+        &reads,
+        &reviewed,
+        true,
+        AheadMutation::None,
+    )
+    .await
+    {
+        Preflight::Run(_) => Ok(()),
+        Preflight::Ready(executed) => Err((executed.outcome, executed.content)),
+        Preflight::Cancelled => Err((InvocationOutcome::Cancelled, "cancelled".into())),
+        Preflight::Rejected { tool_name } => {
+            Err((InvocationOutcome::Denied, user_rejected_message(&tool_name)))
+        }
+    }
+}
+
 pub async fn execute_tool_calls_with_batch(
     calls: Vec<ToolCall>,
     batch: Option<&chat::ToolBatchRecord>,
@@ -2412,17 +2455,169 @@ struct CallAdmission {
 impl CallAdmission {
     fn automatic(&self, ctx: &TurnCtx, name: &str) -> bool {
         let bypass = ctx.permission.bypass();
-        let forced_ask = matches!(self.evaluated.verdict, Some(PolicyVerdict::Ask(_))) && !bypass;
-        matches!(self.evaluated.verdict, Some(PolicyVerdict::Allow))
+        if bypass {
+            return true;
+        }
+        // Static `Ask` rules outrank remembered decisions, session grants, and AUTO fast paths.
+        if matches!(self.evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
+            return false;
+        }
+        if matches!(self.evaluated.verdict, Some(PolicyVerdict::Allow))
             || self.remembered_allow
-            || (!forced_ask
-                && (is_auto_allow(name)
-                    || bypass
-                    || (ctx.permission.accept_edits() && is_edit_tool(name))
-                    || self
-                        .grant
-                        .as_ref()
-                        .is_some_and(|grant| ctx.permission.is_granted(grant))))
+            || self
+                .grant
+                .as_ref()
+                .is_some_and(|grant| ctx.permission.is_granted(grant))
+        {
+            return true;
+        }
+        if ctx.permission.auto_approve() {
+            // AUTO mode replaces legacy `is_auto_allow` / `accept_edits` with Layer 1 & Layer 2.
+            if self.registered.origin == ToolOrigin::Builtin
+                && is_edit_tool(self.registered.tool.id())
+            {
+                if self.effective_policy.policy.uses_remote_paths() {
+                    // Remote edits require async `PathIdentity` verification in `preflight_one`.
+                    return false;
+                }
+                let verified = self
+                    .approved_target
+                    .as_deref()
+                    .map(tools::VerifiedEditTarget::Local);
+                return matches!(
+                    tools::evaluate_workspace_edit_fast_path(
+                        &self.registered.origin,
+                        self.registered.tool.id(),
+                        &self.accesses,
+                        verified,
+                        &ctx.cwd,
+                        ctx.repo_root.as_deref(),
+                        ctx.tandrio_home.as_deref(),
+                        &ctx.protected_skill_roots,
+                        ctx.workspace.as_ref(),
+                        false,
+                    ),
+                    tools::FastPathOutcome::Allow
+                );
+            }
+            return matches!(
+                self.registered.origin,
+                ToolOrigin::Builtin | ToolOrigin::SkillLoader
+            ) && tools::is_auto_safe_tool(self.registered.tool.id())
+                && tools::is_auto_safe_tool(name);
+        }
+        is_auto_allow(name) || (ctx.permission.accept_edits() && is_edit_tool(name))
+    }
+}
+
+fn policy_path_for(tool_ctx: &ToolContext, path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        tool_ctx.cwd.join(path)
+    }
+}
+
+async fn await_preview_permission(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    display_id: &str,
+    effective_name: &str,
+    preview: &tools::PermissionPreview,
+    grant: Option<tools::PermissionGrant>,
+) -> PermissionDecision {
+    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+        call_id: display_id.to_string(),
+        phase: InvocationPhase::AwaitingPermission,
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => PermissionDecision::Cancelled,
+        decision = ctx.permission.request_preview(effective_name, preview, grant) => {
+            if cancel.is_cancelled() { PermissionDecision::Cancelled } else { decision }
+        }
+    }
+}
+
+enum RemoteFastPath {
+    Allow,
+    Escalate,
+    Terminate(Box<Preflight>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_remote_edit_fast_path_in_preflight(
+    tool_ctx: &ToolContext,
+    effective_name: &str,
+    registered: &RegisteredTool,
+    args: &serde_json::Value,
+    accesses: &[ToolAccess],
+    create_only: bool,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+) -> RemoteFastPath {
+    let mut edit_paths = accesses.iter().filter_map(|access| match access {
+        ToolAccess::Edit(path) => Some(path),
+        _ => None,
+    });
+    let (Some(path), None) = (edit_paths.next(), edit_paths.next()) else {
+        return RemoteFastPath::Escalate;
+    };
+    if cancel.is_cancelled() {
+        return RemoteFastPath::Terminate(Box::new(Preflight::Cancelled));
+    }
+    let policy_path = policy_path_for(tool_ctx, path);
+    let op = tool_ctx.backend_operation();
+    let res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return RemoteFastPath::Terminate(Box::new(Preflight::Cancelled)),
+        res = async {
+            if create_only {
+                tool_ctx.file_backend().resolve_for_create(&policy_path, &op).await
+            } else {
+                tool_ctx
+                    .file_backend()
+                    .resolve(&policy_path, tools::FileIntent::Write, &op)
+                    .await
+            }
+        } => res,
+    };
+    if cancel.is_cancelled() {
+        return RemoteFastPath::Terminate(Box::new(Preflight::Cancelled));
+    }
+    let identity = match res {
+        Ok(identity) => identity,
+        Err(err) if err.kind() == tools::BackendErrorKind::Cancelled => {
+            return RemoteFastPath::Terminate(Box::new(Preflight::Cancelled));
+        }
+        Err(err) if err.kind() == tools::BackendErrorKind::Denied => {
+            return RemoteFastPath::Terminate(Box::new(Preflight::Ready(
+                ExecutedCall::terminal(
+                    effective_name,
+                    InvocationOutcome::Denied,
+                    err.user_message(),
+                )
+                .with_mcp_identity(&registered.origin, args, false),
+            )));
+        }
+        Err(_) => return RemoteFastPath::Escalate,
+    };
+    match tools::evaluate_workspace_edit_fast_path(
+        &registered.origin,
+        registered.tool.id(),
+        accesses,
+        Some(tools::VerifiedEditTarget::Remote(&identity)),
+        &ctx.cwd,
+        ctx.repo_root.as_deref(),
+        ctx.tandrio_home.as_deref(),
+        &ctx.protected_skill_roots,
+        ctx.workspace.as_ref(),
+        true,
+    ) {
+        tools::FastPathOutcome::Allow => RemoteFastPath::Allow,
+        tools::FastPathOutcome::NotApplicable | tools::FastPathOutcome::Escalate(_) => {
+            RemoteFastPath::Escalate
+        }
     }
 }
 
@@ -2684,16 +2879,44 @@ async fn preflight_one(
     } else if automatic_only {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
     } else {
-        let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-            call_id: display_id.to_string(),
-            phase: InvocationPhase::AwaitingPermission,
-        });
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => PermissionDecision::Cancelled,
-            decision = ctx.permission.request_preview(&effective_name, &preview, admission.grant.clone()) => {
-                if cancel.is_cancelled() { PermissionDecision::Cancelled } else { decision }
+        let remote_allowed = if ctx.permission.auto_approve()
+            && !ctx.permission.bypass()
+            && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+            && logical
+            && registered.origin == ToolOrigin::Builtin
+            && is_edit_tool(registered.tool.id())
+        {
+            match evaluate_remote_edit_fast_path_in_preflight(
+                &tool_ctx,
+                &effective_name,
+                registered,
+                args,
+                accesses,
+                create_only,
+                ctx,
+                cancel,
+            )
+            .await
+            {
+                RemoteFastPath::Allow => true,
+                RemoteFastPath::Escalate => false,
+                RemoteFastPath::Terminate(preflight) => return *preflight,
             }
+        } else {
+            false
+        };
+        if remote_allowed {
+            PermissionDecision::Allow
+        } else {
+            await_preview_permission(
+                ctx,
+                cancel,
+                display_id,
+                &effective_name,
+                &preview,
+                admission.grant.clone(),
+            )
+            .await
         }
     };
 
@@ -5082,6 +5305,10 @@ pub(super) mod tests {
             live_root_policy: None,
             caller_taint: None,
             event_correlation: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
         };
         (ctx, chat, rx)
     }

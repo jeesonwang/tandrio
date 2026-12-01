@@ -470,6 +470,14 @@ pub struct TurnCtx {
     pub caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
     /// Optional base correlation metadata for `TaskStarted`/`TaskCompleted` events.
     pub event_correlation: Option<AgentEventCorrelation>,
+    /// Resolved Tandrio home directory (`~/.tandrio` or test override) for protected config writes.
+    pub tandrio_home: Option<std::path::PathBuf>,
+    /// Protected skill directories whose writes must not take the Layer 1 auto-approval fast path.
+    pub protected_skill_roots: Vec<std::path::PathBuf>,
+    /// Repository root (`git_root(&cwd)`) for local sessions; `None` for remote sessions.
+    pub repo_root: Option<std::path::PathBuf>,
+    /// Whether automatic session titling is enabled for this session (`true` for root, `false` for child).
+    pub auto_title_enabled: bool,
 }
 
 pub struct RunningTurn {

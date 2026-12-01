@@ -8,6 +8,7 @@ pub enum PromptMode {
 pub enum PermissionMode {
     Default,
     AcceptEdits,
+    Auto,
     BypassPermissions,
 }
 
