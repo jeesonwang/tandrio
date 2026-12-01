@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const SUPPRESS_NONE: u8 = 0;
 pub const SUPPRESS_TURN: u8 = 1;
@@ -15,13 +15,19 @@ pub enum CompactTrigger {
 
 pub struct CompactPolicy {
     suppressed: AtomicU8,
+    active_request_id: Arc<Mutex<Option<String>>>,
 }
 
 impl CompactPolicy {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             suppressed: AtomicU8::new(SUPPRESS_NONE),
+            active_request_id: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub(crate) fn active_request_id(&self) -> Arc<Mutex<Option<String>>> {
+        self.active_request_id.clone()
     }
 
     /// Clear TURN suppress for a new user prompt; Sticky is unchanged.

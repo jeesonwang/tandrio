@@ -477,6 +477,7 @@ pub struct RunningTurn {
     pub key: TurnKey,
     pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
     pub cancel: CancellationToken,
+    pub(crate) turn_cancel: CancellationToken,
     pub(crate) _immediate_cancel: Option<ImmediateTurnOwner>,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
@@ -491,6 +492,20 @@ pub struct RunningTurn {
 }
 
 impl TurnCtx {
+    pub(crate) fn cancel_active_requests(&self, include_compact: bool) {
+        if let Ok(guard) = self.current_request_id.lock() {
+            if let Some(request_id) = guard.as_ref() {
+                self.sampler.cancel(request_id);
+            }
+        }
+        if include_compact {
+            if let Ok(guard) = self.compact.active_request_id().lock() {
+                if let Some(request_id) = guard.as_ref() {
+                    self.sampler.cancel(request_id);
+                }
+            }
+        }
+    }
     pub fn idle_tasks_coordinator() -> Arc<Mutex<SessionTaskCoordinator>> {
         Arc::new(Mutex::new(SessionTaskCoordinator::new()))
     }

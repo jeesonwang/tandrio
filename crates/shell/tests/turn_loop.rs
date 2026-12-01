@@ -9650,3 +9650,603 @@ async fn empty_pause_turn_retries_up_to_cap_then_returns_empty() {
     assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
     assert_eq!(outcome, TurnOutcome::Empty);
 }
+
+#[tokio::test]
+async fn send_now_preserves_in_flight_auto_compact_and_skips_recompact() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            ScriptedResponse::Gated {
+                started: compact_started.clone(),
+                release: compact_release.clone(),
+                events: vec![completed_event(&compacted_summary("auto-preserved"))],
+            },
+            completed_text("from-selected"),
+            completed_text("from-remaining"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let q_rx = send_prompt(&h, "Q", "keep-queued", FollowUpRoute::Queue);
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    assert!(
+        timeout(Duration::from_millis(80), &mut a_rx).await.is_err(),
+        "Send now must not abort in-flight auto-compact"
+    );
+
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(5), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-selected".into(),
+        }
+    );
+
+    let q_outcome = timeout(Duration::from_secs(5), q_rx)
+        .await
+        .expect("Q oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        q_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-remaining".into(),
+        }
+    );
+
+    assert_eq!(
+        summarizer_submit_count(&probe),
+        1,
+        "selected prompt must reuse committed auto-compact without re-compacting"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("auto-preserved")
+    )));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")));
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "send-now")));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_preserves_in_flight_hard_compact_after_overflow() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        overflow_response(),
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![completed_event(&compacted_summary("hard-preserved"))],
+        },
+        completed_text("from-w"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter overflow hard-compact");
+
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    assert!(
+        timeout(Duration::from_millis(80), &mut a_rx).await.is_err(),
+        "Send now must not abort in-flight hard-compact"
+    );
+
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(5), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-w".into(),
+        }
+    );
+
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r)
+            if r.content.contains(CONTINUATION_PREFIX) && r.content.contains("hard-preserved")
+    )));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn hard_cancel_after_send_now_aborts_in_flight_auto_compact() {
+    let compact_started = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            gated_until_cancel(compact_started.clone()),
+            completed_text("unused"),
+        ],
+        3600,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    assert!(
+        timeout(Duration::from_millis(80), &mut a_rx).await.is_err(),
+        "Send now must leave auto-compact running until hard cancel"
+    );
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    assert_eq!(
+        timeout(Duration::from_secs(5), a_rx)
+            .await
+            .expect("A cancel timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), w_rx)
+            .await
+            .expect("W cancel timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(5), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let items = chat.items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")),
+        "hard cancel must abort compaction without committing"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_edit_hold_on_selected_row_during_preserved_compact_waits_for_save() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            ScriptedResponse::Gated {
+                started: compact_started.clone(),
+                release: compact_release.clone(),
+                events: vec![completed_event(&compacted_summary("edit-preserved"))],
+            },
+            completed_text("from-edited-w"),
+            completed_text("from-q"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let q_rx = send_prompt(&h, "Q", "keep-queued", FollowUpRoute::Queue);
+    let mut w_rx = send_prompt(&h, "W", "stale-draft", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "W".into(),
+    });
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2 && queued[0].prompt_id == "W"
+    })
+    .await;
+    assert!(
+        timeout(Duration::from_millis(80), &mut w_rx).await.is_err(),
+        "W must not start with stale draft while held for edit"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "W".into(),
+        text: "edited-draft".into(),
+        image_spans: Vec::new(),
+        drain: true,
+    });
+
+    let w_outcome = timeout(Duration::from_secs(5), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-edited-w".into(),
+        }
+    );
+
+    let q_outcome = timeout(Duration::from_secs(5), q_rx)
+        .await
+        .expect("Q oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        q_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-q".into(),
+        }
+    );
+
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "edited-draft")));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(u) if u.content == "stale-draft")));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn hard_cancel_during_compact_retry_backoff_aborts_promptly() {
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_text(""),
+            gated_until_cancel(Arc::new(Notify::new())),
+        ],
+        3600,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(1200)).await;
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), async {
+        while probe.submits.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("summarizer should submit attempt 1");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    let a_outcome = timeout(Duration::from_millis(500), a_rx)
+        .await
+        .expect("hard cancel during compact retry backoff must abort promptly")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_millis(500), cancel_rx)
+        .await
+        .expect("cancel ack during compact retry backoff must resolve promptly")
+        .unwrap();
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_during_toolless_over_window_hard_compact_at_max_turns_returns_cancelled() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle_with_limits(
+        vec![
+            completed_text_with_usage("first-reply", 17_000),
+            ScriptedResponse::Gated {
+                started: compact_started.clone(),
+                release: compact_release.clone(),
+                events: vec![completed_event(&compacted_summary(
+                    "over-complete-send-now",
+                ))],
+            },
+            completed_text("from-w"),
+        ],
+        USAGE_WINDOW,
+        8,
+    );
+    let h = AgentHost::new_session_with_handles_and_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(),
+        Some(1),
+    );
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let mut a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter post-response hard-compact");
+
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    assert!(
+        timeout(Duration::from_millis(80), &mut a_rx).await.is_err(),
+        "Send now must not abort in-flight post-response hard-compact"
+    );
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(5), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-w".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    h.send(SessionCommand::Shutdown);
+    std::mem::forget(dir);
+}
+
+#[tokio::test]
+async fn send_now_during_overflow_hard_compact_fallthrough_returns_cancelled() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        overflow_response(),
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: context_overflow_error(),
+            }],
+        },
+        overflow_response(),
+        overflow_response(),
+        completed_text("from-w"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter overflow hard-compact");
+
+    let w_rx = send_prompt(&h, "W", "send-now", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(5), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-w".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 3);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_remove_selected_then_reselect_during_preserved_compact_starts_new_selection() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            ScriptedResponse::Gated {
+                started: compact_started.clone(),
+                release: compact_release.clone(),
+                events: vec![completed_event(&compacted_summary("reselect-preserved"))],
+            },
+            completed_text("from-w"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let q_rx = send_prompt(&h, "Q", "first-queued", FollowUpRoute::Queue);
+    let w_rx = send_prompt(&h, "W", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "Q".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A")
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q"
+            && queued[1].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "Q".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), q_rx)
+            .await
+            .expect("Q removal should cancel Q oneshot")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    compact_release.notify_one();
+
+    let a_outcome = timeout(Duration::from_secs(5), a_rx)
+        .await
+        .expect("A oneshot timed out")
+        .unwrap();
+    assert_eq!(a_outcome, TurnOutcome::Cancelled);
+
+    let w_outcome = timeout(Duration::from_secs(2), w_rx)
+        .await
+        .expect("W oneshot timed out")
+        .unwrap();
+    assert_eq!(
+        w_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-w".into(),
+        }
+    );
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    h.send(SessionCommand::Shutdown);
+}

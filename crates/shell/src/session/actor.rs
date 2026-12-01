@@ -26,7 +26,7 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
-use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnFinished, TurnStart};
+use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnCancel, TurnFinished, TurnStart};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, ForkSnapshot, LiveRouteConfig, QueuedKind,
     QueuedPromptView, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
@@ -845,11 +845,7 @@ impl SessionActor {
     fn signal_cancel_worker(&mut self) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
-            if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
-                if let Some(request_id) = guard.as_ref() {
-                    self.turn_ctx.sampler.cancel(request_id);
-                }
-            }
+            self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
@@ -2792,11 +2788,15 @@ impl SessionActor {
             .as_ref()
             .map(|owner| owner.token.clone())
             .unwrap_or_default();
+        let turn_cancel = cancel.child_token();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             key.clone(),
             start_input,
-            cancel.clone(),
+            TurnCancel {
+                turn: turn_cancel.clone(),
+                compact: cancel.clone(),
+            },
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
             start_rx,
@@ -2807,6 +2807,7 @@ impl SessionActor {
             key,
             prompt_reply: Some(respond_to),
             cancel,
+            turn_cancel,
             _immediate_cancel: immediate,
             supervisor_join,
             worker_abort,
@@ -2829,7 +2830,9 @@ impl SessionActor {
             return;
         }
         if let Some(selected) = selected {
-            if self.move_queued_to_front(&selected) {
+            if self.queue_edit_hold.as_deref() != Some(selected.as_str())
+                && self.move_queued_to_front(&selected)
+            {
                 self.start_next_queued().await;
             }
         } else {
@@ -2913,6 +2916,9 @@ impl SessionActor {
         if !turn_request_spans_ok(&next.request) {
             self.queued.push_front(next);
             return;
+        }
+        if self.queue_edit_hold.as_deref() == Some(next.prompt_id.as_str()) {
+            self.queue_edit_hold = None;
         }
         if let Some(index) = next.persisted_prompt_index {
             let started = self.start_turn_input(
@@ -3279,6 +3285,24 @@ impl SessionActor {
         if self.queue_edit_hold.as_deref() == Some(prompt_id) {
             self.queue_edit_hold = None;
         }
+        if let Some(run) = self.running.as_mut() {
+            if matches!(
+                &run.pending,
+                Some(PendingTurnTransition::QueueSendNow { prompt_id: selected })
+                    if selected == prompt_id
+            ) {
+                run.pending = Some(PendingTurnTransition::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                });
+            }
+        }
+        if self.release_selected.as_deref() == Some(prompt_id) {
+            self.release_selected = None;
+            if self.holding_release.is_some() {
+                self.release_starts_queue = self.turn_ctx.resume_queue_after_cancel;
+            }
+        }
         taken
     }
 
@@ -3402,12 +3426,20 @@ impl SessionActor {
             if !self.has_active_lease_for_running() {
                 self.apply_pending_send_now_order();
             }
-            let (tx, _rx) = oneshot::channel();
-            self.cancel_running(tx);
+            self.cancel_running_preserve_compact();
         } else if start_if_idle {
-            self.move_queued_to_front(&prompt_id);
-            self.start_next_queued().await;
-            self.publish_queue_state();
+            if self.holding_release.is_some() {
+                if self.release_selected.is_none() {
+                    self.move_queued_to_front(&prompt_id);
+                    self.release_selected = Some(prompt_id);
+                    self.release_starts_queue = true;
+                    self.publish_queue_state();
+                }
+            } else {
+                self.move_queued_to_front(&prompt_id);
+                self.start_next_queued().await;
+                self.publish_queue_state();
+            }
         }
     }
 
@@ -3584,9 +3616,7 @@ impl SessionActor {
     fn cancel_running(&mut self, respond_to: oneshot::Sender<Vec<RestoredQueueItem>>) {
         if let Some(run) = self.running.as_mut() {
             run.cancel.cancel();
-            if let Some(id) = self.turn_ctx.current_request_id.lock().unwrap().clone() {
-                self.turn_ctx.sampler.cancel(&id);
-            }
+            self.turn_ctx.cancel_active_requests(true);
             self.turn_ctx.bridge.kill_foreground_bash();
             run.cancel_acks.push(respond_to);
         } else {
@@ -3594,6 +3624,15 @@ impl SessionActor {
             self.cancel_skills_reload();
             let _ = respond_to.send(Vec::new());
             return;
+        }
+        self.cancel_skills_reload();
+    }
+
+    fn cancel_running_preserve_compact(&mut self) {
+        if let Some(run) = self.running.as_mut() {
+            run.turn_cancel.cancel();
+            self.turn_ctx.cancel_active_requests(false);
+            self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
     }
@@ -3900,11 +3939,7 @@ impl SessionActor {
             taint.note_turn_finished(&run.prompt_id);
         }
         run.cancel.cancel();
-        if let Ok(guard) = self.turn_ctx.current_request_id.lock() {
-            if let Some(request_id) = guard.as_ref() {
-                self.turn_ctx.sampler.cancel(request_id);
-            }
-        }
+        self.turn_ctx.cancel_active_requests(true);
         self.turn_ctx.bridge.kill_foreground_bash();
         let defer_abort = self
             .active_leases
@@ -5369,6 +5404,7 @@ impl SessionActor {
                 self.merge_running_pending(PendingTurnTransition::Delete);
                 if let Some(running) = &self.running {
                     running.cancel.cancel();
+                    self.turn_ctx.cancel_active_requests(true);
                 }
                 self.deferred.push_front(SessionCommand::Shutdown);
             }
@@ -5378,6 +5414,7 @@ impl SessionActor {
                 self.exit_after_transition = true;
                 if let Some(running) = &self.running {
                     running.cancel.cancel();
+                    self.turn_ctx.cancel_active_requests(true);
                 }
                 self.deferred.push_front(command);
             }
@@ -6655,12 +6692,14 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                         shutting_down = true;
@@ -6668,6 +6707,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
@@ -6678,6 +6718,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
@@ -6775,6 +6816,7 @@ impl SessionActor {
                         }
                         self.cancel_extension_op();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
@@ -6821,6 +6863,7 @@ impl SessionActor {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
                             shutting_down = true;
                             cancel.cancel();
+                            self.turn_ctx.cancel_active_requests(true);
                         }
                     }
                     #[cfg(feature = "test-local-accepted")]
@@ -6891,6 +6934,7 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                        self.turn_ctx.cancel_active_requests(true);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })

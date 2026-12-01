@@ -732,7 +732,7 @@ async fn compact_full_replace(
                 }
                 let request_id = uuid::Uuid::now_v7().to_string();
                 let current_guard =
-                    CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+                    CurrentRequestGuard::set(ctx.compact.active_request_id(), request_id.clone());
                 if summary_omitted {
                     emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
@@ -772,14 +772,18 @@ async fn compact_full_replace(
                         if !response.tool_calls().is_empty() {
                             last_error = Some("compaction failed: empty summary".into());
                             last_failure_was_overflow = false;
-                            tokio::time::sleep(compact_retry_delay()).await;
+                            if !wait_compact_retry(cancel).await {
+                                return Ok(CompactOutcome::Cancelled);
+                            }
                             continue;
                         }
                         let text = response.text();
                         if text.is_empty() || is_degenerate_summary(&text) {
                             last_error = Some("compaction failed: empty summary".into());
                             last_failure_was_overflow = false;
-                            tokio::time::sleep(compact_retry_delay()).await;
+                            if !wait_compact_retry(cancel).await {
+                                return Ok(CompactOutcome::Cancelled);
+                            }
                             continue;
                         }
                         cleaned = Some(format_compact_summary(&text));
@@ -788,17 +792,23 @@ async fn compact_full_replace(
                     SampleOut::Error(error) => {
                         last_error = Some(error.to_string());
                         last_failure_was_overflow = false;
-                        tokio::time::sleep(compact_retry_delay()).await;
+                        if !wait_compact_retry(cancel).await {
+                            return Ok(CompactOutcome::Cancelled);
+                        }
                     }
                     SampleOut::Outcome(TurnOutcome::Error { message }) => {
                         last_error = Some(message);
                         last_failure_was_overflow = false;
-                        tokio::time::sleep(compact_retry_delay()).await;
+                        if !wait_compact_retry(cancel).await {
+                            return Ok(CompactOutcome::Cancelled);
+                        }
                     }
                     SampleOut::Outcome(_) => {
                         last_error = Some("compaction failed: empty summary".into());
                         last_failure_was_overflow = false;
-                        tokio::time::sleep(compact_retry_delay()).await;
+                        if !wait_compact_retry(cancel).await {
+                            return Ok(CompactOutcome::Cancelled);
+                        }
                     }
                 }
             }
@@ -907,6 +917,9 @@ async fn compact_full_replace(
         }
         break (fitted, agents_paths);
     };
+    if cancel.is_cancelled() {
+        return Ok(CompactOutcome::Cancelled);
+    }
     ctx.chat.capture_rewind_history(&items).await?;
     let tools_for_budget = tools.clone();
     let extension_for_budget = extension_context.to_string();
@@ -934,6 +947,9 @@ async fn compact_full_replace(
         }),
     };
     let mut reads_ready = ctx.bridge.file_read_initialization().lock().await;
+    if cancel.is_cancelled() {
+        return Ok(CompactOutcome::Cancelled);
+    }
     let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
     super::file_read_history::compact_file_reads(ctx, &committed, &mut reads_ready, cancel).await?;
     drop(reads_ready);
@@ -1205,6 +1221,14 @@ fn compact_retry_delay() -> std::time::Duration {
         std::time::Duration::ZERO
     } else {
         std::time::Duration::from_secs(3)
+    }
+}
+
+async fn wait_compact_retry(cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(compact_retry_delay()) => true,
     }
 }
 

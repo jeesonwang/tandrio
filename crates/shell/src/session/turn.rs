@@ -759,9 +759,26 @@ fn empty_or_last_paused(last_paused_text: &Option<String>) -> TurnOutcome {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TurnCancel {
+    pub(crate) turn: CancellationToken,
+    pub(crate) compact: CancellationToken,
+}
+
+impl From<CancellationToken> for TurnCancel {
+    fn from(cancel: CancellationToken) -> Self {
+        let turn = cancel.child_token();
+        Self {
+            turn,
+            compact: cancel,
+        }
+    }
+}
+
 pub(crate) async fn process_conversation_turn(
     input: PreparedTurnInput,
     cancel: CancellationToken,
+    compact_cancel: CancellationToken,
     ctx: TurnCtx,
     exec: TurnExecution,
     target: TurnKey,
@@ -987,9 +1004,12 @@ pub(crate) async fn process_conversation_turn(
         let hard = turn.allow(CompactTrigger::Hard, suppressed, estimated_input_tokens)
             && estimated_input_tokens > window;
         if auto || hard {
+            if cancel.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
             match super::compact::compact_chat(
                 &ctx,
-                &cancel,
+                &compact_cancel,
                 None,
                 &exec.tools,
                 &exec.extension_context,
@@ -1045,14 +1065,14 @@ pub(crate) async fn process_conversation_turn(
                 Err(error) => return persistence_outcome(&ctx.events, error),
             }
         }
-        let request_id = uuid::Uuid::now_v7().to_string();
-        let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         if let Some(outcome) = budget_turn_outcome(&ctx.events) {
             return outcome;
         }
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        let request_id = uuid::Uuid::now_v7().to_string();
+        let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
@@ -1080,7 +1100,7 @@ pub(crate) async fn process_conversation_turn(
             sampling.as_ref(),
         ) {
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
-                fail_content_budget(&ctx, &cancel);
+                fail_content_budget(&ctx, &compact_cancel);
             }
             return TurnOutcome::Error {
                 message: error.to_string(),
@@ -1134,7 +1154,7 @@ pub(crate) async fn process_conversation_turn(
                     };
                 }
                 if matches!(error, SamplingError::BudgetExceeded { .. }) {
-                    fail_content_budget(&ctx, &cancel);
+                    fail_content_budget(&ctx, &compact_cancel);
                     return TurnOutcome::Error {
                         message: error.to_string(),
                     };
@@ -1146,9 +1166,12 @@ pub(crate) async fn process_conversation_turn(
                         estimated_input_tokens,
                     )
                 {
+                    if cancel.is_cancelled() {
+                        return TurnOutcome::Cancelled;
+                    }
                     match try_hard_compact(
                         &ctx,
-                        &cancel,
+                        &compact_cancel,
                         &exec,
                         &mut turn,
                         HardCompactWindow {
@@ -1166,6 +1189,9 @@ pub(crate) async fn process_conversation_turn(
                         }
                         HardCompactAction::Return(outcome) => return outcome,
                         HardCompactAction::FallThrough => {
+                            if cancel.is_cancelled() {
+                                return TurnOutcome::Cancelled;
+                            }
                             return sample_error(&ctx.events, error).into_outcome();
                         }
                     }
@@ -1218,9 +1244,12 @@ pub(crate) async fn process_conversation_turn(
                     if let Some(d) = stream_dispatcher.take() {
                         early_prepared_ids = d.abort_discard().await;
                     }
+                    if cancel.is_cancelled() {
+                        return TurnOutcome::Cancelled;
+                    }
                     match try_hard_compact(
                         &ctx,
-                        &cancel,
+                        &compact_cancel,
                         &exec,
                         &mut turn,
                         HardCompactWindow {
@@ -1237,7 +1266,11 @@ pub(crate) async fn process_conversation_turn(
                             continue;
                         }
                         HardCompactAction::Return(outcome) => return outcome,
-                        HardCompactAction::FallThrough => {}
+                        HardCompactAction::FallThrough => {
+                            if cancel.is_cancelled() {
+                                return TurnOutcome::Cancelled;
+                            }
+                        }
                     }
                 }
             }
@@ -1365,9 +1398,12 @@ pub(crate) async fn process_conversation_turn(
                     occupancy > window
                 };
                 if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
+                    if cancel.is_cancelled() {
+                        return TurnOutcome::Cancelled;
+                    }
                     match try_hard_compact(
                         &ctx,
-                        &cancel,
+                        &compact_cancel,
                         &exec,
                         &mut turn,
                         HardCompactWindow {
@@ -1380,6 +1416,9 @@ pub(crate) async fn process_conversation_turn(
                     .await
                     {
                         HardCompactAction::Continue => {
+                            if cancel.is_cancelled() {
+                                return TurnOutcome::Cancelled;
+                            }
                             last_paused_text = None;
                             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                                 return TurnOutcome::Completed {
@@ -1390,7 +1429,11 @@ pub(crate) async fn process_conversation_turn(
                             continue;
                         }
                         HardCompactAction::Return(outcome) => return outcome,
-                        HardCompactAction::FallThrough => {}
+                        HardCompactAction::FallThrough => {
+                            if cancel.is_cancelled() {
+                                return TurnOutcome::Cancelled;
+                            }
+                        }
                     }
                 }
             }
@@ -1433,7 +1476,7 @@ pub(crate) async fn process_conversation_turn(
                 match super::events::OutputBarrierReceipt::channel(budget.as_ref()) {
                     Ok(value) => value,
                     Err(_) => {
-                        fail_content_budget(&ctx, &cancel);
+                        fail_content_budget(&ctx, &compact_cancel);
                         return TurnOutcome::Error {
                             message: "content budget exceeded".into(),
                         };
@@ -1444,7 +1487,7 @@ pub(crate) async fn process_conversation_turn(
             match ctx.events.prepare_event(event, &mut failure) {
                 Ok(prepared) => Some((prepared, received)),
                 Err(_) => {
-                    fail_content_budget(&ctx, &cancel);
+                    fail_content_budget(&ctx, &compact_cancel);
                     return TurnOutcome::Error {
                         message: "content budget exceeded".into(),
                     };
@@ -1543,11 +1586,7 @@ struct HeldText {
 
 pub(crate) fn fail_content_budget(ctx: &TurnCtx, cancel: &CancellationToken) {
     ctx.events.note_budget_failure();
-    if let Ok(guard) = ctx.current_request_id.lock() {
-        if let Some(request_id) = guard.as_ref() {
-            ctx.sampler.cancel(request_id);
-        }
-    }
+    ctx.cancel_active_requests(true);
     cancel.cancel();
 }
 
@@ -2062,12 +2101,16 @@ async fn chat_has_unsampled_tail(ctx: &TurnCtx) -> Result<bool, ChatError> {
 pub(crate) fn spawn_turn_supervisor(
     key: TurnKey,
     start_input: TurnStart,
-    cancel: CancellationToken,
+    cancel: impl Into<TurnCancel>,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
     admitted_sampling: Option<TurnSampling>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let TurnCancel {
+        turn: cancel,
+        compact: compact_cancel,
+    } = cancel.into();
     let prompt_id = key.prompt_id.clone();
     let mut ctx = ctx;
     if ctx.events.is_reliable() {
@@ -2218,7 +2261,7 @@ pub(crate) fn spawn_turn_supervisor(
                 };
             }
         };
-        process_conversation_turn(input, cancel, ctx, exec, key, sampling).await
+        process_conversation_turn(input, cancel, compact_cancel, ctx, exec, key, sampling).await
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {
