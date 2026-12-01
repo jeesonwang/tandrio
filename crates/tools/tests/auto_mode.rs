@@ -183,12 +183,19 @@ fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots
         FastPathOutcome::NotApplicable
     );
 
-    // Remote mode checks identity.logical_path against WorkspaceIdentity::roots()
-    // and rejects remote protected paths without touching local fs.
-    let remote_root = PathBuf::from("/nonexistent-remote-root-9f3a/workspace");
-    let remote_ws =
-        WorkspaceIdentity::new("remote-ns".to_string(), remote_root.clone(), vec![]).unwrap();
-    let remote_safe = PathIdentity {
+    // Remote mode checks identity.logical_path against primary workspace cwd and repo_root
+    // (excluding external writable_roots in WorkspaceIdentity::roots()[1..]) and rejects
+    // remote protected paths without touching local fs.
+    let remote_repo = PathBuf::from("/nonexistent-remote-root-9f3a/workspace");
+    let remote_root = remote_repo.join("crates").join("app");
+    let remote_extra_root = PathBuf::from("/nonexistent-remote-root-9f3a/extra-writable");
+    let remote_ws = WorkspaceIdentity::new(
+        "remote-ns".to_string(),
+        remote_root.clone(),
+        vec![remote_extra_root.clone()],
+    )
+    .unwrap();
+    let remote_safe_cwd = PathIdentity {
         authority: "acp".to_string(),
         namespace: "remote-ns".to_string(),
         logical_path: remote_root.join("src/lib.rs"),
@@ -199,15 +206,63 @@ fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots
             &ToolOrigin::Builtin,
             "edit_file",
             &[ToolAccess::Edit(remote_root.join("src/lib.rs"))],
-            Some(VerifiedEditTarget::Remote(&remote_safe)),
+            Some(VerifiedEditTarget::Remote(&remote_safe_cwd)),
             &remote_root,
-            Some(&remote_root),
+            Some(&remote_repo),
             None,
             &[],
             Some(&remote_ws),
             true,
         ),
         FastPathOutcome::Allow
+    );
+
+    let remote_safe_repo_sibling = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "remote-ns".to_string(),
+        logical_path: remote_repo.join("crates/core/src/lib.rs"),
+        verified: "remote-proof-sibling".to_string(),
+    };
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "write_file",
+            &[ToolAccess::Edit(remote_repo.join("crates/core/src/lib.rs"))],
+            Some(VerifiedEditTarget::Remote(&remote_safe_repo_sibling)),
+            &remote_root,
+            Some(&remote_repo),
+            None,
+            &[],
+            Some(&remote_ws),
+            true,
+        ),
+        FastPathOutcome::Allow
+    );
+
+    let remote_in_extra_root = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "remote-ns".to_string(),
+        logical_path: remote_extra_root.join("note.txt"),
+        verified: "remote-proof-extra".to_string(),
+    };
+    let remote_extra_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(remote_extra_root.join("note.txt"))],
+        Some(VerifiedEditTarget::Remote(&remote_in_extra_root)),
+        &remote_root,
+        Some(&remote_repo),
+        None,
+        &[],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            remote_extra_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace { .. })
+        ),
+        "expected remote external writable root to escalate OutsideWorkspace, got {remote_extra_outcome:?}"
     );
 
     let remote_outside = PathIdentity {
@@ -222,7 +277,7 @@ fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots
         &[ToolAccess::Edit(remote_root.join("src/escape.rs"))],
         Some(VerifiedEditTarget::Remote(&remote_outside)),
         &remote_root,
-        Some(&remote_root),
+        Some(&remote_repo),
         None,
         &[],
         Some(&remote_ws),
@@ -250,7 +305,7 @@ fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots
             &[ToolAccess::Edit(logical)],
             Some(VerifiedEditTarget::Remote(&id)),
             &remote_root,
-            Some(&remote_root),
+            Some(&remote_repo),
             None,
             &[],
             Some(&remote_ws),

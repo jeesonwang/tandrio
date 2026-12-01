@@ -320,16 +320,17 @@ fn evaluate_remote_fast_path(
         });
     }
 
-    let allowed_roots: Vec<PathBuf> = match workspace {
-        Some(ws) => ws.roots().iter().map(|r| normalize_lexically(r)).collect(),
-        None => {
-            let mut roots = vec![normalize_lexically(cwd)];
-            if let Some(repo) = repo_root {
-                roots.push(normalize_lexically(repo));
-            }
-            roots
+    let primary_root = workspace
+        .and_then(|ws| ws.roots().first())
+        .map(PathBuf::as_path)
+        .unwrap_or(cwd);
+    let mut allowed_roots = vec![normalize_lexically(primary_root)];
+    if let Some(repo) = repo_root {
+        let normalized_repo = normalize_lexically(repo);
+        if !allowed_roots.contains(&normalized_repo) {
+            allowed_roots.push(normalized_repo);
         }
-    };
+    }
 
     let within_roots =
         |candidate: &Path| allowed_roots.iter().any(|root| candidate.starts_with(root));
