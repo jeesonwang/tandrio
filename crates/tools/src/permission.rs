@@ -387,11 +387,87 @@ pub trait PermissionHandle: Send + Sync {
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AtomicModeState {
+pub enum AtomicModeState {
     Default = 0,
     AcceptEdits = 1,
     Auto = 2,
     Bypass = 3,
+}
+
+/// Thread-safe mutually exclusive permission mode storage shared by
+/// permission handles across crates.
+pub struct PermissionModeFlags {
+    state: AtomicU8,
+}
+
+impl Default for PermissionModeFlags {
+    fn default() -> Self {
+        Self::new_default()
+    }
+}
+
+impl PermissionModeFlags {
+    pub fn new_default() -> Self {
+        Self {
+            state: AtomicU8::new(AtomicModeState::Default as u8),
+        }
+    }
+
+    pub fn new_bypass() -> Self {
+        Self {
+            state: AtomicU8::new(AtomicModeState::Bypass as u8),
+        }
+    }
+
+    pub fn set_mode_flag(&self, target: AtomicModeState, on: bool) {
+        if on {
+            self.state.store(target as u8, Ordering::SeqCst);
+        } else {
+            let _ = self.state.compare_exchange(
+                target as u8,
+                AtomicModeState::Default as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    pub fn set_bypass(&self, on: bool) {
+        self.set_mode_flag(AtomicModeState::Bypass, on);
+    }
+
+    pub fn bypass(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == AtomicModeState::Bypass as u8
+    }
+
+    pub fn set_accept_edits(&self, on: bool) {
+        self.set_mode_flag(AtomicModeState::AcceptEdits, on);
+    }
+
+    pub fn accept_edits(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == AtomicModeState::AcceptEdits as u8
+    }
+
+    pub fn set_auto_approve(&self, on: bool) {
+        self.set_mode_flag(AtomicModeState::Auto, on);
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == AtomicModeState::Auto as u8
+    }
+
+    pub fn apply_flags(&self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+        let next = if bypass {
+            AtomicModeState::Bypass
+        } else if auto_approve {
+            AtomicModeState::Auto
+        } else if accept_edits {
+            AtomicModeState::AcceptEdits
+        } else {
+            AtomicModeState::Default
+        };
+        self.state.store(next as u8, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -401,7 +477,7 @@ enum HeadlessMode {
 }
 
 pub struct AtomicPermission {
-    mode_state: AtomicU8,
+    mode_state: PermissionModeFlags,
     grants: Mutex<HashSet<GrantKey>>,
     mode: HeadlessMode,
 }
@@ -409,7 +485,7 @@ pub struct AtomicPermission {
 impl AtomicPermission {
     pub fn deny_by_default() -> Self {
         Self {
-            mode_state: AtomicU8::new(AtomicModeState::Default as u8),
+            mode_state: PermissionModeFlags::new_default(),
             grants: Mutex::new(HashSet::new()),
             mode: HeadlessMode::AlwaysDeny,
         }
@@ -417,22 +493,9 @@ impl AtomicPermission {
 
     pub fn allow_all() -> Self {
         Self {
-            mode_state: AtomicU8::new(AtomicModeState::Bypass as u8),
+            mode_state: PermissionModeFlags::new_bypass(),
             grants: Mutex::new(HashSet::new()),
             mode: HeadlessMode::AlwaysAllow,
-        }
-    }
-
-    fn set_mode_flag(&self, target: AtomicModeState, on: bool) {
-        if on {
-            self.mode_state.store(target as u8, Ordering::SeqCst);
-        } else {
-            let _ = self.mode_state.compare_exchange(
-                target as u8,
-                AtomicModeState::Default as u8,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
         }
     }
 }
@@ -452,27 +515,27 @@ impl PermissionHandle for AtomicPermission {
     }
 
     fn set_bypass(&self, on: bool) {
-        self.set_mode_flag(AtomicModeState::Bypass, on);
+        self.mode_state.set_bypass(on);
     }
 
     fn bypass(&self) -> bool {
-        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::Bypass as u8
+        self.mode_state.bypass()
     }
 
     fn set_accept_edits(&self, on: bool) {
-        self.set_mode_flag(AtomicModeState::AcceptEdits, on);
+        self.mode_state.set_accept_edits(on);
     }
 
     fn accept_edits(&self) -> bool {
-        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::AcceptEdits as u8
+        self.mode_state.accept_edits()
     }
 
     fn set_auto_approve(&self, on: bool) {
-        self.set_mode_flag(AtomicModeState::Auto, on);
+        self.mode_state.set_auto_approve(on);
     }
 
     fn auto_approve(&self) -> bool {
-        self.mode_state.load(Ordering::SeqCst) == AtomicModeState::Auto as u8
+        self.mode_state.auto_approve()
     }
 
     fn grant(&self, grant: PermissionGrant) {

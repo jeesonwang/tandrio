@@ -165,9 +165,11 @@ pub fn token_usage_style(used: u64, window: u64, threshold: u8) -> Option<(u8, u
     None
 }
 
-pub fn permission_label(bypass: bool, accept_edits: bool) -> &'static str {
+pub fn permission_label(bypass: bool, accept_edits: bool, auto_approve: bool) -> &'static str {
     if bypass {
         "always-approve"
+    } else if auto_approve {
+        "auto"
     } else if accept_edits {
         "accept-edits"
     } else {
@@ -184,19 +186,42 @@ pub fn permission_toggle_notice(always_approve: bool, on: bool) -> &'static str 
     }
 }
 
-pub fn cycle_permission_mode(bypass: bool, accept_edits: bool) -> (bool, bool) {
-    if bypass {
-        (false, false)
-    } else if accept_edits {
-        (true, false)
+pub fn permission_auto_notice(on: bool) -> &'static str {
+    if on {
+        "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
     } else {
-        (false, true)
+        "\u{2713} Auto: off"
     }
 }
 
-pub fn permission_cycle_notice(bypass: bool, accept_edits: bool) -> &'static str {
-    match permission_label(bypass, accept_edits) {
+pub fn permission_auto_kind(on: bool) -> ToastKind {
+    if on {
+        ToastKind::Permission
+    } else {
+        ToastKind::Info
+    }
+}
+
+pub fn cycle_permission_mode(
+    bypass: bool,
+    accept_edits: bool,
+    auto_approve: bool,
+) -> (bool, bool, bool) {
+    if bypass {
+        (false, false, false)
+    } else if auto_approve {
+        (true, false, false)
+    } else if accept_edits {
+        (false, false, true)
+    } else {
+        (false, true, false)
+    }
+}
+
+pub fn permission_cycle_notice(bypass: bool, accept_edits: bool, auto_approve: bool) -> &'static str {
+    match permission_label(bypass, accept_edits, auto_approve) {
         "always-approve" => permission_toggle_notice(true, true),
+        "auto" => permission_auto_notice(true),
         "accept-edits" => permission_toggle_notice(false, true),
         _ => "\u{2713} Permission mode: Default",
     }
@@ -210,10 +235,10 @@ pub fn permission_toggle_kind(always_approve: bool, on: bool) -> ToastKind {
     }
 }
 
-pub fn permission_cycle_kind(bypass: bool, accept_edits: bool) -> ToastKind {
-    match permission_label(bypass, accept_edits) {
+pub fn permission_cycle_kind(bypass: bool, accept_edits: bool, auto_approve: bool) -> ToastKind {
+    match permission_label(bypass, accept_edits, auto_approve) {
         "always-approve" => ToastKind::Danger,
-        "accept-edits" => ToastKind::Permission,
+        "auto" | "accept-edits" => ToastKind::Permission,
         _ => ToastKind::Info,
     }
 }
@@ -3725,23 +3750,47 @@ mod tests {
         assert_eq!(permission_toggle_kind(true, true), ToastKind::Danger);
         assert_eq!(permission_toggle_kind(false, true), ToastKind::Permission);
         assert_eq!(permission_toggle_kind(true, false), ToastKind::Info);
-        assert_eq!(cycle_permission_mode(false, false), (false, true));
-        assert_eq!(cycle_permission_mode(false, true), (true, false));
-        assert_eq!(cycle_permission_mode(true, false), (false, false));
-        assert_eq!(cycle_permission_mode(true, true), (false, false));
         assert_eq!(
-            permission_cycle_notice(false, true),
+            cycle_permission_mode(false, false, false),
+            (false, true, false)
+        );
+        assert_eq!(
+            cycle_permission_mode(false, true, false),
+            (false, false, true)
+        );
+        assert_eq!(
+            cycle_permission_mode(false, false, true),
+            (true, false, false)
+        );
+        assert_eq!(
+            cycle_permission_mode(true, false, false),
+            (false, false, false)
+        );
+        assert_eq!(
+            cycle_permission_mode(true, true, false),
+            (false, false, false)
+        );
+        assert_eq!(
+            permission_cycle_notice(false, true, false),
             "\u{26A0} Accept-edits ON: file edits auto-run"
         );
         assert_eq!(
-            permission_cycle_notice(true, false),
+            permission_cycle_notice(false, false, true),
+            "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
+        );
+        assert_eq!(
+            permission_cycle_notice(true, false, false),
             "\u{26A0} Always-approve ON: all tool actions auto-run"
         );
         assert_eq!(
-            permission_cycle_notice(false, false),
+            permission_cycle_notice(false, false, false),
             "\u{2713} Permission mode: Default"
         );
-        assert_eq!(permission_cycle_kind(false, false), ToastKind::Info);
+        assert_eq!(permission_cycle_kind(false, false, false), ToastKind::Info);
+        assert_eq!(
+            permission_cycle_kind(false, false, true),
+            ToastKind::Permission
+        );
     }
 
     #[test]

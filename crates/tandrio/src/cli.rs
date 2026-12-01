@@ -12,6 +12,9 @@ pub struct Cli {
     /// Skip write / replace / bash confirmation.
     #[arg(long, visible_aliases = ["yolo", "always-approve"])]
     pub bypass: bool,
+    /// Auto-approve workspace edits and safe tools via classifier.
+    #[arg(long)]
+    pub auto: bool,
     /// Auto-approve write_file and edit_file; bash still asks.
     #[arg(long = "accept-edits")]
     pub accept_edits: bool,
@@ -77,6 +80,29 @@ pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
         Some("`--acp-login` cannot be combined with --acp, --print, a prompt, or --resume")
     } else {
         None
+    }
+}
+
+/// Reject combining `--auto`, `--bypass`, and `--accept-edits`.
+pub fn permission_conflict(cli: &Cli) -> Option<&'static str> {
+    let count = usize::from(cli.auto) + usize::from(cli.bypass) + usize::from(cli.accept_edits);
+    if count > 1 {
+        Some("`--auto`, `--bypass`, and `--accept-edits` are mutually exclusive")
+    } else {
+        None
+    }
+}
+
+/// Map validated CLI permission flags to `agent::PermissionMode`.
+pub fn permission_mode_from_cli(cli: &Cli) -> agent::PermissionMode {
+    if cli.bypass {
+        agent::PermissionMode::BypassPermissions
+    } else if cli.auto {
+        agent::PermissionMode::Auto
+    } else if cli.accept_edits {
+        agent::PermissionMode::AcceptEdits
+    } else {
+        agent::PermissionMode::Default
     }
 }
 

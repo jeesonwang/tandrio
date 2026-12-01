@@ -90,6 +90,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/auto",
+        help: "Toggle auto mode (classifier auto-approves safe actions)",
+        tab: "/auto ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/new",
         help: "Start a new session",
         tab: "/new ",
@@ -364,7 +370,10 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ),
         ("Shift+Enter", "newline"),
         ("Tab", "complete slash or @ / focus scrollback"),
-        ("Shift+Tab", "cycle default / accept-edits / always-approve"),
+        (
+            "Shift+Tab",
+            "cycle default / accept-edits / auto / always-approve",
+        ),
         ("@", "mention a file"),
         ("→", "insert highlighted @ mention"),
         ("↑/↓", "move overlay or cursor"),
@@ -441,7 +450,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 22);
+        assert_eq!(slash_matches("/").len(), 23);
     }
 
     #[test]
@@ -491,7 +500,7 @@ mod tests {
                 && tasks < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
     }
 
     #[test]
@@ -643,6 +652,12 @@ mod tests {
                     "/accept-edits",
                     "Toggle accept-edits mode (auto-approve file edits)",
                     "/accept-edits ",
+                    ""
+                ),
+                (
+                    "/auto",
+                    "Toggle auto mode (classifier auto-approves safe actions)",
+                    "/auto ",
                     ""
                 ),
                 ("/new", "Start a new session", "/new ", ""),

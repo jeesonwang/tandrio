@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use acp::{
-    select_file_backend, AcpServerOptions, FactoryContext, Gateway, InputCapabilities,
-    ProtocolError, RuntimeSession, SessionBindings, SessionFactory, SessionStart,
-    SessionStorageLayout, TerminalHelper, WorkspaceProfile,
+    select_file_backend, AcpServerOptions, ConnectionAuth, FactoryContext, Gateway,
+    InputCapabilities, ProtocolError, RuntimeSession, SessionBindings, SessionFactory,
+    SessionStart, SessionStorageLayout, TerminalHelper, WorkspaceProfile,
 };
 use agent::PermissionMode;
 use async_trait::async_trait;
@@ -23,6 +23,7 @@ use protocol::ProviderScope;
 use sampler::{SamplerConfig, SamplerHandle, SamplingAccess};
 use shell::{
     sampler_config_from_route, AgentHost, ChildSessionConfig, RouteSnapshot, SessionHandle,
+    SmallModelRoute,
 };
 use tokio_util::sync::CancellationToken;
 use tools::{
@@ -35,7 +36,7 @@ use tracing::span::{Attributes, Record};
 use tracing::{Id, Metadata, Subscriber};
 
 use crate::acp_auth::AppCredentialSource;
-use crate::cli::{acp_conflict, Cli};
+use crate::cli::{acp_conflict, permission_conflict, permission_mode_from_cli, Cli};
 use crate::config::{
     load_acp_config, session_policy_for_workspace, AppConfig, EnvSnapshot, HelperBinding,
     WorkspaceProfileConfig,
@@ -52,6 +53,7 @@ pub struct TandrioSessionFactory {
     skill_home: Option<PathBuf>,
     skill_config_dir: Option<PathBuf>,
     access: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
+    connection_auth: Arc<Mutex<Option<Arc<ConnectionAuth>>>>,
 }
 
 struct SkillPaths {
@@ -79,7 +81,22 @@ impl TandrioSessionFactory {
             skill_home: skill_paths.home,
             skill_config_dir: skill_paths.config_dir,
             access: Arc::new(Mutex::new(None)),
+            connection_auth: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn install_auth(&self, auth: Arc<ConnectionAuth>) {
+        *self
+            .connection_auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(auth);
+    }
+
+    fn connection_auth(&self) -> Option<Arc<ConnectionAuth>> {
+        self.connection_auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn install_sampling_access(&self, access: Arc<dyn SamplingAccess>) {
@@ -118,6 +135,43 @@ impl TandrioSessionFactory {
         let (mut startup, _) = crate::route_snapshots(&self.cfg);
         apply_overlay(&mut startup, context);
         redact_route(startup)
+    }
+
+    fn projected_small_model(
+        &self,
+        _context: &FactoryContext,
+        projected_routes: &[RouteSnapshot],
+        startup: &RouteSnapshot,
+    ) -> SmallModelRoute {
+        let Some(configured) = self.cfg.small_model.as_ref() else {
+            return SmallModelRoute::Unconfigured;
+        };
+        let Some(projected) = projected_routes
+            .iter()
+            .find(|route| {
+                route.route_name == configured.route_name && route.model_id == configured.model_id
+            })
+            .cloned()
+        else {
+            return SmallModelRoute::UnavailableInConnection {
+                provider: configured.route_name.clone(),
+                model: configured.model_id.clone(),
+            };
+        };
+        if let Some(auth) = self.connection_auth() {
+            if auth.authorize_provider(&projected.route_name).is_err() {
+                return SmallModelRoute::UnavailableInConnection {
+                    provider: projected.route_name,
+                    model: projected.model_id,
+                };
+            }
+        } else if projected.route_name != startup.route_name {
+            return SmallModelRoute::UnavailableInConnection {
+                provider: projected.route_name,
+                model: projected.model_id,
+            };
+        }
+        SmallModelRoute::Available(projected)
     }
 }
 
@@ -221,6 +275,7 @@ impl SessionFactory for TandrioSessionFactory {
         let access = self.sampling_access()?;
         let mut routes = self.projected_routes(&start.context);
         let startup = self.startup_route(&start.context, &routes);
+        let small_model = self.projected_small_model(&start.context, &routes, &startup);
         if !routes.iter().any(|route| {
             route.route_name == startup.route_name && route.model_id == startup.model_id
         }) {
@@ -324,6 +379,7 @@ impl SessionFactory for TandrioSessionFactory {
             .with_route_slots(startup.clone(), live)
             .with_active_route(startup.clone())
             .with_persisted_routes(true)
+            .with_small_model(small_model)
             .with_skill_roots(
                 self.skill_user_dir.clone(),
                 self.skill_home.clone(),
@@ -687,6 +743,10 @@ async fn bind_workspace(
 }
 
 pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>) -> i32 {
+    if let Some(message) = permission_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
     if let Some(message) = acp_conflict(&cli) {
         eprintln!("{message}");
         return 2;
@@ -745,13 +805,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     }
     let secrets = secret_values(&cfg);
     let _tracing = install_stderr_tracing(secrets.clone());
-    let permission_mode = if cli.bypass {
-        PermissionMode::BypassPermissions
-    } else if cli.accept_edits {
-        PermissionMode::AcceptEdits
-    } else {
-        PermissionMode::Default
-    };
+    let permission_mode = permission_mode_from_cli(&cli);
     let skill_home = Some(state_dir.clone());
     let skill_user_dir = match std::env::var_os("TANDRIO_HOME") {
         Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
@@ -797,6 +851,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
             return 2;
         }
     };
+    factory.install_auth(auth.clone());
     factory.install_sampling_access(auth);
     gateway.set_terminal_login_config(config_file.clone());
     #[cfg(unix)]
@@ -1140,4 +1195,496 @@ fn print_acp_config_error(error: &crate::config::ConfigError) {
         ConfigError::StartupFailed(_) => "configuration unavailable",
     };
     eprintln!("invalid ACP configuration: {category}");
+}
+
+#[cfg(test)]
+mod small_model_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use acp::{ConnectionId, ProviderOverlaySnapshot, ServerLimits};
+    use clap::Parser;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tools::AtomicPermission;
+
+    fn native_profile() -> WorkspaceProfileConfig {
+        WorkspaceProfileConfig {
+            name: "local".into(),
+            namespace: "native".into(),
+            writable_roots: Vec::new(),
+            trusted_roots: Vec::new(),
+            service: None,
+            service_args: Vec::new(),
+        }
+    }
+
+    use super::*;
+
+    struct MockRequest {
+        auth_header: Option<String>,
+        body: String,
+    }
+
+    struct MockServer {
+        url: String,
+        hits: AtomicUsize,
+        requests: Mutex<Vec<MockRequest>>,
+        replies: Mutex<VecDeque<String>>,
+    }
+
+    impl MockServer {
+        async fn spawn(replies: impl IntoIterator<Item = String>) -> Arc<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = Arc::new(Self {
+                url: format!("http://127.0.0.1:{port}/v1"),
+                hits: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into_iter().collect()),
+            });
+            let serve = Arc::clone(&server);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let srv = Arc::clone(&serve);
+                    tokio::spawn(async move {
+                        let _ = handle_sse(socket, srv).await;
+                    });
+                }
+            });
+            server
+        }
+
+        fn hit_count(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<MockRequest> {
+            let guard = self.requests.lock().unwrap();
+            guard
+                .iter()
+                .map(|r| MockRequest {
+                    auth_header: r.auth_header.clone(),
+                    body: r.body.clone(),
+                })
+                .collect()
+        }
+    }
+
+    fn text_sse(text: &str) -> String {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": text},
+                "finish_reason": Value::Null
+            }]
+        });
+        format!(
+            "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    fn tool_call_sse(id: &str, name: &str, arguments: &str) -> String {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": arguments
+                        }
+                    }]
+                },
+                "finish_reason": Value::Null
+            }]
+        });
+        format!(
+            "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    async fn handle_sse(socket: TcpStream, server: Arc<MockServer>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(socket);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            headers.push(line);
+        }
+        let auth_header = headers.iter().find_map(|h| {
+            let lower = h.to_ascii_lowercase();
+            lower
+                .strip_prefix("authorization:")
+                .map(|v| v.trim().to_string())
+        });
+        let content_length = headers
+            .iter()
+            .find_map(|h| {
+                h.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).await?;
+        }
+        server.hits.fetch_add(1, Ordering::SeqCst);
+        server.requests.lock().unwrap().push(MockRequest {
+            auth_header,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
+        let sse = server
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| text_sse("ok"));
+        let mut socket = reader.into_inner();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        socket.write_all(response.as_bytes()).await?;
+        socket.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_factory_small_model_authorization_and_provider_disable_isolation() {
+        let alt_mock = MockServer::spawn([
+            // difficulty estimate / title / stage 1 approval all return valid JSON/text
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+            text_sse(r#"{"verdict":"allow","reason":""}"#),
+        ])
+        .await;
+        let main_mock = MockServer::spawn([
+            tool_call_sse("c1", "bash", &json!({"command": "echo ok"}).to_string()),
+            text_sse("turn-1-done"),
+        ])
+        .await;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let tandrio_dir = state_dir.path().join(".tandrio");
+        std::fs::create_dir_all(&tandrio_dir).unwrap();
+        let config_file = tandrio_dir.join("config.toml");
+        let toml_text = format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{main_url}"
+api_key = "main-secret"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+reasoning = true
+[providers.models.thinking_level_map]
+low = "low"
+high = "high"
+
+[[providers]]
+id = "alt"
+api = "chat_completions"
+base_url = "{alt_url}"
+api_key = "alt-secret"
+model_discovery = false
+[[providers.models]]
+id = "alt-small"
+
+[small_model]
+provider = "alt"
+model = "alt-small"
+"#,
+            main_url = main_mock.url,
+            alt_url = alt_mock.url
+        );
+        std::fs::write(&config_file, &toml_text).unwrap();
+
+        let cli = Cli::try_parse_from(["tandrio", "--acp", "--auto"]).unwrap();
+        assert_eq!(permission_mode_from_cli(&cli), PermissionMode::Auto);
+        let cfg = load_startup_config(&cli, &EnvSnapshot::default(), Some(state_dir.path()))
+            .expect("load_startup_config");
+        assert!(cfg.small_model.is_some());
+
+        let factory = Arc::new(TandrioSessionFactory::new(
+            cfg.clone(),
+            acp::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            },
+            native_profile(),
+            permission_mode_from_cli(&cli),
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: Some(state_dir.path().to_path_buf()),
+                config_dir: config_file.parent().map(Path::to_path_buf),
+            },
+        ));
+        let shutdown = CancellationToken::new();
+        let gateway = Gateway::new(
+            factory.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage: acp::SessionStorageLayout {
+                    root: state_dir.path().to_path_buf(),
+                },
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown,
+            },
+        );
+        let auth = gateway
+            .install_auth(
+                Arc::new(AppCredentialSource::new(
+                    Some(config_file.clone()),
+                    cli.clone(),
+                )),
+                "main",
+            )
+            .expect("install_auth");
+        factory.install_auth(auth.clone());
+        factory.install_sampling_access(auth.clone());
+        auth.login(acp::CONFIGURED_CREDENTIALS).expect("login main");
+
+        let enabled_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: ProviderOverlaySnapshot::default(),
+            auth_generation: 1,
+        };
+        let routes = factory.projected_routes(&enabled_ctx);
+        let startup = factory.startup_route(&enabled_ctx, &routes);
+
+        // 1. Pre-session disabled alt provider -> UnavailableInConnection
+        let mut disabled_overlay = ProviderOverlaySnapshot::default();
+        disabled_overlay.disabled.insert("alt".into());
+        let disabled_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: disabled_overlay,
+            auth_generation: 1,
+        };
+        let disabled_routes = factory.projected_routes(&disabled_ctx);
+        let disabled_projected =
+            factory.projected_small_model(&disabled_ctx, &disabled_routes, &startup);
+        assert!(
+            matches!(
+                disabled_projected,
+                SmallModelRoute::UnavailableInConnection {
+                    ref provider,
+                    ref model
+                } if provider == "alt" && model == "alt-small"
+            ),
+            "expected UnavailableInConnection, got {disabled_projected:?}"
+        );
+
+        // 2. Enabled alt provider -> projected_small_model authorizes alt credentials via ConnectionAuth
+        assert!(!auth.has_grant("alt"));
+        let small_route = factory.projected_small_model(&enabled_ctx, &routes, &startup);
+        assert!(auth.has_grant("alt"));
+        let SmallModelRoute::Available(ref snap) = small_route else {
+            panic!("expected Available small_model, got {small_route:?}");
+        };
+        assert_eq!(snap.route_name, "alt");
+        assert!(snap.endpoint.api_key.is_none(), "route must stay redacted");
+
+        // 3. Live session executes Auto bash approval using ConnectionAuth for "alt" (alt-secret header)
+        let work_dir = tempfile::tempdir().unwrap();
+        let scope = scope_for_route(&startup, cfg.auto_compact_threshold_percent).unwrap();
+        let policy = crate::session_wiring_from_app_config(
+            &cfg,
+            work_dir.path(),
+            scope.provider_scope.clone(),
+        )
+        .unwrap();
+        let catalog_access = gateway.catalog();
+        let disabled_ref = Arc::clone(&catalog_access);
+        let wiring = policy
+            .with_small_model(small_route)
+            .with_sampling_access(auth.clone())
+            .with_sampler_override(SamplerHandle::spawn_with_access(
+                scope.clone(),
+                auth.clone(),
+            ))
+            .with_disabled_providers(move |visit| disabled_ref.inspect_disabled(visit));
+        let mut definition = agent::AgentDefinition::builtin();
+        definition.permission_mode = PermissionMode::Auto;
+        let handle = AgentHost::new_session_in_workspace(
+            protocol::WorkspaceIdentity::new(
+                "native".into(),
+                work_dir.path().to_path_buf(),
+                vec![],
+            )
+            .unwrap(),
+            definition,
+            scope,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+        handle.set_effort_auto(true).await.unwrap();
+        let mut events = handle.subscribe().unwrap();
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p1".into(),
+            text: "run echo".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx1,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "turn 1 timed out");
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { .. })) => break,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        // Wait for Turn 1's detached background title task so its pre-disable HTTP hit finishes cleanly.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while alt_mock.hit_count() < 3 && tokio::time::Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alt_reqs = alt_mock.requests();
+        assert!(
+            alt_reqs.iter().any(|r| r
+                .auth_header
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case("Bearer alt-secret"))),
+            "distinct small_model provider alt must carry authorized alt-secret header: {:?}",
+            alt_reqs.iter().map(|r| &r.auth_header).collect::<Vec<_>>()
+        );
+
+        // 4. Mid-session disable_provider("alt") -> 0 further HTTP requests hit alt
+        let alt_before = alt_mock.hit_count();
+        auth.disable_provider("alt").unwrap();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p2".into(),
+            text: "follow-up with alt disabled".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx2,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "turn 2 timed out");
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { .. })) => break,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(
+            alt_mock.hit_count(),
+            alt_before,
+            "disabled small_model provider must receive 0 requests"
+        );
+
+        // 4b. Also disable main -> 0 requests hit either alt or main
+        auth.disable_provider("main").unwrap();
+        let main_before = main_mock.hit_count();
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p3".into(),
+            text: "blocked main".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx3,
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx3).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(alt_mock.hit_count(), alt_before);
+        assert_eq!(main_mock.hit_count(), main_before);
+
+        // 5. Missing credentials on alt during projection -> UnavailableInConnection
+        std::fs::write(
+            &config_file,
+            toml_text.replace("api_key = \"alt-secret\"", ""),
+        )
+        .unwrap();
+        let err_factory = Arc::new(TandrioSessionFactory::new(
+            cfg,
+            acp::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            },
+            native_profile(),
+            PermissionMode::Auto,
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
+        ));
+        let err_gateway = Gateway::new(
+            err_factory.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage: acp::SessionStorageLayout {
+                    root: state_dir.path().to_path_buf(),
+                },
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let err_auth = err_gateway
+            .install_auth(
+                Arc::new(AppCredentialSource::new(Some(config_file), cli)),
+                "main",
+            )
+            .expect("install_auth for err_gateway");
+        err_auth
+            .login(acp::CONFIGURED_CREDENTIALS)
+            .expect("login main on err_gateway");
+        assert!(!err_auth.is_disabled("alt"));
+        err_factory.install_auth(err_auth);
+        let missing_cred = err_factory.projected_small_model(&enabled_ctx, &routes, &startup);
+        assert!(
+            matches!(
+                missing_cred,
+                SmallModelRoute::UnavailableInConnection {
+                    ref provider,
+                    ref model
+                } if provider == "alt" && model == "alt-small"
+            ),
+            "expected UnavailableInConnection, got {missing_cred:?}"
+        );
+
+        let _ = handle.shutdown().await;
+    }
 }

@@ -11,12 +11,13 @@ use crate::config::{
     ConfigWriteError, FollowUpBehavior,
 };
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
+use crate::permission_ui::InteractivePermission;
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
 };
 use crate::tui::{
-    permission_cycle_kind, permission_cycle_notice, permission_toggle_kind,
-    permission_toggle_notice, SystemKind, ToastKind,
+    permission_auto_kind, permission_auto_notice, permission_cycle_kind, permission_cycle_notice,
+    permission_toggle_kind, permission_toggle_notice, SystemKind, ToastKind,
 };
 use crate::ui::{
     OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, SessionView,
@@ -70,6 +71,7 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
     SettingsSnapshot {
         permission_bypass: rt.permission.bypass(),
         permission_accept_edits: rt.permission.accept_edits(),
+        permission_auto: rt.permission.auto_approve(),
         follow_up: rt.follow_up,
         startup_model: rt.startup_model.clone(),
         startup_choices: rt.startup_choices.clone(),
@@ -165,6 +167,14 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     }
 }
 
+fn sync_permission_view(permission: &InteractivePermission, view: &mut dyn SessionView) {
+    view.set_permission_mode(
+        permission.bypass(),
+        permission.accept_edits(),
+        permission.auto_approve(),
+    );
+}
+
 pub(crate) fn apply_setting_cycle(
     rt: &mut SessionRuntime,
     id: SettingId,
@@ -173,13 +183,24 @@ pub(crate) fn apply_setting_cycle(
     let next = cycle(&settings_snapshot(rt), id);
     let applied = match id {
         SettingId::Permission => {
-            rt.permission.set_bypass(next.permission_bypass);
-            rt.permission.set_accept_edits(next.permission_accept_edits);
-            view.set_permission_mode(next.permission_bypass, next.permission_accept_edits);
+            rt.permission.apply_flags(
+                next.permission_bypass,
+                next.permission_accept_edits,
+                next.permission_auto,
+            );
+            sync_permission_view(&rt.permission, view);
             ephemeral_info(
                 view,
-                permission_cycle_notice(next.permission_bypass, next.permission_accept_edits),
-                permission_cycle_kind(next.permission_bypass, next.permission_accept_edits),
+                permission_cycle_notice(
+                    next.permission_bypass,
+                    next.permission_accept_edits,
+                    next.permission_auto,
+                ),
+                permission_cycle_kind(
+                    next.permission_bypass,
+                    next.permission_accept_edits,
+                    next.permission_auto,
+                ),
             );
             true
         }
@@ -371,10 +392,7 @@ impl SessionRuntime {
                 "a" | "A" => PermissionDecision::AllowSession,
                 "w" | "W" => {
                     self.permission.set_bypass(true);
-                    view.set_permission_mode(
-                        self.permission.bypass(),
-                        self.permission.accept_edits(),
-                    );
+                    sync_permission_view(&self.permission, view);
                     PermissionDecision::Allow
                 }
                 "n" | "N" => PermissionDecision::Deny,
@@ -430,7 +448,7 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
                 self.permission.set_bypass(!self.permission.bypass());
-                view.set_permission_mode(self.permission.bypass(), self.permission.accept_edits());
+                sync_permission_view(&self.permission, view);
                 ephemeral_info(
                     view,
                     permission_toggle_notice(true, self.permission.bypass()),
@@ -440,11 +458,22 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::AcceptEdits) => {
                 self.permission
                     .set_accept_edits(!self.permission.accept_edits());
-                view.set_permission_mode(self.permission.bypass(), self.permission.accept_edits());
+                sync_permission_view(&self.permission, view);
                 ephemeral_info(
                     view,
                     permission_toggle_notice(false, self.permission.accept_edits()),
                     permission_toggle_kind(false, self.permission.accept_edits()),
+                );
+            }
+            ParsedInput::Slash(SlashCommand::Auto) => {
+                self.permission
+                    .set_auto_approve(!self.permission.auto_approve());
+                sync_permission_view(&self.permission, view);
+                let auto_on = self.permission.auto_approve();
+                ephemeral_info(
+                    view,
+                    permission_auto_notice(auto_on),
+                    permission_auto_kind(auto_on),
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {

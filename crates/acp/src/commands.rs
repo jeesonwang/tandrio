@@ -193,8 +193,9 @@ impl CommandExecutor {
                     DeferredCommandAction::Close,
                 ))
             }
-            SlashCommand::AlwaysApprove => self.toggle_mode(cell, true).await,
-            SlashCommand::AcceptEdits => self.toggle_mode(cell, false).await,
+            SlashCommand::AlwaysApprove => self.toggle_mode(cell, PermissionMode::Bypass).await,
+            SlashCommand::AcceptEdits => self.toggle_mode(cell, PermissionMode::AcceptEdits).await,
+            SlashCommand::Auto => self.toggle_mode(cell, PermissionMode::Auto).await,
             SlashCommand::New | SlashCommand::Clear => self.create_session(cell).await,
             SlashCommand::Delete => {
                 cell.arm_lifecycle_hold();
@@ -257,22 +258,25 @@ impl CommandExecutor {
         ))
     }
 
-    async fn toggle_mode(&self, cell: &SessionCell, bypass: bool) -> AcpResult<CommandResult> {
+    async fn toggle_mode(
+        &self,
+        cell: &SessionCell,
+        target: PermissionMode,
+    ) -> AcpResult<CommandResult> {
         let snapshot = cell
             .handle()
             .config_snapshot()
             .await
             .map_err(ProtocolError::internal)?;
-        let next = if bypass {
-            if snapshot.mode == PermissionMode::Bypass {
-                "default"
-            } else {
-                "bypass"
-            }
-        } else if snapshot.mode == PermissionMode::AcceptEdits {
+        let next = if snapshot.mode == target {
             "default"
         } else {
-            "accept-edits"
+            match target {
+                PermissionMode::Default => "default",
+                PermissionMode::AcceptEdits => "accept-edits",
+                PermissionMode::Auto => "auto",
+                PermissionMode::Bypass => "bypass",
+            }
         };
         cell.apply_config("mode", next).await?;
         Ok(done(format!("permission mode {next}")))
@@ -492,10 +496,14 @@ impl CommandExecutor {
             .await
             .map_err(ProtocolError::internal)?;
         let Some(level) = level else {
-            let current = snapshot
-                .effort
-                .map(|level| level.as_str().to_string())
-                .unwrap_or_else(|| "(unset)".into());
+            let current = if snapshot.effort_auto {
+                "auto".into()
+            } else {
+                snapshot
+                    .effort
+                    .map(|level| level.as_str().to_string())
+                    .unwrap_or_else(|| "(unset)".into())
+            };
             return Ok(done(format!("effort {current}")));
         };
         cell.apply_config("effort", &level).await?;
@@ -655,10 +663,14 @@ async fn status_text(cell: &SessionCell) -> AcpResult<String> {
         .config_snapshot()
         .await
         .map_err(ProtocolError::internal)?;
-    let effort = snapshot
-        .effort
-        .map(|level| level.as_str().to_string())
-        .unwrap_or_else(|| "(unset)".into());
+    let effort = if snapshot.effort_auto {
+        "auto".into()
+    } else {
+        snapshot
+            .effort
+            .map(|level| level.as_str().to_string())
+            .unwrap_or_else(|| "(unset)".into())
+    };
     Ok(format!(
         "session {}\nmodel {}/{}\nmode {:?}\neffort {effort}\nbusy {}",
         cell.handle().session_id(),

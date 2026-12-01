@@ -7,7 +7,9 @@ use mcp::McpServerInfo;
 use protocol::{
     clamp_thinking_level, ApiBackend, AuthScheme, ConversationItem, SessionMetaItem, ThinkingLevel,
 };
-use shell::{clamp_retained_thinking, ProviderOrigin, RewindReport, SessionHandle};
+use shell::{
+    clamp_retained_thinking, ProviderOrigin, RewindReport, SessionHandle, SmallModelRoute,
+};
 use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
@@ -115,6 +117,7 @@ pub(crate) fn status_overlay_from(
     max_output: u32,
     bypass: bool,
     accept_edits: bool,
+    auto_approve: bool,
     used_tokens: Option<u64>,
     context_window: u64,
     auto_compact_threshold_percent: u8,
@@ -123,6 +126,7 @@ pub(crate) fn status_overlay_from(
     home: Option<&Path>,
     base_url: &str,
     follow_up: FollowUpBehavior,
+    small_model: &str,
 ) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
@@ -134,7 +138,7 @@ pub(crate) fn status_overlay_from(
         ("max output".into(), max_output.to_string()),
         (
             "permission".into(),
-            permission_label(bypass, accept_edits).to_string(),
+            permission_label(bypass, accept_edits, auto_approve).to_string(),
         ),
         ("follow-up".into(), follow_up.as_str().to_string()),
         (
@@ -147,7 +151,24 @@ pub(crate) fn status_overlay_from(
         ("session".into(), session_id.to_string()),
         ("cwd".into(), shorten_cwd(cwd, home)),
         ("endpoint".into(), status_endpoint(base_url)),
+        ("small model".into(), small_model.to_string()),
     ]
+}
+
+pub(crate) fn small_model_status_label(route: &SmallModelRoute) -> String {
+    match route {
+        SmallModelRoute::Available(snap) => {
+            if snap.route_name.is_empty() {
+                snap.model_id.clone()
+            } else {
+                format!("{}/{}", snap.route_name, snap.model_id)
+            }
+        }
+        SmallModelRoute::UnavailableInConnection { provider, model } => {
+            format!("{provider}/{model} (unavailable)")
+        }
+        SmallModelRoute::Unconfigured => "main (fallback)".to_string(),
+    }
 }
 
 pub(crate) fn status_endpoint(base_url: &str) -> String {
@@ -263,8 +284,10 @@ pub(crate) fn handle_status_command(
     follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
 ) {
-    let thinking = thinking_status_label(snapshot.reasoning, snapshot.thinking);
+    let thinking =
+        thinking_status_label(snapshot.reasoning, snapshot.thinking, snapshot.effort_auto);
     let input = input_status_label(snapshot.accepts_images);
+    let small_model = small_model_status_label(&snapshot.small_model);
     let lines = status_overlay_from(
         &snapshot.model,
         &thinking,
@@ -272,6 +295,7 @@ pub(crate) fn handle_status_command(
         snapshot.max_completion_tokens,
         permission.bypass(),
         permission.accept_edits(),
+        permission.auto_approve(),
         snapshot.used_tokens,
         snapshot.context_window,
         snapshot.auto_compact_threshold_percent,
@@ -280,6 +304,7 @@ pub(crate) fn handle_status_command(
         dirs::home_dir().as_deref(),
         &snapshot.base_url,
         follow_up,
+        &small_model,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),
@@ -324,9 +349,19 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
     }
 }
 
-pub(crate) fn thinking_status_label(reasoning: bool, level: Option<ThinkingLevel>) -> String {
+pub(crate) fn thinking_status_label(
+    reasoning: bool,
+    level: Option<ThinkingLevel>,
+    effort_auto: bool,
+) -> String {
     if !reasoning {
         return "unsupported".into();
+    }
+    if effort_auto {
+        return match level {
+            Some(base) => format!("auto (base: {})", base.as_str()),
+            None => "auto".into(),
+        };
     }
     level
         .map(|level| level.as_str().to_string())
@@ -748,6 +783,9 @@ fn remember_resolved_model(
     status.thinking_map = resolved.model.thinking_map.clone();
     status.accepts_images = resolved.model.accepts_images;
     status.thinking = thinking_after_switch(&resolved.model, catalog.default_thinking_level);
+    if !status.reasoning {
+        status.effort_auto = false;
+    }
     let context = resolved
         .model
         .context_window
@@ -783,11 +821,16 @@ pub(crate) async fn handle_effort_command(
         return false;
     }
     let Some(raw) = level else {
-        let levels = effort_levels(&status.thinking_map);
-        let current = status
-            .thinking
-            .map(|level| level.as_str().to_string())
-            .unwrap_or_default();
+        let mut levels = effort_levels(&status.thinking_map);
+        levels.push("auto".to_string());
+        let current = if status.effort_auto {
+            "auto".to_string()
+        } else {
+            status
+                .thinking
+                .map(|level| level.as_str().to_string())
+                .unwrap_or_default()
+        };
         if view.overlay(OverlayCommand::Open(OverlayOpen::Effort {
             current: current.clone(),
             levels: levels.clone(),
@@ -804,6 +847,26 @@ pub(crate) async fn handle_effort_command(
         }
         return false;
     };
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        if status.effort_auto {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
+            return false;
+        }
+        match handle.set_effort_auto(true).await {
+            Ok(()) => {
+                status.effort_auto = true;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
+                if !view.hosts_overlays() {
+                    view.system("thinking auto", SystemKind::Info);
+                }
+                return true;
+            }
+            Err(err) => {
+                model_notice(view, &err);
+                return false;
+            }
+        }
+    }
     let Some(parsed) = ThinkingLevel::parse(&raw) else {
         model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
         return false;
@@ -812,13 +875,14 @@ pub(crate) async fn handle_effort_command(
         model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
         return false;
     }
-    if status.thinking == Some(parsed) {
+    if !status.effort_auto && status.thinking == Some(parsed) {
         let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
         return false;
     }
     match handle.set_effort(parsed).await {
         Ok(()) => {
             status.thinking = Some(parsed);
+            status.effort_auto = false;
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
             if !view.hosts_overlays() {
                 view.system(&format!("thinking {}", parsed.as_str()), SystemKind::Info);

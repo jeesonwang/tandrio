@@ -343,6 +343,12 @@ impl SessionView for TuiView {
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.source_agent_id = source_agent.clone();
         state.source_agent_path = preview.source_agent_path.clone();
+        state.classifier_reason = preview
+            .classifier_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_string);
         state.command = match &preview.display {
             Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
             Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
@@ -384,9 +390,10 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
-    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
         self.bypass = bypass;
         self.accept_edits = accept_edits;
+        self.auto_approve = auto_approve;
         self.dirty = true;
     }
 

@@ -873,6 +873,7 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
                 .and_then(|value| value.trim().parse::<usize>().ok())
         })
         .unwrap_or(0);
+    let mut is_auto_title = false;
     if length > 0 {
         let mut body = vec![0; length];
         tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body).await?;
@@ -900,25 +901,29 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
         {
             mock.saw_remote_agents_order.store(true, Ordering::SeqCst);
         }
-        if serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .map(|messages| {
-                        messages.iter().any(|message| {
-                            message.get("role").and_then(Value::as_str) == Some("tool")
-                                && message
-                                    .get("content")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|text| text.contains("ACTUAL_REMOTE_STDOUT"))
-                        })
-                    })
-            })
-            .unwrap_or(false)
-        {
-            mock.saw_remote_command_output.store(true, Ordering::SeqCst);
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+                if messages.iter().any(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("system")
+                        && message
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| {
+                                text.contains("Generate a concise title that captures")
+                            })
+                }) {
+                    is_auto_title = true;
+                }
+                if messages.iter().any(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("tool")
+                        && message
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.contains("ACTUAL_REMOTE_STDOUT"))
+                }) {
+                    mock.saw_remote_command_output.store(true, Ordering::SeqCst);
+                }
+            }
         }
         if body
             .windows(b"HOST_ONLY_DECOY".len())
@@ -933,6 +938,21 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     }
     if !request.contains("/chat/completions") {
         return write_bytes(&mut socket, &json_response(br#"{"error":"not found"}"#)).await;
+    }
+    if is_auto_title {
+        let title_chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": r#"{"title":"Test session"}"#},
+                "finish_reason": Value::Null
+            }]
+        })
+        .to_string();
+        let body = sse(&[
+            &title_chunk,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ]);
+        return write_bytes(&mut socket, &sse_response(&body)).await;
     }
     mock.chat.fetch_add(1, Ordering::SeqCst);
     let script = mock.scripts.lock().unwrap().pop_front();

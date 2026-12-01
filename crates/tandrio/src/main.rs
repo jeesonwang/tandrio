@@ -31,6 +31,10 @@ fn main() {
         tools::interaction::set_pattern_worker(path);
     }
     let cli = Cli::parse();
+    if let Some(message) = tandrio::permission_conflict(&cli) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
     if cli.acp_login {
         if let Some(message) = tandrio::login_conflict(&cli) {
             eprintln!("{message}");

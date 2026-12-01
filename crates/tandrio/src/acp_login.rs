@@ -76,7 +76,7 @@ fn parse_terminal_args(args: &[OsString]) -> Result<(LoginRequest, Option<String
             index += 1;
             continue;
         }
-        if matches!(name, "--acp" | "--bypass" | "--accept-edits") {
+        if matches!(name, "--acp" | "--auto" | "--bypass" | "--accept-edits") {
             if inline.is_some() {
                 return Err(rejected());
             }

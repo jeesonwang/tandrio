@@ -493,8 +493,21 @@ fn body_rows_with_joiners(
     if width == 0 {
         return Vec::new();
     }
+    let mut prefix_rows = match state.classifier_reason.as_deref() {
+        Some(reason) => wrap_card_lines(&format!("Auto check: {reason}"), width)
+            .into_iter()
+            .map(|text| {
+                (
+                    Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
+                    SelectionJoiner::Newline,
+                )
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let Some(command) = &state.command else {
-        return plain_rows(&state.summary, width);
+        prefix_rows.extend(plain_rows(&state.summary, width));
+        return prefix_rows;
     };
     let command_rows = {
         let logical = crate::tui::tool_renderers::command_line(command);
@@ -529,17 +542,14 @@ fn body_rows_with_joiners(
         let desc_keep = COLLAPSED_BODY
             .saturating_sub(command_keep)
             .min(description_rows.len());
-        let mut rows = description_rows
-            .into_iter()
-            .take(desc_keep)
-            .collect::<Vec<_>>();
-        rows.extend(command_rows.into_iter().take(command_keep));
-        rows.extend(expand_hint(width));
-        return rows;
+        prefix_rows.extend(description_rows.into_iter().take(desc_keep));
+        prefix_rows.extend(command_rows.into_iter().take(command_keep));
+        prefix_rows.extend(expand_hint(width));
+        return prefix_rows;
     }
-    let mut rows = description_rows;
-    rows.extend(command_rows);
-    rows
+    prefix_rows.extend(description_rows);
+    prefix_rows.extend(command_rows);
+    prefix_rows
 }
 
 fn text_point_at(

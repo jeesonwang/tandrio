@@ -208,6 +208,8 @@ pub struct ShellSessionFactory {
     extra_routes: Vec<RouteSnapshot>,
     permission_mode: agent::PermissionMode,
     subagents: bool,
+    small_model: shell::SmallModelRoute,
+    files_backend: Option<Arc<dyn tools::FileBackend>>,
     access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
 }
 
@@ -222,6 +224,8 @@ impl ShellSessionFactory {
             extra_routes: Vec::new(),
             permission_mode: agent::PermissionMode::Default,
             subagents: false,
+            small_model: shell::SmallModelRoute::Unconfigured,
+            files_backend: None,
             access_slot: Arc::new(Mutex::new(None)),
         }
     }
@@ -283,6 +287,18 @@ impl ShellSessionFactory {
         self.subagents = true;
         self
     }
+
+    /// Wire `[small_model]` route for session-level auxiliary routing tests.
+    pub fn with_small_model(mut self, small_model: shell::SmallModelRoute) -> Self {
+        self.small_model = small_model;
+        self
+    }
+
+    /// Override session file backend (for remote workspace integration tests).
+    pub fn with_files_backend(mut self, files: Arc<dyn tools::FileBackend>) -> Self {
+        self.files_backend = Some(files);
+        self
+    }
 }
 
 struct EphemeralChildResolver;
@@ -306,11 +322,14 @@ impl SessionFactory for ShellSessionFactory {
             ));
         }
         self.catalog(&start.context).await?;
-        let files = select_file_backend(
-            bindings.fs_caps.clone(),
-            &bindings.workspace,
-            bindings.workspace_mcp.clone(),
-        )?;
+        let files = match self.files_backend.clone() {
+            Some(files) => files,
+            None => select_file_backend(
+                bindings.fs_caps.clone(),
+                &bindings.workspace,
+                bindings.workspace_mcp.clone(),
+            )?,
+        };
         if files.authority() == "native" {
             for root in bindings.workspace.roots() {
                 if !root.is_dir() {
@@ -366,11 +385,14 @@ impl SessionFactory for ShellSessionFactory {
                 route.model_id.clone(),
             );
         }
-        let files = select_file_backend(
-            bindings.fs_caps.clone(),
-            &bindings.workspace,
-            bindings.workspace_mcp.clone(),
-        )?;
+        let files = match self.files_backend.clone() {
+            Some(files) => files,
+            None => select_file_backend(
+                bindings.fs_caps.clone(),
+                &bindings.workspace,
+                bindings.workspace_mcp.clone(),
+            )?,
+        };
         let mut tool_backends = bindings.backends.clone();
         tool_backends.files = files;
         let mut wiring = SessionWiring::new(scope.provider_scope.clone())
@@ -425,7 +447,9 @@ impl SessionFactory for ShellSessionFactory {
             wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         }
         let disabled = bindings.catalog.clone();
-        wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
+        wiring = wiring
+            .with_small_model(self.small_model.clone())
+            .with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {
             if !wiring

@@ -26,10 +26,10 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent::{AgentDefinition, PermissionMode};
+use agent::AgentDefinition;
 use protocol::ProviderScope;
 use sampler::{derive_provider_scope, EndpointUpdate, SamplerConfig};
-use shell::{AgentHost, RouteSnapshot, SessionWiring};
+use shell::{AgentHost, RouteSnapshot, SessionWiring, SmallModelRoute};
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
@@ -45,8 +45,9 @@ pub use acp_login::{
     save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
 };
 pub use cli::{
-    acp_conflict, launch_plan, login_conflict, lookup_resume_path, resolve_resume_path,
-    resolve_session_id, Cli, LaunchPlan, ResumeError,
+    acp_conflict, launch_plan, login_conflict, lookup_resume_path, permission_conflict,
+    permission_mode_from_cli, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
+    ResumeError,
 };
 pub use config::{
     config_path, load_acp_config, load_config, load_config_with_dir, load_model_catalog,
@@ -98,6 +99,10 @@ pub(crate) fn session_wiring_with_policy(
     let session_limit_bytes = cfg
         .task_log_session_limit_mib
         .map(|mib| mib.saturating_mul(1024 * 1024));
+    let small_model = match cfg.small_model.clone() {
+        Some(route) => SmallModelRoute::Available(route),
+        None => SmallModelRoute::Unconfigured,
+    };
     SessionWiring::new(provider_scope)
         .with_policy(policy)
         .with_mcp_servers(cfg.mcp_servers.clone())
@@ -106,6 +111,7 @@ pub(crate) fn session_wiring_with_policy(
         .with_route_slots(startup.clone(), live)
         .with_active_route(startup)
         .with_persisted_routes(true)
+        .with_small_model(small_model)
         .with_child_config_resolver(cfg.child_config_resolver())
         .with_subagent_origins(cfg.subagent_origins().clone())
         .with_background_task_auto_wake(auto_wake)
@@ -325,6 +331,10 @@ fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
+    if let Some(message) = permission_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
     if let Some(message) = login_conflict(&cli) {
         eprintln!("{message}");
         return 2;
@@ -372,12 +382,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     let mut definition = AgentDefinition::builtin();
-    if cli.accept_edits {
-        definition.permission_mode = PermissionMode::AcceptEdits;
-    }
-    if cli.bypass {
-        definition.permission_mode = PermissionMode::BypassPermissions;
-    }
+    definition.permission_mode = permission_mode_from_cli(&cli);
     let provider_scope =
         match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
             Ok(scope) => scope,
@@ -433,12 +438,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             return 2;
         }
         let (permission, asks) = InteractivePermission::pair();
-        if cli.bypass {
-            permission.set_bypass(true);
-        }
-        if cli.accept_edits {
-            permission.set_accept_edits(true);
-        }
+        apply_cli_permission_flags(permission.as_ref(), &cli);
         let endpoint_inputs = config::ProcessEndpointInputs::from_startup(&cli, &env);
         return run_session_ui_with_options(
             cwd,
@@ -474,9 +474,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     let permission = Arc::new(HeadlessPermission::new(cli.bypass));
-    if cli.accept_edits {
-        permission.set_accept_edits(true);
-    }
+    apply_cli_permission_flags(permission.as_ref(), &cli);
     let interrupt = CancellationToken::new();
     let sig = interrupt.clone();
     tokio::spawn(async move {
@@ -507,6 +505,12 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     }
 }
 
+fn apply_cli_permission_flags(permission: &dyn PermissionHandle, cli: &Cli) {
+    permission.set_bypass(cli.bypass);
+    permission.set_auto_approve(cli.auto);
+    permission.set_accept_edits(cli.accept_edits);
+}
+
 fn read_merged_prompt(cli_prompt: Option<String>) -> Result<String, String> {
     let stdin_is_tty = io::stdin().is_terminal();
     let stdin = if stdin_is_tty {
@@ -522,3 +526,30 @@ fn read_merged_prompt(cli_prompt: Option<String>) -> Result<String, String> {
 }
 
 pub mod acp_auth;
+
+#[cfg(test)]
+mod cli_auto_tests {
+    use super::*;
+    use agent::PermissionMode;
+    use clap::Parser;
+
+    #[test]
+    fn tui_and_headless_auto_cli_flags_wire_permission_mode_exclusively() {
+        let cli = Cli::try_parse_from(["tandrio", "--auto"]).expect("parse --auto");
+        assert!(permission_conflict(&cli).is_none());
+        let mode = permission_mode_from_cli(&cli);
+        assert_eq!(mode, PermissionMode::Auto);
+
+        let (tui_perm, _asks) = InteractivePermission::pair();
+        apply_cli_permission_flags(tui_perm.as_ref(), &cli);
+        assert!(tui_perm.auto_approve());
+        assert!(!tui_perm.bypass());
+        assert!(!tui_perm.accept_edits());
+
+        let headless_perm = HeadlessPermission::new(cli.bypass);
+        apply_cli_permission_flags(&headless_perm, &cli);
+        assert!(headless_perm.auto_approve());
+        assert!(!headless_perm.bypass());
+        assert!(!headless_perm.accept_edits());
+    }
+}

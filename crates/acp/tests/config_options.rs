@@ -45,6 +45,7 @@ fn snapshot() -> CommittedConfig {
         route: route.clone(),
         routes: vec![route, other],
         effort: Some(ThinkingLevel::High),
+        effort_auto: false,
         mode: PermissionMode::Default,
         context_window: 32000,
         max_output: 4000,

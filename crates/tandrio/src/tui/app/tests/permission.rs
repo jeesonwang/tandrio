@@ -1410,12 +1410,15 @@ fn paint_toast_permission_off_uses_primary_accent() {
 fn ux_fix_footer_preserves_approval_mode() {
     let mut v = TuiView::headless_for_test(40, 24);
     v.set_model(&"model-name-".repeat(8));
-    v.set_permission_mode(true, false);
+    v.set_permission_mode(true, false, false);
     v.draw().unwrap();
     assert!(buffer_has(&v, "always-approve"));
-    v.set_permission_mode(false, true);
+    v.set_permission_mode(false, true, false);
     v.draw().unwrap();
     assert!(buffer_has(&v, "accept-edits"));
+    v.set_permission_mode(false, false, true);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "auto"));
 }
 
 #[test]
@@ -1479,7 +1482,7 @@ fn input_border_paints_permission_mode_colors() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("instruct_model");
 
-    v.set_permission_mode(true, false);
+    v.set_permission_mode(true, false, false);
     v.draw().unwrap();
     let y = v.geometry.input_area.bottom() - 1;
     assert!(buffer_row(&v, y).contains("always-approve"));
@@ -1490,7 +1493,7 @@ fn input_border_paints_permission_mode_colors() {
     );
     assert!(!buffer_row(&v, footer_row(&v)).contains("always-approve"));
 
-    v.set_permission_mode(false, true);
+    v.set_permission_mode(false, true, false);
     v.draw().unwrap();
     let y = v.geometry.input_area.bottom() - 1;
     assert!(buffer_row(&v, y).contains("accept-edits"));
@@ -1500,7 +1503,13 @@ fn input_border_paints_permission_mode_colors() {
         rgb(ACCENT_PRIMARY)
     );
 
-    v.set_permission_mode(false, false);
+    v.set_permission_mode(false, false, true);
+    v.draw().unwrap();
+    let y = v.geometry.input_area.bottom() - 1;
+    assert!(buffer_row(&v, y).contains("auto"));
+    assert_eq!(fg_of_text(&v, y, "auto"), rgb(RUNNING));
+
+    v.set_permission_mode(false, false, false);
     v.draw().unwrap();
     let y = v.geometry.input_area.bottom() - 1;
     assert!(buffer_row(&v, y).contains("default"));

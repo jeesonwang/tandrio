@@ -765,8 +765,9 @@ mod tests {
             self.inner.permission_resolved(allowed);
         }
 
-        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
-            self.inner.set_permission_mode(bypass, accept_edits);
+        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+            self.inner
+                .set_permission_mode(bypass, accept_edits, auto_approve);
         }
 
         fn set_cancelling(&mut self) {

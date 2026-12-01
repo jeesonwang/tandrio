@@ -97,6 +97,10 @@ auto_compact_threshold_percent = 85
 # [tools]
 # mode = "auto"                    # "auto" (default) | "inline" | "catalog"
 # eager = ["read_file", "bash"]    # optional explicit allowlist; non-listed tools stay deferred behind tool_search + tool_call
+
+# [small_model]
+# provider = "ollama"              # provider id from [[providers]] (e.g. local Ollama with auth_scheme = "none"), or "default" for top-level provider
+# model = "qwen3:8b"               # model id under that provider; invalid/missing config emits a non-fatal warning and falls back cleanly
 ```
 
 `[tools]` controls how tool schemas are exposed to the model. Resident built-in tools stay inline within the 48,000-byte total and 10,000-byte per-tool specification budget (external/MCP inline descriptions are capped at 200 bytes with a `tool_search` pointer). Under `mode = "auto"` (default), deferred MCP tools remain inline while they fit inside the remaining 48,000-byte budget and switch atomically to the compact `<deferred_tools>` catalog once they overflow; `mode = "inline"` fills per-tool within budget, and `mode = "catalog"` defers all `should_defer` tools. Setting `eager = [...]` keeps only the named tools (plus `always_load` tools `tool_search` and `tool_call`) in the initial tool table; custom `[subagents.roles.<name>]` entries that specify `allowed_tools` must include `"tool_search"` and `"tool_call"` if the role needs to call deferred tools or tools outside `eager`.
@@ -132,3 +136,26 @@ Token usage: only a **Complete** provider usage report establishes an authoritat
 Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
 
 `/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
+
+## Auxiliary `[small_model]`, `--auto` / `/auto`, and `/effort auto`
+
+`[small_model]` points auxiliary tasks (session auto-title generation, `/effort auto` prompt difficulty estimation, and Stage 1 of `--auto` / `/auto` approval classification) at a configured provider/model pair:
+
+```toml
+[[providers]]
+id = "ollama"
+api = "chat_completions"
+base_url = "http://127.0.0.1:11434/v1"
+auth_scheme = "none"
+[[providers.models]]
+id = "qwen3:8b"
+
+[small_model]
+provider = "ollama"
+model = "qwen3:8b"
+```
+
+When using the implicit top-level provider (no `[[providers]]` array), set `provider = "default"` and list the model under `[[models]]`. Invalid `[small_model]` shapes or unknown provider/model ids emit a warning in `ProviderCatalog.warnings` and fall back to the main session model without aborting startup. Under ACP, any distinct `small_model` provider authorizes its credentials on demand via `ConnectionAuth::authorize_provider` and honors connection disables/restrictions.
+
+- **`--auto` and `/auto`:** Auto-approval runs workspace-scoped edits and safe tools directly (Layer 1), blocks protected or sensitive paths (Layer 2), and classifies ambiguous/shell calls through `[small_model]` (Stage 1, 10s timeout) before escalating to the main model (Stage 2) or prompting the user with the `Auto check:` reason. When Stage 1 escalates or `[small_model]` is unconfigured, Stage 2 sends redacted tool context and user-authored prompt text (excluding embedded attachments and credentials) to the active main model. `--auto`, `--bypass`, and `--accept-edits` are mutually exclusive CLI flags (combining any two exits with code 2); in the TUI, `Shift+Tab` and `/settings` cycle `default` → `accept-edits` → `auto` → `always-approve`.
+- **`/effort auto`:** On reasoning-capable models, `/effort auto` dynamically scales thinking effort per prompt difficulty using `[small_model]` (falling back to heuristics/main model when unconfigured). `/effort auto` is session-only (never written to `config.toml`), displays `auto` in the model footer and `auto (base: <level>)` in `/status`, and resets on `/new`, `/clear`, `/resume`, `/fork`, or switching to a non-reasoning model.

@@ -9,7 +9,7 @@ use sampler::SamplerConfig;
 use shell::session::{LiveRouteConfig, RouteCatalogOrigins, RouteOriginBinding};
 use shell::{
     route_snapshot_from_sampler, ProviderOrigin, RestoredQueueItem, RewindReport, RouteSnapshot,
-    SessionEvent, SessionHandle, SessionWiring, SubagentOrigins, TurnKey,
+    SessionEvent, SessionHandle, SessionWiring, SmallModelRoute, SubagentOrigins, TurnKey,
 };
 use skills::SkillInfo;
 use tokio::sync::oneshot;
@@ -42,6 +42,7 @@ pub(crate) struct StatusSnapshot {
     pub(crate) model_id: String,
     pub(crate) reasoning: bool,
     pub(crate) thinking: Option<ThinkingLevel>,
+    pub(crate) effort_auto: bool,
     pub(crate) thinking_map: BTreeMap<ThinkingLevel, String>,
     pub(crate) accepts_images: bool,
     pub(crate) max_completion_tokens: u32,
@@ -49,6 +50,7 @@ pub(crate) struct StatusSnapshot {
     pub(crate) context_window: u64,
     pub(crate) auto_compact_threshold_percent: u8,
     pub(crate) base_url: String,
+    pub(crate) small_model: SmallModelRoute,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -87,13 +89,15 @@ pub(crate) struct RouteMemory {
     pub live: Arc<Mutex<RouteSnapshot>>,
     catalog: SharedRouteCatalog,
     pub live_config: LiveRouteConfig,
-    startup_origin: Option<ProviderOrigin>,
+    pub startup_origin: Option<ProviderOrigin>,
     /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
     pub endpoint_inputs: ProcessEndpointInputs,
+    pub small_model: SmallModelRoute,
 }
 
 impl RouteMemory {
     pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        let small_model = wiring.small_model().clone();
         let startup_origin = wiring
             .startup_route
             .as_ref()
@@ -126,6 +130,7 @@ impl RouteMemory {
                     live_config: Arc::new(Mutex::new(None)),
                     startup_origin,
                     endpoint_inputs: ProcessEndpointInputs::default(),
+                    small_model,
                 };
             }
         }
@@ -144,6 +149,7 @@ impl RouteMemory {
             live_config: Arc::new(Mutex::new(None)),
             startup_origin,
             endpoint_inputs: ProcessEndpointInputs::default(),
+            small_model,
         }
     }
 
@@ -344,6 +350,9 @@ impl SessionRuntime {
             available_provider_count(&self.catalog),
         );
         self.status.reasoning = live.reasoning;
+        if !self.status.reasoning {
+            self.status.effort_auto = false;
+        }
         self.status.thinking = live.startup_thinking;
         self.status.thinking_map = live.thinking_map;
         self.status.accepts_images = live.endpoint.accepts_images;
@@ -496,10 +505,15 @@ pub(crate) fn publish_model_footer(
     status: &StatusSnapshot,
     catalog: &ProviderCatalog,
 ) {
+    let thinking = if status.reasoning && status.effort_auto {
+        Some("auto")
+    } else {
+        status.thinking.map(|level| level.as_str())
+    };
     view.set_model_footer(
         &status.model_id,
         &status.route_name,
         available_provider_count(catalog),
-        status.thinking.map(|level| level.as_str()),
+        thinking,
     );
 }

@@ -186,6 +186,10 @@ impl SessionWiring {
         self
     }
 
+    pub fn small_model(&self) -> &crate::aux_model::SmallModelRoute {
+        &self.small_model
+    }
+
     pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
         self.aux_llm_client = Some(client);
         self

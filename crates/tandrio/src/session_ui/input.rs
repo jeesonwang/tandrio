@@ -406,15 +406,18 @@ impl SessionRuntime {
                     .await
             }
             InputEvent::CyclePermission => {
-                let (bypass, accept_edits) =
-                    cycle_permission_mode(self.permission.bypass(), self.permission.accept_edits());
-                self.permission.set_bypass(bypass);
-                self.permission.set_accept_edits(accept_edits);
-                view.set_permission_mode(bypass, accept_edits);
+                let (bypass, accept_edits, auto_approve) = cycle_permission_mode(
+                    self.permission.bypass(),
+                    self.permission.accept_edits(),
+                    self.permission.auto_approve(),
+                );
+                self.permission
+                    .apply_flags(bypass, accept_edits, auto_approve);
+                view.set_permission_mode(bypass, accept_edits, auto_approve);
                 ephemeral_info(
                     view,
-                    permission_cycle_notice(bypass, accept_edits),
-                    permission_cycle_kind(bypass, accept_edits),
+                    permission_cycle_notice(bypass, accept_edits, auto_approve),
+                    permission_cycle_kind(bypass, accept_edits, auto_approve),
                 );
                 None
             }

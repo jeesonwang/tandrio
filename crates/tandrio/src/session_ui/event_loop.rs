@@ -273,6 +273,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             model_id: sampler.model.clone(),
             reasoning: false,
             thinking: None,
+            effort_auto: false,
             thinking_map: std::collections::BTreeMap::new(),
             accepts_images: sampler.accepts_images,
             max_completion_tokens: sampler.max_completion_tokens,
@@ -280,6 +281,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             context_window: sampler.context_window,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
             base_url: sampler.base_url.clone(),
+            small_model: route_memory.small_model.clone(),
         },
         catalog,
         follow_up,
@@ -322,7 +324,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_header(branch.as_deref(), &rt.handle.cwd());
     view.set_context_window(rt.status.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
-    view.set_permission_mode(rt.permission.bypass(), rt.permission.accept_edits());
+    view.set_permission_mode(
+        rt.permission.bypass(),
+        rt.permission.accept_edits(),
+        rt.permission.auto_approve(),
+    );
     view.set_follow_up_behavior(rt.follow_up);
     view.set_theme(rt.theme);
     view.set_run_edit_cards(rt.run_edit);
@@ -806,6 +812,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
+                        rt.status.effort_auto = false;
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.agent_control());
                         changes_rx = rt.handle.subscribe_changes();

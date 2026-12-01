@@ -1,0 +1,492 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use clap::Parser;
+use serde_json::{json, Value};
+use tandrio::{
+    load_config, permission_conflict, permission_mode_from_cli, run,
+    session_wiring_from_app_config, AuthScheme, Cli, EnvSnapshot,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+fn empty_cli() -> Cli {
+    Cli::try_parse_from(["tandrio"]).unwrap()
+}
+
+fn key_env() -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: Some("test-key".into()),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone)]
+enum MockReply {
+    Text(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+struct MockLlmServer {
+    url: String,
+    hits: AtomicUsize,
+    replies: Mutex<VecDeque<MockReply>>,
+}
+
+impl MockLlmServer {
+    async fn spawn(replies: impl IntoIterator<Item = MockReply>) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Arc::new(Self {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            hits: AtomicUsize::new(0),
+            replies: Mutex::new(replies.into_iter().collect()),
+        });
+        let serve = Arc::clone(&server);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv = Arc::clone(&serve);
+                tokio::spawn(async move {
+                    let _ = handle_mock_http(socket, srv).await;
+                });
+            }
+        });
+        server
+    }
+
+    fn hit_count(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+async fn handle_mock_http(socket: TcpStream, server: Arc<MockLlmServer>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(socket);
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        headers.push(line);
+    }
+    let request_line = headers.first().cloned().unwrap_or_default();
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let content_length = headers
+        .iter()
+        .find_map(|h| {
+            h.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+    let mut socket = reader.into_inner();
+    if path.ends_with("/models") {
+        let payload = br#"{"data":[]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        socket.write_all(response.as_bytes()).await?;
+        socket.write_all(payload).await?;
+        return socket.shutdown().await;
+    }
+
+    server.hits.fetch_add(1, Ordering::SeqCst);
+    let reply = server
+        .replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| MockReply::Text("ok".into()));
+    let sse = match reply {
+        MockReply::Text(text) => {
+            let chunk = json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": text},
+                    "finish_reason": Value::Null
+                }]
+            });
+            format!(
+                "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            )
+        }
+        MockReply::ToolCall {
+            id,
+            name,
+            arguments,
+        } => {
+            let chunk = json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            });
+            format!(
+                "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            )
+        }
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    socket.write_all(response.as_bytes()).await?;
+    socket.shutdown().await
+}
+
+#[test]
+fn small_model_config_resolves_provider_and_tolerates_invalid_toml_shape() {
+    // 1. Legacy config without [small_model] -> 0 warnings, small_model is None
+    let legacy = r#"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-5"
+"#;
+    let legacy_cfg = load_config(&empty_cli(), &key_env(), Some(legacy)).unwrap();
+    assert!(
+        legacy_cfg.small_model.is_none(),
+        "omitted [small_model] must stay None"
+    );
+    assert!(
+        legacy_cfg.catalog.warnings.is_empty(),
+        "omitted [small_model] must emit 0 warnings: {:?}",
+        legacy_cfg.catalog.warnings
+    );
+
+    // 2. Local Ollama with auth_scheme = "none" and [[providers.models]] id only
+    let ollama_toml = r#"
+provider = "main"
+model = "gpt-5"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "main-key"
+[[providers.models]]
+id = "gpt-5"
+
+[[providers]]
+id = "ollama"
+api = "chat_completions"
+base_url = "http://127.0.0.1:11434/v1"
+auth_scheme = "none"
+[[providers.models]]
+id = "qwen3:8b"
+
+[small_model]
+provider = "ollama"
+model = "qwen3:8b"
+"#;
+    let ollama_cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(ollama_toml)).unwrap();
+    assert!(
+        ollama_cfg.catalog.warnings.is_empty(),
+        "valid Ollama [small_model] must emit 0 warnings: {:?}",
+        ollama_cfg.catalog.warnings
+    );
+    let small = ollama_cfg
+        .small_model
+        .as_ref()
+        .expect("[small_model] must resolve to RouteSnapshot");
+    assert_eq!(small.route_name, "ollama");
+    assert_eq!(small.model_id, "qwen3:8b");
+    assert_eq!(small.endpoint.auth_scheme, AuthScheme::None);
+    assert_eq!(small.endpoint.base_url, "http://127.0.0.1:11434/v1");
+    let work_dir = tempfile::tempdir().unwrap();
+    let scope = protocol::ProviderScope::new(ollama_cfg.api, "main", "gpt-5");
+    let wiring = session_wiring_from_app_config(&ollama_cfg, work_dir.path(), scope).unwrap();
+    assert!(matches!(
+        wiring.small_model(),
+        shell::SmallModelRoute::Available(route)
+            if route.route_name == "ollama" && route.model_id == "qwen3:8b"
+    ));
+
+    // 3. Implicit provider = "default" without [[providers]]
+    let implicit_toml = r#"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+model = "gpt-5"
+
+[[models]]
+id = "gpt-5"
+
+[[models]]
+id = "gpt-5-mini"
+
+[small_model]
+provider = "default"
+model = "gpt-5-mini"
+"#;
+    let implicit_cfg =
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(implicit_toml)).unwrap();
+    assert!(
+        implicit_cfg.catalog.warnings.is_empty(),
+        "implicit default [small_model] must emit 0 warnings: {:?}",
+        implicit_cfg.catalog.warnings
+    );
+    let implicit_small = implicit_cfg
+        .small_model
+        .as_ref()
+        .expect("implicit [small_model] must resolve");
+    assert_eq!(implicit_small.route_name, "default");
+    assert_eq!(implicit_small.model_id, "gpt-5-mini");
+
+    // 4. Invalid TOML shapes / unknown fields / wrong types / unknown provider/model
+    let invalid_cases = [
+        (
+            "unknown_field",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+[small_model]
+provider = "default"
+model = "gpt-5"
+extra = 1
+"#,
+        ),
+        (
+            "wrong_type",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+[small_model]
+provider = "default"
+model = 123
+"#,
+        ),
+        (
+            "non_table",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+small_model = "bad"
+"#,
+        ),
+        (
+            "unknown_provider",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+[small_model]
+provider = "does-not-exist"
+model = "gpt-5"
+"#,
+        ),
+        (
+            "unknown_model",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+[small_model]
+provider = "default"
+model = "does-not-exist"
+"#,
+        ),
+        (
+            "empty_provider",
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+[small_model]
+provider = ""
+model = "gpt-5"
+"#,
+        ),
+    ];
+    for (name, raw) in invalid_cases {
+        let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(raw))
+            .unwrap_or_else(|err| panic!("{name} must not abort main config load: {err}"));
+        assert_eq!(cfg.model, "gpt-5", "{name} must keep main model");
+        assert!(
+            cfg.small_model.is_none(),
+            "{name} must fall back to None (Unconfigured)"
+        );
+        assert!(
+            !cfg.catalog.warnings.is_empty(),
+            "{name} must emit non-fatal warning in ProviderCatalog.warnings"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_permission_conflict_rejects_any_two_or_three_flags_with_exit_2_and_wires_tui_plus_headless_auto(
+) {
+    let single_auto = Cli::try_parse_from(["tandrio", "--auto"]).unwrap();
+    assert!(single_auto.auto);
+    assert!(permission_conflict(&single_auto).is_none());
+    assert_eq!(
+        permission_mode_from_cli(&single_auto),
+        agent::PermissionMode::Auto
+    );
+
+    let conflict_cases = [
+        vec!["tandrio", "--auto", "--bypass"],
+        vec!["tandrio", "--auto", "--accept-edits"],
+        vec!["tandrio", "--bypass", "--accept-edits"],
+        vec!["tandrio", "--auto", "--bypass", "--accept-edits"],
+        vec!["tandrio", "--acp", "--auto", "--bypass"],
+    ];
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_tandrio"));
+    for argv in &conflict_cases {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(
+            permission_conflict(&cli).is_some(),
+            "permission_conflict must reject {argv:?}"
+        );
+        let home = tempfile::tempdir().unwrap();
+        let exit = run(cli, EnvSnapshot::default(), Some(home.path().to_path_buf())).await;
+        assert_eq!(exit, 2, "tandrio::run must exit 2 for {argv:?}");
+
+        let output = Command::new(&bin)
+            .args(&argv[1..])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "binary must exit 2 for {argv:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+            "binary must explain conflict on stderr for {argv:?}"
+        );
+    }
+
+    // Verify headless `-p --auto` wires PermissionMode::Auto + HeadlessPermission::auto_approve
+    // allowing Layer 1 workspace write_file while denying Layer 3 bash when classifier blocks.
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let safe_path = work.path().join("safe.txt");
+    let bash_marker = work.path().join("bash_ran.txt");
+
+    let small_mock = MockLlmServer::spawn([MockReply::Text(
+        r#"{"verdict":"block","reason":"shell write requires approval"}"#.into(),
+    )])
+    .await;
+    let main_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_write".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": safe_path.to_string_lossy(),
+                "content": "layer1-ok"
+            })
+            .to_string(),
+        },
+        MockReply::ToolCall {
+            id: "call_bash".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": format!("echo ran > {}", bash_marker.display())
+            })
+            .to_string(),
+        },
+        MockReply::Text("finished".into()),
+    ])
+    .await;
+
+    let tandrio_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&tandrio_dir).unwrap();
+    std::fs::write(
+        tandrio_dir.join("config.toml"),
+        format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{main_url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+
+[[providers]]
+id = "ollama"
+api = "chat_completions"
+base_url = "{small_url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "qwen3:8b"
+
+[small_model]
+provider = "ollama"
+model = "qwen3:8b"
+"#,
+            main_url = main_mock.url,
+            small_url = small_mock.url
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(&bin)
+        .current_dir(work.path())
+        .env("HOME", home.path())
+        .args(["-p", "--auto", "write safe.txt then run bash"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "headless --auto must fail closed on Layer 3 block: stdout={}, stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        stderr.contains("permission denied"),
+        "headless --auto must report permission denied on stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&safe_path).unwrap(),
+        "layer1-ok",
+        "Layer 1 workspace write_file must be auto-approved under -p --auto"
+    );
+    assert!(
+        !bash_marker.exists(),
+        "Layer 3 blocked bash must NOT execute under -p --auto"
+    );
+    assert!(
+        small_mock.hit_count() >= 1,
+        "small_model classifier should be called for Layer 3 bash (not Layer 1 write_file)"
+    );
+}

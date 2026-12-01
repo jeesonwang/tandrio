@@ -3883,6 +3883,7 @@ impl Observed {
         let expected = match value {
             "default" => shell::PermissionMode::Default,
             "accept-edits" => shell::PermissionMode::AcceptEdits,
+            "auto" => shell::PermissionMode::Auto,
             "bypass" => shell::PermissionMode::Bypass,
             _ => return Err(EvidenceError::WrongOutcome),
         };

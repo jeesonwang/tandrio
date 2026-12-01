@@ -20,9 +20,15 @@ pub(super) fn reset_bg() -> Color {
     }
 }
 
-pub(super) fn permission_label_style(bypass: bool, accept_edits: bool) -> Style {
+pub(super) fn permission_label_style(
+    bypass: bool,
+    accept_edits: bool,
+    auto_approve: bool,
+) -> Style {
     let color = if bypass {
         FAILED
+    } else if auto_approve {
+        RUNNING
     } else if accept_edits {
         WRITING
     } else {

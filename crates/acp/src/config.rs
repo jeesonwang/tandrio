@@ -22,6 +22,7 @@ fn mode_id(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept-edits",
+        PermissionMode::Auto => "auto",
         PermissionMode::Bypass => "bypass",
     }
 }
@@ -56,6 +57,7 @@ impl ConfigView {
         let modes = [
             ("default", "Ask permissions"),
             ("accept-edits", "Accept edits"),
+            ("auto", "Auto approve"),
             ("bypass", "Bypass confirmations"),
         ];
         let mut rows = vec![
@@ -71,13 +73,19 @@ impl ConfigView {
             ),
         ];
         if snapshot.route.reasoning {
-            let values: Vec<_> = protocol::ThinkingLevel::ORDER
+            let mut values: Vec<_> = protocol::ThinkingLevel::ORDER
                 .into_iter()
                 .filter(|level| snapshot.route.thinking_map.contains_key(level))
                 .map(|level| (level.as_str().into(), level.as_str().into()))
                 .collect();
-            if let Some(level) = snapshot.effort {
-                rows.push(("effort", "Reasoning effort", level.as_str().into(), values));
+            values.push(("auto".into(), "auto".into()));
+            let current = if snapshot.effort_auto {
+                Some("auto".into())
+            } else {
+                snapshot.effort.map(|level| level.as_str().into())
+            };
+            if let Some(current) = current {
+                rows.push(("effort", "Reasoning effort", current, values));
             }
         }
         let mut thresholds: Vec<u8> = (10..=100).step_by(10).collect();
@@ -148,15 +156,22 @@ impl ConfigView {
                     serde_json::from_str(value).map_err(|_| invalid())?;
                 Ok(SessionConfigChange::Route { provider, model })
             }
-            "effort" => protocol::ThinkingLevel::parse(value)
-                .filter(|level| level.as_str() == value)
-                .map(SessionConfigChange::Effort)
-                .ok_or_else(invalid),
+            "effort" => {
+                if value == "auto" {
+                    Ok(SessionConfigChange::EffortAuto(true))
+                } else {
+                    protocol::ThinkingLevel::parse(value)
+                        .filter(|level| level.as_str() == value)
+                        .map(SessionConfigChange::Effort)
+                        .ok_or_else(invalid)
+                }
+            }
             "mode" => match value {
                 "default" => Ok(SessionConfigChange::PermissionMode(PermissionMode::Default)),
                 "accept-edits" => Ok(SessionConfigChange::PermissionMode(
                     PermissionMode::AcceptEdits,
                 )),
+                "auto" => Ok(SessionConfigChange::PermissionMode(PermissionMode::Auto)),
                 "bypass" => Ok(SessionConfigChange::PermissionMode(PermissionMode::Bypass)),
                 _ => Err(invalid()),
             },

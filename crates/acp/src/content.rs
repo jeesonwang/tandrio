@@ -37,6 +37,7 @@ impl InputCapabilities {
 pub struct PreparedPrompt {
     pub text: String,
     pub images: Vec<ImageSpan>,
+    pub user_authored_text: Option<String>,
     pub client_submission: ClientSubmission,
 }
 struct ImageInput<'a> {
@@ -111,7 +112,7 @@ impl ContentNormalizer {
         let prepared = self
             .prepare_staged(raw, route, store, &cancel, &mut staged_images)
             .await;
-        let (prepared, text, images) = match prepared {
+        let (prepared, text, user_authored_text, images) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(staged) = staged_images {
@@ -132,11 +133,17 @@ impl ContentNormalizer {
             content_ref: prepared.content_ref().clone(),
             history_epoch: 0,
         };
+        let mut client_submission =
+            ClientSubmission::new(prepared, meta).with_content_reservation(guard);
+        if user_authored_text != text {
+            client_submission =
+                client_submission.with_user_authored_text(user_authored_text.clone());
+        }
         Ok(PreparedPrompt {
             text,
             images,
-            client_submission: ClientSubmission::new(prepared, meta)
-                .with_content_reservation(guard),
+            user_authored_text: Some(user_authored_text),
+            client_submission,
         })
     }
 
@@ -147,8 +154,9 @@ impl ContentNormalizer {
         store: &ClientContentStore,
         cancel: &CancellationToken,
         staged_images: &mut Option<StagedImages>,
-    ) -> AcpResult<(chat::PreparedContent, String, Vec<ImageSpan>)> {
+    ) -> AcpResult<(chat::PreparedContent, String, String, Vec<ImageSpan>)> {
         let mut text = String::new();
+        let mut user_authored_text = String::new();
         let mut images = Vec::new();
         let mut metadata = 0usize;
         let mut attachment_bytes = 0usize;
@@ -177,7 +185,11 @@ impl ContentNormalizer {
                 return Err(invalid("content metadata is too large"));
             }
             match field(block, "type")? {
-                "text" => append_text(&mut text, field(block, "text")?, self.limits.text_bytes)?,
+                "text" => {
+                    let chunk = field(block, "text")?;
+                    append_text(&mut text, chunk, self.limits.text_bytes)?;
+                    append_text(&mut user_authored_text, chunk, self.limits.text_bytes)?;
+                }
                 "resource_link" => {
                     append_text(&mut text, field(block, "name")?, self.limits.text_bytes)?;
                     append_text(&mut text, field(block, "uri")?, self.limits.text_bytes)?;
@@ -241,6 +253,9 @@ impl ContentNormalizer {
         if text.ends_with('\n') {
             text.pop();
         }
+        if user_authored_text.ends_with('\n') {
+            user_authored_text.pop();
+        }
         if text.trim().is_empty() && images.is_empty() {
             return Err(invalid("prompt text is empty"));
         }
@@ -253,7 +268,7 @@ impl ContentNormalizer {
             .publish_ready(staged)
             .await
             .map_err(|_| ProtocolError::internal("client content could not be published"))?;
-        Ok((prepared, text, images))
+        Ok((prepared, text, user_authored_text, images))
     }
     fn reserve(&self, bytes: usize) -> AcpResult<ContentReservation> {
         self.budget

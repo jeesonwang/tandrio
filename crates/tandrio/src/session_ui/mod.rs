@@ -1032,8 +1032,9 @@ mod tests {
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
         }
-        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
-            self.inner.set_permission_mode(bypass, accept_edits);
+        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+            self.inner
+                .set_permission_mode(bypass, accept_edits, auto_approve);
         }
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
@@ -1212,6 +1213,7 @@ mod tests {
             model_id: model.to_string(),
             reasoning: false,
             thinking: None,
+            effort_auto: false,
             thinking_map: BTreeMap::new(),
             accepts_images: true,
             max_completion_tokens: 8_192,
@@ -1219,6 +1221,7 @@ mod tests {
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://api.example.com/v1".into(),
+            small_model: shell::SmallModelRoute::Unconfigured,
         }
     }
 
@@ -2483,6 +2486,7 @@ id = "gpt-5-mini"
             8192,
             true,
             false,
+            false,
             Some(12_000),
             256_000,
             85,
@@ -2491,11 +2495,13 @@ id = "gpt-5-mini"
             None,
             "not a url https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
+            "main (fallback)",
         );
         assert_eq!(overlay[4].1, "always-approve");
         assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
         assert_eq!(overlay[6].1, "12K / 256K (compact 85%)");
         assert_eq!(overlay[9].1, "not a url https://api.example.com/v1");
+        assert_eq!(overlay[10], ("small model".into(), "main (fallback)".into()));
         let blob = overlay
             .iter()
             .map(|(_, value)| value.as_str())
@@ -2509,6 +2515,7 @@ id = "gpt-5-mini"
             4096,
             false,
             false,
+            false,
             None,
             256_000,
             85,
@@ -2517,6 +2524,7 @@ id = "gpt-5-mini"
             Some(Path::new("/Users/me")),
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Steer,
+            "ollama/qwen3:8b",
         );
         assert_eq!(
             defaulted
@@ -2533,7 +2541,8 @@ id = "gpt-5-mini"
                 "tokens",
                 "session",
                 "cwd",
-                "endpoint"
+                "endpoint",
+                "small model",
             ]
         );
         assert_eq!(defaulted[4].1, "default");
@@ -2541,6 +2550,7 @@ id = "gpt-5-mini"
         assert!(defaulted[6].1.contains('—'), "{}", defaulted[6].1);
         assert_eq!(defaulted[8].1, "~/work");
         assert_eq!(defaulted[9].1, "api.example.com");
+        assert_eq!(defaulted[10], ("small model".into(), "ollama/qwen3:8b".into()));
         let blob: String = defaulted
             .iter()
             .flat_map(|(label, value)| [label.as_str(), value.as_str()])
@@ -2558,6 +2568,7 @@ id = "gpt-5-mini"
             8192,
             false,
             true,
+            false,
             Some(12_000),
             256_000,
             85,
@@ -2566,6 +2577,7 @@ id = "gpt-5-mini"
             None,
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
+            "main (fallback)",
         );
         assert_eq!(
             rows.iter()
@@ -2582,6 +2594,7 @@ id = "gpt-5-mini"
                 "session",
                 "cwd",
                 "endpoint",
+                "small model",
             ]
         );
         assert_eq!(rows[0].1, "openai/gpt-5.1");
@@ -2590,6 +2603,7 @@ id = "gpt-5-mini"
         assert_eq!(rows[3].1, "8192");
         assert_eq!(rows[4].1, "accept-edits");
         assert_eq!(rows[9].1, "api.example.com");
+        assert_eq!(rows[10].1, "main (fallback)");
         let blob: String = rows
             .iter()
             .flat_map(|(label, value)| [label.as_str(), value.as_str()])
@@ -2598,11 +2612,12 @@ id = "gpt-5-mini"
 
         let text_only = status_overlay_from(
             "gpt-5",
-            "unsupported",
+            "auto (base: high)",
             "text",
             4096,
             false,
             false,
+            true,
             None,
             256_000,
             85,
@@ -2611,11 +2626,14 @@ id = "gpt-5-mini"
             None,
             "https://api.example.com/v1",
             FollowUpBehavior::Steer,
+            "ollama/qwen3:8b (unavailable)",
         );
-        assert_eq!(text_only[1].1, "unsupported");
+        assert_eq!(text_only[1].1, "auto (base: high)");
         assert_eq!(text_only[2].1, "text");
         assert_eq!(text_only[3].1, "4096");
+        assert_eq!(text_only[4].1, "auto");
         assert_eq!(text_only[5].1, "steer");
+        assert_eq!(text_only[10].1, "ollama/qwen3:8b (unavailable)");
     }
 
     #[test]

@@ -159,7 +159,7 @@ fn ux_error_toast_outlasts_success_and_is_retained_in_status() {
 fn ux_permission_toggle_does_not_leave_a_stale_enabled_notice() {
     let mut v = TuiView::headless_for_test(80, 24);
     for on in [true, false] {
-        v.set_permission_mode(on, false);
+        v.set_permission_mode(on, false, false);
         v.toast(
             crate::tui::permission_toggle_notice(true, on),
             Duration::from_secs(2),
@@ -263,8 +263,13 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
     );
     v.set_model("模型名称😀".repeat(20).as_str());
     for width in 0..=80 {
-        for (bypass, accept_edits) in [(false, false), (true, false), (false, true)] {
-            v.set_permission_mode(bypass, accept_edits);
+        for (bypass, accept_edits, auto_approve) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            v.set_permission_mode(bypass, accept_edits, auto_approve);
             assert!(v.prepare_status_line(width).width() <= width);
             assert!(v.prepare_action_line(width, false, false).width() <= width);
         }
@@ -293,10 +298,10 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     v.set_follow_up_behavior(FollowUpBehavior::Steer);
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Steer"));
-    v.set_permission_mode(true, false);
+    v.set_permission_mode(true, false, false);
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Steer") && buffer_has(&v, "always-approve"));
-    v.set_permission_mode(false, false);
+    v.set_permission_mode(false, false, false);
     v.clear_input();
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Send now"));

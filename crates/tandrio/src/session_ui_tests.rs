@@ -205,8 +205,9 @@ impl SessionView for RecordingView {
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
     }
-    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
-        self.inner.set_permission_mode(bypass, accept_edits);
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+        self.inner
+            .set_permission_mode(bypass, accept_edits, auto_approve);
     }
     fn set_cancelling(&mut self) {
         self.cancelling.fetch_add(1, Ordering::SeqCst);
@@ -517,6 +518,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             model_id: "gpt-5".into(),
             reasoning: false,
             thinking: None,
+            effort_auto: false,
             thinking_map: std::collections::BTreeMap::new(),
             accepts_images: true,
             max_completion_tokens: 8_192,
@@ -524,6 +526,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),
+            small_model: shell::SmallModelRoute::Unconfigured,
         },
         catalog: ProviderCatalog {
             providers: Vec::new(),
@@ -707,7 +710,8 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -891,7 +895,8 @@ fn spawn_latched_handle_at(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -4126,6 +4131,7 @@ async fn shift_tab_cycles_default_accept_edits_always_approve() {
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(
         Duration::from_secs(5),
@@ -4146,6 +4152,7 @@ async fn shift_tab_cycles_default_accept_edits_always_approve() {
     assert_eq!(code, 0);
     assert!(!permission.bypass());
     assert!(!permission.accept_edits());
+    assert!(!permission.auto_approve());
 }
 
 #[tokio::test]
@@ -4160,6 +4167,12 @@ async fn shift_tab_cycle_notices_land_on_each_mode() {
 
     input_tx.send(InputEvent::CyclePermission).unwrap();
     wait_for_recorded(&systems, "\u{26A0} Accept-edits ON: file edits auto-run").await;
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    wait_for_recorded(
+        &systems,
+        "\u{26A0} Auto ON: workspace edits and safe tools auto-run",
+    )
+    .await;
     input_tx.send(InputEvent::CyclePermission).unwrap();
     wait_for_recorded(
         &systems,
@@ -4798,7 +4811,8 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5173,7 +5187,8 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6036,7 +6051,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6200,7 +6216,8 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6361,7 +6378,8 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6510,7 +6528,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6663,7 +6682,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -7124,7 +7144,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -7371,7 +7392,8 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -7823,7 +7845,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
                 | SessionCommand::SetModel { respond_to, .. }
                 | SessionCommand::SetRoute { respond_to, .. }
-                | SessionCommand::SetEffort { respond_to, .. } => {
+                | SessionCommand::SetEffort { respond_to, .. }
+                | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -8395,11 +8418,21 @@ fn settings_permission_cycle_is_exclusive_and_session_only() {
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
-    assert!(rt.permission.accept_edits() && !rt.permission.bypass());
+    assert!(
+        rt.permission.accept_edits() && !rt.permission.bypass() && !rt.permission.auto_approve()
+    );
     apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
-    assert!(rt.permission.bypass() && !rt.permission.accept_edits());
+    assert!(
+        rt.permission.auto_approve() && !rt.permission.bypass() && !rt.permission.accept_edits()
+    );
     apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
-    assert!(!rt.permission.bypass() && !rt.permission.accept_edits());
+    assert!(
+        rt.permission.bypass() && !rt.permission.accept_edits() && !rt.permission.auto_approve()
+    );
+    apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
+    assert!(
+        !rt.permission.bypass() && !rt.permission.accept_edits() && !rt.permission.auto_approve()
+    );
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("permission"));
@@ -11380,4 +11413,335 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
         .expect("ui join");
     assert_eq!(code, 0);
     let _ = crate::worktree::remove_worktree(&repo, &switched_cwd);
+}
+
+#[tokio::test]
+async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.toml");
+    std::fs::write(&config_file, "model = \"gpt-5\"\n").unwrap();
+    let mut rt = runtime_at(config_file.as_path());
+    rt.status.reasoning = true;
+    rt.status.thinking = Some(protocol::ThinkingLevel::High);
+    rt.status.small_model = shell::SmallModelRoute::Available(shell::RouteSnapshot {
+        route_name: "ollama".into(),
+        model_id: "qwen3:8b".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: None,
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "qwen3:8b".into(),
+            context_window: 32_000,
+            max_completion_tokens: 4_000,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: false,
+        parallel_tool_calls: None,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    });
+
+    let mut view = TuiView::headless_for_test(100, 42);
+
+    // 1. Shift+Tab (CyclePermission) -> accept-edits -> auto -> always-approve -> default
+    rt.dispatch_input(InputEvent::CyclePermission, &mut view)
+        .await;
+    assert!(rt.permission.accept_edits());
+    rt.dispatch_input(InputEvent::CyclePermission, &mut view)
+        .await;
+    assert!(rt.permission.auto_approve());
+    assert!(!rt.permission.bypass());
+    assert!(!rt.permission.accept_edits());
+    view.draw().unwrap();
+    let auto_screen: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(auto_screen.contains("auto"), "footer must render auto: {auto_screen}");
+
+    // 2. /status shows permission = auto and small model = ollama/qwen3:8b
+    rt.dispatch_input(InputEvent::Line("/status".into()), &mut view)
+        .await;
+    view.draw().unwrap();
+    let status_top: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        status_top.contains("permission") && status_top.contains("auto"),
+        "/status must show permission auto: {status_top}"
+    );
+    for _ in 0..10 {
+        let _ = view.handle_terminal(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Down),
+        ));
+    }
+    view.draw().unwrap();
+    let status_bottom: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        status_bottom.contains("small model") && status_bottom.contains("ollama/qwen3:8b"),
+        "/status must show small model: {status_bottom}"
+    );
+
+    rt.dispatch_input(InputEvent::CyclePermission, &mut view)
+        .await;
+    assert!(rt.permission.bypass());
+    rt.dispatch_input(InputEvent::CyclePermission, &mut view)
+        .await;
+    assert!(!rt.permission.bypass() && !rt.permission.auto_approve());
+
+    // 3. /auto slash command toggles Auto ON and OFF directly
+    rt.dispatch_input(InputEvent::Line("/auto".into()), &mut view)
+        .await;
+    assert!(rt.permission.auto_approve());
+    rt.dispatch_input(InputEvent::Line("/auto".into()), &mut view)
+        .await;
+    assert!(!rt.permission.auto_approve());
+
+    // 4. PermissionPreview::classifier_reason renders Auto check banner on permission card
+    let mut ask_view = TuiView::headless_for_test(90, 28);
+    let preview = tools::PermissionPreview {
+        call_id: "call-1".into(),
+        summary: "curl https://example.com/secret".into(),
+        display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+            command: "curl https://example.com/secret".into(),
+            task_id: None,
+            terminal_id: None,
+        })),
+        source_agent_id: None,
+        source_agent_path: None,
+        source_session_id: None,
+        execution_owner: None,
+        classifier_reason: Some("network upload requires confirmation".into()),
+    };
+    ask_view.set_permission_preview("bash", &preview);
+    ask_view.draw().unwrap();
+    let ask_screen: String = ask_view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        ask_screen.contains("Auto check: network upload requires confirmation"),
+        "permission card must display classifier reason: {ask_screen}"
+    );
+}
+
+#[tokio::test]
+async fn tui_effort_auto_overlay_footer_persistence_and_transitions() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.toml");
+    let initial_toml = r#"
+provider = "openai"
+model = "gpt-5"
+api_key = "test-key"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+reasoning = true
+[providers.models.thinking_level_map]
+low = "low"
+high = "high"
+
+[[providers.models]]
+id = "gpt-5-plain"
+reasoning = false
+"#;
+    std::fs::write(&config_file, initial_toml).unwrap();
+
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.config_path = Some(config_file.clone());
+    rt.catalog = crate::config::load_config(
+        &crate::Cli::try_parse_from(["tandrio"]).unwrap(),
+        &crate::EnvSnapshot::default(),
+        Some(initial_toml),
+    )
+    .unwrap()
+    .catalog;
+    rt.status.route_name = "openai".into();
+    rt.status.model_id = "gpt-5".into();
+    rt.status.model = "gpt-5".into();
+    rt.status.reasoning = true;
+    rt.status.thinking = Some(protocol::ThinkingLevel::High);
+    rt.status.thinking_map = std::collections::BTreeMap::from([
+        (protocol::ThinkingLevel::Low, "low".into()),
+        (protocol::ThinkingLevel::High, "high".into()),
+    ]);
+    let live_route = shell::RouteSnapshot {
+        route_name: "openai".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: 256_000,
+            max_completion_tokens: 8_192,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: true,
+        parallel_tool_calls: None,
+        startup_thinking: Some(protocol::ThinkingLevel::High),
+        thinking_map: rt.status.thinking_map.clone(),
+    };
+    *rt.route_memory.live.lock().unwrap() = live_route.clone();
+
+    let recorded_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_clone = Arc::clone(&recorded_cmds);
+    let live_clone = Arc::clone(&rt.route_memory.live);
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::SetEffortAuto {
+                    enabled,
+                    respond_to,
+                } => {
+                    recorded_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("effort_auto:{enabled}"));
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::SetEffort { level, respond_to } => {
+                    recorded_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("effort:{}", level.as_str()));
+                    live_clone.lock().unwrap().startup_thinking = Some(level);
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::SetRoute {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } => {
+                    recorded_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("route:{model_id}"));
+                    let mut guard = live_clone.lock().unwrap();
+                    guard.route_name = route_name;
+                    guard.model_id = model_id.clone();
+                    if model_id == "gpt-5-plain" {
+                        guard.reasoning = false;
+                        guard.startup_thinking = None;
+                        guard.thinking_map.clear();
+                    }
+                    let _ = respond_to.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut view = TuiView::headless_for_test(100, 42);
+    // 1. /effort auto enables effort_auto without mutating config.toml
+    rt.dispatch_input(InputEvent::Line("/effort auto".into()), &mut view)
+        .await;
+    assert!(rt.status.effort_auto);
+    assert_eq!(std::fs::read_to_string(&config_file).unwrap(), initial_toml);
+    view.draw().unwrap();
+    let footer_auto: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        footer_auto.contains("gpt-5 · auto"),
+        "footer must show auto: {footer_auto}"
+    );
+
+    // 2. /effort opens menu with "auto" highlighted
+    rt.dispatch_input(InputEvent::Line("/effort".into()), &mut view)
+        .await;
+    view.draw().unwrap();
+    let menu_screen: String = view
+        .test_backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        menu_screen.contains("› auto"),
+        "/effort picker must include and highlight auto: {menu_screen}"
+    );
+
+    // 3. /effort high exits auto back to high and persists to config.toml
+    rt.dispatch_input(InputEvent::Line("/effort high".into()), &mut view)
+        .await;
+    assert!(!rt.status.effort_auto);
+    assert_eq!(rt.status.thinking, Some(protocol::ThinkingLevel::High));
+    assert!(
+        std::fs::read_to_string(&config_file)
+            .unwrap()
+            .contains("thinking_level = \"high\""),
+        "explicit /effort high must still persist"
+    );
+
+    // 4. Re-enable auto, then switch to non-reasoning model -> clears effort_auto
+    rt.dispatch_input(InputEvent::Line("/effort auto".into()), &mut view)
+        .await;
+    assert!(rt.status.effort_auto);
+    rt.dispatch_input(InputEvent::Line("/model gpt-5-plain".into()), &mut view)
+        .await;
+    assert!(!rt.status.effort_auto);
+    assert!(!rt.status.reasoning);
+
+    assert_eq!(
+        recorded_cmds.lock().unwrap().as_slice(),
+        [
+            "effort_auto:true",
+            "effort:high",
+            "effort_auto:true",
+            "route:gpt-5-plain",
+        ]
+    );
+    drop(rt);
+    let _ = actor.await;
 }

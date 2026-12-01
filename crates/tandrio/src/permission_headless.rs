@@ -1,21 +1,24 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use tools::permission::PermissionModeFlags;
 use tools::{PermissionDecision, PermissionGrant, PermissionHandle};
 
 pub struct HeadlessPermission {
-    bypass: AtomicBool,
-    accept_edits: AtomicBool,
+    mode_state: PermissionModeFlags,
     grants: Mutex<HashSet<PermissionGrant>>,
 }
 
 impl HeadlessPermission {
     pub fn new(bypass: bool) -> Self {
+        let mode_state = if bypass {
+            PermissionModeFlags::new_bypass()
+        } else {
+            PermissionModeFlags::new_default()
+        };
         Self {
-            bypass: AtomicBool::new(bypass),
-            accept_edits: AtomicBool::new(false),
+            mode_state,
             grants: Mutex::new(HashSet::new()),
         }
     }
@@ -33,19 +36,27 @@ impl PermissionHandle for HeadlessPermission {
     }
 
     fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
+        self.mode_state.set_bypass(on);
     }
 
     fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        self.mode_state.bypass()
     }
 
     fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
+        self.mode_state.set_accept_edits(on);
     }
 
     fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
+        self.mode_state.accept_edits()
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        self.mode_state.set_auto_approve(on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.mode_state.auto_approve()
     }
 
     fn grant(&self, grant: PermissionGrant) {

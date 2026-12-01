@@ -156,6 +156,20 @@ async fn provider(marker: &'static str) -> (String, Arc<Mutex<Vec<Value>>>, Join
     (url, requests, task)
 }
 
+fn primary_requests(requests: &Mutex<Vec<Value>>) -> Vec<Value> {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            !entry["body"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("Generate a concise title"))
+        })
+        .cloned()
+        .collect()
+}
+
 async fn prompt(rig: &mut AcpTestRig, flavor: ProtocolFlavor, session: &str, body: &str) {
     let start = rig.trace().frames.len();
     let reply = rig
@@ -231,7 +245,7 @@ async fn endpoint_replay_case(flavor: ProtocolFlavor) {
     let session = rig.open_session().await;
     prompt(&mut rig, flavor, &session, "first").await;
     assert_eq!(
-        old_requests.lock().unwrap().len(),
+        primary_requests(&old_requests).len(),
         1,
         "the first turn reached the old endpoint"
     );
@@ -255,7 +269,7 @@ async fn endpoint_replay_case(flavor: ProtocolFlavor) {
         "persisted provider response must record the actual endpoint scope"
     );
     prompt(&mut rig, flavor, &session, "same endpoint").await;
-    let old = old_requests.lock().unwrap().clone();
+    let old = primary_requests(&old_requests);
     assert_eq!(old.len(), 2);
     assert!(
         old[1].to_string().contains("OLD_ENDPOINT_OPAQUE_CANARY"),
@@ -263,12 +277,13 @@ async fn endpoint_replay_case(flavor: ProtocolFlavor) {
     );
     *source.0.lock().unwrap() = CredentialState::new("named", vec![config(&new_url)]).unwrap();
     prompt(&mut rig, flavor, &session, "new endpoint").await;
-    let requests = new_requests.lock().unwrap().clone();
+    let all_new = new_requests.lock().unwrap().clone();
+    let requests = primary_requests(&new_requests);
     assert_eq!(requests.len(), 1, "the third turn reached the new endpoint");
     assert!(
-        !requests[0]
-            .to_string()
-            .contains("OLD_ENDPOINT_OPAQUE_CANARY"),
+        all_new
+            .iter()
+            .all(|req| !req.to_string().contains("OLD_ENDPOINT_OPAQUE_CANARY")),
         "the new endpoint received opaque state from the old endpoint"
     );
     let history = cell.handle().items().await.unwrap();
@@ -372,7 +387,7 @@ async fn route_and_resume_case(flavor: ProtocolFlavor) {
         .await;
     assert!(changed.get("result").is_some(), "{changed}");
     prompt(&mut rig, flavor, &session, "beta").await;
-    let before_close = requests.lock().unwrap().clone();
+    let before_close = primary_requests(&requests);
     assert_eq!(before_close.len(), 2);
     assert_eq!(before_close[0]["authorization"], "Bearer KEY_ALPHA");
     assert_eq!(before_close[1]["authorization"], "Bearer KEY_BETA");
@@ -399,7 +414,7 @@ async fn route_and_resume_case(flavor: ProtocolFlavor) {
         .await;
     assert!(loaded.get("result").is_some(), "{loaded}");
     prompt(&mut rig, flavor, &session, "resume beta").await;
-    let after_resume = requests.lock().unwrap().clone();
+    let after_resume = primary_requests(&requests);
     assert_eq!(after_resume.len(), 3);
     assert_eq!(
         after_resume[2]["authorization"], "Bearer KEY_BETA",

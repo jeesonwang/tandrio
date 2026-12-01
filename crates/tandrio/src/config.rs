@@ -76,6 +76,7 @@ pub struct AppConfig {
     pub wait_bounds: WaitBounds,
     pub role_catalog: RoleCatalog,
     pub tools: tools::ToolsConfig,
+    pub small_model: Option<shell::RouteSnapshot>,
     pub(crate) subagent_origins: SubagentOrigins,
 }
 
@@ -124,7 +125,24 @@ impl PartialEq for AppConfig {
             && self.wait_bounds == other.wait_bounds
             && self.role_catalog.roles() == other.role_catalog.roles()
             && self.tools == other.tools
+            && route_snapshots_eq(self.small_model.as_ref(), other.small_model.as_ref())
             && self.subagent_origins == other.subagent_origins
+    }
+}
+
+fn route_snapshots_eq(a: Option<&shell::RouteSnapshot>, b: Option<&shell::RouteSnapshot>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.route_name == b.route_name
+                && a.model_id == b.model_id
+                && a.endpoint == b.endpoint
+                && a.reasoning == b.reasoning
+                && a.parallel_tool_calls == b.parallel_tool_calls
+                && a.startup_thinking == b.startup_thinking
+                && a.thinking_map == b.thinking_map
+        }
+        _ => false,
     }
 }
 
@@ -469,6 +487,15 @@ struct FileConfig {
     subagents: Option<toml::Value>,
     #[serde(default)]
     tools: Option<toml::Value>,
+    #[serde(default)]
+    small_model: Option<toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmallModelFileConfig {
+    provider: String,
+    model: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -2989,6 +3016,7 @@ pub(crate) fn load_config_with_dir_with_policy(
     let (max_resident_subagents, wait_bounds, role_catalog) =
         parse_subagents_config(file.subagents)?;
     let tools = parse_tools_config(file.tools)?;
+    let small_model = resolve_small_model(file.small_model, &mut catalog);
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
 
     Ok(AppConfig {
@@ -3035,8 +3063,55 @@ pub(crate) fn load_config_with_dir_with_policy(
         wait_bounds,
         role_catalog,
         tools,
+        small_model,
         subagent_origins,
     })
+}
+
+fn resolve_small_model(
+    raw: Option<toml::Value>,
+    catalog: &mut ProviderCatalog,
+) -> Option<shell::RouteSnapshot> {
+    let raw = raw?;
+    let parsed = match SmallModelFileConfig::deserialize(raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            catalog
+                .warnings
+                .push(format!("ignoring invalid [small_model] config: {err}"));
+            return None;
+        }
+    };
+    let provider_id = parsed.provider.trim();
+    let model_id = parsed.model.trim();
+    if provider_id.is_empty() || model_id.is_empty() {
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: provider and model must be non-empty"
+                .to_string(),
+        );
+        return None;
+    }
+    let Some(provider) = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == provider_id)
+    else {
+        catalog.warnings.push(format!(
+            "ignoring [small_model]: provider '{provider_id}' not found in provider catalog"
+        ));
+        return None;
+    };
+    let Some(model) = provider
+        .models
+        .iter()
+        .find(|model| model.id == model_id)
+    else {
+        catalog.warnings.push(format!(
+            "ignoring [small_model]: model '{model_id}' not found under provider '{provider_id}'"
+        ));
+        return None;
+    };
+    Some(crate::route_snapshot_for_model(catalog, provider, model))
 }
 
 fn parse_tools_config(raw: Option<toml::Value>) -> Result<tools::ToolsConfig, ConfigError> {

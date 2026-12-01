@@ -96,7 +96,7 @@ impl SessionView for NullView {
         self.transcript.permission_resolved(allowed);
     }
 
-    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool) {}
+    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool, _auto_approve: bool) {}
 
     fn set_cancelling(&mut self) {}
 

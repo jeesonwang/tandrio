@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
+use tools::permission::PermissionModeFlags;
 use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 
 pub struct PermissionAsk {
@@ -83,8 +83,7 @@ impl fmt::Debug for PermissionAsk {
 }
 
 pub struct InteractivePermission {
-    bypass: AtomicBool,
-    accept_edits: AtomicBool,
+    mode_state: PermissionModeFlags,
     grants: Mutex<HashSet<PermissionGrant>>,
     asks: mpsc::UnboundedSender<PermissionAsk>,
 }
@@ -94,8 +93,7 @@ impl InteractivePermission {
         let (asks, rx) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
-                bypass: AtomicBool::new(false),
-                accept_edits: AtomicBool::new(false),
+                mode_state: PermissionModeFlags::new_default(),
                 grants: Mutex::new(HashSet::new()),
                 asks,
             }),
@@ -104,19 +102,32 @@ impl InteractivePermission {
     }
 
     pub fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
+        self.mode_state.set_bypass(on);
     }
 
     pub fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        self.mode_state.bypass()
     }
 
     pub fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
+        self.mode_state.set_accept_edits(on);
     }
 
     pub fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
+        self.mode_state.accept_edits()
+    }
+
+    pub fn set_auto_approve(&self, on: bool) {
+        self.mode_state.set_auto_approve(on);
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.mode_state.auto_approve()
+    }
+
+    pub fn apply_flags(&self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+        self.mode_state
+            .apply_flags(bypass, accept_edits, auto_approve);
     }
 
     pub fn grant(&self, grant: PermissionGrant) {
@@ -190,6 +201,14 @@ impl PermissionHandle for SessionScopedPermission {
         self.parent.accept_edits()
     }
 
+    fn set_auto_approve(&self, on: bool) {
+        self.parent.set_auto_approve(on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.parent.auto_approve()
+    }
+
     fn grant(&self, grant: PermissionGrant) {
         self.grants.lock().expect("permission grants").insert(grant);
     }
@@ -237,6 +256,14 @@ impl PermissionHandle for InteractivePermission {
 
     fn accept_edits(&self) -> bool {
         InteractivePermission::accept_edits(self)
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        InteractivePermission::set_auto_approve(self, on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        InteractivePermission::auto_approve(self)
     }
 
     fn grant(&self, grant: PermissionGrant) {
@@ -319,5 +346,13 @@ mod tests {
         perm.set_accept_edits(true);
         assert!(first.accept_edits());
         assert!(second.accept_edits());
+        assert!(!perm.bypass());
+        assert!(!perm.auto_approve());
+
+        first.set_auto_approve(true);
+        assert!(perm.auto_approve());
+        assert!(second.auto_approve());
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
     }
 }

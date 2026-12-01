@@ -17,6 +17,7 @@ pub enum SettingId {
 pub struct SettingsSnapshot {
     pub permission_bypass: bool,
     pub permission_accept_edits: bool,
+    pub permission_auto: bool,
     pub follow_up: FollowUpBehavior,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
@@ -63,10 +64,14 @@ pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
     let mut next = snapshot.clone();
     match id {
         SettingId::Permission => {
-            let (bypass, accept_edits) =
-                cycle_permission_mode(snapshot.permission_bypass, snapshot.permission_accept_edits);
+            let (bypass, accept_edits, auto_approve) = cycle_permission_mode(
+                snapshot.permission_bypass,
+                snapshot.permission_accept_edits,
+                snapshot.permission_auto,
+            );
             next.permission_bypass = bypass;
             next.permission_accept_edits = accept_edits;
+            next.permission_auto = auto_approve;
         }
         SettingId::FollowUp => {
             next.follow_up = match snapshot.follow_up {
@@ -263,6 +268,7 @@ mod tests {
         let mut snap = SettingsSnapshot {
             permission_bypass: false,
             permission_accept_edits: false,
+            permission_auto: false,
             follow_up: FollowUpBehavior::Queue,
             startup_model: "gpt-5".into(),
             startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],
@@ -272,11 +278,13 @@ mod tests {
             theme: ThemePreference::Oscura,
         };
         snap = cycle(&snap, SettingId::Permission);
-        assert!(snap.permission_accept_edits && !snap.permission_bypass);
+        assert!(snap.permission_accept_edits && !snap.permission_bypass && !snap.permission_auto);
         snap = cycle(&snap, SettingId::Permission);
-        assert!(snap.permission_bypass && !snap.permission_accept_edits);
+        assert!(snap.permission_auto && !snap.permission_bypass && !snap.permission_accept_edits);
         snap = cycle(&snap, SettingId::Permission);
-        assert!(!snap.permission_bypass && !snap.permission_accept_edits);
+        assert!(snap.permission_bypass && !snap.permission_accept_edits && !snap.permission_auto);
+        snap = cycle(&snap, SettingId::Permission);
+        assert!(!snap.permission_bypass && !snap.permission_accept_edits && !snap.permission_auto);
 
         snap = cycle(&snap, SettingId::FollowUp);
         assert_eq!(snap.follow_up, FollowUpBehavior::Steer);

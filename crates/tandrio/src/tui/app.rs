@@ -263,6 +263,7 @@ pub struct TuiView {
     cwd_disp: String,
     bypass: bool,
     accept_edits: bool,
+    auto_approve: bool,
     steer: bool,
     theme: ThemePreference,
     run_edit: RunEditCards,
@@ -420,6 +421,7 @@ impl TuiView {
             cwd_disp: String::new(),
             bypass: false,
             accept_edits: false,
+            auto_approve: false,
             steer: false,
             theme: ThemePreference::Oscura,
             run_edit: RunEditCards::Expanded,
@@ -665,7 +667,7 @@ impl TuiView {
     }
 
     #[cfg(test)]
-    fn test_backend(&self) -> &TestBackend {
+    pub(crate) fn test_backend(&self) -> &TestBackend {
         match &self.terminal {
             TuiTerminal::Test(t) => t.backend(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),

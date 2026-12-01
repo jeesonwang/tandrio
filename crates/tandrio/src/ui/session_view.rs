@@ -24,7 +24,7 @@ pub trait SessionView: Send {
         self.set_permission_ask(Some((name, &tools::plain_text_preview(preview))));
     }
     fn permission_resolved(&mut self, allowed: bool);
-    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool);
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool);
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
         let _ = behavior;
     }

@@ -215,7 +215,7 @@ impl SessionView for CaptureView {
             .permission_resolved(allowed);
     }
 
-    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool) {}
+    fn set_permission_mode(&mut self, _bypass: bool, _accept_edits: bool, _auto_approve: bool) {}
     fn set_cancelling(&mut self) {}
 
     fn set_queue(&mut self, queue: &PromptQueueView) {

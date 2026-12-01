@@ -4447,7 +4447,7 @@ fn settings_terminal_theme_resets_bg_and_body_fg() {
     v.apply_event(&SessionEvent::TextDelta {
         text: "assistant-body".into(),
     });
-    v.set_permission_mode(true, false);
+    v.set_permission_mode(true, false, false);
     v.set_theme(ThemePreference::Terminal);
     v.tick(Instant::now());
 

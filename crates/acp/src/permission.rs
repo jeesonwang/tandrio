@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::{v1, v2};
@@ -12,7 +11,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tools::permission::{
     access_range, approval_scope, memory_key, scope_wording, split_source, with_source,
-    ApprovalScope,
+    ApprovalScope, PermissionModeFlags,
 };
 use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 
@@ -30,8 +29,7 @@ pub(crate) struct AcpPermission {
     namespace: String,
     flavor: ProtocolFlavor,
     shutdown: CancellationToken,
-    bypass: AtomicBool,
-    accept_edits: AtomicBool,
+    mode_state: PermissionModeFlags,
     grants: Mutex<HashSet<PermissionGrant>>,
     memory: Mutex<HashMap<tools::permission::PermissionMemoryKey, PermissionDecision>>,
     turns: Mutex<HashMap<TurnKey, LiveTurn>>,
@@ -55,8 +53,7 @@ impl AcpPermission {
             namespace,
             flavor,
             shutdown,
-            bypass: AtomicBool::new(false),
-            accept_edits: AtomicBool::new(false),
+            mode_state: PermissionModeFlags::new_default(),
             grants: Mutex::new(HashSet::new()),
             memory: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
@@ -359,19 +356,27 @@ impl PermissionHandle for AcpPermission {
     }
 
     fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
+        self.mode_state.set_bypass(on);
     }
 
     fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
+        self.mode_state.bypass()
     }
 
     fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
+        self.mode_state.set_accept_edits(on);
     }
 
     fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
+        self.mode_state.accept_edits()
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        self.mode_state.set_auto_approve(on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.mode_state.auto_approve()
     }
 
     fn grant(&self, grant: PermissionGrant) {
@@ -512,5 +517,71 @@ fn subject_title(preview: &PermissionPreview) -> String {
         "Tool call".to_string()
     } else {
         preview.summary.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{AcpServerOptions, Gateway, WorkspaceProfile};
+    use crate::{ServerLimits, SessionStorageLayout};
+
+    #[tokio::test]
+    async fn acp_permission_auto_approve_is_mutually_exclusive() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let shutdown = CancellationToken::new();
+        let gateway = Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "perm-test".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: shutdown.clone(),
+            },
+        );
+        let perm = AcpPermission::new(
+            Arc::new(SessionPermit::default()),
+            gateway.peer(),
+            ConnectionId::fresh(),
+            home.path().to_path_buf(),
+            "perm-test".into(),
+            ProtocolFlavor::V2,
+            shutdown,
+        );
+
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+        assert!(!perm.auto_approve());
+
+        perm.set_auto_approve(true);
+        assert!(perm.auto_approve());
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+
+        perm.set_bypass(true);
+        assert!(perm.bypass());
+        assert!(!perm.auto_approve());
+        assert!(!perm.accept_edits());
+
+        perm.set_accept_edits(true);
+        assert!(perm.accept_edits());
+        assert!(!perm.bypass());
+        assert!(!perm.auto_approve());
+
+        perm.set_auto_approve(true);
+        assert!(perm.auto_approve());
+        assert!(!perm.bypass());
+        assert!(!perm.accept_edits());
+
+        perm.set_bypass(false);
+        assert!(perm.auto_approve());
+        perm.set_auto_approve(false);
+        assert!(!perm.auto_approve());
     }
 }

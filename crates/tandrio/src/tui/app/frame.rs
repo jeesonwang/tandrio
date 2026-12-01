@@ -203,8 +203,10 @@ impl TuiView {
         } else {
             None
         };
-        let permission_text = super::super::permission_label(self.bypass, self.accept_edits);
-        let permission_style = permission_label_style(self.bypass, self.accept_edits);
+        let permission_text =
+            super::super::permission_label(self.bypass, self.accept_edits, self.auto_approve);
+        let permission_style =
+            permission_label_style(self.bypass, self.accept_edits, self.auto_approve);
         let toast_line = self
             .toast
             .as_ref()
