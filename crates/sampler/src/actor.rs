@@ -561,7 +561,7 @@ impl Terminal {
     }
 }
 
-enum AttemptOutcome {
+pub(crate) enum AttemptOutcome {
     Success(ConversationResponse),
     Retry {
         reason: String,
@@ -572,14 +572,14 @@ enum AttemptOutcome {
     Cancelled,
 }
 
-enum StreamSession {
+pub(crate) enum StreamSession {
     Chat(Box<ChatCompletionsAccumulator>),
     Responses(Box<ResponsesAccumulator>),
     Messages(Box<MessagesAccumulator>),
 }
 
 impl StreamSession {
-    fn new(kind: StreamKind, scope: ProviderScope) -> Self {
+    pub(crate) fn new(kind: StreamKind, scope: ProviderScope) -> Self {
         match kind {
             StreamKind::ChatCompletions => {
                 Self::Chat(Box::new(ChatCompletionsAccumulator::new(scope)))
@@ -589,7 +589,7 @@ impl StreamSession {
         }
     }
 
-    fn apply(&mut self, ev: &ParsedSseEvent) -> Result<Vec<Delta>, SamplingError> {
+    pub(crate) fn apply(&mut self, ev: &ParsedSseEvent) -> Result<Vec<Delta>, SamplingError> {
         match self {
             Self::Chat(acc) => push_sse_line(acc, &format!("data: {}", ev.raw_data)),
             Self::Responses(acc) => acc
@@ -601,7 +601,7 @@ impl StreamSession {
         }
     }
 
-    fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         match self {
             Self::Chat(acc) => acc.saw_done || acc.fault.is_some(),
             Self::Responses(acc) => acc.completed || acc.fault.is_some(),
@@ -609,7 +609,7 @@ impl StreamSession {
         }
     }
 
-    fn fault(&self) -> Option<&StreamFault> {
+    pub(crate) fn fault(&self) -> Option<&StreamFault> {
         match self {
             Self::Chat(acc) => acc.fault.as_ref(),
             Self::Responses(acc) => acc.fault.as_ref(),
@@ -617,7 +617,7 @@ impl StreamSession {
         }
     }
 
-    fn saw_output(&self) -> bool {
+    pub(crate) fn saw_output(&self) -> bool {
         match self {
             Self::Chat(acc) => acc.saw_output,
             Self::Responses(acc) => acc.saw_output,
@@ -625,7 +625,7 @@ impl StreamSession {
         }
     }
 
-    fn into_response(self) -> Result<ConversationResponse, SamplingError> {
+    pub(crate) fn into_response(self) -> Result<ConversationResponse, SamplingError> {
         let mut response = match self {
             Self::Chat(acc) => acc.into_response(),
             Self::Responses(acc) => acc.into_response(),
@@ -646,7 +646,7 @@ impl StreamSession {
         Ok(response)
     }
 
-    fn incomplete_message(&self) -> &'static str {
+    pub(crate) fn incomplete_message(&self) -> &'static str {
         match self {
             Self::Chat(_) => "stream ended without [DONE]",
             Self::Responses(_) => "stream ended without response.completed",
@@ -655,7 +655,7 @@ impl StreamSession {
     }
 }
 
-fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
+pub(crate) fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
     if data.trim().is_empty() {
         return Ok(serde_json::Value::Null);
     }
@@ -664,7 +664,7 @@ fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
     })
 }
 
-fn encode_body(
+pub(crate) fn encode_body(
     backend: ApiBackend,
     request: &RequestPayload,
     max_completion_tokens: u32,
@@ -699,7 +699,7 @@ fn encode_body(
 
 /// `fit_image` can take seconds for a screenshot. Run it on the blocking pool
 /// so one worker is not stuck, and let cancel win without waiting for it.
-async fn encode_body_off_runtime(
+pub(crate) async fn encode_body_off_runtime(
     cancel: &CancellationToken,
     backend: ApiBackend,
     request: RequestPayload,
@@ -768,7 +768,7 @@ pub(crate) fn encode_prepared_body(
     Ok(body)
 }
 
-fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
@@ -777,7 +777,11 @@ fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Strin
 
 // Preserve a concise normalized overflow explanation ahead of a large echo.
 // This is still attempt-local raw text; redaction precedes the actual display cap.
-fn diagnostic_provider_body(body: &str, message: Option<&str>, code: Option<&str>) -> String {
+pub(crate) fn diagnostic_provider_body(
+    body: &str,
+    message: Option<&str>,
+    code: Option<&str>,
+) -> String {
     if is_context_overflow_hint(body, code)
         && !is_context_overflow_hint(&truncate_provider_error_body(body), code)
     {
@@ -788,7 +792,7 @@ fn diagnostic_provider_body(body: &str, message: Option<&str>, code: Option<&str
     body.to_string()
 }
 
-fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
+pub(crate) fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
     let value = headers.get(name)?.to_str().ok()?;
     if value.eq_ignore_ascii_case("true") {
         Some(true)
@@ -1081,7 +1085,7 @@ async fn do_attempt(
     }
 }
 
-fn finish_session(session: StreamSession) -> AttemptOutcome {
+pub(crate) fn finish_session(session: StreamSession) -> AttemptOutcome {
     let fault = session.fault().cloned();
     let saw_output = session.saw_output();
     if let Some(fault) = fault {
@@ -1172,7 +1176,7 @@ fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOut
     }
 }
 
-fn map_sse_error(error: SseParseError) -> SamplingError {
+pub(crate) fn map_sse_error(error: SseParseError) -> SamplingError {
     match error {
         SseParseError::EventTooLarge { bytes, limit } => {
             tracing::warn!(bytes, limit, "sse event too large");

@@ -8,6 +8,7 @@ mod events;
 mod handle;
 mod image_prepare;
 mod models;
+mod one_shot;
 mod provider_error;
 mod redact;
 mod retry;
@@ -23,7 +24,7 @@ pub use budget::{
     estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
     OutputBudgetShortfall, RequestTokenEstimate,
 };
-pub use client::{endpoint_url, validate_header, validate_http_url};
+pub use client::{endpoint_url, shared_sampling_client, validate_header, validate_http_url};
 pub use config::{
     derive_provider_scope, ProviderScopeError, SamplerConfig,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
@@ -31,6 +32,7 @@ pub use config::{
 pub use events::{SamplingError, SamplingEvent};
 pub use handle::{EndpointUpdate, EndpointUpdateFailure, SamplerHandle, TurnSampling};
 pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
+pub use one_shot::{complete_once, OneShotSampler, OneShotSamplingError};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;

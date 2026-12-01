@@ -18,6 +18,12 @@ pub(crate) fn sampling_client() -> reqwest::Client {
         .expect("reqwest client")
 }
 
+/// Shared HTTP client configured with the sampler's connect and stream idle timeouts.
+pub fn shared_sampling_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(sampling_client).clone()
+}
+
 fn parse_http_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|e| format!("invalid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {

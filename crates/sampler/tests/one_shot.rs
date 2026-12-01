@@ -1,0 +1,729 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use protocol::{
+    ApiBackend, AuthScheme, ContentBudget, ConversationItem, ConversationRequest, ProviderScope,
+    RequestBuilder, Temperature,
+};
+use sampler::{
+    complete_once, derive_provider_scope, shared_sampling_client, OneShotSampler,
+    OneShotSamplingError, SamplerConfig, SamplingAccess, SamplingAccessError, SamplingAuthority,
+    SamplingError, SamplingOwner, SamplingPermit,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct Source {
+    authority: SamplingAuthority,
+    state: Mutex<Option<(u64, SamplerConfig)>>,
+}
+
+impl Source {
+    fn new(config: SamplerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            authority: SamplingAuthority::new(),
+            state: Mutex::new(Some((1, config))),
+        })
+    }
+
+    fn revoke(&self) {
+        *self.state.lock().unwrap() = None;
+    }
+}
+
+impl SamplingAccess for Source {
+    fn owner(&self) -> SamplingOwner {
+        self.authority.owner()
+    }
+
+    fn begin_turn(&self, scope: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+        let state = self.state.lock().unwrap();
+        let (generation, config) = state.as_ref().ok_or(SamplingAccessError::AuthRequired)?;
+        if &config.provider_scope != scope {
+            return Err(SamplingAccessError::ScopeMismatch);
+        }
+        self.authority.issue(*generation, config.clone())
+    }
+
+    fn is_current(&self, permit: &SamplingPermit) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(generation, config)| {
+                *generation == permit.auth_generation() && &config.provider_scope == permit.scope()
+            })
+    }
+}
+
+fn config_for(server: &MockServer, backend: ApiBackend, auth: AuthScheme) -> SamplerConfig {
+    let api_key = match auth {
+        AuthScheme::None => None,
+        AuthScheme::Bearer | AuthScheme::XApiKey => Some("isolated-secret-key".into()),
+    };
+    SamplerConfig {
+        base_url: server.uri(),
+        api_key,
+        model: "small-model".into(),
+        api_backend: backend,
+        auth_scheme: auth,
+        headers: vec![],
+        query_params: vec![],
+        context_window: 256_000,
+        context_window_overridden: true,
+        max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: false,
+        accepts_images: false,
+        generation: 0,
+        provider_scope: derive_provider_scope(
+            backend,
+            Some("test-provider"),
+            "small-model",
+            &server.uri(),
+        )
+        .unwrap(),
+    }
+}
+
+fn request_for(
+    scope: ProviderScope,
+    content: impl Into<String>,
+    temperature: Temperature,
+) -> ConversationRequest {
+    ConversationRequest::new(scope, vec![ConversationItem::user(content)], vec![])
+        .with_temperature(temperature)
+}
+
+fn sse_events(events: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (event, data) in events {
+        out.push_str("event: ");
+        out.push_str(event);
+        out.push('\n');
+        out.push_str("data: ");
+        out.push_str(data);
+        out.push_str("\n\n");
+    }
+    out
+}
+
+#[tokio::test]
+async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
+    let client = shared_sampling_client();
+    let cancel = CancellationToken::new();
+
+    // 1. ChatCompletions with Bearer auth & Temperature::ZERO
+    let chat_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer isolated-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"allow\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&chat_server)
+        .await;
+    let chat_cfg = config_for(
+        &chat_server,
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+    );
+    let chat_req = request_for(
+        chat_cfg.provider_scope.clone(),
+        "classify",
+        Temperature::ZERO,
+    );
+    let chat_resp = complete_once(
+        &client,
+        &chat_cfg,
+        &chat_req,
+        128,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(chat_resp.text(), "allow");
+    let chat_body: serde_json::Value =
+        serde_json::from_slice(&chat_server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(chat_body["temperature"], serde_json::json!(0.0));
+    assert_eq!(chat_body["max_completion_tokens"], serde_json::json!(128));
+
+    // 2. Responses with Bearer auth & Temperature(0.5)
+    let responses_server = MockServer::start().await;
+    let responses_sse = sse_events(&[
+        (
+            "response.output_text.delta",
+            r#"{"type":"response.output_text.delta","delta":"de"}"#,
+        ),
+        (
+            "response.output_text.delta",
+            r#"{"type":"response.output_text.delta","delta":"ny"}"#,
+        ),
+        (
+            "response.completed",
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .and(header("authorization", "Bearer isolated-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(responses_sse))
+        .expect(1)
+        .mount(&responses_server)
+        .await;
+    let responses_cfg = config_for(&responses_server, ApiBackend::Responses, AuthScheme::Bearer);
+    let responses_req = request_for(
+        responses_cfg.provider_scope.clone(),
+        "classify",
+        Temperature::new(0.5).unwrap(),
+    );
+    let responses_resp = complete_once(
+        &client,
+        &responses_cfg,
+        &responses_req,
+        64,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(responses_resp.text(), "deny");
+    let responses_body: serde_json::Value =
+        serde_json::from_slice(&responses_server.received_requests().await.unwrap()[0].body)
+            .unwrap();
+    assert_eq!(responses_body["temperature"], serde_json::json!(0.5));
+    assert_eq!(responses_body["max_output_tokens"], serde_json::json!(64));
+
+    // 3. Messages with XApiKey auth & Temperature::ZERO
+    let messages_server = MockServer::start().await;
+    let messages_sse = sse_events(&[
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+        ),
+        (
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ask"}}"#,
+        ),
+        (
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":0}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(header("x-api-key", "isolated-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(messages_sse))
+        .expect(1)
+        .mount(&messages_server)
+        .await;
+    let messages_cfg = config_for(&messages_server, ApiBackend::Messages, AuthScheme::XApiKey);
+    let messages_req = request_for(
+        messages_cfg.provider_scope.clone(),
+        "classify",
+        Temperature::ZERO,
+    );
+    let messages_resp = complete_once(
+        &client,
+        &messages_cfg,
+        &messages_req,
+        128,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(messages_resp.text(), "ask");
+    let messages_body: serde_json::Value =
+        serde_json::from_slice(&messages_server.received_requests().await.unwrap()[0].body)
+            .unwrap();
+    assert_eq!(messages_body["temperature"], serde_json::json!(0.0));
+    assert_eq!(messages_body["max_tokens"], serde_json::json!(128));
+
+    // 4. ChatCompletions with AuthScheme::None (local Ollama shape: no auth headers)
+    let ollama_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"local-ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&ollama_server)
+        .await;
+    let ollama_cfg = config_for(
+        &ollama_server,
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+    );
+    let ollama_req = request_for(
+        ollama_cfg.provider_scope.clone(),
+        "classify",
+        Temperature::ZERO,
+    );
+    let ollama_resp = complete_once(
+        &client,
+        &ollama_cfg,
+        &ollama_req,
+        128,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ollama_resp.text(), "local-ok");
+    let ollama_received = &ollama_server.received_requests().await.unwrap()[0];
+    assert!(
+        ollama_received.headers.get("authorization").is_none(),
+        "AuthScheme::None must not send Authorization header"
+    );
+    assert!(
+        ollama_received.headers.get("x-api-key").is_none(),
+        "AuthScheme::None must not send x-api-key header"
+    );
+}
+
+#[tokio::test]
+async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_scope_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer isolated-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let source = Source::new(cfg.clone());
+    let budget = ContentBudget::new(256, 1024 * 1024);
+    let other_budget = ContentBudget::new(256, 1024 * 1024);
+    let client = shared_sampling_client();
+    let cancel = CancellationToken::new();
+
+    let root = OneShotSampler::guarded(client.clone(), source.clone(), Some(budget.clone()));
+    let child = OneShotSampler::guarded(client.clone(), source.clone(), Some(budget.clone()));
+    let other_owner = OneShotSampler::guarded(
+        client.clone(),
+        Source::new(cfg.clone()),
+        Some(budget.clone()),
+    );
+    let native = OneShotSampler::native(client);
+
+    let permit = root.begin_turn(&cfg.provider_scope).unwrap();
+    assert!(matches!(
+        native.begin_turn(&cfg.provider_scope),
+        Err(SamplingAccessError::Unavailable)
+    ));
+
+    let valid_payload = RequestBuilder::adopt(
+        request_for(permit.replay_scope().clone(), "hi", Temperature::ZERO),
+        Some(&budget),
+    )
+    .unwrap()
+    .freeze();
+
+    // (a) sibling child & foreign owner fail pre-HTTP
+    assert_eq!(
+        child
+            .complete_once_with_permit(
+                &permit,
+                valid_payload.clone(),
+                64,
+                Duration::from_secs(5),
+                &cancel
+            )
+            .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ExecutorMismatch
+        ))
+    );
+    assert_eq!(
+        other_owner
+            .complete_once_with_permit(
+                &permit,
+                valid_payload.clone(),
+                64,
+                Duration::from_secs(5),
+                &cancel
+            )
+            .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::OwnerMismatch
+        ))
+    );
+    assert_eq!(
+        native
+            .complete_once_with_permit(
+                &permit,
+                valid_payload.clone(),
+                64,
+                Duration::from_secs(5),
+                &cancel
+            )
+            .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::OwnerMismatch
+        ))
+    );
+
+    // (b) unbound permit from source.begin_turn(&scope) fails pre-HTTP
+    let unbound = source.begin_turn(&cfg.provider_scope).unwrap();
+    assert_eq!(
+        root.complete_once_with_permit(
+            &unbound,
+            valid_payload.clone(),
+            64,
+            Duration::from_secs(5),
+            &cancel
+        )
+        .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ExecutorMismatch
+        ))
+    );
+
+    // (c) wrong provider_scope fails pre-HTTP
+    let mut wrong_scope = permit.replay_scope().clone();
+    wrong_scope.provider_id = "another-provider".into();
+    let wrong_scope_payload = RequestBuilder::adopt(
+        request_for(wrong_scope, "hi", Temperature::ZERO),
+        Some(&budget),
+    )
+    .unwrap()
+    .freeze();
+    assert_eq!(
+        root.complete_once_with_permit(
+            &permit,
+            wrong_scope_payload,
+            64,
+            Duration::from_secs(5),
+            &cancel
+        )
+        .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ScopeMismatch
+        ))
+    );
+
+    // (d) wrong model fails pre-HTTP
+    let mut wrong_model_req = request_for(permit.replay_scope().clone(), "hi", Temperature::ZERO);
+    wrong_model_req.model = "another-model".into();
+    let wrong_model_payload = RequestBuilder::adopt(wrong_model_req, Some(&budget))
+        .unwrap()
+        .freeze();
+    assert_eq!(
+        root.complete_once_with_permit(
+            &permit,
+            wrong_model_payload,
+            64,
+            Duration::from_secs(5),
+            &cancel
+        )
+        .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ScopeMismatch
+        ))
+    );
+
+    // (f) wrong ContentBudget (and unbound ConversationRequest) fails pre-HTTP
+    let wrong_budget_payload = RequestBuilder::adopt(
+        request_for(permit.replay_scope().clone(), "hi", Temperature::ZERO),
+        Some(&other_budget),
+    )
+    .unwrap()
+    .freeze();
+    assert_eq!(
+        root.complete_once_with_permit(
+            &permit,
+            wrong_budget_payload,
+            64,
+            Duration::from_secs(5),
+            &cancel
+        )
+        .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ContentBudgetExceeded
+        ))
+    );
+    assert_eq!(
+        root.complete_once_with_permit(
+            &permit,
+            request_for(permit.replay_scope().clone(), "hi", Temperature::ZERO),
+            64,
+            Duration::from_secs(5),
+            &cancel
+        )
+        .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::ContentBudgetExceeded
+        ))
+    );
+
+    // All invalid submissions must have issued 0 HTTP requests
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Matching budget, replay_scope, and model succeed
+    let response = root
+        .complete_once_with_permit(
+            &permit,
+            valid_payload.clone(),
+            64,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.text(), "ok");
+    server.verify().await;
+
+    // (e) stale is_current == false fails pre-HTTP with 0 additional HTTP requests
+    source.revoke();
+    assert_eq!(
+        root.complete_once_with_permit(&permit, valid_payload, 64, Duration::from_secs(5), &cancel)
+            .await,
+        Err(OneShotSamplingError::Access(
+            SamplingAccessError::AuthRequired
+        ))
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation() {
+    let client = shared_sampling_client();
+
+    // 1. End-to-end deadline exceeded (stalled SSE server, 0 retries)
+    let stalled_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(400))
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .expect(1)
+        .mount(&stalled_server)
+        .await;
+    let cfg = config_for(
+        &stalled_server,
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+    );
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let cancel = CancellationToken::new();
+    let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(60), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, OneShotSamplingError::Timeout);
+    assert_eq!(stalled_server.received_requests().await.unwrap().len(), 1);
+
+    // 2. Underlying reqwest::Error::is_timeout() (client timeout shorter than outer deadline)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        sleep(Duration::from_millis(400)).await;
+        let _ = socket.shutdown().await;
+    });
+    let short_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(50))
+        .timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let mut timeout_cfg = cfg.clone();
+    timeout_cfg.base_url = format!("http://{addr}");
+    let err = complete_once(
+        &short_client,
+        &timeout_cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, OneShotSamplingError::Timeout);
+    accept_task.abort();
+
+    // 3. CancellationToken aborts immediately with Cancelled
+    let cancel_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(500))
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&cancel_server)
+        .await;
+    let cancel_cfg = config_for(
+        &cancel_server,
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+    );
+    let cancel_req = request_for(cancel_cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let token = CancellationToken::new();
+    let trigger = token.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(30)).await;
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let err = complete_once(
+        &client,
+        &cancel_cfg,
+        &cancel_req,
+        64,
+        Duration::from_secs(5),
+        &token,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, OneShotSamplingError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "cancellation should abort promptly, elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backends() {
+    let client = shared_sampling_client();
+    let cancel = CancellationToken::new();
+
+    // 1. HTTP 401 and HTTP 500 redact secrets and perform 0 retries
+    for (status, is_auth) in [(401u16, true), (500u16, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(
+                r#"{"error":{"message":"rejected key isolated-secret-key on backend"}}"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+        let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+        let err = complete_once(&client, &cfg, &req, 64, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("isolated-secret-key"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        match err {
+            OneShotSamplingError::Sampling(SamplingError::Auth { status: s, .. }) if is_auth => {
+                assert_eq!(s, 401);
+            }
+            OneShotSamplingError::Sampling(SamplingError::Api { status: s, .. }) if !is_auth => {
+                assert_eq!(s, 500);
+            }
+            other => panic!("unexpected error for status {status}: {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    // 2. Responses configured max below minimum_output_tokens(Responses) = 16 fails pre-HTTP
+    let responses_server = MockServer::start().await;
+    let mut responses_cfg =
+        config_for(&responses_server, ApiBackend::Responses, AuthScheme::Bearer);
+    let responses_req = request_for(
+        responses_cfg.provider_scope.clone(),
+        "hi",
+        Temperature::ZERO,
+    );
+    let err = complete_once(
+        &client,
+        &responses_cfg,
+        &responses_req,
+        8,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        OneShotSamplingError::BudgetShortfall {
+            available: 8,
+            minimum: 16,
+        }
+    );
+    responses_cfg.max_completion_tokens = 12;
+    let err = complete_once(
+        &client,
+        &responses_cfg,
+        &responses_req,
+        128,
+        Duration::from_secs(5),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        OneShotSamplingError::BudgetShortfall {
+            available: 12,
+            minimum: 16,
+        }
+    );
+    assert!(responses_server
+        .received_requests()
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 3. Input filling context_window fails pre-HTTP with BudgetShortfall (0 requests) for ALL 3 backends
+    for backend in [
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+    ] {
+        let server = MockServer::start().await;
+        let mut cfg = config_for(&server, backend, AuthScheme::Bearer);
+        cfg.context_window = 4_096;
+        let req = request_for(
+            cfg.provider_scope.clone(),
+            "x".repeat(16_384),
+            Temperature::ZERO,
+        );
+        let err = complete_once(&client, &cfg, &req, 128, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            OneShotSamplingError::BudgetShortfall {
+                available: 0,
+                minimum: sampler::minimum_output_tokens(backend),
+            },
+            "expected pre-HTTP BudgetShortfall for {backend:?}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "context exhaustion must issue 0 HTTP requests for {backend:?}"
+        );
+    }
+}
