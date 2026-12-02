@@ -150,7 +150,7 @@ pub use process_group::{
 pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
     PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
-    RegistrationError, ToolOrigin, ToolSnapshot,
+    RegistrationError, ToolLookupError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
     accesses_for, accesses_for_with_home, anchored_workspace_root, default_sensitive_rules,

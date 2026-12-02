@@ -8,6 +8,7 @@ license.workspace = true
 chrono = { workspace = true }
 dirs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 serde_yaml_ng = "0.10"
 skills = { path = "../skills" }
 tools = { path = "../tools" }

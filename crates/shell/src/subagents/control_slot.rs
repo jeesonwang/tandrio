@@ -52,7 +52,7 @@ impl AgentControl for AgentControlSlot {
         task_name: &str,
         message: String,
         agent_type: Option<&str>,
-        fork_turns: ForkTurns,
+        fork_turns: Option<ForkTurns>,
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         caller_turn_id: Option<&str>,

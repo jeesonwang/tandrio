@@ -41,7 +41,7 @@ impl AgentControl for NoopAgentControl {
         _task_name: &str,
         _message: String,
         _agent_type: Option<&str>,
-        _fork_turns: ForkTurns,
+        _fork_turns: Option<ForkTurns>,
         _model: Option<&str>,
         _reasoning_effort: Option<&str>,
         _caller_turn_id: Option<&str>,
@@ -548,7 +548,7 @@ fn bash_multiline_preserves_newlines_and_marks_disallowed_control_chars_truncate
 }
 
 #[test]
-fn spawn_agent_projection_includes_default_fork_turns_and_optional_model_fields() {
+fn spawn_agent_projection_omits_default_fork_turns_and_optional_model_fields() {
     let control: Arc<dyn AgentControl> = Arc::new(NoopAgentControl);
     let spawn_tool = SpawnAgentTool::new(control);
     let defaulted = spawn_tool.classifier_projection(&SpawnAgentArgs {
@@ -561,7 +561,7 @@ fn spawn_agent_projection_includes_default_fork_turns_and_optional_model_fields(
     });
     assert!(!defaulted.truncated);
     let parsed: Value = serde_json::from_str(&defaulted.text).unwrap();
-    assert_eq!(parsed["fork_turns"], "all");
+    assert!(parsed.get("fork_turns").is_none());
     assert!(parsed.get("model").is_none());
     assert!(parsed.get("reasoning_effort").is_none());
 }

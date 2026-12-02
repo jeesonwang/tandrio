@@ -362,7 +362,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let explorer = catalog.get("explorer").expect("builtin explorer role");
-    let worker = catalog.get("worker").expect("builtin worker role");
+    let reviewer = catalog.get("reviewer").expect("builtin reviewer role");
 
     let explorer_caps = agent::AgentCapabilities {
         self_path: "/root/search".to_string(),
@@ -385,6 +385,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
                 protocol::ThinkingLevel::Medium,
             ],
         }],
+        ..Default::default()
     };
 
     let explorer_prompt = agent::render_system_prompt_with_capabilities(
@@ -403,13 +404,13 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(!explorer_prompt.contains("Use `bash`"));
     assert!(!explorer_prompt.contains("block_until_ms"));
     assert!(explorer_prompt.contains("explorer"));
-    assert!(!explorer_prompt.contains("worker"));
+    assert!(!explorer_prompt.contains("reviewer"));
     assert!(!explorer_prompt.contains("- Available roles:"));
     assert!(!explorer_prompt.contains("- Available models:"));
     assert!(!explorer_prompt.contains("fast-model"));
     assert!(!explorer_prompt.contains("# Multi-Agent Coordination"));
 
-    let worker_caps = agent::AgentCapabilities {
+    let root_caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
         role_name: "default".to_string(),
         role_instructions: "Coordinate subtasks.".to_string(),
@@ -437,18 +438,19 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
             default_ms: 20_000,
             max_ms: 120_000,
         },
-        available_roles: vec![explorer.clone(), worker.clone()],
+        available_roles: vec![explorer.clone(), reviewer.clone()],
         available_models: vec![agent::ModelOptionInfo {
             token: "deep-model".to_string(),
             reasoning_efforts: vec![protocol::ThinkingLevel::High],
         }],
+        ..Default::default()
     };
 
     let root_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
         &AgentDefinition::builtin(),
         date,
-        Some(&worker_caps),
+        Some(&root_caps),
     );
     assert!(root_prompt.contains("/root/"));
     assert!(root_prompt.contains("6"));
@@ -461,7 +463,9 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(root_prompt.contains("- Available models:"));
     assert!(root_prompt.contains("deep-model"));
     assert!(root_prompt.contains("explorer"));
-    assert!(root_prompt.contains("worker"));
+    assert!(root_prompt.contains("reviewer"));
+    assert!(root_prompt.contains("fork_turns: `none`"));
+    assert!(root_prompt.contains("output: structured JSON"));
 }
 
 #[test]
@@ -472,10 +476,9 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let explorer = catalog.get("explorer").unwrap().clone();
-    let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
-    non_delegating_worker.can_delegate = false;
+    let non_delegating_reviewer = catalog.get("reviewer").unwrap().clone();
 
-    // (a) explorer / worker (can_delegate = false) omits Available roles/models and Multi-Agent Coordination.
+    // (a) explorer / reviewer (can_delegate = false) omits Available roles/models and Multi-Agent Coordination.
     for (role_name, tools) in [
         (
             "explorer",
@@ -486,10 +489,10 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             ]),
         ),
         (
-            "worker",
+            "reviewer",
             BTreeSet::from([
                 "read_file".to_string(),
-                "write_file".to_string(),
+                "grep".to_string(),
                 "bash".to_string(),
             ]),
         ),
@@ -503,11 +506,12 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             can_background_bash: false,
             max_resident_subagents: 4,
             wait_bounds: tools::WaitBounds::DEFAULT,
-            available_roles: vec![explorer.clone(), non_delegating_worker.clone()],
+            available_roles: vec![explorer.clone(), non_delegating_reviewer.clone()],
             available_models: vec![agent::ModelOptionInfo {
                 token: "leaked-model".to_string(),
                 reasoning_efforts: vec![protocol::ThinkingLevel::High],
             }],
+            ..Default::default()
         };
         let prompt = agent::render_system_prompt_with_capabilities(
             tmp.path(),
@@ -557,6 +561,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             token: "leaked-model".to_string(),
             reasoning_efforts: vec![],
         }],
+        ..Default::default()
     };
     let coord_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
@@ -597,6 +602,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: vec![explorer],
         available_models: vec![],
+        ..Default::default()
     };
     let zero_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
@@ -687,6 +693,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
 
     let fg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
@@ -713,7 +720,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
 
     let bg_caps = agent::AgentCapabilities {
         self_path: "/root/bg".to_string(),
-        role_name: "worker".to_string(),
+        role_name: "reviewer".to_string(),
         role_instructions: String::new(),
         registered_tools: BTreeSet::from([
             "read_file".to_string(),
@@ -728,6 +735,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
 
     let bg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
@@ -751,6 +759,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
     let bash_only_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
         .tools(bash_only_bridge)
@@ -776,6 +785,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
     let edit_no_read_agent =
         AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
@@ -810,6 +820,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
     let prompt_with_bridge = agent::render_system_prompt_with_capabilities(
         tmp.path(),
@@ -848,6 +859,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
             wait_bounds: tools::WaitBounds::DEFAULT,
             available_roles: Vec::new(),
             available_models: Vec::new(),
+            ..Default::default()
         };
         let prompt = agent::render_system_prompt_with_capabilities(
             tmp.path(),
@@ -886,6 +898,7 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
             token: "test-model".to_string(),
             reasoning_efforts: vec![protocol::ThinkingLevel::High],
         }],
+        ..Default::default()
     };
     let rendered = agent::render_system_prompt_with_capabilities(
         tmp.path(),
@@ -984,6 +997,7 @@ fn full_mode_role_with_partial_image_warning_still_receives_complete_host_securi
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: Vec::new(),
         available_models: Vec::new(),
+        ..Default::default()
     };
     let built = AgentBuilder::new(tmp.path().to_path_buf(), def)
         .with_capabilities(caps)
@@ -1056,6 +1070,7 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
         wait_bounds: tools::WaitBounds::DEFAULT,
         available_roles: catalog.roles().into_iter().cloned().collect(),
         available_models: Vec::new(),
+        ..Default::default()
     };
     let built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
         .tools(bridge)
@@ -1082,4 +1097,39 @@ fn prompt_md_uses_standard_markdown_fences() {
     assert!(BUILTIN_SYSTEM_PROMPT.contains("standard language identifiers on fenced code blocks"));
     assert!(BUILTIN_SYSTEM_PROMPT.contains(protocol::HOST_SECURITY_INVARIANTS));
     assert!(agent::SUBAGENT_SYSTEM_PROMPT.contains(protocol::HOST_SECURITY_INVARIANTS));
+}
+
+#[test]
+fn structured_output_prompt_and_fork_boundary_restrictions_render() {
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+    let catalog = agent::RoleCatalog::builtin();
+    let reviewer = catalog.get("reviewer").unwrap();
+    let caps = agent::AgentCapabilities {
+        self_path: "/root/review".to_string(),
+        role_name: reviewer.name.clone(),
+        role_instructions: reviewer.instructions.clone(),
+        role_output: reviewer.output.clone(),
+        registered_tools: std::collections::BTreeSet::from(["read_file".to_string()]),
+        max_resident_subagents: 0,
+        ..Default::default()
+    };
+    let prompt = agent::render_system_prompt_with_capabilities(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&caps),
+    );
+    assert!(prompt.contains("## Structured Output Format"), "{prompt}");
+    assert!(prompt.contains("overall_correctness"), "{prompt}");
+
+    let restricted_boundary = agent::render_fork_boundary_message_with_restrictions(
+        "/root/build",
+        "sess-123",
+        "default",
+        "check diff",
+        Some("Allowed tools: read_file; ask_user unavailable; foreground-only Bash."),
+    );
+    assert!(restricted_boundary.contains("Execution restrictions:"), "{restricted_boundary}");
+    assert!(restricted_boundary.contains("ask_user unavailable"), "{restricted_boundary}");
 }

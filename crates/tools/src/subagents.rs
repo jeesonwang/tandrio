@@ -493,7 +493,7 @@ pub trait AgentControl: Send + Sync {
         task_name: &str,
         message: String,
         agent_type: Option<&str>,
-        fork_turns: ForkTurns,
+        fork_turns: Option<ForkTurns>,
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         caller_turn_id: Option<&str>,
@@ -550,6 +550,11 @@ pub trait AgentControl: Send + Sync {
 
     /// Resolve a role's configured default model token for preflight/classifier preview.
     fn role_default_model(&self, _agent_type: Option<&str>) -> Option<String> {
+        None
+    }
+
+    /// Resolve a role's configured default `fork_turns` for preflight/classifier preview.
+    fn role_default_fork_turns(&self, _agent_type: Option<&str>) -> Option<ForkTurns> {
         None
     }
 
@@ -772,7 +777,8 @@ impl Tool for SpawnAgentTool {
          Usage notes:\n\
          - task_name must be a unique [a-z0-9_]+ segment under the caller (not 'root').\n\
          - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
-         - fork_turns defaults to 'all' (inherit parent prefix up to this call) or can be 'none'."
+         - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
+         - model cannot be passed when effective fork_turns is 'all'."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -803,26 +809,19 @@ impl Tool for SpawnAgentTool {
             truncated |= role.truncated;
             obj.insert("agent_type".into(), serde_json::Value::String(role.text));
         }
-        let fork_turns_value = match args
+        if let Some(raw) = args
             .fork_turns
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            None => "all".to_string(),
-            Some(raw) => {
-                let bound = crate::classifier_input::redact_and_bound(
-                    raw,
-                    crate::classifier_input::MAX_NAME_CHARS,
-                );
-                truncated |= bound.truncated;
-                bound.text
-            }
-        };
-        obj.insert(
-            "fork_turns".into(),
-            serde_json::Value::String(fork_turns_value),
-        );
+            let bound = crate::classifier_input::redact_and_bound(
+                raw,
+                crate::classifier_input::MAX_NAME_CHARS,
+            );
+            truncated |= bound.truncated;
+            obj.insert("fork_turns".into(), serde_json::Value::String(bound.text));
+        }
         if let Some(model) = args
             .model
             .as_deref()
@@ -885,15 +884,19 @@ impl Tool for SpawnAgentTool {
         }
         let agent_type = normalize_optional_trimmed(args.agent_type);
         let fork_turns = match args.fork_turns.as_deref().map(str::trim) {
-            None | Some("all") => ForkTurns::All,
-            Some("none") => ForkTurns::None,
+            None => None,
+            Some("all") => Some(ForkTurns::All),
+            Some("none") => Some(ForkTurns::None),
             Some(other) => {
                 return invalid_arguments(&format!(
                     "invalid fork_turns '{other}'; expected 'all' or 'none'."
                 ));
             }
         };
-        let model = normalize_optional_trimmed(args.model);
+        if fork_turns == Some(ForkTurns::All) && args.model.is_some() {
+            return invalid_arguments("model cannot be passed when fork_turns is 'all'.");
+        }
+        let model = args.model.as_deref().map(str::trim);
         let reasoning_effort = normalize_optional_trimmed(args.reasoning_effort);
         let call_id = match require_call_id(ctx) {
             Ok(id) => id,
@@ -906,7 +909,7 @@ impl Tool for SpawnAgentTool {
                 args.message,
                 agent_type.as_deref(),
                 fork_turns,
-                model.as_deref(),
+                model,
                 reasoning_effort.as_deref(),
                 ctx.turn_id.as_deref(),
                 call_id,
@@ -1105,10 +1108,11 @@ impl Tool for WaitAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Wait for incoming agent messages, subagent turn completions, or new user input.\n\n\
+        "Wait for incoming agent messages, direct subagent turn completions, or new user input (/root only).\n\n\
          Usage notes:\n\
          - Optional integer timeout_ms only; there is no target list.\n\
          - Non-negative values smaller than the minimum clamp up to the minimum, with the actual wait reported.\n\
+         - Does NOT wait on or wake for background Bash completions (neither a child's nor your own); call get_task_output or use a shorter timeout_ms if also waiting on background Bash.\n\
          - Returns an activity summary and timed_out boolean without consuming message bodies."
     }
 

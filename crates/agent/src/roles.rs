@@ -1,12 +1,112 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use protocol::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use tools::AGENT_COORDINATION_TOOLS;
-use tools::{ToolScope, WaitBounds};
+use tools::{ForkTurns, ToolScope, WaitBounds};
 
 use crate::config::PromptMode;
+
+const BUILTIN_DEFAULT_MD: &str = include_str!("builtin-agents/default.md");
+const BUILTIN_EXPLORER_MD: &str = include_str!("builtin-agents/explorer.md");
+const BUILTIN_REVIEWER_MD: &str = include_str!("builtin-agents/reviewer.md");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleOutputFieldType {
+    String,
+    Number,
+    Boolean,
+    Enum(Vec<String>),
+}
+
+impl RoleOutputFieldType {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::String => "string".to_string(),
+            Self::Number => "number".to_string(),
+            Self::Boolean => "boolean".to_string(),
+            Self::Enum(variants) => variants.join(" | "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoleOutputSchema {
+    #[serde(default)]
+    pub fields: BTreeMap<String, RoleOutputFieldType>,
+}
+
+impl RoleOutputSchema {
+    pub fn render_summary(&self) -> String {
+        let entries: Vec<String> = self
+            .fields
+            .iter()
+            .map(|(k, v)| format!("\"{k}\": {}", v.describe()))
+            .collect();
+        format!("{{ {} }}", entries.join(", "))
+    }
+}
+
+/// Validate a child agent's final response against a flat key-value [`RoleOutputSchema`].
+pub fn validate_role_output_json(
+    schema: &RoleOutputSchema,
+    raw_text: &str,
+) -> Result<(), String> {
+    if schema.fields.is_empty() {
+        return Err("role output schema declares no fields".to_string());
+    }
+    let trimmed = raw_text.trim();
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("final output is not valid JSON: {err}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("final output must be a JSON object".to_string());
+    };
+    for key in obj.keys() {
+        if !schema.fields.contains_key(key) {
+            return Err(format!("unexpected output field '{key}'"));
+        }
+    }
+    for (key, expected) in &schema.fields {
+        let Some(value) = obj.get(key) else {
+            return Err(format!("missing required output field '{key}'"));
+        };
+        match expected {
+            RoleOutputFieldType::String => {
+                if !value.is_string() {
+                    return Err(format!("output field '{key}' must be a string"));
+                }
+            }
+            RoleOutputFieldType::Number => {
+                if !value.as_f64().is_some_and(f64::is_finite) {
+                    return Err(format!("output field '{key}' must be a finite number"));
+                }
+            }
+            RoleOutputFieldType::Boolean => {
+                if !value.is_boolean() {
+                    return Err(format!("output field '{key}' must be a boolean"));
+                }
+            }
+            RoleOutputFieldType::Enum(variants) => {
+                let Some(s) = value.as_str() else {
+                    return Err(format!(
+                        "output field '{key}' must be one of [{}]",
+                        variants.join(", ")
+                    ));
+                };
+                if !variants.iter().any(|v| v == s) {
+                    return Err(format!(
+                        "output field '{key}' has value '{s}', expected one of [{}]",
+                        variants.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentRole {
@@ -24,6 +124,10 @@ pub struct AgentRole {
     pub default_model: Option<String>,
     #[serde(default)]
     pub default_reasoning_effort: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_turns: Option<ForkTurns>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<RoleOutputSchema>,
     #[serde(default)]
     pub can_delegate: bool,
     #[serde(default)]
@@ -69,10 +173,11 @@ impl AgentRole {
 #[derive(Debug, Clone, Default)]
 pub struct RoleCatalog {
     roles: BTreeMap<String, AgentRole>,
+    sources: BTreeMap<String, String>,
 }
 
 impl RoleCatalog {
-    pub const BUILTIN_ROLE_NAMES: &[&str] = &["default", "explorer", "worker"];
+    pub const BUILTIN_ROLE_NAMES: &[&str] = &["default", "explorer", "reviewer"];
 
     pub fn is_builtin_role(name: &str) -> bool {
         Self::BUILTIN_ROLE_NAMES.contains(&name)
@@ -84,79 +189,18 @@ impl RoleCatalog {
 
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
-        let builtins = [
-            AgentRole {
-                name: "default".to_string(),
-                description: "Full-capability general coding agent.".to_string(),
-                instructions: String::new(),
-                allowed_tools: None,
-                disallowed_tools: BTreeSet::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: true,
-                can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
-            },
-            AgentRole {
-                name: "explorer".to_string(),
-                description: "Read-only codebase exploration agent.".to_string(),
-                instructions:
-                    "Focus on reading and searching files without modifying the workspace."
-                        .to_string(),
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "list_dir".to_string(),
-                    "grep".to_string(),
-                ]),
-                disallowed_tools: BTreeSet::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
-                can_background_bash: false,
-                max_turns: None,
-                prompt_mode: None,
-            },
-            AgentRole {
-                name: "worker".to_string(),
-                description:
-                    "Implementation agent for scoped file edits and command execution (does not ask the user or invoke external MCP tools)."
-                        .to_string(),
-                instructions:
-                    "Complete the assigned scoped task, verify your changes, and report concise results."
-                        .to_string(),
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "list_dir".to_string(),
-                    "grep".to_string(),
-                    "write_file".to_string(),
-                    "edit_file".to_string(),
-                    "bash".to_string(),
-                    "get_task_output".to_string(),
-                    "kill_task".to_string(),
-                    "todo_write".to_string(),
-                    "load_skill".to_string(),
-                    "tool_search".to_string(),
-                    "tool_call".to_string(),
-                    "spawn_agent".to_string(),
-                    "send_agent_message".to_string(),
-                    "interrupt_agent".to_string(),
-                    "list_agents".to_string(),
-                    "wait_agent".to_string(),
-                ]),
-                disallowed_tools: BTreeSet::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: true,
-                can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
-            },
-        ];
-        for role in builtins {
+        for (path, content) in [
+            ("builtin-agents/default.md", BUILTIN_DEFAULT_MD),
+            ("builtin-agents/explorer.md", BUILTIN_EXPLORER_MD),
+            ("builtin-agents/reviewer.md", BUILTIN_REVIEWER_MD),
+        ] {
+            let role = crate::roles_md::parse_agent_role_markdown(Path::new(path), content)
+                .unwrap_or_else(|err| panic!("invalid embedded built-in role {path}: {err}"));
+            let name = role.name.clone();
             catalog
                 .register(role)
                 .expect("builtin roles have unique non-empty names");
+            catalog.sources.insert(name, "built-in".to_string());
         }
         catalog
     }
@@ -256,31 +300,53 @@ pub fn sanitize_role_description(raw: &str) -> String {
 }
 
 impl RoleCatalog {
-    pub fn register(&mut self, mut role: AgentRole) -> Result<(), String> {
+    fn validate_and_normalize_role(&self, mut role: AgentRole) -> Result<AgentRole, String> {
         validate_role_name(&role.name)?;
         if let Some(model) = role.default_model.as_deref() {
             role.default_model = validate_role_model(model)?;
         }
         role.description = sanitize_role_description(&role.description);
+        Ok(role)
+    }
+
+    pub fn register(&mut self, role: AgentRole) -> Result<(), String> {
+        let role = self.validate_and_normalize_role(role)?;
         if self.roles.contains_key(&role.name) {
             return Err(format!("role '{}' is already registered", role.name));
         }
-        self.roles.insert(role.name.clone(), role);
+        let name = role.name.clone();
+        self.roles.insert(name.clone(), role);
+        self.sources.entry(name).or_insert_with(|| "registered".to_string());
         Ok(())
     }
 
-    /// Insert or replace a custom role while rejecting overrides of built-in roles.
-    pub fn upsert_custom(&mut self, mut role: AgentRole) -> Result<(), String> {
-        validate_role_name(&role.name)?;
-        if let Some(model) = role.default_model.as_deref() {
-            role.default_model = validate_role_model(model)?;
-        }
-        role.description = sanitize_role_description(&role.description);
+    /// Insert or replace a custom TOML role while rejecting overrides of built-in roles.
+    pub fn upsert_custom(&mut self, role: AgentRole) -> Result<(), String> {
+        let role = self.validate_and_normalize_role(role)?;
         if Self::is_builtin_role(&role.name) {
             return Err(format!("cannot override built-in role '{}'", role.name));
         }
-        self.roles.insert(role.name.clone(), role);
+        let name = role.name.clone();
+        self.roles.insert(name.clone(), role);
+        self.sources.insert(name, "config.toml".to_string());
         Ok(())
+    }
+
+    /// Insert or replace a `.md` role (including overriding built-in or lower-precedence roles).
+    pub fn upsert_md_override(
+        &mut self,
+        role: AgentRole,
+        source: impl Into<String>,
+    ) -> Result<(), String> {
+        let role = self.validate_and_normalize_role(role)?;
+        let name = role.name.clone();
+        self.roles.insert(name.clone(), role);
+        self.sources.insert(name, source.into());
+        Ok(())
+    }
+
+    pub fn source_label(&self, name: &str) -> Option<&str> {
+        self.sources.get(name).map(String::as_str)
     }
 
     pub fn get(&self, name: &str) -> Option<&AgentRole> {
@@ -309,11 +375,12 @@ pub struct ModelOptionInfo {
     pub reasoning_efforts: Vec<ThinkingLevel>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentCapabilities {
     pub self_path: String,
     pub role_name: String,
     pub role_instructions: String,
+    pub role_output: Option<RoleOutputSchema>,
     pub registered_tools: BTreeSet<String>,
     pub deferred_tools: BTreeSet<String>,
     pub can_background_bash: bool,
@@ -328,7 +395,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_defines_default_explorer_and_worker() {
+    fn builtin_catalog_defines_default_explorer_and_reviewer() {
         let catalog = RoleCatalog::builtin();
         assert_eq!(catalog.roles().len(), 3);
 
@@ -336,6 +403,8 @@ mod tests {
         assert!(default.allowed_tools.is_none());
         assert!(default.can_delegate);
         assert!(default.can_background_bash);
+        assert_eq!(default.fork_turns, None);
+        assert!(default.output.is_none());
         assert_eq!(default.tool_scope(), ToolScope::All);
 
         let explorer = catalog.get("explorer").unwrap();
@@ -347,8 +416,11 @@ mod tests {
                     .as_slice()
             )
         );
+        assert_eq!(explorer.default_reasoning_effort, Some(ThinkingLevel::Low));
+        assert_eq!(explorer.fork_turns, Some(ForkTurns::None));
         assert!(!explorer.can_delegate);
         assert!(!explorer.can_background_bash);
+        assert!(explorer.output.is_none());
         assert_eq!(
             explorer.tool_scope(),
             ToolScope::AllowSet(BTreeSet::from([
@@ -358,17 +430,44 @@ mod tests {
             ]))
         );
 
-        let worker = catalog.get("worker").unwrap();
-        assert!(worker.can_delegate);
-        assert!(worker.can_background_bash);
-        let worker_scope = worker.tool_scope();
-        assert!(worker_scope.allows("write_file"));
-        assert!(worker_scope.allows("edit_file"));
-        assert!(worker_scope.allows("bash"));
-        assert!(worker_scope.allows("todo_write"));
-        assert!(worker_scope.allows("load_skill"));
-        assert!(worker_scope.allows("spawn_agent"));
-        assert!(!worker_scope.allows("mcp__server__tool"));
+        let reviewer = catalog.get("reviewer").unwrap();
+        assert_eq!(
+            reviewer.allowed_tools.as_deref(),
+            Some(
+                ["read_file", "list_dir", "grep", "bash"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
+        assert_eq!(
+            reviewer.default_reasoning_effort,
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(reviewer.fork_turns, Some(ForkTurns::None));
+        assert!(!reviewer.can_delegate);
+        assert!(reviewer.can_background_bash);
+        let schema = reviewer.output.as_ref().expect("reviewer output schema");
+        assert_eq!(
+            schema.fields.get("overall_correctness"),
+            Some(&RoleOutputFieldType::Enum(vec![
+                "correct".to_string(),
+                "incorrect".to_string()
+            ]))
+        );
+        assert_eq!(
+            schema.fields.get("explanation"),
+            Some(&RoleOutputFieldType::String)
+        );
+        assert_eq!(
+            schema.fields.get("confidence"),
+            Some(&RoleOutputFieldType::Number)
+        );
+        let reviewer_scope = reviewer.tool_scope();
+        assert!(reviewer_scope.allows("read_file"));
+        assert!(reviewer_scope.allows("bash"));
+        assert!(!reviewer_scope.allows("write_file"));
+        assert!(!reviewer_scope.allows("spawn_agent"));
+        assert!(catalog.get("worker").is_none());
     }
 
     #[test]
@@ -403,8 +502,8 @@ mod tests {
 
         catalog
             .register(AgentRole {
-                name: "reviewer".to_string(),
-                description: "Custom reviewer".to_string(),
+                name: "security_audit".to_string(),
+                description: "Custom auditor".to_string(),
                 instructions: "Check invariants.".to_string(),
                 allowed_tools: Some(vec!["read_file".to_string(), "grep".to_string()]),
                 default_model: Some("model-a".to_string()),
@@ -413,11 +512,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(catalog.roles().len(), 4);
-        assert_eq!(catalog.get("reviewer").unwrap().name, "reviewer");
+        assert_eq!(catalog.get("security_audit").unwrap().name, "security_audit");
     }
 
     #[test]
-    fn tool_scope_preserves_explicit_allowlist_and_worker_coordination_tools() {
+    fn tool_scope_preserves_explicit_allowlist_and_default_coordination_tools() {
         let custom_coord = AgentRole {
             name: "coordinator".into(),
             description: "coord".into(),
@@ -453,12 +552,12 @@ mod tests {
         assert!(!restricted.allows("spawn_agent"));
 
         let catalog = RoleCatalog::builtin();
-        let worker = catalog.get("worker").unwrap();
-        let worker_scope = worker.tool_scope();
+        let default = catalog.get("default").unwrap();
+        let default_scope = default.tool_scope();
         for tool in AGENT_COORDINATION_TOOLS {
             assert!(
-                worker_scope.allows(tool),
-                "builtin worker must retain {tool}"
+                default_scope.allows(tool),
+                "builtin default must retain {tool}"
             );
         }
     }
@@ -488,30 +587,15 @@ mod tests {
             .upsert_custom(AgentRole {
                 name: "root".into(),
                 description: "reserved".into(),
-                instructions: String::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                allowed_tools: None,
-                disallowed_tools: BTreeSet::new(),
-                can_delegate: false,
-                can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
+                ..Default::default()
             })
             .is_err());
         assert!(catalog
             .upsert_custom(AgentRole {
                 name: "valid_custom".into(),
                 description: "a\nb".into(),
-                instructions: String::new(),
                 default_model: Some("bad\nmodel".into()),
-                default_reasoning_effort: None,
-                allowed_tools: None,
-                disallowed_tools: BTreeSet::new(),
-                can_delegate: false,
-                can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
+                ..Default::default()
             })
             .is_err());
 
@@ -525,15 +609,8 @@ mod tests {
             .upsert_custom(AgentRole {
                 name: "a0_custom".into(),
                 description: "Custom early alpha".into(),
-                instructions: String::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                allowed_tools: None,
-                disallowed_tools: BTreeSet::new(),
-                can_delegate: false,
                 can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
+                ..Default::default()
             })
             .unwrap();
         let ordered: Vec<&str> = catalog
@@ -541,6 +618,32 @@ mod tests {
             .into_iter()
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(ordered, vec!["default", "explorer", "worker", "a0_custom"]);
+        assert_eq!(ordered, vec!["default", "explorer", "reviewer", "a0_custom"]);
+    }
+
+    #[test]
+    fn validate_role_output_json_enforces_exact_flat_schema() {
+        let catalog = RoleCatalog::builtin();
+        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+        assert!(validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"correct","explanation":"Clean.","confidence":0.95}"#
+        )
+        .is_ok());
+        assert!(validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"maybe","explanation":"x","confidence":0.5}"#
+        )
+        .is_err());
+        assert!(validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"correct","explanation":"x"}"#
+        )
+        .is_err());
+        assert!(validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"correct","explanation":"x","confidence":0.5,"extra":1}"#
+        )
+        .is_err());
     }
 }

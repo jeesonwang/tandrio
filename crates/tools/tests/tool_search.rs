@@ -68,7 +68,7 @@ impl AgentControl for DummyAgents {
         _: &str,
         _: String,
         _: Option<&str>,
-        _: tools::ForkTurns,
+        _: Option<tools::ForkTurns>,
         _: Option<&str>,
         _: Option<&str>,
         _: Option<&str>,
@@ -1542,4 +1542,111 @@ fn cap_external_inline_description_stays_within_200_bytes_and_auto_degrades_per_
 fn tools_config_allows_deferring_read_mcp_resource() {
     let cfg = tools::ToolsConfig::default();
     assert!(cfg.may_defer_tool_name("read_mcp_resource"));
+}
+
+#[tokio::test]
+async fn inherited_declared_names_anchors_deferred_classification_across_narrow_scope() {
+    let parent = ToolBridge::mvp();
+    parent
+        .replace_mcp_tools(
+            1,
+            vec![
+                mcp_stub(
+                    "db",
+                    "query",
+                    "query rows",
+                    large_schema(12_000),
+                    "fp-query",
+                    "query",
+                ),
+                mcp_stub(
+                    "db",
+                    "drop",
+                    "drop table",
+                    large_schema(12_000),
+                    "fp-drop",
+                    "drop",
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Parent surface declared built-ins + bridge only; both db__query and db__drop were deferred.
+    let parent_declared: BTreeSet<String> = parent
+        .snapshot()
+        .definitions()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(!parent_declared.contains("db__query"));
+    assert!(!parent_declared.contains("db__drop"));
+
+    // Simulate child with small-schema MCP tools after refresh OR narrow AllowSet.
+    let child = ToolBridge::mvp()
+        .with_tool_scope(ToolScope::AllowSet(BTreeSet::from([
+            "read_file".into(),
+            "tool_search".into(),
+            "tool_call".into(),
+            "db__query".into(),
+        ])))
+        .with_inherited_declared_names(Some(parent_declared));
+    child
+        .replace_mcp_tools(
+            1,
+            vec![
+                mcp_stub(
+                    "db",
+                    "query",
+                    "query rows",
+                    json!({"type": "object", "properties": {"sql": {"type": "string"}}}),
+                    "fp-query-2",
+                    "query",
+                ),
+                mcp_stub(
+                    "db",
+                    "drop",
+                    "drop table",
+                    json!({"type": "object", "properties": {"table": {"type": "string"}}}),
+                    "fp-drop-2",
+                    "drop",
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Even with a narrow child AllowSet and small schemas after refresh, parent-deferred db__query remains deferred & discoverable.
+    let snap = child.snapshot();
+    assert!(snap.is_deferred_and_hidden("db__query"));
+    assert!(snap.hidden_deferred_names().contains("db__query"));
+    assert!(!snap.hidden_deferred_names().contains("db__drop"));
+
+    let found = child
+        .call(
+            ToolContext::new(PathBuf::from("."), CancellationToken::new())
+                .with_tool_snapshot(snap.clone()),
+            "tool_search",
+            json!({"query": "select:db__query"}),
+            "c-search",
+        )
+        .await;
+    assert!(found.ok, "{}", found.prompt_text);
+    assert!(found.prompt_text.contains("<function>"));
+
+    let allowed = resolve_deferred_tool_call(
+        &snap,
+        child.reviewed_declarations(),
+        &json!({"name": "db__query", "arguments": {"sql": "SELECT 1"}}),
+    );
+    assert!(allowed.is_ok(), "{:?}", allowed.err());
+
+    // Disallowed registered deferred tool yields explicit Denied refusal, not "not registered".
+    let denied = resolve_deferred_tool_call(
+        &snap,
+        child.reviewed_declarations(),
+        &json!({"name": "mcp__db__drop", "arguments": {"table": "users"}}),
+    )
+    .err()
+    .expect("blocked by ceiling");
+    assert_eq!(denied.outcome, InvocationOutcome::Denied);
+    assert!(denied.message.contains("not allowed"), "{}", denied.message);
 }

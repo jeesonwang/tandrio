@@ -130,7 +130,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
             "old_child",
             "old configuration".into(),
             None,
-            tools::ForkTurns::None,
+            Some(tools::ForkTurns::None),
             None,
             None,
             None,

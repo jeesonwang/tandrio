@@ -312,7 +312,7 @@ async fn review_disabled_provider_keeps_the_turn_snapshot() {
             "worker",
             "child task".into(),
             None,
-            tools::ForkTurns::None,
+            Some(tools::ForkTurns::None),
             None,
             None,
             None,

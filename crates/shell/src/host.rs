@@ -585,6 +585,7 @@ fn build_agent_and_bridge(
         available_models,
         registered_tools,
         deferred_tools,
+        ..Default::default()
     };
     let base_capabilities = caps.clone();
     let remote_ws = extras.as_ref().is_some_and(|e| e.remote_workspace);

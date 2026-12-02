@@ -421,6 +421,8 @@ pub fn build_child_capabilities(
         wait_bounds: config.reload_spec.wait_bounds,
         available_roles,
         available_models,
+        role_output: config.role.output.clone(),
+        ..Default::default()
     }
 }
 
@@ -1116,7 +1118,7 @@ impl tools::AgentControl for DummyAgentControl {
         _task_name: &str,
         _message: String,
         _agent_type: Option<&str>,
-        _fork_turns: ForkTurns,
+        _fork_turns: Option<ForkTurns>,
         _model: Option<&str>,
         _reasoning_effort: Option<&str>,
         _caller_turn_id: Option<&str>,

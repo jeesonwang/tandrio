@@ -1256,7 +1256,7 @@ pub async fn child_editor_session() {
         "worker",
         "child editor task".into(),
         None,
-        tools::ForkTurns::None,
+        Some(tools::ForkTurns::None),
         None,
         None,
         None,

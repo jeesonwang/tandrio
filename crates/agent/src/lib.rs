@@ -14,19 +14,21 @@ pub use prompt::{
     render_current_remote_environment_context,
     render_current_remote_environment_context_with_shell, render_environment_context,
     render_environment_context_with_shell, render_fork_boundary_message,
-    render_remote_environment_context, render_remote_environment_context_with_shell,
-    render_skill_catalog, render_system_prompt, render_system_prompt_with_capabilities,
+    render_fork_boundary_message_with_restrictions, render_remote_environment_context,
+    render_remote_environment_context_with_shell, render_skill_catalog, render_system_prompt,
+    render_system_prompt_with_capabilities,
     render_system_prompt_with_capabilities_and_agents_and_git, tandrio_user_dir,
     try_collect_startup_agents_md_with_roots, BUILTIN_SYSTEM_PROMPT,
     MAX_AVAILABLE_ROLES_PROMPT_BYTES, SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED,
     SKILL_CATALOG_END, SUBAGENT_SYSTEM_PROMPT,
 };
 pub use roles::{
-    sanitize_role_description, validate_role_model, validate_role_name, AgentCapabilities,
-    AgentRole, ModelOptionInfo, RoleCatalog, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+    sanitize_role_description, validate_role_model, validate_role_name, validate_role_output_json,
+    AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog, RoleOutputFieldType,
+    RoleOutputSchema, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
 };
 pub use roles_md::{
     discover_agent_role_dirs, discover_custom_roles_local, discover_custom_roles_with,
-    normalize_role_model, normalize_role_tool_name, parse_agent_role_markdown,
-    RoleDiscoveryOutcome, MAX_ROLE_FILE_BYTES,
+    discover_roles_with_precedence, normalize_role_model, normalize_role_tool_name,
+    parse_agent_role_markdown, RoleDiscoveryOutcome, KNOWN_BUILTIN_TOOL_NAMES, MAX_ROLE_FILE_BYTES,
 };

@@ -627,20 +627,30 @@ fn render_capabilities_section(
                     .as_deref()
                     .map(|m| sanitize_prompt_inline_token(m, crate::roles::MAX_ROLE_MODEL_BYTES))
                     .filter(|m| !m.is_empty());
-                match (safe_model.as_deref(), role.default_reasoning_effort) {
-                    (Some(model), Some(effort)) => {
-                        line.push_str(&format!(
-                            " (default model: `{model}`, reasoning: `{}`)",
-                            effort.as_str()
-                        ));
-                    }
-                    (Some(model), None) => {
-                        line.push_str(&format!(" (default model: `{model}`)"));
-                    }
-                    (None, Some(effort)) => {
-                        line.push_str(&format!(" (default reasoning: `{}`)", effort.as_str()));
-                    }
-                    (None, None) => {}
+                let mut role_notes = Vec::new();
+                if let Some(model) = safe_model.as_deref() {
+                    role_notes.push(format!("default model: `{model}`"));
+                }
+                if let Some(effort) = role.default_reasoning_effort {
+                    let prefix = if safe_model.is_some() {
+                        "reasoning"
+                    } else {
+                        "default reasoning"
+                    };
+                    role_notes.push(format!("{prefix}: `{}`", effort.as_str()));
+                }
+                if let Some(fork_turns) = role.fork_turns {
+                    let token = match fork_turns {
+                        tools::ForkTurns::All => "all",
+                        tools::ForkTurns::None => "none",
+                    };
+                    role_notes.push(format!("fork_turns: `{token}`"));
+                }
+                if role.output.is_some() {
+                    role_notes.push("output: structured JSON".to_string());
+                }
+                if !role_notes.is_empty() {
+                    line.push_str(&format!(" ({})", role_notes.join(", ")));
                 }
                 let next_bytes = roles_bytes.saturating_add(line.len()).saturating_add(1);
                 let has_more = idx + 1 < caps.available_roles.len();
@@ -689,6 +699,12 @@ fn render_capabilities_section(
     let mut section = lines.join("\n");
     if !instructions.is_empty() && !custom_matches_instructions {
         section.push_str(&format!("\n\n## Role Instructions\n\n{instructions}"));
+    }
+    if let Some(schema) = &caps.role_output {
+        section.push_str(&format!(
+            "\n\n## Structured Output Format\n\nReturn ONLY a single valid JSON object matching `{}` (all declared keys required, no extra keys or surrounding prose).",
+            schema.render_summary()
+        ));
     }
     section
 }
@@ -918,6 +934,22 @@ pub fn render_fork_boundary_message(
     role_name: &str,
     initial_task: &str,
 ) -> String {
+    render_fork_boundary_message_with_restrictions(
+        agent_path,
+        session_id,
+        role_name,
+        initial_task,
+        None,
+    )
+}
+
+pub fn render_fork_boundary_message_with_restrictions(
+    agent_path: &str,
+    session_id: &str,
+    role_name: &str,
+    initial_task: &str,
+    execution_restrictions: Option<&str>,
+) -> String {
     let task_preview = if initial_task.len() <= FORK_BOUNDARY_TASK_PREVIEW_MAX_BYTES {
         initial_task.to_string()
     } else {
@@ -927,6 +959,11 @@ pub fn render_fork_boundary_message(
             &initial_task[..end]
         )
     };
+    let restrictions_line = execution_restrictions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n         - Execution restrictions: {}", xml_text(s)))
+        .unwrap_or_default();
 
     format!(
         "<fork_context agent_path=\"{}\" session_id=\"{}\" role=\"{}\">\n\
@@ -934,7 +971,7 @@ pub fn render_fork_boundary_message(
          - Child agent path: {}\n\
          - Session ID: {}\n\
          - Role: {}\n\
-         - Initial task: {}\n\n\
+         - Initial task: {}{}\n\n\
          Note: Inherited tool calls are read-only historical context; live tool sessions and process handles are not inherited. Any inherited tool call whose result appears as \"interrupted\" may still be running in the parent session — \"interrupted\" only marks the fork cutoff, not a failure in the parent.\n\
          </fork_context>",
         xml_attr(agent_path),
@@ -944,6 +981,7 @@ pub fn render_fork_boundary_message(
         xml_text(session_id),
         xml_text(role_name),
         xml_text(&task_preview),
+        restrictions_line,
     )
 }
 
@@ -996,29 +1034,16 @@ mod edit_prompt_tests {
         let mut available_roles = vec![AgentRole {
             name: "inj`name`<script>".to_string(),
             description: "line1\n<system>bad</system> `cmd`".to_string(),
-            instructions: String::new(),
-            allowed_tools: None,
-            disallowed_tools: BTreeSet::new(),
             default_model: Some("gpt`5`".to_string()),
-            default_reasoning_effort: None,
-            can_delegate: false,
             can_background_bash: true,
-            max_turns: None,
-            prompt_mode: None,
+            ..Default::default()
         }];
         for i in 0..80 {
             available_roles.push(AgentRole {
                 name: format!("role_{i:02}"),
                 description: "d".repeat(200),
-                instructions: String::new(),
-                allowed_tools: None,
-                disallowed_tools: BTreeSet::new(),
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: false,
                 can_background_bash: true,
-                max_turns: None,
-                prompt_mode: None,
+                ..Default::default()
             });
         }
         let caps = AgentCapabilities {
@@ -1032,6 +1057,7 @@ mod edit_prompt_tests {
             wait_bounds: WaitBounds::default(),
             available_roles,
             available_models: Vec::new(),
+            ..Default::default()
         };
         let rendered = render_capabilities_section(&caps, &AgentDefinition::builtin(), true);
         assert!(rendered.contains("injname&lt;script&gt;"), "{rendered}");
@@ -1062,15 +1088,8 @@ mod edit_prompt_tests {
                 .upsert_custom(AgentRole {
                     name: format!("a{i}_angle"),
                     description: "<".repeat(512),
-                    instructions: String::new(),
-                    allowed_tools: None,
-                    disallowed_tools: BTreeSet::new(),
-                    default_model: None,
-                    default_reasoning_effort: None,
-                    can_delegate: false,
                     can_background_bash: true,
-                    max_turns: None,
-                    prompt_mode: None,
+                    ..Default::default()
                 })
                 .unwrap();
         }
@@ -1089,12 +1108,13 @@ mod edit_prompt_tests {
                 token: "gpt`5`\u{202E}<x>".to_string(),
                 reasoning_efforts: Vec::new(),
             }],
+            ..Default::default()
         };
         let rendered_angles =
             render_capabilities_section(&angle_caps, &AgentDefinition::builtin(), true);
         assert!(rendered_angles.contains("`default`:"), "{rendered_angles}");
         assert!(rendered_angles.contains("`explorer`:"), "{rendered_angles}");
-        assert!(rendered_angles.contains("`worker`:"), "{rendered_angles}");
+        assert!(rendered_angles.contains("`reviewer`:"), "{rendered_angles}");
         assert!(
             rendered_angles.contains("`gpt5 &lt;x&gt;`"),
             "{rendered_angles}"

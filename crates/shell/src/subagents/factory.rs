@@ -1641,7 +1641,7 @@ mod tests {
             _task_name: &str,
             _message: String,
             _agent_type: Option<&str>,
-            _fork_turns: ForkTurns,
+            _fork_turns: Option<ForkTurns>,
             _model: Option<&str>,
             _reasoning_effort: Option<&str>,
             _caller_turn_id: Option<&str>,

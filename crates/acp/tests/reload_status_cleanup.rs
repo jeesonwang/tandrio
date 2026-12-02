@@ -125,7 +125,7 @@ async fn first_error_owner_case(flavor: ProtocolFlavor) {
                 name,
                 format!("accepted owner {idx}"),
                 None,
-                tools::ForkTurns::None,
+                Some(tools::ForkTurns::None),
                 None,
                 None,
                 None,

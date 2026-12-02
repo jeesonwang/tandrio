@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::deferred::{
-    deferred_declaration_fingerprint, resolve_registered_tool_name, ReviewedDeclarations,
-    ToolNameResolution,
+    deferred_declaration_fingerprint, resolve_registered_tool_name, strip_matching_quotes,
+    strip_mcp_prefix, ReviewedDeclarations, ToolNameResolution,
 };
 use crate::registry::{RegisteredTool, ToolSnapshot};
 use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
@@ -90,6 +90,22 @@ pub fn resolve_deferred_tool_call(
             ));
         }
         ToolNameResolution::NotFound => {
+            let candidate = strip_matching_quotes(raw_name);
+            let stripped = strip_mcp_prefix(candidate);
+            let disallowed_match = snapshot.registered_or_declared_names().into_iter().find(|n| {
+                !snapshot.scope().allows(n)
+                    && (n == candidate
+                        || n.eq_ignore_ascii_case(candidate)
+                        || stripped.is_some_and(|s| n == s || n.eq_ignore_ascii_case(s)))
+            });
+            if let Some(disallowed_name) = disallowed_match {
+                return Err(bridge_refusal(
+                    InvocationOutcome::Denied,
+                    format!(
+                        "Deferred tool \"{disallowed_name}\" is not allowed in this agent session."
+                    ),
+                ));
+            }
             let remedy = if snapshot.contains("tool_search") {
                 " Run tool_search again to inspect the available tools."
             } else {

@@ -340,7 +340,7 @@ async fn child_live_case(flavor: ProtocolFlavor) {
                 "worker",
                 "IDE_CHILD_EXACT_USER_BODY".into(),
                 None,
-                tools::ForkTurns::None,
+                Some(tools::ForkTurns::None),
                 None,
                 None,
                 None,

@@ -35,7 +35,7 @@ async fn spawn_v2(
             &next_worker_name(),
             prompt,
             None,
-            tools::ForkTurns::None,
+            Some(tools::ForkTurns::None),
             None,
             None,
             None,

@@ -717,6 +717,11 @@ fn match_path_patterns(path: &Path, ignore_case: bool) -> Option<&'static str> {
         {
             return Some(".agents/skills");
         }
+        if component_eq(pair[0], ".agents", ignore_case)
+            && component_eq(pair[1], "agents", ignore_case)
+        {
+            return Some(".agents/agents");
+        }
     }
 
     let file_name = path.file_name().and_then(|os| os.to_str())?;

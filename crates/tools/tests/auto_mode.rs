@@ -291,7 +291,11 @@ fn workspace_edit_fast_path_allows_in_repo_and_escalates_external_writable_roots
         "expected remote OutsideWorkspace, got {remote_outside_outcome:?}"
     );
 
-    for rel_protected in [".git/hooks/pre-commit", ".agents/skills/a/SKILL.md"] {
+    for rel_protected in [
+        ".git/hooks/pre-commit",
+        ".agents/skills/a/SKILL.md",
+        ".agents/agents/reviewer.md",
+    ] {
         let logical = remote_root.join(rel_protected);
         let id = PathIdentity {
             authority: "acp".to_string(),
@@ -353,6 +357,8 @@ fn protected_write_paths_block_persistence_self_mod_all_skill_roots_and_symlink_
         repo.join(".tandrio/skills/a/SKILL.md"),
         repo.join(".agents/skills/a/SKILL.md"),
         home_dir.join(".agents/skills/a/SKILL.md"),
+        repo.join(".agents/agents/reviewer.md"),
+        home_dir.join(".agents/agents/reviewer.md"),
         tandrio_home.join("config.toml"),
         custom_skill_root.join("SKILL.md"),
         repo.join(".mcp.json"),

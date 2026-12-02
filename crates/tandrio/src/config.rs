@@ -3315,6 +3315,7 @@ fn parse_subagents_config(
             can_background_bash,
             max_turns: role_cfg.max_turns,
             prompt_mode,
+            ..Default::default()
         };
         role_catalog
             .register(role)

@@ -2825,7 +2825,7 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
             "nested_child",
             "child must not spawn".into(),
             None,
-            ForkTurns::None,
+            Some(ForkTurns::None),
             None,
             None,
             None,

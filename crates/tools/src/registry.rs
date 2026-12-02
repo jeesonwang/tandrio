@@ -178,12 +178,37 @@ pub enum RegistrationError {
     StaleGeneration { current: u64, attempted: u64 },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolLookupError {
+    /// Tool is visible in declared surface or registered in runtime, but blocked by `ToolScope`.
+    Disallowed { name: String },
+    /// Tool was declared (e.g. inherited MCP/skill), allowed by `ToolScope`, but is absent after refresh.
+    Unavailable { name: String },
+    /// Tool is neither declared nor registered.
+    Unknown { name: String },
+}
+
+impl fmt::Display for ToolLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disallowed { name } => {
+                write!(f, "tool '{name}' is not allowed in this agent session")
+            }
+            Self::Unavailable { name } => {
+                write!(f, "tool '{name}' is currently unavailable in this session")
+            }
+            Self::Unknown { name } => write!(f, "unknown tool: {name}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolSnapshot {
     pub generation: u64,
     tools: BTreeMap<String, RegisteredTool>,
     scope: ToolScope,
     tools_config: ToolsConfig,
+    inherited_declared_names: Option<Arc<BTreeSet<String>>>,
     surface_cache: Arc<OnceLock<ToolSurfacePlan>>,
 }
 
@@ -198,8 +223,24 @@ impl ToolSnapshot {
             tools: self.tools.clone(),
             scope: self.scope.clone(),
             tools_config: config.normalized(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn with_inherited_declared_names(&self, names: Option<BTreeSet<String>>) -> Self {
+        Self {
+            generation: self.generation,
+            tools: self.tools.clone(),
+            scope: self.scope.clone(),
+            tools_config: self.tools_config.clone(),
+            inherited_declared_names: names.map(Arc::new),
+            surface_cache: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub fn inherited_declared_names(&self) -> Option<&BTreeSet<String>> {
+        self.inherited_declared_names.as_deref()
     }
 
     pub fn scope_allowed_tools(&self) -> impl Iterator<Item = (&str, &RegisteredTool)> {
@@ -237,6 +278,15 @@ impl ToolSnapshot {
     }
 
     pub fn hidden_deferred_names(&self) -> BTreeSet<String> {
+        if let Some(declared) = &self.inherited_declared_names {
+            return self
+                .scope_allowed_tools()
+                .filter(|(name, _)| {
+                    !declared.contains(*name) && !matches!(*name, "tool_search" | "tool_call")
+                })
+                .map(|(name, _)| name.to_string())
+                .collect();
+        }
         self.plan_surface().hidden_deferred.clone()
     }
 
@@ -255,6 +305,12 @@ impl ToolSnapshot {
     }
 
     pub fn is_deferred_and_hidden(&self, name: &str) -> bool {
+        if let Some(declared) = &self.inherited_declared_names {
+            return self.scope.allows(name)
+                && self.tools.contains_key(name)
+                && !declared.contains(name)
+                && !matches!(name, "tool_search" | "tool_call");
+        }
         self.plan_surface().hidden_deferred.contains(name)
     }
 
@@ -281,11 +337,53 @@ impl ToolSnapshot {
         self.scope.allows(name) && self.tools.contains_key(name)
     }
 
+    pub fn is_registered_anywhere(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn is_declared_anywhere(&self, name: &str) -> bool {
+        self.inherited_declared_names
+            .as_ref()
+            .is_some_and(|declared| declared.contains(name))
+    }
+
+    pub fn registered_or_declared_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self.tools.keys().cloned().collect();
+        if let Some(declared) = &self.inherited_declared_names {
+            names.extend(declared.iter().cloned());
+        }
+        names
+    }
+
+    pub fn resolve_allowed(&self, name: &str) -> Result<RegisteredTool, ToolLookupError> {
+        let is_registered = self.tools.contains_key(name);
+        let is_declared = self.is_declared_anywhere(name);
+        if !self.scope.allows(name) {
+            if self.inherited_declared_names.is_some() && (is_registered || is_declared) {
+                return Err(ToolLookupError::Disallowed {
+                    name: name.to_string(),
+                });
+            }
+            return Err(ToolLookupError::Unknown {
+                name: name.to_string(),
+            });
+        }
+        match self.tools.get(name) {
+            Some(registered) => Ok(registered.clone()),
+            None if is_declared => Err(ToolLookupError::Unavailable {
+                name: name.to_string(),
+            }),
+            None => Err(ToolLookupError::Unknown {
+                name: name.to_string(),
+            }),
+        }
+    }
+
     pub(crate) fn has_registered(&self, name: &str) -> bool {
         self.tools.contains_key(name)
     }
 
-    pub(crate) fn scope(&self) -> &ToolScope {
+    pub fn scope(&self) -> &ToolScope {
         &self.scope
     }
 
@@ -295,6 +393,7 @@ impl ToolSnapshot {
             tools: self.tools.clone(),
             scope,
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -305,12 +404,12 @@ impl ToolSnapshot {
         name: &str,
         args: serde_json::Value,
     ) -> ToolRunResult {
-        let Some(registered) = self.get(name) else {
-            return ToolRunResult::new(
-                false,
-                format!("unknown tool: {name}"),
-                format!("unknown tool: {name}"),
-            );
+        let registered = match self.resolve_allowed(name) {
+            Ok(registered) => registered,
+            Err(err) => {
+                let message = err.to_string();
+                return ToolRunResult::new(false, message.clone(), message);
+            }
         };
         let tool = Arc::clone(&registered.tool);
         tool.call(ctx, args).await
@@ -336,6 +435,7 @@ impl ToolSnapshot {
             tools,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -357,6 +457,7 @@ impl ToolSnapshot {
             tools,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -369,6 +470,7 @@ impl ToolSnapshot {
             tools,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -411,6 +513,7 @@ impl ToolSnapshot {
             tools: preserved,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -432,6 +535,7 @@ impl ToolSnapshot {
             tools,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         })
     }
@@ -449,6 +553,7 @@ impl ToolSnapshot {
             tools,
             scope: self.scope.clone(),
             tools_config: self.tools_config.clone(),
+            inherited_declared_names: self.inherited_declared_names.clone(),
             surface_cache: Arc::new(OnceLock::new()),
         }
     }

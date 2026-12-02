@@ -208,7 +208,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             task_name: String,
             message: String,
             agent_type: Option<String>,
-            fork_turns: ForkTurns,
+            fork_turns: Option<ForkTurns>,
             model: Option<String>,
             reasoning_effort: Option<String>,
             caller_turn_id: Option<String>,
@@ -269,7 +269,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             task_name: &str,
             message: String,
             agent_type: Option<&str>,
-            fork_turns: ForkTurns,
+            fork_turns: Option<ForkTurns>,
             model: Option<&str>,
             reasoning_effort: Option<&str>,
             caller_turn_id: Option<&str>,
@@ -494,7 +494,31 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     }
     assert_eq!(fake.calls().len(), before);
 
-    // spawn_agent trims optional string fields and defaults omitted fork_turns to All.
+    // Reject any explicit model (including "inherit" or blank) when fork_turns is explicitly "all".
+    for bad_model in ["gpt-5", "inherit", "  ", ""] {
+        let all_with_model = bridge
+            .call(
+                ctx().with_turn_id(Some("turn-7".into())),
+                "spawn_agent",
+                json!({
+                    "task_name": "build",
+                    "message": "run tests",
+                    "fork_turns": "all",
+                    "model": bad_model,
+                }),
+                "c-spawn-all-model",
+            )
+            .await;
+        assert!(
+            !all_with_model.ok,
+            "fork_turns=all with model={bad_model:?} must fail"
+        );
+        assert_eq!(all_with_model.summary, "invalid_arguments", "{bad_model:?}");
+    }
+    assert_eq!(fake.calls().len(), before);
+
+    // spawn_agent trims optional string fields, forwards omitted fork_turns as None,
+    // and preserves trimmed empty model so downstream role resolution can validate.
     let spawn_res = parse_success(
         &bridge
             .call(
@@ -518,8 +542,8 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             task_name: "build".into(),
             message: "run tests".into(),
             agent_type: None,
-            fork_turns: ForkTurns::All,
-            model: None,
+            fork_turns: None,
+            model: Some("".into()),
             reasoning_effort: None,
             caller_turn_id: Some("turn-7".into()),
             caller_call_id: "c-spawn-1".into(),
@@ -548,7 +572,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             task_name: "review".into(),
             message: "inspect".into(),
             agent_type: Some("explorer".into()),
-            fork_turns: ForkTurns::None,
+            fork_turns: Some(ForkTurns::None),
             model: None,
             reasoning_effort: None,
             caller_turn_id: None,
@@ -854,5 +878,38 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
         Err(TransferError::Other(
             "background bash is disabled for this role".into()
         ))
+    );
+
+    // ToolLookupError distinguishes disallowed, unavailable (absent after refresh), and unknown tools.
+    let declared = BTreeSet::from([
+        "read_file".to_string(),
+        "bash".to_string(),
+        "docs__gone".to_string(),
+    ]);
+    let scoped_inherited = ToolBridge::mvp()
+        .with_tool_scope(ToolScope::AllowSet(BTreeSet::from([
+            "read_file".into(),
+            "docs__gone".into(),
+        ])))
+        .with_inherited_declared_names(Some(declared));
+    let snap = scoped_inherited.snapshot();
+    assert!(snap.resolve_allowed("read_file").is_ok());
+    assert_eq!(
+        snap.resolve_allowed("bash").unwrap_err(),
+        tools::ToolLookupError::Disallowed {
+            name: "bash".into()
+        }
+    );
+    assert_eq!(
+        snap.resolve_allowed("docs__gone").unwrap_err(),
+        tools::ToolLookupError::Unavailable {
+            name: "docs__gone".into()
+        }
+    );
+    assert_eq!(
+        snap.resolve_allowed("does_not_exist").unwrap_err(),
+        tools::ToolLookupError::Unknown {
+            name: "does_not_exist".into()
+        }
     );
 }

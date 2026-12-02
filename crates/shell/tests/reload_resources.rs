@@ -681,6 +681,7 @@ async fn reload_command_reloads_agents_md_skills_and_roles_together_while_keepin
             can_background_bash: false,
             max_turns: None,
             prompt_mode: None,
+            ..Default::default()
         })
         .unwrap();
 

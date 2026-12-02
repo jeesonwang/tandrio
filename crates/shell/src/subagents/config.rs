@@ -21,15 +21,9 @@ pub fn default_child_role() -> AgentRole {
     AgentRole {
         name: "default".to_string(),
         description: "Full-capability general coding agent.".to_string(),
-        instructions: String::new(),
-        allowed_tools: None,
-        disallowed_tools: Default::default(),
-        default_model: None,
-        default_reasoning_effort: None,
         can_delegate: true,
         can_background_bash: true,
-        max_turns: None,
-        prompt_mode: None,
+        ..Default::default()
     }
 }
 
@@ -274,6 +268,7 @@ impl PersistedChildConfig {
             can_background_bash: self.can_background_bash,
             max_turns: Some(self.max_turns),
             prompt_mode: parse_prompt_mode(&self.definition.prompt_mode).ok(),
+            ..Default::default()
         }
     }
 }

@@ -599,6 +599,19 @@ impl ToolBridge {
         *registry = registry.with_tools_config(config);
     }
 
+    pub fn set_inherited_declared_names(&self, names: Option<std::collections::BTreeSet<String>>) {
+        let mut registry = self.registry.write().expect("tool registry");
+        *registry = registry.with_inherited_declared_names(names);
+    }
+
+    pub fn with_inherited_declared_names(
+        self,
+        names: Option<std::collections::BTreeSet<String>>,
+    ) -> Self {
+        self.set_inherited_declared_names(names);
+        self
+    }
+
     pub fn reviewed_declarations(&self) -> &ReviewedDeclarations {
         &self.reviewed_declarations
     }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 #[cfg(not(unix))]
@@ -8,10 +8,32 @@ use std::path::{Path, PathBuf};
 use protocol::ThinkingLevel;
 use serde_yaml_ng::{Mapping, Value};
 use skills::{DiscoveryRoots, DiscoverySource, SkillSourceError};
-use tools::{strip_matching_quotes, strip_mcp_prefix};
+use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
 
 use crate::config::PromptMode;
-use crate::roles::{AgentRole, RoleCatalog};
+use crate::roles::{AgentRole, RoleCatalog, RoleOutputFieldType, RoleOutputSchema};
+
+pub const KNOWN_BUILTIN_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "write_file",
+    "edit_file",
+    "bash",
+    "get_task_output",
+    "kill_task",
+    "todo_write",
+    "load_skill",
+    "ask_user",
+    "tool_search",
+    "tool_call",
+    "spawn_agent",
+    "send_agent_message",
+    "interrupt_agent",
+    "list_agents",
+    "wait_agent",
+    "read_mcp_resource",
+];
 
 pub const MAX_ROLE_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_ROLES_PER_DIR: usize = 64;
@@ -50,39 +72,55 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let (frontmatter, body) = split_frontmatter(&normalized)?;
-    let mapping = match frontmatter {
-        Some(yaml) => parse_mapping(path, &yaml)?,
-        None => Mapping::new(),
-    };
+    let frontmatter = frontmatter.ok_or_else(|| {
+        format!(
+            "{}: role file must include YAML frontmatter with required 'name' and 'description'",
+            path.display()
+        )
+    })?;
+    let mapping = parse_mapping(path, &frontmatter)?;
 
-    let explicit_name = optional_string_aliases(&mapping, &["name"])?;
-    let name = match explicit_name {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(format!("{}: role name must not be empty", path.display()));
-            }
-            if trimmed != raw {
-                return Err(format!(
-                    "{}: role name '{}' must not have leading or trailing whitespace",
-                    path.display(),
-                    raw
-                ));
-            }
-            raw
-        }
-        None => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::trim)
-            .filter(|stem| !stem.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| format!("{}: cannot determine role name from path", path.display()))?,
-    };
+    let raw_name = optional_string_aliases(&mapping, &["name"])?.ok_or_else(|| {
+        format!(
+            "{}: missing required frontmatter field 'name'",
+            path.display()
+        )
+    })?;
+    let trimmed_name = raw_name.trim();
+    if trimmed_name.is_empty() {
+        return Err(format!("{}: role name must not be empty", path.display()));
+    }
+    if trimmed_name != raw_name {
+        return Err(format!(
+            "{}: role name '{}' must not have leading or trailing whitespace",
+            path.display(),
+            raw_name
+        ));
+    }
+    let name = raw_name;
     crate::roles::validate_role_name(&name).map_err(|err| format!("{}: {err}", path.display()))?;
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem != name {
+            return Err(format!(
+                "{}: role name '{name}' must match filename stem '{stem}'",
+                path.display()
+            ));
+        }
+    }
 
-    let raw_description = optional_string_aliases(&mapping, &["description"])?.unwrap_or_default();
+    let raw_description = optional_string_aliases(&mapping, &["description"])?.ok_or_else(|| {
+        format!(
+            "{}: role '{name}' is missing required frontmatter field 'description'",
+            path.display()
+        )
+    })?;
     let description = crate::roles::sanitize_role_description(&raw_description);
+    if description.is_empty() {
+        return Err(format!(
+            "{}: role '{name}' description must not be empty",
+            path.display()
+        ));
+    }
     let body_trimmed = body.trim();
     let instructions = if !body_trimmed.is_empty() {
         body_trimmed.to_string()
@@ -114,6 +152,9 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
     let default_reasoning_effort = match optional_string_aliases(
         &mapping,
         &[
+            "thinking-level",
+            "thinking_level",
+            "thinkingLevel",
             "default_reasoning_effort",
             "default-reasoning-effort",
             "defaultReasoningEffort",
@@ -129,7 +170,7 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
             } else {
                 let parsed = ThinkingLevel::parse(trimmed).ok_or_else(|| {
                     format!(
-                        "{}: role '{name}' has invalid default_reasoning_effort '{raw}'",
+                        "{}: role '{name}' has invalid thinking-level / default_reasoning_effort '{raw}'",
                         path.display()
                     )
                 })?;
@@ -138,6 +179,28 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         }
         None => None,
     };
+
+    let fork_turns = match optional_string_aliases(
+        &mapping,
+        &["fork_turns", "fork-turns", "forkTurns"],
+    )? {
+        Some(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "all" => Some(ForkTurns::All),
+                "none" => Some(ForkTurns::None),
+                _ => {
+                    return Err(format!(
+                        "{}: role '{name}' has invalid fork_turns '{raw}'; expected 'all' or 'none'",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+
+    let output = parse_output_schema(path, &name, &mapping)?;
 
     let can_delegate =
         optional_bool_aliases(&mapping, &["can_delegate", "can-delegate", "canDelegate"])?
@@ -184,6 +247,8 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         disallowed_tools,
         default_model,
         default_reasoning_effort,
+        fork_turns,
+        output,
         can_delegate,
         can_background_bash,
         max_turns,
@@ -491,39 +556,88 @@ fn push_role_notice(outcome: &mut RoleDiscoveryOutcome, message: String) {
     outcome.user_notices.push(message);
 }
 
+/// Discover all 6 layers of roles in precedence order:
+/// `built-ins` < `config.toml` < `user ~/.agents/agents` < `user $TANDRIO_HOME/agents` <
+/// `project .agents/agents` < `project .tandrio/agents`.
+///
+/// TOML built-in collisions return `Err` (failing startup), while invalid `.md` files emit
+/// warnings naming the skipped path, role name, and fallback layer without failing startup.
+pub fn discover_roles_with_precedence(
+    toml_roles: &[AgentRole],
+    roots: &DiscoveryRoots,
+) -> Result<(RoleCatalog, RoleDiscoveryOutcome), String> {
+    let mut catalog = RoleCatalog::builtin();
+    for role in toml_roles {
+        catalog.upsert_custom(role.clone())?;
+    }
+    let outcome = discover_custom_roles_local(roots, &mut catalog);
+    Ok((catalog, outcome))
+}
+
+fn candidate_role_name_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<unknown>")
+        .to_string()
+}
+
+fn warn_role_skip(
+    outcome: &mut RoleDiscoveryOutcome,
+    catalog: &RoleCatalog,
+    path: &Path,
+    role_name: &str,
+    reason: &str,
+) {
+    let fallback = catalog
+        .source_label(role_name)
+        .unwrap_or("none (no fallback role loaded)");
+    push_role_notice(
+        outcome,
+        format!(
+            "{}: skipping role '{}' ({reason}); falling back to {}",
+            path.display(),
+            role_name,
+            fallback
+        ),
+    );
+}
+
 fn ingest_role_bytes(
     path: &Path,
     bytes: &[u8],
     catalog: &mut RoleCatalog,
     outcome: &mut RoleDiscoveryOutcome,
 ) {
+    let stem_name = candidate_role_name_from_path(path);
     if bytes.len() > MAX_ROLE_FILE_BYTES {
-        push_role_notice(
+        warn_role_skip(
             outcome,
-            format!(
-                "{}: role file exceeds {MAX_ROLE_FILE_BYTES} bytes",
-                path.display()
-            ),
+            catalog,
+            path,
+            &stem_name,
+            &format!("role file exceeds {MAX_ROLE_FILE_BYTES} bytes"),
         );
         return;
     }
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
-            push_role_notice(
-                outcome,
-                format!("{}: role file is not valid UTF-8", path.display()),
-            );
+            warn_role_skip(outcome, catalog, path, &stem_name, "not valid UTF-8");
             return;
         }
     };
     match parse_agent_role_markdown(path, text) {
         Ok(role) => {
-            if let Err(err) = catalog.upsert_custom(role) {
-                push_role_notice(outcome, format!("{}: {err}", path.display()));
+            let role_name = role.name.clone();
+            if let Err(err) = catalog.upsert_md_override(role, path.display().to_string()) {
+                warn_role_skip(outcome, catalog, path, &role_name, &err);
             }
         }
-        Err(err) => push_role_notice(outcome, err),
+        Err(err) => {
+            warn_role_skip(outcome, catalog, path, &stem_name, &err);
+        }
     }
 }
 
@@ -641,6 +755,125 @@ fn optional_u32_aliases(mapping: &Mapping, aliases: &[&str]) -> Result<Option<u3
     }
 }
 
+fn validate_known_tool_entry(tool: String) -> Result<String, String> {
+    if tool.contains("__") || KNOWN_BUILTIN_TOOL_NAMES.contains(&tool.as_str()) {
+        Ok(tool)
+    } else {
+        Err(format!("unknown built-in tool '{tool}'"))
+    }
+}
+
+fn parse_output_schema(
+    path: &Path,
+    role_name: &str,
+    mapping: &Mapping,
+) -> Result<Option<RoleOutputSchema>, String> {
+    let Some((key, raw_value)) = mapping_get_aliases(mapping, &["output"]) else {
+        return Ok(None);
+    };
+    if matches!(raw_value, Value::Null) {
+        return Ok(None);
+    }
+    let Value::Mapping(obj) = raw_value else {
+        return Err(format!(
+            "{}: role '{role_name}' field '{key}' must be a flat key-value YAML mapping",
+            path.display()
+        ));
+    };
+    if obj.is_empty() {
+        return Err(format!(
+            "{}: role '{role_name}' field '{key}' must declare at least one property",
+            path.display()
+        ));
+    }
+    let mut fields = BTreeMap::new();
+    for (k, v) in obj {
+        let Some(field_name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "{}: role '{role_name}' output keys must be non-empty strings",
+                path.display()
+            ));
+        };
+        if !field_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "{}: role '{role_name}' output field '{field_name}' contains invalid characters",
+                path.display()
+            ));
+        }
+        let field_type = match v {
+            Value::String(spec) => {
+                let trimmed = spec.trim();
+                if trimmed.contains('|') {
+                    let mut variants = Vec::new();
+                    for part in trimmed.split('|') {
+                        let variant = part.trim();
+                        if variant.is_empty() {
+                            return Err(format!(
+                                "{}: role '{role_name}' output enum field '{field_name}' has an empty variant",
+                                path.display()
+                            ));
+                        }
+                        if !variants.iter().any(|existing| existing == variant) {
+                            variants.push(variant.to_string());
+                        }
+                    }
+                    if variants.len() < 2 {
+                        return Err(format!(
+                            "{}: role '{role_name}' output enum field '{field_name}' must have at least 2 distinct variants",
+                            path.display()
+                        ));
+                    }
+                    RoleOutputFieldType::Enum(variants)
+                } else {
+                    match trimmed {
+                        "string" => RoleOutputFieldType::String,
+                        "number" => RoleOutputFieldType::Number,
+                        "boolean" => RoleOutputFieldType::Boolean,
+                        _ => {
+                            return Err(format!(
+                                "{}: role '{role_name}' output field '{field_name}' has unsupported type '{trimmed}' (expected string, number, boolean, or a | b union)",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Value::Sequence(items) => {
+                let mut variants = Vec::new();
+                for item in items {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(format!(
+                            "{}: role '{role_name}' output enum field '{field_name}' variants must be non-empty strings",
+                            path.display()
+                        ));
+                    };
+                    if !variants.iter().any(|existing| existing == s) {
+                        variants.push(s.to_string());
+                    }
+                }
+                if variants.len() < 2 {
+                    return Err(format!(
+                        "{}: role '{role_name}' output enum field '{field_name}' must have at least 2 distinct variants",
+                        path.display()
+                    ));
+                }
+                RoleOutputFieldType::Enum(variants)
+            }
+            _ => {
+                return Err(format!(
+                    "{}: role '{role_name}' output field '{field_name}' must be a primitive type or string enum (nested objects are not supported)",
+                    path.display()
+                ));
+            }
+        };
+        fields.insert(field_name.to_string(), field_type);
+    }
+    Ok(Some(RoleOutputSchema { fields }))
+}
+
 fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<String>>, String> {
     match mapping_get_aliases(mapping, aliases) {
         None | Some((_, Value::Null)) => Ok(None),
@@ -650,7 +883,7 @@ fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<
                 let Some(raw) = item.as_str() else {
                     return Err(format!("field '{key}' entries must be strings"));
                 };
-                out.push(normalize_role_tool_name(raw)?);
+                out.push(validate_known_tool_entry(normalize_role_tool_name(raw)?)?);
             }
             Ok(Some(out))
         }
@@ -660,7 +893,7 @@ fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<
                 return Ok(Some(out));
             }
             for part in raw.split(',') {
-                out.push(normalize_role_tool_name(part)?);
+                out.push(validate_known_tool_entry(normalize_role_tool_name(part)?)?);
             }
             Ok(Some(out))
         }
@@ -715,14 +948,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_markdown_supports_aliases_mcp_prefix_inherit_lenient_color_and_body() {
+    fn parse_markdown_supports_aliases_mcp_prefix_inherit_lenient_color_thinking_fork_output_and_body(
+    ) {
         let md = "---\n\
             name: reviewer\n\
             description: Audits changes\n\
             tools:\n  - read_file\n  - mcp__github__get_issue\n\
             disallowed-tools: bash, mcp__fs__rm\n\
             model: inherit\n\
-            effort: high\n\
+            thinking-level: xhigh\n\
+            fork_turns: none\n\
+            output:\n  verdict: pass | fail\n  notes: string\n  score: number\n  verified: boolean\n\
             max-turns: 7\n\
             prompt-mode: full\n\
             color: electric-octarine\n\
@@ -744,7 +980,22 @@ mod tests {
             BTreeSet::from(["bash".to_string(), "fs__rm".to_string()])
         );
         assert_eq!(role.default_model, None);
-        assert_eq!(role.default_reasoning_effort, Some(ThinkingLevel::High));
+        assert_eq!(role.default_reasoning_effort, Some(ThinkingLevel::Xhigh));
+        assert_eq!(role.fork_turns, Some(ForkTurns::None));
+        let schema = role.output.as_ref().expect("output schema");
+        assert_eq!(
+            schema.fields.get("verdict"),
+            Some(&RoleOutputFieldType::Enum(vec![
+                "pass".to_string(),
+                "fail".to_string()
+            ]))
+        );
+        assert_eq!(schema.fields.get("notes"), Some(&RoleOutputFieldType::String));
+        assert_eq!(schema.fields.get("score"), Some(&RoleOutputFieldType::Number));
+        assert_eq!(
+            schema.fields.get("verified"),
+            Some(&RoleOutputFieldType::Boolean)
+        );
         assert!(!role.can_delegate);
         assert!(!role.can_background_bash);
         assert_eq!(role.max_turns, Some(7));
@@ -752,9 +1003,38 @@ mod tests {
     }
 
     #[test]
+    fn parse_markdown_requires_name_matching_stem_description_and_valid_tools() {
+        assert!(parse_agent_role_markdown(
+            Path::new("/tmp/custom.md"),
+            "---\ndescription: missing name\n---\nbody"
+        )
+        .is_err());
+        assert!(parse_agent_role_markdown(
+            Path::new("/tmp/custom.md"),
+            "---\nname: other\ndescription: stem mismatch\n---\nbody"
+        )
+        .is_err());
+        assert!(parse_agent_role_markdown(
+            Path::new("/tmp/custom.md"),
+            "---\nname: custom\ndescription: \"   \"\n---\nbody"
+        )
+        .is_err());
+        assert!(parse_agent_role_markdown(
+            Path::new("/tmp/custom.md"),
+            "---\nname: custom\ndescription: bad tool\ntools: [nonexistent_builtin]\n---\nbody"
+        )
+        .is_err());
+        assert!(parse_agent_role_markdown(
+            Path::new("/tmp/custom.md"),
+            "---\nname: custom\ndescription: bad nested output\noutput:\n  nested:\n    a: string\n---\nbody"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn upsert_custom_rejects_builtin_override() {
         let mut catalog = RoleCatalog::builtin();
-        for builtin in ["default", "explorer", "worker"] {
+        for builtin in ["default", "explorer", "reviewer"] {
             let err = catalog
                 .upsert_custom(AgentRole {
                     name: builtin.to_string(),
@@ -767,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn local_discovery_orders_home_user_and_project_layers_and_skips_builtin_overrides() {
+    fn local_discovery_orders_six_layers_allows_md_builtin_overrides_and_warns_fallback_on_skip() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let user_dir = home.join(".tandrio");
@@ -781,27 +1061,34 @@ mod tests {
 
         fs::write(
             home.join(".agents").join("agents").join("custom.md"),
-            "---\ndescription: from home\n---\nhome prompt",
+            "---\nname: custom\ndescription: from home\n---\nhome prompt",
         )
         .unwrap();
         fs::write(
             user_dir.join("agents").join("custom.md"),
-            "---\ndescription: from user\n---\nuser prompt",
+            "---\nname: custom\ndescription: from user\n---\nuser prompt",
         )
         .unwrap();
         fs::write(
             repo.join(".agents").join("agents").join("custom.md"),
-            "---\ndescription: from repo\n---\nrepo prompt",
+            "---\nname: custom\ndescription: from repo\n---\nrepo prompt",
         )
         .unwrap();
         fs::write(
             pkg.join(".tandrio").join("agents").join("custom.md"),
-            "---\ndescription: from cwd tandrio\n---\ncwd prompt",
+            "---\nname: custom\ndescription: from cwd tandrio\n---\ncwd prompt",
         )
         .unwrap();
+        // Valid project .tandrio/agents/explorer.md overrides built-in explorer.
         fs::write(
             pkg.join(".tandrio").join("agents").join("explorer.md"),
-            "---\ndescription: override builtin\n---\nignored",
+            "---\nname: explorer\ndescription: project explorer override\ntools: [read_file]\n---\nfast scan",
+        )
+        .unwrap();
+        // Invalid higher-layer default.md warns with path, role name, and fallback ("built-in") and skips.
+        fs::write(
+            pkg.join(".tandrio").join("agents").join("default.md"),
+            "---\nname: default\ndescription: invalid\ntools: [unknown_tool_xyz]\n---\nbad",
         )
         .unwrap();
 
@@ -812,18 +1099,25 @@ mod tests {
             home: Some(home),
             config_dir: None,
         };
-        let mut catalog = RoleCatalog::builtin();
-        let outcome = discover_custom_roles_local(&roots, &mut catalog);
+        let toml_custom = AgentRole {
+            name: "toml_only".into(),
+            description: "from toml".into(),
+            ..Default::default()
+        };
+        let (catalog, outcome) = discover_roles_with_precedence(&[toml_custom], &roots).unwrap();
         assert!(!outcome.had_io_error);
-        assert_eq!(outcome.diagnostics.len(), 1);
+        assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+        assert!(outcome.diagnostics[0].contains("default.md"));
+        assert!(outcome.diagnostics[0].contains("default"));
         assert!(outcome.diagnostics[0].contains("built-in"));
         let custom = catalog.get("custom").unwrap();
         assert_eq!(custom.description, "from cwd tandrio");
         assert_eq!(custom.instructions, "cwd prompt");
         assert_eq!(
             catalog.get("explorer").unwrap().description,
-            "Read-only codebase exploration agent."
+            "project explorer override"
         );
+        assert!(catalog.get("toml_only").is_some());
     }
 
     #[tokio::test]
@@ -846,7 +1140,8 @@ mod tests {
         );
         source.files.insert(
             md_path,
-            b"---\ndescription: Remote helper\nmax_turns: 4\n---\nRun remotely.".to_vec(),
+            b"---\nname: remote_helper\ndescription: Remote helper\nmax_turns: 4\n---\nRun remotely."
+                .to_vec(),
         );
         let roots = DiscoveryRoots {
             cwd: remote_cwd,
@@ -878,7 +1173,7 @@ mod tests {
 
         // 1. Oversized file is diagnosed and skipped.
         let big_body = format!(
-            "---\ndescription: big\n---\n{}",
+            "---\nname: too_big\ndescription: big\n---\n{}",
             "x".repeat(MAX_ROLE_FILE_BYTES + 32)
         );
         fs::write(dir.join("too_big.md"), big_body).unwrap();
@@ -886,13 +1181,13 @@ mod tests {
         // 2. Multi-line description collapses to a single line and disallowed bash disables background bash.
         fs::write(
             dir.join("multiline.md"),
-            "---\ndescription: |\n  line one\n  line two\ndisallowed_tools:\n  - bash\n---\nbody",
+            "---\nname: multiline\ndescription: |\n  line one\n  line two\ndisallowed_tools:\n  - bash\n---\nbody",
         )
         .unwrap();
 
         // 3. Symlink escaping trust root is rejected.
         let outside = tmp.path().join("outside.md");
-        fs::write(&outside, "---\ndescription: outside\n---\nescaped").unwrap();
+        fs::write(&outside, "---\nname: escaped\ndescription: outside\n---\nescaped").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, dir.join("escaped.md")).unwrap();
 
@@ -924,7 +1219,7 @@ mod tests {
         for i in 0..70 {
             fs::write(
                 cap_dir.join(format!("role_{i:02}.md")),
-                format!("---\ndescription: r{i}\n---\nprompt {i}"),
+                format!("---\nname: role_{i:02}\ndescription: r{i}\n---\nprompt {i}"),
             )
             .unwrap();
         }
@@ -950,16 +1245,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".tandrio/agents");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("root.md"), "---\ndescription: reserved\n---\nbody").unwrap();
+        fs::write(
+            dir.join("root.md"),
+            "---\nname: root\ndescription: reserved\n---\nbody",
+        )
+        .unwrap();
         fs::write(
             dir.join("bad_model.md"),
-            "---\ndescription: ok\nmodel: \"gpt`evil`\"\n---\nbody",
+            "---\nname: bad_model\ndescription: ok\nmodel: \"gpt`evil`\"\n---\nbody",
         )
         .unwrap();
         fs::write(
             dir.join("long_model.md"),
             format!(
-                "---\ndescription: ok\nmodel: {}\n---\nbody",
+                "---\nname: long_model\ndescription: ok\nmodel: {}\n---\nbody",
                 "a".repeat(300)
             ),
         )
