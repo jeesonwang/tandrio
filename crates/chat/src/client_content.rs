@@ -210,6 +210,15 @@ impl ClientContentStore {
         self.load_sync(reference)
     }
 
+    /// Synchronously load staged JSON content blocks after checking sidecar size/hash.
+    pub fn load_blocks_sync(&self, reference: &StoredContentRef) -> ChatResult<Vec<Value>> {
+        const MAX_SYNC_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+        if reference.bytes > MAX_SYNC_BLOCK_BYTES {
+            return Err(damaged());
+        }
+        self.load_sync(reference)
+    }
+
     /// Reserve byte copies before reading, then node allocations before decoding.
     /// The caller retains these guards until its display writes are confirmed.
     pub async fn load_budgeted(

@@ -188,6 +188,7 @@ pub struct WritePathGuard {
     writable_roots: Vec<PathBuf>,
     enforce_workspace_boundary: bool,
     approved_target: Option<PathBuf>,
+    approved_remote_identity: Option<crate::PathIdentity>,
     create_only: bool,
 }
 
@@ -272,6 +273,7 @@ impl WritePathGuard {
             writable_roots: session.writable_roots.clone(),
             enforce_workspace_boundary: session.enforce_workspace_boundary,
             approved_target: None,
+            approved_remote_identity: None,
             create_only: false,
         }
     }
@@ -279,6 +281,12 @@ impl WritePathGuard {
     /// Bind a call to the directory entry selected before permission was requested.
     pub fn with_approved_target(mut self, target: PathBuf) -> Self {
         self.approved_target = Some(target);
+        self
+    }
+
+    /// Bind a remote call to the resolved `PathIdentity` inspected before permission was granted.
+    pub fn with_approved_remote_identity(mut self, identity: crate::PathIdentity) -> Self {
+        self.approved_remote_identity = Some(identity);
         self
     }
 
@@ -294,6 +302,10 @@ impl WritePathGuard {
 
     pub(crate) fn approved_target(&self) -> Option<&Path> {
         self.approved_target.as_deref()
+    }
+
+    pub(crate) fn approved_remote_identity(&self) -> Option<&crate::PathIdentity> {
+        self.approved_remote_identity.as_ref()
     }
 
     pub fn target_identity(&self, path: &Path) -> Result<PathBuf, String> {

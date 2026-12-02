@@ -326,6 +326,11 @@ pub(crate) enum ChatCommand {
     PushAutoTitleIfUnset {
         title: String,
         expected_meta_count: usize,
+        expected_history_epoch: u64,
         reply: oneshot::Sender<ChatResult<bool>>,
+    },
+    AutoTitleContext {
+        max_messages: usize,
+        reply: oneshot::Sender<ChatResult<Option<crate::AutoTitleContext>>>,
     },
 }

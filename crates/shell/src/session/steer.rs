@@ -147,6 +147,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
         }
         let attached = attach_for_turn(ctx, cancel, &item.text).await;
         emit_attach_skip_notices(&ctx.events, &attached.skips);
+        let user_authored_text = Some(item.text.clone());
         let mut content = item.text;
         if !attached.blocks.is_empty() {
             content.push_str("\n\n");
@@ -162,7 +163,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
                 skill_invocation: None,
                 created_at: None,
                 interjection: true,
-                user_authored_text: None,
+                user_authored_text,
             }),
         ];
         match ctx

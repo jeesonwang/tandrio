@@ -970,6 +970,7 @@ pub(crate) async fn run(
             ChatCommand::PushAutoTitleIfUnset {
                 title,
                 expected_meta_count,
+                expected_history_epoch,
                 reply,
             } => {
                 let _ = reply.send(
@@ -981,6 +982,8 @@ pub(crate) async fn run(
                         &rewind_pause,
                         title,
                         expected_meta_count,
+                        expected_history_epoch,
+                        history_epoch,
                     )
                     .await,
                 );
@@ -1247,6 +1250,15 @@ pub(crate) async fn run(
                 let _ = reply.send(snapshot(&failed, || {
                     boundary.applicable_indexes(&items, history_epoch)
                 }));
+            }
+            ChatCommand::AutoTitleContext {
+                max_messages,
+                reply,
+            } => {
+                let result = snapshot(&failed, || {
+                    collect_auto_title_context(&items, &boundary, history_epoch, max_messages)
+                });
+                let _ = reply.send(result);
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || ()).and_then(|()| items.snapshot()));
@@ -2103,6 +2115,89 @@ async fn push(
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
 }
 
+fn collect_auto_title_context(
+    items: &HistoryItems,
+    boundary: &crate::model_context::ModelContextBoundary,
+    history_epoch: u64,
+    max_messages: usize,
+) -> Option<crate::AutoTitleContext> {
+    let mut meta_count = 0usize;
+    let mut has_blocking_meta = false;
+    for item in items.iter() {
+        if let ConversationItem::SessionMeta(meta) = item {
+            meta_count += 1;
+            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                has_blocking_meta = true;
+            }
+        }
+    }
+    if has_blocking_meta || max_messages == 0 {
+        return None;
+    }
+    let excluded = boundary.applicable_indexes(items, history_epoch);
+    let mut skipping = false;
+    let mut recent = std::collections::VecDeque::with_capacity(max_messages);
+    for item in items.iter() {
+        match item {
+            ConversationItem::User(user) => {
+                skipping = user
+                    .prompt_index
+                    .is_some_and(|index| excluded.contains(&index));
+                if skipping || item.is_environment_context() {
+                    continue;
+                }
+                let content = if user.skill_invocation.is_some()
+                    || user.user_authored_text.is_some()
+                    || user.client_message.is_some()
+                {
+                    String::new()
+                } else {
+                    user.content.clone()
+                };
+                if recent.len() == max_messages {
+                    recent.pop_front();
+                }
+                recent.push_back(ConversationItem::User(protocol::UserItem {
+                    content,
+                    images: Vec::new(),
+                    prompt_index: user.prompt_index,
+                    skill_invocation: user.skill_invocation.clone(),
+                    created_at: None,
+                    interjection: user.interjection,
+                    client_message: user.client_message.clone(),
+                    user_authored_text: user.user_authored_text.clone(),
+                }));
+            }
+            ConversationItem::Assistant(assistant) => {
+                if skipping || assistant.content.trim().is_empty() {
+                    continue;
+                }
+                if recent.len() == max_messages {
+                    recent.pop_front();
+                }
+                recent.push_back(ConversationItem::Assistant(protocol::AssistantItem {
+                    content: assistant.content.clone(),
+                    tool_calls: Vec::new(),
+                    created_at: None,
+                    display: None,
+                    phase: assistant.phase,
+                    responses_tool_ids_paired: None,
+                }));
+            }
+            _ => {}
+        }
+    }
+    if recent.is_empty() {
+        return None;
+    }
+    Some(crate::AutoTitleContext {
+        history_epoch,
+        meta_count,
+        dialog_items: recent.into_iter().collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn push_auto_title_if_unset(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
@@ -2111,12 +2206,14 @@ async fn push_auto_title_if_unset(
     rewind_pause: &Option<RewindPause>,
     title: String,
     expected_meta_count: usize,
+    expected_history_epoch: u64,
+    history_epoch: u64,
 ) -> ChatResult<bool> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    if title.trim().is_empty() {
+    if title.trim().is_empty() || history_epoch != expected_history_epoch {
         return Ok(false);
     }
     let mut meta_count = 0usize;

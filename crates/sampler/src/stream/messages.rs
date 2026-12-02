@@ -437,6 +437,29 @@ impl MessagesAccumulator {
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let map_bytes = |map: &HashMap<u32, String>| -> usize {
+            map.values().map(String::len).sum::<usize>()
+        };
+        let tools_bytes: usize = self
+            .tools
+            .iter()
+            .map(|t| {
+                t.id.len()
+                    .saturating_add(t.name.len())
+                    .saturating_add(t.arguments.len())
+            })
+            .sum();
+        self.content
+            .len()
+            .saturating_add(self.provider_state_bytes)
+            .saturating_add(map_bytes(&self.text_blocks))
+            .saturating_add(map_bytes(&self.thinking))
+            .saturating_add(map_bytes(&self.signatures))
+            .saturating_add(map_bytes(&self.redacted))
+            .saturating_add(tools_bytes)
+    }
 }
 
 fn redacted_thinking_json(data: &str) -> String {

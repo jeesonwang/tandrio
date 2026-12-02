@@ -727,3 +727,194 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         );
     }
 }
+
+#[tokio::test]
+async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
+    let client = shared_sampling_client();
+    let cancel = CancellationToken::new();
+
+    for status_line in [
+        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 4096\r\n\r\n{\"error\":",
+        "HTTP/1.1 403 Forbidden\r\ncontent-length: 4096\r\n\r\n{\"error\":",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+            stream.write_all(status_line.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = (&mut hold_rx).await;
+        });
+
+        let expected_status = if status_line.contains("401") { 401 } else { 403 };
+        let scope = derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "small-model",
+            &format!("http://{addr}"),
+        )
+        .unwrap();
+        let cfg = SamplerConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some("isolated-secret-key".into()),
+            model: "small-model".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: vec![],
+            query_params: vec![],
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
+            auto_compact_threshold_percent: 80,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: true,
+            include_stream_options: false,
+            accepts_images: false,
+            generation: 1,
+            provider_scope: scope,
+        };
+        let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+        let err = complete_once(
+            &client,
+            &cfg,
+            &req,
+            64,
+            Duration::from_millis(80),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        let _ = hold_tx.send(());
+        let _ = server.await;
+        match err {
+            OneShotSamplingError::Sampling(SamplingError::Auth { status, .. }) => {
+                assert_eq!(status, expected_status);
+            }
+            other => panic!("expected Auth({expected_status}), got {other:?}"),
+        }
+    }
+}
+
+struct SlowRecheckSource {
+    authority: SamplingAuthority,
+    config: SamplerConfig,
+    delay: Duration,
+}
+
+impl SamplingAccess for SlowRecheckSource {
+    fn owner(&self) -> SamplingOwner {
+        self.authority.owner()
+    }
+
+    fn begin_turn(&self, scope: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+        if &self.config.provider_scope != scope {
+            return Err(SamplingAccessError::ScopeMismatch);
+        }
+        self.authority.issue(1, self.config.clone())
+    }
+
+    fn is_current(&self, _permit: &SamplingPermit) -> bool {
+        std::thread::sleep(self.delay);
+        true
+    }
+}
+
+#[tokio::test]
+async fn slow_is_current_respects_call_deadline_and_does_not_issue_http() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let source = Arc::new(SlowRecheckSource {
+        authority: SamplingAuthority::new(),
+        config: cfg.clone(),
+        delay: Duration::from_millis(400),
+    });
+    let budget = ContentBudget::new(64, 64 * 1024);
+    let sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        source,
+        Some(Arc::clone(&budget)),
+    );
+    let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let payload = RequestBuilder::adopt(req, Some(&budget))
+        .unwrap()
+        .freeze();
+
+    let started = Instant::now();
+    let cancel = CancellationToken::new();
+    let err = sampler
+        .complete_once_with_permit(&permit, payload, 64, Duration::from_millis(80), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, OneShotSamplingError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "slow blocking recheck must not overshoot timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cumulative_sse_events_exceeding_content_budget_abort_stream() {
+    let server = MockServer::start().await;
+    let mut sse_body = String::new();
+    let chunk_text = "a".repeat(80);
+    for _ in 0..25 {
+        sse_body.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{chunk_text}\"}}}}]}}\n\n"
+        ));
+    }
+    sse_body.push_str("data: [DONE]\n\n");
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let source = Source::new(cfg.clone());
+    // 1024-byte budget allows the tiny initial request and individual SSE events (~130 bytes each),
+    // but 25 cumulative 80-byte text chunks (= 2000 bytes retained) MUST exceed the budget.
+    let budget = ContentBudget::new(32, 1024);
+    let sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        source,
+        Some(Arc::clone(&budget)),
+    );
+    let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let payload = RequestBuilder::adopt(req, Some(&budget))
+        .unwrap()
+        .freeze();
+    let cancel = CancellationToken::new();
+    let err = sampler
+        .complete_once_with_permit(&permit, payload, 128, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap_err();
+    match err {
+        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. }) => {}
+        other => panic!("expected BudgetExceeded, got {other:?}"),
+    }
+    assert_eq!(budget.snapshot().bytes, 0);
+}

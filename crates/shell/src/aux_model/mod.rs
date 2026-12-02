@@ -19,7 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::{sampler_config_from_route, RouteSnapshot};
 
-pub use approval::{classify_approval, ApprovalVerdict, ClassifierStage, PendingApprovalContext};
+pub use approval::{
+    classify_approval, classify_approval_for_session, ApprovalVerdict, ClassifierStage,
+    PendingApprovalContext,
+};
 pub use difficulty::{classify_difficulty, DifficultyLevel};
 pub use title::generate_session_title;
 
@@ -502,12 +505,64 @@ fn map_one_shot_error(err: OneShotSamplingError) -> AuxLlmError {
     }
 }
 
-pub(crate) fn extract_user_text_source(user: &UserItem) -> Option<String> {
-    extract_user_text_parts(
-        &user.content,
-        user.skill_invocation.as_ref(),
-        user.user_authored_text.as_deref(),
-    )
+pub(crate) fn extract_user_text_source_with_store(
+    user: &UserItem,
+    client_store: Option<&chat::ClientContentStore>,
+) -> Option<String> {
+    if let Some(skill) = &user.skill_invocation {
+        return extract_skill_user_text(skill);
+    }
+    if let Some(authored) = &user.user_authored_text {
+        if !authored.trim().is_empty() {
+            return Some(authored.clone());
+        }
+        return None;
+    }
+    if let Some(meta) = &user.client_message {
+        // Legacy ACP items have `client_message: Some` and `user_authored_text: None`.
+        // Their `content` field mixes user text with embedded resources; never fall back to it.
+        let blocks = client_store?.load_blocks_sync(&meta.content_ref).ok()?;
+        return extract_user_text_from_client_blocks(&blocks);
+    }
+    if !user.content.trim().is_empty() {
+        return Some(user.content.clone());
+    }
+    None
+}
+
+fn extract_skill_user_text(skill: &protocol::SkillInvocationDisplay) -> Option<String> {
+    let orig = skill.original_input.trim();
+    let name = skill.name.trim();
+    if !orig.is_empty() {
+        if !name.is_empty() && !orig.contains(name) {
+            return Some(format!("[skill: {name}] {orig}"));
+        }
+        return Some(skill.original_input.clone());
+    }
+    if !name.is_empty() {
+        return Some(format!("/{name}"));
+    }
+    None
+}
+
+fn extract_user_text_from_client_blocks(blocks: &[serde_json::Value]) -> Option<String> {
+    let mut text = String::new();
+    for block in blocks {
+        if block.get("type").and_then(serde_json::Value::as_str) != Some("text") {
+            continue;
+        }
+        let Some(chunk) = block.get("text").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !chunk.is_empty() {
+            text.push_str(chunk);
+            text.push('\n');
+        }
+    }
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    (!text.trim().is_empty()).then_some(text)
 }
 
 pub(crate) fn extract_user_text_parts(
@@ -516,18 +571,7 @@ pub(crate) fn extract_user_text_parts(
     user_authored_text: Option<&str>,
 ) -> Option<String> {
     if let Some(skill) = skill_invocation {
-        let orig = skill.original_input.trim();
-        let name = skill.name.trim();
-        if !orig.is_empty() {
-            if !name.is_empty() && !orig.contains(name) {
-                return Some(format!("[skill: {name}] {orig}"));
-            }
-            return Some(skill.original_input.clone());
-        }
-        if !name.is_empty() {
-            return Some(format!("/{name}"));
-        }
-        return None;
+        return extract_skill_user_text(skill);
     }
     if let Some(authored) = user_authored_text {
         if !authored.trim().is_empty() {

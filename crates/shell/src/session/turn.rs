@@ -667,9 +667,10 @@ async fn resolve_turn_thinking_override(
             return Err(TurnOutcome::Cancelled);
         }
         items.and_then(|snap| {
+            let client_store = chat::ClientContentStore::open(&ctx.chat.path()).ok();
             snap.iter().rev().find_map(|item| match item {
                 ConversationItem::User(u) if u.prompt_index == Some(idx) => {
-                    crate::aux_model::extract_user_text_source(u)
+                    crate::aux_model::extract_user_text_source_with_store(u, client_store.as_ref())
                 }
                 _ => None,
             })
@@ -734,34 +735,33 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     ) {
         return;
     }
-    let Ok(snapshot) = ctx.chat.items().await else {
+    let Ok(Some(title_ctx)) = ctx.chat.auto_title_context(40).await else {
         return;
     };
-    let mut meta_count = 0usize;
-    let mut has_blocking_meta = false;
-    for item in snapshot.iter() {
-        if let ConversationItem::SessionMeta(meta) = item {
-            meta_count += 1;
-            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                has_blocking_meta = true;
-            }
-        }
-    }
-    if has_blocking_meta
-        || crate::aux_model::title::build_title_conversation_excerpt(&snapshot).is_none()
-    {
+    let Some(excerpt) = crate::aux_model::title::build_title_conversation_excerpt_for_session(
+        &title_ctx.dialog_items,
+        Some(&ctx.chat.path()),
+    ) else {
         return;
-    }
-    let owned_items: Vec<ConversationItem> = snapshot.to_vec();
-    drop(snapshot);
+    };
+    let meta_count = title_ctx.meta_count;
+    let history_epoch = title_ctx.history_epoch;
+    drop(title_ctx);
     let aux = Arc::clone(&ctx.aux_model);
     let chat = ctx.chat.clone();
     let cancel = CancellationToken::new();
     tokio::spawn(async move {
-        if let Some(title) =
-            crate::aux_model::generate_session_title(&aux, &owned_items, &cancel).await
+        if let Some(title) = crate::aux_model::title::generate_session_title_from_excerpt(
+            &aux,
+            &excerpt,
+            crate::aux_model::title::DEFAULT_TITLE_TIMEOUT,
+            &cancel,
+        )
+        .await
         {
-            let _ = chat.push_auto_title_if_unset(title, meta_count).await;
+            let _ = chat
+                .push_auto_title_if_unset(title, meta_count, history_epoch)
+                .await;
         }
         notify_auto_title_done(&chat.path());
     });

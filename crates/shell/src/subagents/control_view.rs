@@ -181,6 +181,10 @@ impl AgentControl for AgentControlView {
         self.manager.read_transcript(resolved.as_str())
     }
 
+    fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
+        self.manager.role_default_model(agent_type)
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         self.manager.list_tree_tasks().await
     }

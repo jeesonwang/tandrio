@@ -118,19 +118,35 @@ impl OneShotSampler {
                 SamplingAccessError::ScopeMismatch,
             ));
         }
-        if !guarded.source.is_current(permit) {
+        if cancel.is_cancelled() {
+            return Err(OneShotSamplingError::Cancelled);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let source = Arc::clone(&guarded.source);
+        let permit_probe = permit.clone_for_revalidation();
+        let recheck = tokio::task::spawn_blocking(move || source.is_current(&permit_probe));
+        let current = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            res = recheck => match res {
+                Ok(current) => current,
+                Err(_) => return Err(OneShotSamplingError::Access(SamplingAccessError::Unavailable)),
+            },
+        };
+        if !current {
             return Err(OneShotSamplingError::Access(
                 SamplingAccessError::AuthRequired,
             ));
         }
         let mut config = permit.snapshot.config.clone();
         config.provider_scope = permit.snapshot.replay_scope.clone();
-        complete_once_inner(
+        complete_once_inner_with_deadline(
             &self.client,
             &config,
             &request,
             max_output_tokens,
-            timeout,
+            deadline,
             cancel,
             self.budget.clone(),
         )
@@ -174,13 +190,14 @@ pub async fn complete_once(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<ConversationResponse, OneShotSamplingError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let payload = normalized_request_payload(config, request)?;
-    complete_once_inner(
+    complete_once_inner_with_deadline(
         client,
         config,
         &payload,
         max_output_tokens,
-        timeout,
+        deadline,
         cancel,
         None,
     )
@@ -250,45 +267,48 @@ fn resolve_one_shot_output_budget(
     )
 }
 
-async fn complete_once_inner(
+const MAX_DIAGNOSTIC_ERROR_BODY_BYTES: usize = 64 * 1024;
+const AUTH_ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_once_inner_with_deadline(
     client: &reqwest::Client,
     config: &SamplerConfig,
     request: &RequestPayload,
     max_output_tokens: u32,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
 ) -> Result<ConversationResponse, OneShotSamplingError> {
     if cancel.is_cancelled() {
         return Err(OneShotSamplingError::Cancelled);
     }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(OneShotSamplingError::Timeout);
+    }
     let output_tokens = resolve_one_shot_output_budget(request, config, max_output_tokens)?;
     let redactor = ErrorRedactor::from_config(config);
 
-    let run = run_single_attempt(
+    run_single_attempt(
         client,
         config,
         request,
         output_tokens,
+        deadline,
         cancel,
         budget,
         &redactor,
-    );
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(OneShotSamplingError::Cancelled),
-        result = tokio::time::timeout(timeout, run) => match result {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => Err(OneShotSamplingError::Timeout),
-        },
-    }
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_attempt(
     client: &reqwest::Client,
     config: &SamplerConfig,
     request: &RequestPayload,
     output_tokens: u32,
+    deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
     redactor: &ErrorRedactor,
@@ -303,16 +323,20 @@ async fn run_single_attempt(
     })?;
 
     let (body, _encode_charges) = if crate::image_prepare::request_has_images(request) {
-        encode_body_off_runtime(
-            cancel,
-            config.api_backend,
-            request.clone(),
-            output_tokens,
-            config.include_stream_options,
-            budget.clone(),
-        )
-        .await
-        .map_err(|outcome| map_attempt_outcome_error(outcome, redactor))?
+        let encoded = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            res = encode_body_off_runtime(
+                cancel,
+                config.api_backend,
+                request.clone(),
+                output_tokens,
+                config.include_stream_options,
+                budget.clone(),
+            ) => res,
+        };
+        encoded.map_err(|outcome| map_attempt_outcome_error(outcome, redactor))?
     } else {
         encode_body(
             config.api_backend,
@@ -333,23 +357,28 @@ async fn run_single_attempt(
         OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
     })?;
 
-    let response = match builder.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            if err.is_timeout() {
-                return Err(OneShotSamplingError::Timeout);
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+        res = builder.send() => match res {
+            Ok(response) => response,
+            Err(err) => {
+                if err.is_timeout() {
+                    return Err(OneShotSamplingError::Timeout);
+                }
+                return Err(OneShotSamplingError::Sampling(redactor.error(
+                    SamplingError::Transport {
+                        message: err.to_string(),
+                    },
+                )));
             }
-            return Err(OneShotSamplingError::Sampling(redactor.error(
-                SamplingError::Transport {
-                    message: err.to_string(),
-                },
-            )));
-        }
+        },
     };
 
     let status = response.status().as_u16();
     if status != 200 {
-        let error = build_http_error(response, status).await?;
+        let error = build_http_error(response, status, deadline, cancel).await?;
         return Err(OneShotSamplingError::Sampling(redactor.error(error)));
     }
 
@@ -359,8 +388,19 @@ async fn run_single_attempt(
     );
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
+    let mut retained_budget: Option<ContentReservation> = None;
+    let mut charged_retained_bytes: usize = 0;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            next = stream.next() => next,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -382,6 +422,12 @@ async fn run_single_attempt(
             session
                 .apply(&ev)
                 .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+            charge_retained_session(
+                budget.as_ref(),
+                &mut retained_budget,
+                &mut charged_retained_bytes,
+                session.retained_bytes(),
+            )?;
             if session.is_finished() {
                 return finish_one_shot_session(session, redactor);
             }
@@ -396,6 +442,12 @@ async fn run_single_attempt(
         session
             .apply(&ev)
             .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+        charge_retained_session(
+            budget.as_ref(),
+            &mut retained_budget,
+            &mut charged_retained_bytes,
+            session.retained_bytes(),
+        )?;
     }
 
     if session.is_finished() {
@@ -408,21 +460,83 @@ async fn run_single_attempt(
     ))
 }
 
+async fn read_error_body_bounded(
+    response: reqwest::Response,
+    max_bytes: usize,
+    body_deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    fail_on_timeout: bool,
+) -> Result<String, OneShotSamplingError> {
+    if tokio::time::Instant::now() >= body_deadline {
+        return if fail_on_timeout {
+            Err(OneShotSamplingError::Timeout)
+        } else {
+            Ok(String::new())
+        };
+    }
+    let mut collected = Vec::new();
+    let mut stream = response.bytes_stream();
+    while collected.len() < max_bytes {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(body_deadline) => {
+                if fail_on_timeout {
+                    return Err(OneShotSamplingError::Timeout);
+                }
+                break;
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        match chunk {
+            Ok(bytes) => {
+                let remaining = max_bytes - collected.len();
+                let take = bytes.len().min(remaining);
+                collected.extend_from_slice(&bytes[..take]);
+            }
+            Err(err) => {
+                if fail_on_timeout && err.is_timeout() {
+                    return Err(OneShotSamplingError::Timeout);
+                }
+                break;
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&collected).into_owned())
+}
+
 async fn build_http_error(
     response: reqwest::Response,
     status: u16,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
 ) -> Result<SamplingError, OneShotSamplingError> {
     let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
     let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
     let should_retry = header_bool(response.headers(), "x-should-retry");
-    let body = match response.text().await {
-        Ok(text) => text,
-        Err(err) => {
-            if err.is_timeout() {
-                return Err(OneShotSamplingError::Timeout);
-            }
-            String::new()
-        }
+    let is_auth_status = matches!(status, 401 | 403);
+    let body = if is_auth_status {
+        let auth_deadline = (tokio::time::Instant::now() + AUTH_ERROR_BODY_GRACE).min(deadline);
+        read_error_body_bounded(
+            response,
+            MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
+            auth_deadline,
+            cancel,
+            false,
+        )
+        .await?
+    } else {
+        read_error_body_bounded(
+            response,
+            MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
+            deadline,
+            cancel,
+            true,
+        )
+        .await?
     };
     let normalized = normalize_provider_error(&body);
     let error_code = normalized.code;
@@ -447,6 +561,44 @@ async fn build_http_error(
     } else {
         Ok(error)
     }
+}
+
+fn charge_retained_session(
+    budget: Option<&Arc<ContentBudget>>,
+    held: &mut Option<ContentReservation>,
+    charged_bytes: &mut usize,
+    now_retained_bytes: usize,
+) -> Result<(), OneShotSamplingError> {
+    let delta = now_retained_bytes.saturating_sub(*charged_bytes);
+    if delta == 0 {
+        return Ok(());
+    }
+    if let Some(budget) = budget {
+        match held {
+            None => {
+                let res = budget.try_reserve(1, delta).map_err(|err| {
+                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
+                        bytes: err.requested_bytes,
+                    })
+                })?;
+                *held = Some(res);
+            }
+            Some(existing) => {
+                let mut more = budget.try_reserve(0, delta).map_err(|err| {
+                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
+                        bytes: err.requested_bytes,
+                    })
+                })?;
+                existing.merge_same_owner(&mut more).map_err(|err| {
+                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
+                        bytes: err.requested_bytes,
+                    })
+                })?;
+            }
+        }
+    }
+    *charged_bytes = now_retained_bytes;
+    Ok(())
 }
 
 fn reserve_sse_copy(

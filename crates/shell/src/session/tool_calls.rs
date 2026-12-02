@@ -378,7 +378,14 @@ struct BashReadOnlyProof {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalOrigin {
     ExplicitOrStatic,
+    AutoFastPath,
     AutoClassifier,
+}
+
+impl ApprovalOrigin {
+    fn requires_post_lock_recheck(self) -> bool {
+        matches!(self, Self::AutoFastPath | Self::AutoClassifier)
+    }
 }
 
 struct PreparedCall {
@@ -387,6 +394,7 @@ struct PreparedCall {
     recheck_preview: Option<tools::PermissionPreview>,
     recheck_grant: Option<tools::PermissionGrant>,
     approved_target: Option<std::path::PathBuf>,
+    approved_remote_target: Option<tools::PathIdentity>,
     create_only: bool,
     reads: BatchFileReads,
     reviewed: tools::ReviewedDeclarations,
@@ -622,7 +630,22 @@ impl Slot {
 
 enum TaskOutcome {
     Finished(Box<ExecutedCall>),
+    Rejected(Box<ExecutedCall>),
     Panic,
+}
+
+enum ExecuteOutcome {
+    Finished(ExecutedCall),
+    Rejected(ExecutedCall),
+}
+
+#[cfg(test)]
+impl ExecuteOutcome {
+    fn into_executed(self) -> ExecutedCall {
+        match self {
+            Self::Finished(executed) | Self::Rejected(executed) => executed,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1150,13 +1173,13 @@ fn spawn_prepared_call(
             done_tx: done_tx.clone(),
             disarmed: false,
         };
-        let executed =
-            execute_prepared(ctx_task, *prepared, pending_lock, cancel_task, tools).await;
+        let result =
+            match execute_prepared(ctx_task, *prepared, pending_lock, cancel_task, tools).await {
+                ExecuteOutcome::Finished(executed) => TaskOutcome::Finished(Box::new(executed)),
+                ExecuteOutcome::Rejected(executed) => TaskOutcome::Rejected(Box::new(executed)),
+            };
         panic_notify.disarmed = true;
-        let _ = done_tx.send(Completion {
-            target,
-            result: TaskOutcome::Finished(Box::new(executed)),
-        });
+        let _ = done_tx.send(Completion { target, result });
     });
     if let Ok(mut handles) = running_handles.lock() {
         handles.push((handle.abort_handle(), lock_releaser.clone()));
@@ -1581,6 +1604,7 @@ impl StreamToolDispatcher {
             cancel: &self.batch_cancel,
             done_rx,
             reviewed: &self.reviewed,
+            rejected: false,
         };
 
         let end = coord
@@ -1593,9 +1617,9 @@ impl StreamToolDispatcher {
             )
             .await;
         let force_cancel = end == DispatchEnd::Cancelled;
-        let stop = end == DispatchEnd::Rejected;
         drop(self.done_tx);
         coord.wait_remaining(&self.batch_cancel, force_cancel).await;
+        let stop = end == DispatchEnd::Rejected || coord.rejected;
         persist_slots(
             coord.slots,
             &self.ctx,
@@ -1756,6 +1780,7 @@ pub(crate) async fn execute_batch_with_reads(
             cancel,
             done_rx,
             reviewed: &reviewed,
+            rejected: false,
         };
         for (index, call) in calls.iter().enumerate() {
             if !emit_prepared(ctx, call, tools, &reviewed, &coord.slots[index].display_id) {
@@ -1778,9 +1803,9 @@ pub(crate) async fn execute_batch_with_reads(
             .dispatch_selected(&mut selected, tools, &reads, &done_tx, &running_handles)
             .await;
         let force_cancel = end == DispatchEnd::Cancelled;
-        let stop = end == DispatchEnd::Rejected;
         drop(done_tx);
         coord.wait_remaining(cancel, force_cancel).await;
+        let stop = end == DispatchEnd::Rejected || coord.rejected;
         return persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await;
     }
 
@@ -1893,6 +1918,7 @@ struct Coordinator<'a> {
     cancel: &'a CancellationToken,
     done_rx: mpsc::UnboundedReceiver<Completion>,
     reviewed: &'a tools::ReviewedDeclarations,
+    rejected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2000,6 +2026,9 @@ impl Coordinator<'_> {
     ) -> Option<usize> {
         let first = *pending.front()?;
         loop {
+            if self.rejected {
+                return None;
+            }
             // Early worker handles are reattached even on cancellation so the
             // coordinator harvests and releases them through the normal path.
             let Some((key, editor)) =
@@ -2045,7 +2074,12 @@ impl Coordinator<'_> {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return None,
-                Some(done) = self.done_rx.recv() => self.apply_completion(done).await,
+                Some(done) = self.done_rx.recv() => {
+                    self.apply_completion(done).await;
+                    if self.rejected {
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -2063,6 +2097,23 @@ impl Coordinator<'_> {
             .next_selected(&mut pending, selected, tools, reads)
             .await
         {
+            if self.rejected {
+                let slot = &self.slots[index];
+                let skipped = slot.mcp_terminal(
+                    InvocationOutcome::Skipped,
+                    skipped_after_rejection_message(&slot.name),
+                );
+                self.finish_once(index, skipped).await;
+                for rest in pending {
+                    let slot = &self.slots[rest];
+                    let skipped = slot.mcp_terminal(
+                        InvocationOutcome::Skipped,
+                        skipped_after_rejection_message(&slot.name),
+                    );
+                    self.finish_once(rest, skipped).await;
+                }
+                return DispatchEnd::Rejected;
+            }
             let current = &mut selected[index];
             let outcome = match current.early.take() {
                 Some(EarlyState::Ready(result)) => Preflight::Ready(result),
@@ -2112,11 +2163,33 @@ impl Coordinator<'_> {
                         tokio::select! {
                             biased;
                             result = &mut preflight => break result,
-                            Some(done) = self.done_rx.recv() => self.apply_completion(done).await,
+                            Some(done) = self.done_rx.recv() => {
+                                self.apply_completion(done).await;
+                                if self.rejected {
+                                    break Preflight::Cancelled;
+                                }
+                            }
                         }
                     }
                 }
             };
+            if self.rejected {
+                let slot = &self.slots[index];
+                let skipped = slot.mcp_terminal(
+                    InvocationOutcome::Skipped,
+                    skipped_after_rejection_message(&slot.name),
+                );
+                self.finish_once(index, skipped).await;
+                for rest in pending {
+                    let slot = &self.slots[rest];
+                    let skipped = slot.mcp_terminal(
+                        InvocationOutcome::Skipped,
+                        skipped_after_rejection_message(&slot.name),
+                    );
+                    self.finish_once(rest, skipped).await;
+                }
+                return DispatchEnd::Rejected;
+            }
             match outcome {
                 Preflight::Ready(result) => self.finish_once(index, result).await,
                 Preflight::Cancelled => {
@@ -2173,6 +2246,17 @@ impl Coordinator<'_> {
                     }
                 }
             }
+        }
+        if self.rejected {
+            for rest in pending {
+                let slot = &self.slots[rest];
+                let skipped = slot.mcp_terminal(
+                    InvocationOutcome::Skipped,
+                    skipped_after_rejection_message(&slot.name),
+                );
+                self.finish_once(rest, skipped).await;
+            }
+            return DispatchEnd::Rejected;
         }
         if !pending.is_empty() {
             finish_unstarted(self, 0, InvocationOutcome::Cancelled, "cancelled").await;
@@ -2281,6 +2365,10 @@ impl Coordinator<'_> {
         };
         match completion.result {
             TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
+            TaskOutcome::Rejected(executed) => {
+                self.rejected = true;
+                self.finish_once(index, *executed).await;
+            }
             TaskOutcome::Panic => {
                 let executed =
                     self.slots[index].mcp_terminal(InvocationOutcome::Failed, "tool task panicked");
@@ -2465,13 +2553,17 @@ struct CallAdmission {
 
 impl CallAdmission {
     fn automatic(&self, ctx: &TurnCtx, name: &str) -> bool {
+        self.automatic_origin(ctx, name).is_some()
+    }
+
+    fn automatic_origin(&self, ctx: &TurnCtx, name: &str) -> Option<ApprovalOrigin> {
         let bypass = ctx.permission.bypass();
         if bypass {
-            return true;
+            return Some(ApprovalOrigin::ExplicitOrStatic);
         }
         // Static `Ask` rules outrank remembered decisions, session grants, and AUTO fast paths.
         if matches!(self.evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
-            return false;
+            return None;
         }
         if matches!(self.evaluated.verdict, Some(PolicyVerdict::Allow))
             || self.remembered_allow
@@ -2480,7 +2572,7 @@ impl CallAdmission {
                 .as_ref()
                 .is_some_and(|grant| ctx.permission.is_granted(grant))
         {
-            return true;
+            return Some(ApprovalOrigin::ExplicitOrStatic);
         }
         if ctx.permission.auto_approve() {
             // AUTO mode replaces legacy `is_auto_allow` / `accept_edits` with Layer 1 & Layer 2.
@@ -2489,7 +2581,7 @@ impl CallAdmission {
             {
                 if self.effective_policy.policy.uses_remote_paths() {
                     // Remote edits require async `PathIdentity` verification in `preflight_one`.
-                    return false;
+                    return None;
                 }
                 let verified = self
                     .approved_target
@@ -2509,15 +2601,24 @@ impl CallAdmission {
                         false,
                     ),
                     tools::FastPathOutcome::Allow
-                );
+                )
+                .then_some(ApprovalOrigin::AutoFastPath);
             }
-            return matches!(
+            return (matches!(
                 self.registered.origin,
                 ToolOrigin::Builtin | ToolOrigin::SkillLoader
             ) && tools::is_auto_safe_tool(self.registered.tool.id())
-                && tools::is_auto_safe_tool(name);
+                && tools::is_auto_safe_tool(name))
+            .then(|| {
+                if is_auto_allow(name) {
+                    ApprovalOrigin::ExplicitOrStatic
+                } else {
+                    ApprovalOrigin::AutoFastPath
+                }
+            });
         }
-        is_auto_allow(name) || (ctx.permission.accept_edits() && is_edit_tool(name))
+        (is_auto_allow(name) || (ctx.permission.accept_edits() && is_edit_tool(name)))
+            .then_some(ApprovalOrigin::ExplicitOrStatic)
     }
 }
 
@@ -2551,10 +2652,13 @@ async fn await_preview_permission(
 }
 
 enum RemoteFastPath {
-    Allow,
+    Allow {
+        approved_identity: tools::PathIdentity,
+    },
     Escalate {
         escalation: tools::FastPathEscalation,
         resolved_target: Option<std::path::PathBuf>,
+        approved_identity: tools::PathIdentity,
     },
     Unverifiable {
         reason: String,
@@ -2608,6 +2712,118 @@ fn check_live_auto_or_explicit_permission(
     } else {
         LiveAutoCheck::NeedsHumanPrompt
     }
+}
+
+fn check_live_post_lock_permission(
+    ctx: &TurnCtx,
+    effective_name: &str,
+    grant: Option<&tools::PermissionGrant>,
+    evaluated: &PolicyEvaluation,
+    approval_origin: ApprovalOrigin,
+) -> LiveAutoCheck {
+    match check_live_auto_or_explicit_permission(ctx, effective_name, grant, evaluated) {
+        LiveAutoCheck::NeedsHumanPrompt
+            if approval_origin == ApprovalOrigin::AutoFastPath
+                && !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+                && (is_auto_allow(effective_name)
+                    || (ctx.permission.accept_edits() && is_edit_tool(effective_name))) =>
+        {
+            LiveAutoCheck::StillAllowed
+        }
+        other => other,
+    }
+}
+
+fn enrich_spawn_agent_projection(
+    ctx: &TurnCtx,
+    args: &serde_json::Value,
+    mut projection: tools::ClassifierProjection,
+) -> tools::ClassifierProjection {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&projection.text) else {
+        return projection;
+    };
+    let raw_fork = args
+        .get("fork_turns")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (effective_fork_turns, fork_none) = match raw_fork {
+        None | Some("all") => ("all", false),
+        Some("none") => ("none", true),
+        Some(other) => (other, false),
+    };
+    let parent_provider = if !ctx.route_name.is_empty() {
+        ctx.route_name.as_str()
+    } else {
+        ctx.provider_scope.provider_id.as_str()
+    };
+    let parent_model = ctx.provider_scope.model.as_str();
+    let agent_type = args
+        .get("agent_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_model = args
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_token = if explicit_model.is_some() {
+        explicit_model
+    } else if fork_none {
+        ctx.bridge
+            .agent_control()
+            .and_then(|control| control.role_default_model(agent_type))
+    } else {
+        None
+    };
+    let (target_provider, target_model, cross_provider) = match requested_token {
+        Some(token) => match crate::subagents::fork::preview_route_for_token(
+            &ctx.routes,
+            parent_provider,
+            parent_model,
+            &token,
+        ) {
+            Ok((provider, model)) => {
+                let cross = !provider.is_empty()
+                    && !parent_provider.is_empty()
+                    && provider != parent_provider;
+                (provider, model, cross)
+            }
+            Err(_) => ("unresolved".to_string(), token, true),
+        },
+        None => (parent_provider.to_string(), parent_model.to_string(), false),
+    };
+    let bounded_fork = tools::classifier_input::redact_and_bound(
+        effective_fork_turns,
+        tools::classifier_input::MAX_NAME_CHARS,
+    );
+    let bounded_provider = tools::classifier_input::redact_and_bound(
+        &target_provider,
+        tools::classifier_input::MAX_NAME_CHARS,
+    );
+    let bounded_model = tools::classifier_input::redact_and_bound(
+        &target_model,
+        tools::classifier_input::MAX_NAME_CHARS,
+    );
+    projection.truncated |=
+        bounded_fork.truncated || bounded_provider.truncated || bounded_model.truncated;
+    map.insert(
+        "effective_fork_turns".into(),
+        serde_json::Value::String(bounded_fork.text),
+    );
+    map.insert(
+        "effective_target_provider".into(),
+        serde_json::Value::String(bounded_provider.text),
+    );
+    map.insert(
+        "effective_target_model".into(),
+        serde_json::Value::String(bounded_model.text),
+    );
+    map.insert("cross_provider".into(), serde_json::Value::Bool(cross_provider));
+    projection.text = serde_json::Value::Object(map).to_string();
+    projection
 }
 
 fn sanitize_reason_or_default(raw: &str, fallback: &str) -> String {
@@ -2697,7 +2913,9 @@ async fn evaluate_remote_edit_fast_path_in_preflight(
         ctx.workspace.as_ref(),
         true,
     ) {
-        tools::FastPathOutcome::Allow => RemoteFastPath::Allow,
+        tools::FastPathOutcome::Allow => RemoteFastPath::Allow {
+            approved_identity: identity,
+        },
         tools::FastPathOutcome::Escalate(tools::FastPathEscalation::UnverifiableTarget {
             reason,
             ..
@@ -2712,6 +2930,7 @@ async fn evaluate_remote_edit_fast_path_in_preflight(
             RemoteFastPath::Escalate {
                 escalation: esc.clone(),
                 resolved_target,
+                approved_identity: identity,
             }
         }
         tools::FastPathOutcome::NotApplicable => RemoteFastPath::Unverifiable {
@@ -2973,8 +3192,11 @@ async fn preflight_one(
         permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
             .await;
     let summary = preview.summary.clone();
-    let (decision, approval_origin) = if admission.automatic(ctx, &effective_name) {
-        (PermissionDecision::Allow, ApprovalOrigin::ExplicitOrStatic)
+    let mut approved_remote_target: Option<tools::PathIdentity> = None;
+    let (decision, approval_origin) = if let Some(origin) =
+        admission.automatic_origin(ctx, &effective_name)
+    {
+        (PermissionDecision::Allow, origin)
     } else if automatic_only {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
     } else if ctx.permission.auto_approve()
@@ -3000,13 +3222,18 @@ async fn preflight_one(
                 )
                 .await
                 {
-                    RemoteFastPath::Allow => fast_allow = true,
+                    RemoteFastPath::Allow { approved_identity } => {
+                        fast_allow = true;
+                        approved_remote_target = Some(approved_identity);
+                    }
                     RemoteFastPath::Escalate {
                         escalation,
                         resolved_target: target,
+                        approved_identity,
                     } => {
                         resolved_target = target;
                         fast_path_escalation = Some(escalation);
+                        approved_remote_target = Some(approved_identity);
                     }
                     RemoteFastPath::Unverifiable { reason } => {
                         unverifiable_reason = Some(reason);
@@ -3054,7 +3281,7 @@ async fn preflight_one(
         }
 
         if fast_allow {
-            (PermissionDecision::Allow, ApprovalOrigin::ExplicitOrStatic)
+            (PermissionDecision::Allow, ApprovalOrigin::AutoFastPath)
         } else if let Some(reason) = unverifiable_reason {
             preview.classifier_reason = Some(reason);
             (
@@ -3070,7 +3297,10 @@ async fn preflight_one(
                 ApprovalOrigin::ExplicitOrStatic,
             )
         } else {
-            let projection = registered.tool.classifier_projection(args);
+            let mut projection = registered.tool.classifier_projection(args);
+            if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent" {
+                projection = enrich_spawn_agent_projection(ctx, args, projection);
+            }
             if projection.truncated {
                 preview.classifier_reason =
                     Some("tool arguments truncated; manual review required".to_string());
@@ -3091,7 +3321,7 @@ async fn preflight_one(
                     let items = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Preflight::Cancelled,
-                        res = ctx.chat.items() => res,
+                        res = ctx.chat.model_context_items() => res,
                     };
                     if cancel.is_cancelled() {
                         return Preflight::Cancelled;
@@ -3105,11 +3335,12 @@ async fn preflight_one(
                                 resolved_target: resolved_target.as_deref(),
                                 fast_path_escalation: fast_path_escalation.as_ref(),
                             };
-                            crate::aux_model::classify_approval(
+                            crate::aux_model::classify_approval_for_session(
                                 &ctx.aux_model,
                                 &items,
                                 tools,
                                 pending,
+                                Some(&ctx.chat.path()),
                                 cancel,
                             )
                             .await
@@ -3237,7 +3468,7 @@ async fn preflight_one(
                     )
                 };
             let (recheck_preview, recheck_grant) =
-                if approval_origin == ApprovalOrigin::AutoClassifier {
+                if approval_origin.requires_post_lock_recheck() {
                     (Some(preview), grant)
                 } else {
                     (None, None)
@@ -3248,6 +3479,7 @@ async fn preflight_one(
                 recheck_preview,
                 recheck_grant,
                 approved_target,
+                approved_remote_target,
                 create_only,
                 reads: reads.clone(),
                 reviewed: reviewed.clone(),
@@ -3291,7 +3523,7 @@ async fn execute_prepared(
     pending_lock: Option<PendingFileOpLock>,
     cancel: CancellationToken,
     tools: tools::ToolSnapshot,
-) -> ExecutedCall {
+) -> ExecuteOutcome {
     let name = prepared.effective_name.clone();
     let call_id = prepared.display_id.clone();
     let mut approval_origin = prepared.approval_origin;
@@ -3303,15 +3535,15 @@ async fn execute_prepared(
         });
         let guard = match pending_lock.take() {
             Some(pending) => tokio::select! {
-                _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
+                _ = cancel.cancelled() => return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args)),
                 guard = pending.wait() => Some(guard),
             },
             None => None,
         };
         if cancel.is_cancelled() {
-            return cancelled_execution(&name, &prepared.origin, &prepared.args);
+            return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
         }
-        if approval_origin != ApprovalOrigin::AutoClassifier {
+        if !approval_origin.requires_post_lock_recheck() {
             break guard;
         }
         let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
@@ -3319,29 +3551,39 @@ async fn execute_prepared(
         let (check_eval, denied) =
             evaluate_effective_policy(&check_policy, &name, &prepared.accesses, &ctx.cwd);
         if let Some(reason) = denied {
-            return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
-                .with_mcp_identity(&prepared.origin, &prepared.args, false);
+            return ExecuteOutcome::Finished(
+                ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                    .with_mcp_identity(&prepared.origin, &prepared.args, false),
+            );
         }
-        match check_live_auto_or_explicit_permission(
+        match check_live_post_lock_permission(
             &ctx,
             &name,
             prepared.recheck_grant.as_ref(),
             &check_eval,
+            approval_origin,
         ) {
             LiveAutoCheck::StillAllowed => break guard,
             LiveAutoCheck::ExplicitDenied(reason) => {
-                return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
-                    .with_mcp_identity(&prepared.origin, &prepared.args, false);
+                return ExecuteOutcome::Finished(
+                    ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                        .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                );
             }
             LiveAutoCheck::NeedsHumanPrompt => {
                 drop(guard);
+                if prepared.automatic_only {
+                    return ExecuteOutcome::Finished(changed_automatic_permission(&name));
+                }
                 let Some(ref preview) = prepared.recheck_preview else {
-                    return ExecutedCall::terminal(
-                        &name,
-                        InvocationOutcome::Denied,
-                        user_rejected_message(&name),
-                    )
-                    .with_mcp_identity(&prepared.origin, &prepared.args, false);
+                    return ExecuteOutcome::Rejected(
+                        ExecutedCall::terminal(
+                            &name,
+                            InvocationOutcome::Denied,
+                            user_rejected_message(&name),
+                        )
+                        .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                    );
                 };
                 match await_preview_permission(
                     &ctx,
@@ -3367,19 +3609,21 @@ async fn execute_prepared(
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
                     }
                     PermissionDecision::Deny => {
-                        return ExecutedCall::terminal(
-                            &name,
-                            InvocationOutcome::Denied,
-                            user_rejected_message(&name),
-                        )
-                        .with_mcp_identity(
-                            &prepared.origin,
-                            &prepared.args,
-                            false,
+                        return ExecuteOutcome::Rejected(
+                            ExecutedCall::terminal(
+                                &name,
+                                InvocationOutcome::Denied,
+                                user_rejected_message(&name),
+                            )
+                            .with_mcp_identity(&prepared.origin, &prepared.args, false),
                         );
                     }
                     PermissionDecision::Cancelled => {
-                        return cancelled_execution(&name, &prepared.origin, &prepared.args);
+                        return ExecuteOutcome::Finished(cancelled_execution(
+                            &name,
+                            &prepared.origin,
+                            &prepared.args,
+                        ));
                     }
                 }
             }
@@ -3412,7 +3656,13 @@ async fn execute_prepared(
             )
             .await
             {
-                None => return cancelled_execution(&name, &prepared.origin, &prepared.args),
+                None => {
+                    return ExecuteOutcome::Finished(cancelled_execution(
+                        &name,
+                        &prepared.origin,
+                        &prepared.args,
+                    ))
+                }
                 Some((MutationLockKey::SharedRead, _)) => {}
                 Some(_) => {
                     let pending = match lock_guard.take() {
@@ -3420,11 +3670,15 @@ async fn execute_prepared(
                         None => ctx.bridge.file_op_lock().reserve_exclusive(),
                     };
                     lock_guard = tokio::select! {
-                        _ = cancel.cancelled() => return cancelled_execution(&name, &prepared.origin, &prepared.args),
+                        _ = cancel.cancelled() => return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args)),
                         guard = pending.wait() => Some(guard),
                     };
                     if cancel.is_cancelled() {
-                        return cancelled_execution(&name, &prepared.origin, &prepared.args);
+                        return ExecuteOutcome::Finished(cancelled_execution(
+                            &name,
+                            &prepared.origin,
+                            &prepared.args,
+                        ));
                     }
                     effective_read_only_bash = false;
                 }
@@ -3444,12 +3698,12 @@ async fn execute_prepared(
             matches!(access, ToolAccess::Edit(path)
                 if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
         }) {
-            return ExecutedCall::from_result(
+            return ExecuteOutcome::Finished(ExecutedCall::from_result(
                 &name,
                 tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
                 &prepared.origin,
                 &prepared.args,
-            );
+            ));
         }
     }
     let (effective_policy, evaluated) = if prepared.automatic_only {
@@ -3463,10 +3717,10 @@ async fn execute_prepared(
             create_policy,
         ) {
             Ok(admission) => admission,
-            Err(result) => return *result,
+            Err(result) => return ExecuteOutcome::Finished(*result),
         };
         if !admission.automatic(&ctx, &name) {
-            return changed_automatic_permission(&name);
+            return ExecuteOutcome::Finished(changed_automatic_permission(&name));
         }
         (admission.effective_policy, admission.evaluated)
     } else {
@@ -3474,8 +3728,10 @@ async fn execute_prepared(
         let (_, denied) =
             evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
         if let Some(reason) = denied {
-            return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
-                .with_mcp_identity(&prepared.origin, &prepared.args, false);
+            return ExecuteOutcome::Finished(
+                ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                    .with_mcp_identity(&prepared.origin, &prepared.args, false),
+            );
         }
 
         (effective_policy, prepared.evaluated)
@@ -3500,7 +3756,11 @@ async fn execute_prepared(
         display: started,
     }) {
         fail_content_budget(&ctx, &cancel);
-        return cancelled_execution(&name, &prepared.origin, &prepared.args);
+        return ExecuteOutcome::Finished(cancelled_execution(
+            &name,
+            &prepared.origin,
+            &prepared.args,
+        ));
     }
     let (out_tx, mut out_rx) = mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
     let events = ctx.events.clone();
@@ -3598,6 +3858,9 @@ async fn execute_prepared(
         if let Some(target) = prepared.approved_target {
             guard = guard.with_approved_target(target);
         }
+        if let Some(remote) = prepared.approved_remote_target {
+            guard = guard.with_approved_remote_identity(remote);
+        }
         if prepared.create_only {
             guard = guard.with_create_only();
         }
@@ -3618,7 +3881,11 @@ async fn execute_prepared(
             Ok(hold) => hold,
             Err(_) => {
                 fail_content_budget(&ctx, &cancel);
-                return cancelled_execution(&name, &prepared.origin, &prepared.args);
+                return ExecuteOutcome::Finished(cancelled_execution(
+                    &name,
+                    &prepared.origin,
+                    &prepared.args,
+                ));
             }
         };
         let output = ReliableToolOutput {
@@ -3656,7 +3923,11 @@ async fn execute_prepared(
             Ok(hold) => hold,
             Err(_) => {
                 fail_content_budget(&ctx, &cancel);
-                return cancelled_execution(&name, &prepared.origin, &prepared.args);
+                return ExecuteOutcome::Finished(cancelled_execution(
+                    &name,
+                    &prepared.origin,
+                    &prepared.args,
+                ));
             }
         };
         tool_ctx.with_terminal_observer(Arc::new(TerminalEventObserver {
@@ -3704,7 +3975,7 @@ async fn execute_prepared(
     if !logical_operation(&ctx, standalone) {
         executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
     }
-    executed
+    ExecuteOutcome::Finished(executed)
 }
 
 async fn persist_slots(
@@ -5146,6 +5417,7 @@ pub(super) mod tests {
             cancel: &cancel,
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
+            rejected: false,
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -5210,6 +5482,7 @@ pub(super) mod tests {
             cancel: &unfit_cancel,
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
+            rejected: false,
         };
         let started = tokio::time::Instant::now();
         unfit_coord.wait_remaining(&unfit_cancel, false).await;
@@ -5305,6 +5578,7 @@ pub(super) mod tests {
             cancel: &cancel,
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
+            rejected: false,
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -5357,6 +5631,7 @@ pub(super) mod tests {
             cancel: &sync_cancel,
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
+            rejected: false,
         };
         sync_coord.wait_remaining(&sync_cancel, false).await;
         assert!(ctx.events.budget_failed());
@@ -6596,7 +6871,11 @@ pub(super) mod tests {
             }
             permission.set_bypass(bypass);
             drop(gate);
-            let result = timeout(Duration::from_secs(5), job).await.unwrap().unwrap();
+            let result = timeout(Duration::from_secs(5), job)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_executed();
             assert_eq!(
                 std::fs::read_to_string(target).unwrap(),
                 if bypass { "new" } else { "old" },
@@ -8000,6 +8279,14 @@ pub(super) mod tests {
             approved: &std::path::Path,
         ) -> bool {
             self.inner.matches_approved_create(resolved, approved)
+        }
+
+        fn matches_approved_identity(
+            &self,
+            resolved: &tools::PathIdentity,
+            approved: &tools::PathIdentity,
+        ) -> bool {
+            self.inner.matches_approved_identity(resolved, approved)
         }
 
         async fn is_absent_for_write(
@@ -9407,7 +9694,8 @@ pub(super) mod tests {
         let executed = timeout(Duration::from_secs(5), exec_handle)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .into_executed();
         assert!(executed.ok);
         let later_writer_guard = timeout(Duration::from_secs(5), later_writer_task)
             .await

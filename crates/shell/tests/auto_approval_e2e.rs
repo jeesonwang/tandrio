@@ -1987,3 +1987,741 @@ async fn effort_auto_classifies_difficulty_commits_cleanly_and_preserves_auto_on
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_deny_aborts_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    // If post-lock Deny failed to halt the batch, the second tool (`bash`) would call ApprovalClassify.
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let (handle, _probe) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small.clone()),
+        vec![alpha.clone()],
+        alpha.clone(),
+        vec![completed_calls(vec![
+            tool_call(
+                "w-local",
+                "write_file",
+                json!({"path": "src/queued_local.txt", "content": "local-write\n"}),
+            ),
+            // Same file path conflicts in Coordinator so `w-local-2` remains unstarted behind `w-local`.
+            tool_call(
+                "w-local-2",
+                "write_file",
+                json!({"path": "src/queued_local.txt", "content": "second-write\n"}),
+            ),
+        ])],
+        |w| w,
+    )
+    .await;
+
+    let lock = handle.file_op_lock().expect("session lock");
+    let hold_guard = lock.wait_for_exclusive().await;
+    let mut ev = handle.subscribe().unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-local-deny".into(),
+        text: "queued write then deny".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::ToolPhaseChanged {
+                    call_id,
+                    phase: InvocationPhase::WaitingForExecution,
+                }) if call_id == "w-local" => break,
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!repo.join("src/queued_local.txt").exists());
+
+    // User turns off AUTO while w-local is waiting on the execution lock.
+    handle
+        .submit_config(
+            SessionConfigChange::PermissionMode(PermissionMode::Default),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(hold_guard);
+
+    let outcome = timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("turn should finish")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::PermissionDenied,
+        "post-lock human Deny must abort the turn with PermissionDenied"
+    );
+    assert!(
+        !repo.join("src/queued_local.txt").exists(),
+        "denied queued local edit must not execute"
+    );
+    assert_eq!(perm.previews().len(), 1);
+    assert!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+        "unstarted bash tool must be skipped without invoking classifier after Deny"
+    );
+    handle.shutdown().await.unwrap();
+
+    // Part 2: Remote Layer 1 fast_allow write waiting on lock when AUTO is disabled.
+    struct CountingRemoteBackend {
+        write_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl FileBackend for CountingRemoteBackend {
+        fn authority(&self) -> String {
+            "acp".to_string()
+        }
+        fn supports_conditional_create(&self) -> bool {
+            true
+        }
+        async fn resolve(
+            &self,
+            path: &Path,
+            _intent: FileIntent,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<PathIdentity> {
+            let logical_path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                PathBuf::from("/remote/repo").join(path)
+            };
+            Ok(PathIdentity {
+                authority: self.authority(),
+                namespace: "remote".to_string(),
+                verified: "remote-v1".to_string(),
+                logical_path,
+            })
+        }
+        async fn read_text(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<TextSnapshot> {
+            Ok(TextSnapshot::Missing)
+        }
+        async fn write_text(
+            &self,
+            _path: &PathIdentity,
+            text: &str,
+            _precondition: WritePrecondition,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<WriteReceipt> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WriteReceipt {
+                operation_id: "op-count".into(),
+                after: Some(TextSnapshot::Present {
+                    text: text.to_string(),
+                    revision: TextRevision { token: "1".into() },
+                }),
+                after_invalid: false,
+                guarantee: WriteGuarantee::BestEffort,
+            })
+        }
+        async fn read_binary(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<u8>> {
+            Err(BackendError::unsupported("bin"))
+        }
+        async fn list_dir(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<DirectoryEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let remote_writes = Arc::new(AtomicUsize::new(0));
+    let remote = Arc::new(CountingRemoteBackend {
+        write_calls: Arc::clone(&remote_writes),
+    });
+    let rem_aux = MockAuxClient::new();
+    let rem_perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let mut rem_def = AgentDefinition::builtin();
+    rem_def.permission_mode = agent::PermissionMode::Auto;
+    let rem_ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
+    let rem_handle = AgentHost::new_session_in_workspace(
+        rem_ws.clone(),
+        rem_def,
+        test_sampler_config("model-alpha"),
+        rem_perm.clone(),
+        None,
+        None,
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_storage(chat::SessionStorageLayout {
+            root: base.join("storage_remote_p1"),
+        })
+        .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+        .with_active_route(alpha.clone())
+        .with_small_model(SmallModelRoute::Available(small.clone()))
+        .with_aux_llm_client(rem_aux)
+        .with_backends(
+            rem_ws,
+            ToolBackends {
+                files: remote.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: remote,
+            },
+        )
+        .with_sampler_override(
+            scripted_handle(vec![completed_calls(vec![tool_call(
+                "w-remote",
+                "write_file",
+                json!({"path": "src/main.rs", "content": "fn main() {}\n"}),
+            )])])
+            .0,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let rem_lock = rem_handle.file_op_lock().expect("remote session lock");
+    let rem_hold = rem_lock.wait_for_exclusive().await;
+    let mut rem_ev = rem_handle.subscribe().unwrap();
+
+    let (rtx, rrx) = oneshot::channel();
+    rem_handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-rem-deny".into(),
+        text: "remote queued write".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: rtx,
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match rem_ev.recv().await {
+                Some(SessionEvent::ToolPhaseChanged {
+                    call_id,
+                    phase: InvocationPhase::WaitingForExecution,
+                }) if call_id == "w-remote" => break,
+                Some(_) => {}
+                None => panic!("remote events closed"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rem_handle
+        .submit_config(
+            SessionConfigChange::PermissionMode(PermissionMode::Default),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drop(rem_hold);
+
+    let rem_outcome = timeout(Duration::from_secs(10), rrx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_outcome, TurnOutcome::PermissionDenied);
+    assert_eq!(remote_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(rem_perm.previews().len(), 1);
+    rem_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
+    struct ChangingIdentityRemoteBackend {
+        write_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl FileBackend for ChangingIdentityRemoteBackend {
+        fn authority(&self) -> String {
+            "acp".to_string()
+        }
+        fn supports_conditional_create(&self) -> bool {
+            true
+        }
+        async fn resolve(
+            &self,
+            path: &Path,
+            _intent: FileIntent,
+            op: &BackendOperationContext,
+        ) -> BackendResult<PathIdentity> {
+            let logical_path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                PathBuf::from("/remote/repo").join(path)
+            };
+            Ok(PathIdentity {
+                authority: self.authority(),
+                namespace: "remote".to_string(),
+                // All preflight/preview checks run under ReadGuardPhase::Preview and see v1;
+                // commit_text runs under Execute/WriteOnly and observes a drifted target identity v2.
+                verified: if matches!(op.phase, tools::ReadGuardPhase::Preview) {
+                    "/remote/repo/src/safe-v1.rs".to_string()
+                } else {
+                    "/remote/repo/src/safe-v2.rs".to_string()
+                },
+                logical_path,
+            })
+        }
+        async fn read_text(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<TextSnapshot> {
+            Ok(TextSnapshot::Missing)
+        }
+        async fn write_text(
+            &self,
+            _path: &PathIdentity,
+            text: &str,
+            _precondition: WritePrecondition,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<WriteReceipt> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(WriteReceipt {
+                operation_id: "op-change".into(),
+                after: Some(TextSnapshot::Present {
+                    text: text.to_string(),
+                    revision: TextRevision { token: "1".into() },
+                }),
+                after_invalid: false,
+                guarantee: WriteGuarantee::BestEffort,
+            })
+        }
+        async fn read_binary(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<u8>> {
+            Err(BackendError::unsupported("bin"))
+        }
+        async fn list_dir(
+            &self,
+            _path: &PathIdentity,
+            _op: &BackendOperationContext,
+        ) -> BackendResult<Vec<DirectoryEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let remote = Arc::new(ChangingIdentityRemoteBackend {
+        write_calls: Arc::clone(&write_calls),
+    });
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    let perm = RecordingPermission::new([]).auto_on();
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+    let ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
+    let handle = AgentHost::new_session_in_workspace(
+        ws.clone(),
+        def,
+        test_sampler_config("model-alpha"),
+        perm,
+        None,
+        None,
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_storage(chat::SessionStorageLayout {
+            root: base.join("storage_remote_id"),
+        })
+        .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+        .with_active_route(alpha)
+        .with_small_model(SmallModelRoute::Available(small))
+        .with_aux_llm_client(aux)
+        .with_backends(
+            ws,
+            ToolBackends {
+                files: remote.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: remote,
+            },
+        )
+        .with_sampler_override(
+            scripted_handle(vec![
+                completed_calls(vec![tool_call(
+                    "w-drift",
+                    "write_file",
+                    json!({"path": "src/safe.rs", "content": "hacked\n"}),
+                )]),
+                completed_text("handled-drift"),
+            ])
+            .0,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let mut ev = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "p-drift", "write safe.rs").await,
+        TurnOutcome::Completed {
+            final_text: "handled-drift".into()
+        }
+    );
+    assert_eq!(
+        write_calls.load(Ordering::SeqCst),
+        0,
+        "remote target identity drift between preflight and commit must abort write_text"
+    );
+    let mut saw_denied_event = false;
+    while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        if let SessionEvent::ToolFinished {
+            call_id,
+            outcome,
+            preview,
+            summary,
+            ..
+        } = event
+        {
+            if call_id == "w-drift" {
+                assert_eq!(outcome, InvocationOutcome::Denied, "{summary} / {preview}");
+                saw_denied_event = true;
+            }
+        }
+    }
+    assert!(saw_denied_event);
+    let items = handle.items().await.unwrap();
+    let result_text = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == "w-drift" => {
+                Some(tr.content.clone())
+            }
+            _ => None,
+        })
+        .expect("w-drift tool result");
+    assert!(
+        result_text.contains("differs from the approved edit target"),
+        "{result_text}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let beta = route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+
+    let root_path = base.join("root_spawn_proj.jsonl");
+    let chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let resolver = Arc::new(ChildTestResolver);
+    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![
+        completed_calls(vec![tool_call(
+            "s-cross",
+            "spawn_agent",
+            json!({
+                "task_name": "cross_worker",
+                "message": "audit dependency graph",
+                "agent_type": "worker",
+                "model": "beta/model-beta"
+            }),
+        )]),
+        completed_text("spawned-cross"),
+    ]);
+    let perm = RecordingPermission::new([]).auto_on();
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+    let handle = AgentHost::new_session_with_handles(
+        repo,
+        def,
+        sampler,
+        chat,
+        perm,
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_route_catalog(vec![alpha.clone(), beta], ThinkingLevel::Medium)
+        .with_active_route(alpha)
+        .with_small_model(SmallModelRoute::Available(small))
+        .with_aux_llm_client(aux.clone())
+        .with_child_config_resolver(resolver)
+        .with_prepared_subagent_boot(boot)
+        .with_role_catalog(RoleCatalog::builtin())
+        .with_wait_bounds(WaitBounds::default())
+        .with_child_sampler_factory(|_| scripted_handle(vec![completed_text("child-ok")]).0),
+    );
+
+    assert_eq!(
+        prompt(&handle, "p-spawn", "delegate to beta").await,
+        TurnOutcome::Completed {
+            final_text: "spawned-cross".into()
+        }
+    );
+    let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(calls.len(), 1);
+    let prompt_body = calls[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt_body.contains(r#""effective_fork_turns":"all""#), "{prompt_body}");
+    assert!(
+        prompt_body.contains(r#""effective_target_provider":"beta""#),
+        "{prompt_body}"
+    );
+    assert!(
+        prompt_body.contains(r#""effective_target_model":"model-beta""#),
+        "{prompt_body}"
+    );
+    assert!(prompt_body.contains(r#""cross_provider":true"#), "{prompt_body}");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_models() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let secret_steer_body = "STEER_SECRET_FILE_BODY_NEVER_LEAK";
+    std::fs::write(repo.join("notes.txt"), format!("{secret_steer_body}\n")).unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(AuxModelRole::SessionTitle, r#"{"title":"Inspect clean code"}"#);
+
+    struct HoldTool {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    #[async_trait]
+    impl ErasedTool for HoldTool {
+        fn id(&self) -> &str {
+            "mcp_hold__wait"
+        }
+        fn definition(&self) -> ToolSpec {
+            ToolSpec {
+                name: "mcp_hold__wait".into(),
+                description: "hold".into(),
+                parameters: json!({"type": "object"}),
+            }
+        }
+        fn classifier_projection(&self, _args: &serde_json::Value) -> ClassifierProjection {
+            ClassifierProjection::default()
+        }
+        async fn call(&self, _ctx: ToolContext, _args: serde_json::Value) -> ToolRunResult {
+            self.started.notify_waiters();
+            self.release.notified().await;
+            ToolRunResult::new(true, "held-ok", "held")
+        }
+    }
+
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    let perm = RecordingPermission::new([]).auto_on();
+    let chat = ChatStateHandle::spawn(base.join("steer_excluded.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    // 1. Seed excluded turn directly on chat before running steer turn so auto-title only runs after exclusion.
+    let p_excluded = chat.reserve_prompt_index().await.unwrap();
+    chat.push_indexed_user_message("SECRET_EXCLUDED_USER_PROMPT".into(), p_excluded)
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant("excluded-reply", vec![]))
+        .await
+        .unwrap();
+    chat.associate_prompt_id("p-excluded", p_excluded)
+        .await
+        .unwrap();
+    chat.exclude_turn_from_model_context("p-excluded")
+        .await
+        .unwrap();
+
+    let title_done = shell::session::turn::register_auto_title_done_signal(chat.path());
+    let (sampler, _) = scripted_handle(vec![
+        // Steer turn: holds on mcp_hold__wait, steers with `@notes.txt`, then triggers `bash`!
+        completed_calls(vec![tool_call("t-hold", "mcp_hold__wait", json!({}))]),
+        completed_calls(vec![tool_call("t-bash", "bash", json!({"command": "echo hi"}))]),
+        completed_text("steer-done"),
+    ]);
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+    let handle = AgentHost::new_session_with_handles(
+        repo,
+        def,
+        sampler,
+        chat.clone(),
+        perm,
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+        .with_active_route(alpha)
+        .with_small_model(SmallModelRoute::Available(small))
+        .with_aux_llm_client(aux.clone()),
+    );
+
+    handle
+        .tool_bridge()
+        .unwrap()
+        .replace_mcp_tools(
+            1,
+            vec![RegisteredTool {
+                tool: Arc::new(HoldTool {
+                    started: Arc::clone(&hold_started),
+                    release: Arc::clone(&hold_release),
+                }),
+                origin: ToolOrigin::Mcp {
+                    server: "mcp_hold".into(),
+                    tool: "wait".into(),
+                    config_fingerprint: "fp-hold".into(),
+                },
+                access: RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+
+    // 2. Start turn that blocks in HoldTool, inject steer with `@notes.txt`, then finish turn.
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-steer-host".into(),
+        text: "please check status".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(5), hold_started.notified())
+        .await
+        .unwrap();
+    let expected_target = handle.running_turn().expect("running turn key");
+    let (stx, _srx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-steer-item".into(),
+        text: "follow up with @notes.txt".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::SteerCurrent { expected_target },
+        respond_to: stx,
+    });
+    let mut ev = handle.subscribe().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = ev.recv().await {
+            if matches!(event, SessionEvent::PromptQueueState { queued, .. } if queued.iter().any(|q| q.prompt_id == "p-steer-item" && q.inject)) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    hold_release.notify_waiters();
+
+    assert_eq!(
+        timeout(Duration::from_secs(10), rx).await.unwrap().unwrap(),
+        TurnOutcome::Completed {
+            final_text: "steer-done".into()
+        }
+    );
+    timeout(Duration::from_secs(5), title_done.notified())
+        .await
+        .expect("auto title should finish");
+
+    let cls_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(cls_calls.len(), 2);
+    let bash_cls_text: String = cls_calls[1]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        bash_cls_text.contains("follow up with @notes.txt"),
+        "{bash_cls_text}"
+    );
+    assert!(
+        !bash_cls_text.contains(secret_steer_body),
+        "steer @file body must not enter classifier transcript: {bash_cls_text}"
+    );
+    assert!(
+        !bash_cls_text.contains("SECRET_EXCLUDED_USER_PROMPT"),
+        "excluded turn must not enter classifier transcript: {bash_cls_text}"
+    );
+
+    let title_calls = aux.calls_for(AuxModelRole::SessionTitle);
+    assert!(!title_calls.is_empty());
+    let title_text: String = title_calls
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !title_text.contains(secret_steer_body),
+        "steer @file body must not enter auto-title prompt: {title_text}"
+    );
+    assert!(
+        !title_text.contains("SECRET_EXCLUDED_USER_PROMPT"),
+        "excluded turn must not enter auto-title prompt: {title_text}"
+    );
+    handle.shutdown().await.unwrap();
+}

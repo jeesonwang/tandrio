@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tools::redact_sensitive_text;
 
 use super::{
-    char_boundary_index, extract_user_text_source, strip_markdown_code_fence,
+    char_boundary_index, extract_user_text_source_with_store, strip_markdown_code_fence,
     strip_system_reminder_blocks, strip_terminal_escapes, AuxCallOptions, AuxModelRole,
     AuxModelRouter,
 };
@@ -71,6 +71,19 @@ pub async fn generate_session_title_with_timeout(
     }
 
     let conversation_text = build_title_conversation_excerpt(items)?;
+    generate_session_title_from_excerpt(router, &conversation_text, timeout, cancel).await
+}
+
+pub async fn generate_session_title_from_excerpt(
+    router: &AuxModelRouter,
+    conversation_excerpt: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    if cancel.is_cancelled() || conversation_excerpt.trim().is_empty() {
+        return None;
+    }
+
     let temperature = Temperature::new(0.2)?;
     let options = AuxCallOptions {
         role: AuxModelRole::SessionTitle,
@@ -83,7 +96,7 @@ pub async fn generate_session_title_with_timeout(
     let request_items = vec![
         ConversationItem::system(TITLE_SYSTEM_PROMPT),
         ConversationItem::user(format!(
-            "Conversation so far:\n{conversation_text}\n\nGenerate the session title now. Return ONLY a JSON object with a single \"title\" key."
+            "Conversation so far:\n{conversation_excerpt}\n\nGenerate the session title now. Return ONLY a JSON object with a single \"title\" key."
         )),
     ];
 
@@ -104,6 +117,14 @@ pub async fn generate_session_title_with_timeout(
 }
 
 pub fn build_title_conversation_excerpt(items: &[ConversationItem]) -> Option<String> {
+    build_title_conversation_excerpt_for_session(items, None)
+}
+
+pub fn build_title_conversation_excerpt_for_session(
+    items: &[ConversationItem],
+    session_path: Option<&std::path::Path>,
+) -> Option<String> {
+    let client_store = session_path.and_then(|path| chat::ClientContentStore::open(path).ok());
     let mut dialog: Vec<(bool /* is_user */, String)> = Vec::new();
     for item in items {
         match item {
@@ -111,7 +132,8 @@ pub fn build_title_conversation_excerpt(items: &[ConversationItem]) -> Option<St
                 if item.is_environment_context() {
                     continue;
                 }
-                let Some(raw) = extract_user_text_source(user) else {
+                let Some(raw) = extract_user_text_source_with_store(user, client_store.as_ref())
+                else {
                     continue;
                 };
                 let without_reminders = strip_system_reminder_blocks(&raw);

@@ -254,6 +254,58 @@ fn find_route_by_token(
     )))
 }
 
+pub(crate) fn preview_route_for_token(
+    routes: &[RouteSnapshot],
+    parent_provider: &str,
+    parent_model: &str,
+    raw_token: &str,
+) -> Result<(String, String), String> {
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return Err("model must not be empty".to_string());
+    }
+
+    if let Some(route) = routes
+        .iter()
+        .find(|r| !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token)
+    {
+        return Ok((route.route_name.clone(), route.model_id.clone()));
+    }
+
+    let by_model: Vec<&RouteSnapshot> = routes.iter().filter(|r| r.model_id == token).collect();
+    if by_model.len() == 1 {
+        return Ok((by_model[0].route_name.clone(), by_model[0].model_id.clone()));
+    }
+    if by_model.len() > 1 {
+        if let Some(same_provider) = by_model.iter().find(|r| r.route_name == parent_provider) {
+            return Ok((
+                same_provider.route_name.clone(),
+                same_provider.model_id.clone(),
+            ));
+        }
+        return Err(format!(
+            "ambiguous model '{token}'; specify provider/model"
+        ));
+    }
+
+    let by_route_name: Vec<&RouteSnapshot> = routes
+        .iter()
+        .filter(|r| !r.route_name.is_empty() && r.route_name == token)
+        .collect();
+    if by_route_name.len() == 1 {
+        return Ok((
+            by_route_name[0].route_name.clone(),
+            by_route_name[0].model_id.clone(),
+        ));
+    }
+
+    if routes.is_empty() && (token == parent_model || token == parent_provider) {
+        return Ok((parent_provider.to_string(), parent_model.to_string()));
+    }
+
+    Err(format!("unknown model '{token}'"))
+}
+
 pub fn available_model_options(
     routes: &[RouteSnapshot],
     fallback_route: &RouteSnapshot,

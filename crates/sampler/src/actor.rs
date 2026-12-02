@@ -625,6 +625,14 @@ impl StreamSession {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Chat(acc) => acc.retained_bytes(),
+            Self::Responses(acc) => acc.retained_bytes(),
+            Self::Messages(acc) => acc.retained_bytes(),
+        }
+    }
+
     pub(crate) fn into_response(self) -> Result<ConversationResponse, SamplingError> {
         let mut response = match self {
             Self::Chat(acc) => acc.into_response(),

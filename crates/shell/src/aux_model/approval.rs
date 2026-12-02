@@ -8,9 +8,8 @@ use tools::classifier_input::{mask_sensitive_json, project_tool_call_classifier_
 use tools::{redact_sensitive_text, ClassifierProjection, FastPathEscalation, ToolSnapshot};
 
 use super::{
-    char_boundary_index, extract_user_text_source, strip_markdown_code_fence,
-    strip_system_reminder_blocks, strip_terminal_escapes, AuxCallOptions, AuxLlmError,
-    AuxModelRole, AuxModelRouter,
+    char_boundary_index, strip_markdown_code_fence, strip_system_reminder_blocks,
+    strip_terminal_escapes, AuxCallOptions, AuxLlmError, AuxModelRole, AuxModelRouter,
 };
 
 pub const DEFAULT_STAGE1_DISTINCT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,12 +127,24 @@ pub async fn classify_approval(
     pending: PendingApprovalContext<'_>,
     cancel: &CancellationToken,
 ) -> ApprovalVerdict {
-    classify_approval_with_timeouts(
+    classify_approval_for_session(router, items, tools, pending, None, cancel).await
+}
+
+pub async fn classify_approval_for_session(
+    router: &AuxModelRouter,
+    items: &[ConversationItem],
+    tools: &ToolSnapshot,
+    pending: PendingApprovalContext<'_>,
+    session_path: Option<&std::path::Path>,
+    cancel: &CancellationToken,
+) -> ApprovalVerdict {
+    classify_approval_with_timeouts_and_session(
         router,
         items,
         tools,
         pending,
         ApprovalTimeouts::default(),
+        session_path,
         cancel,
     )
     .await
@@ -146,6 +157,27 @@ pub async fn classify_approval_with_timeouts(
     tools: &ToolSnapshot,
     pending: PendingApprovalContext<'_>,
     timeouts: ApprovalTimeouts,
+    cancel: &CancellationToken,
+) -> ApprovalVerdict {
+    classify_approval_with_timeouts_and_session(
+        router,
+        items,
+        tools,
+        pending,
+        timeouts,
+        None,
+        cancel,
+    )
+    .await
+}
+
+async fn classify_approval_with_timeouts_and_session(
+    router: &AuxModelRouter,
+    items: &[ConversationItem],
+    tools: &ToolSnapshot,
+    pending: PendingApprovalContext<'_>,
+    timeouts: ApprovalTimeouts,
+    session_path: Option<&std::path::Path>,
     cancel: &CancellationToken,
 ) -> ApprovalVerdict {
     if cancel.is_cancelled() {
@@ -178,7 +210,7 @@ pub async fn classify_approval_with_timeouts(
             }
         };
 
-    let transcript = build_classifier_transcript(items, tools, &pending);
+    let transcript = build_classifier_transcript_for_session(items, tools, &pending, session_path);
     let stage1_timeout = if is_distinct_from_main {
         timeouts.stage1_distinct
     } else {
@@ -267,6 +299,16 @@ pub fn build_classifier_transcript(
     tools: &ToolSnapshot,
     pending: &PendingApprovalContext<'_>,
 ) -> Vec<ConversationItem> {
+    build_classifier_transcript_for_session(items, tools, pending, None)
+}
+
+pub fn build_classifier_transcript_for_session(
+    items: &[ConversationItem],
+    tools: &ToolSnapshot,
+    pending: &PendingApprovalContext<'_>,
+    session_path: Option<&std::path::Path>,
+) -> Vec<ConversationItem> {
+    let client_store = session_path.and_then(|path| chat::ClientContentStore::open(path).ok());
     let mut retained: Vec<RetainedTranscriptEntry> = Vec::new();
 
     for item in items {
@@ -275,7 +317,9 @@ pub fn build_classifier_transcript(
                 if item.is_environment_context() {
                     continue;
                 }
-                let Some(raw) = extract_user_text_source(user) else {
+                let Some(raw) =
+                    super::extract_user_text_source_with_store(user, client_store.as_ref())
+                else {
                     continue;
                 };
                 let without_reminders = strip_system_reminder_blocks(&raw);

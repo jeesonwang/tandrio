@@ -599,6 +599,16 @@ impl ToolContext {
             })?;
         self.check_resolved_path(path, &identity, &authority)?;
         self.check_write_intent(&identity.logical_path, create_only)?;
+        if self
+            .write_guard
+            .as_ref()
+            .and_then(WritePathGuard::approved_remote_identity)
+            .is_some_and(|approved| !backend.matches_approved_identity(&identity, approved))
+        {
+            return Err(BackendError::denied(
+                "resolved entry differs from the approved edit target; retry the edit",
+            ));
+        }
         if create_only
             && self
                 .write_guard

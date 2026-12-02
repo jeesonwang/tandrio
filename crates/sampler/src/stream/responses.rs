@@ -851,6 +851,36 @@ impl ResponsesAccumulator {
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let tools_bytes: usize = self
+            .tools
+            .iter()
+            .map(|t| {
+                t.id.len()
+                    .saturating_add(t.name.len())
+                    .saturating_add(t.arguments.len())
+                    .saturating_add(t.provider_item_id.as_ref().map_or(0, String::len))
+            })
+            .sum();
+        let captured_raw_bytes: usize = self
+            .output_items
+            .as_ref()
+            .map_or(0, |items| {
+                items.iter().map(|(_, item)| item.raw.byte_len()).sum()
+            })
+            .saturating_add(
+                self.done_items
+                    .values()
+                    .map(|item| item.raw.byte_len())
+                    .sum(),
+            );
+        self.content
+            .len()
+            .saturating_add(self.reasoning.len())
+            .saturating_add(tools_bytes)
+            .saturating_add(self.provider_state_bytes.max(captured_raw_bytes))
+    }
 }
 
 fn reasoning_item_covers_replay(item: &ConversationItem) -> bool {

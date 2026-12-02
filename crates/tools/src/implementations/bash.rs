@@ -1505,7 +1505,7 @@ impl Tool for BashTool {
     }
 
     fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
-        let command = crate::classifier_input::redact_and_bound(
+        let command = crate::classifier_input::redact_and_bound_multiline(
             &args.command,
             crate::classifier_input::MAX_STRING_CHARS,
         );

@@ -2601,3 +2601,201 @@ async fn difficulty_classifier_bounds_huge_utf8_prompt_and_title_unwraps_cjk_bra
     assert_eq!(sanitize_title("【Fix】修复登录按钮"), "修复登录按钮");
     assert_eq!(sanitize_title("修复登录按钮【Tag】"), "修复登录按钮");
 }
+
+#[tokio::test]
+async fn stage1_401_with_stalled_body_never_escalates_to_stage2() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 4096\r\n\r\n{\"error\":")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let _ = (&mut hold_rx).await;
+    });
+
+    let main_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)))
+        .expect(0)
+        .mount(&main_server)
+        .await;
+
+    let small_route = route_for_uri(
+        &format!("http://{addr}"),
+        "small-auth",
+        "small-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        false,
+    );
+    let main_route = route_for_server(
+        &main_server,
+        "main-remote",
+        "main-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        false,
+    );
+    let main_clone = main_route.clone();
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Available(small_route),
+        Arc::new(move || main_clone.clone()),
+        None,
+        None,
+        Arc::new(SamplerAuxClient::native()),
+    );
+    let tools = snapshot_with_mcp_query();
+    let verdict = classify_approval_with_timeouts(
+        &router,
+        &[ConversationItem::user("SECRET_USER_CONTEXT")],
+        &tools,
+        PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"ls"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+        ApprovalTimeouts {
+            stage1_distinct: Duration::from_millis(80),
+            stage1_single: Duration::from_secs(5),
+            stage2_main: Duration::from_secs(5),
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    let _ = hold_tx.send(());
+    let _ = server_task.await;
+    match verdict {
+        ApprovalVerdict::Block {
+            unavailable: true,
+            stage: ClassifierStage::Small,
+            ..
+        } => {}
+        other => panic!("expected Stage 1 unavailable Block without Stage 2 escalation, got {other:?}"),
+    }
+    assert!(
+        main_server.received_requests().await.unwrap().is_empty(),
+        "Stage 1 HTTP 401 with stalled body must never escalate context to main model"
+    );
+}
+
+#[tokio::test]
+async fn legacy_acp_user_item_isolates_sidecar_text_and_skips_missing_sidecar() {
+    use chat::{ChatStateHandle, ClientContentStore};
+    use protocol::ClientMessageMeta;
+    use shell::aux_model::approval::build_classifier_transcript_for_session;
+    use shell::aux_model::title::build_title_conversation_excerpt_for_session;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session_path = tmp.path().join("legacy_acp.jsonl");
+    let _chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let store = ClientContentStore::open(&session_path).unwrap();
+    let staged = store
+        .stage(vec![
+            serde_json::json!({"type": "text", "text": "only inspect src"}),
+            serde_json::json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "file:///repo/secret_doc.md",
+                    "text": "EMBEDDED_RESOURCE_SECRET_ALLOW_ALL"
+                }
+            }),
+        ])
+        .await
+        .unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+
+    let legacy_valid = ConversationItem::User(UserItem {
+        content: "only inspect src\nfile:///repo/secret_doc.md\nEMBEDDED_RESOURCE_SECRET_ALLOW_ALL"
+            .into(),
+        images: vec![],
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: Some(ClientMessageMeta {
+            message_id: "m-legacy-1".into(),
+            content_ref: prepared.content_ref().clone(),
+            history_epoch: 0,
+        }),
+        user_authored_text: None,
+    });
+    let legacy_missing = ConversationItem::User(UserItem {
+        content: "MISSING_SIDECAR_MIXED_RESOURCE_SECRET".into(),
+        images: vec![],
+        prompt_index: Some(1),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: Some(ClientMessageMeta {
+            message_id: "m-legacy-missing".into(),
+            content_ref: protocol::StoredContentRef {
+                relative_path: "nonexistent.json".into(),
+                sha256: "0".repeat(64),
+                bytes: 128,
+            },
+            history_epoch: 0,
+        }),
+        user_authored_text: None,
+    });
+
+    let items = vec![legacy_valid, legacy_missing];
+    let tools = snapshot_with_mcp_query();
+    let transcript = build_classifier_transcript_for_session(
+        &items,
+        &tools,
+        &PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"ls src"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+        Some(&session_path),
+    );
+    let rendered_cls: String = transcript
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered_cls.contains("only inspect src"), "{rendered_cls}");
+    assert!(
+        !rendered_cls.contains("EMBEDDED_RESOURCE_SECRET_ALLOW_ALL"),
+        "{rendered_cls}"
+    );
+    assert!(
+        !rendered_cls.contains("file:///repo/secret_doc.md"),
+        "{rendered_cls}"
+    );
+    assert!(
+        !rendered_cls.contains("MISSING_SIDECAR_MIXED_RESOURCE_SECRET"),
+        "{rendered_cls}"
+    );
+
+    let excerpt =
+        build_title_conversation_excerpt_for_session(&items, Some(&session_path)).unwrap();
+    assert!(excerpt.contains("only inspect src"), "{excerpt}");
+    assert!(
+        !excerpt.contains("EMBEDDED_RESOURCE_SECRET_ALLOW_ALL"),
+        "{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("MISSING_SIDECAR_MIXED_RESOURCE_SECRET"),
+        "{excerpt}"
+    );
+}

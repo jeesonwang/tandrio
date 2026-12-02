@@ -2410,6 +2410,12 @@ impl AgentTreeManager {
             .has_open_agents()
     }
 
+    pub fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
+        fork::resolve_role(&self.shared.role_catalog, agent_type)
+            .ok()
+            .and_then(|role| role.default_model)
+    }
+
     #[cfg(test)]
     pub fn set_child_shutdown_test_hold(
         &self,

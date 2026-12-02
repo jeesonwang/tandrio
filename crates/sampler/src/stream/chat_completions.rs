@@ -237,6 +237,22 @@ impl ChatCompletionsAccumulator {
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.content
+            .len()
+            .saturating_add(self.reasoning.len())
+            .saturating_add(
+                self.tools
+                    .iter()
+                    .map(|t| {
+                        t.id.len()
+                            .saturating_add(t.name.len())
+                            .saturating_add(t.arguments.len())
+                    })
+                    .sum::<usize>(),
+            )
+    }
 }
 
 fn chat_usage_object(chunk: &serde_json::Value) -> Option<&serde_json::Value> {

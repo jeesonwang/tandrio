@@ -46,7 +46,7 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(bearer|basic)\s+([^\s"';,()\[\]{}<>`\\]+)"#)
+    Regex::new(r#"(?i)\b(bearer|basic)[ \t]+([^\s"';,()\[\]{}<>`\\]+)"#)
         .expect("valid auth scheme regex")
 });
 
@@ -66,7 +66,7 @@ static TOKEN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static HEADER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:^|(?P<prefix>[^A-Za-z0-9_"-]))(?P<key>x-api-key|x-auth-token|api-key|authorization|proxy-authorization)\s*:\s*(?P<val>[^\s"'`;&|()<>]+)"#,
+        r#"(?i)(?:^|(?P<prefix>[^A-Za-z0-9_"-]))(?P<key>x-api-key|x-auth-token|api-key|authorization|proxy-authorization)[ \t]*:[ \t]*(?P<val>[^\s"'`;&|()<>]+)"#,
     )
     .expect("valid header regex")
 });
@@ -88,20 +88,35 @@ fn strip_control_chars(raw: &str) -> String {
         .collect()
 }
 
+fn strip_control_chars_multiline(raw: &str) -> (String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut had_disallowed = false;
+    for ch in normalized.chars() {
+        if matches!(ch, '\n' | '\t') {
+            out.push(ch);
+        } else if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            had_disallowed = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, had_disallowed)
+}
+
 fn prefix_char_bytes(s: &str, max_chars: usize) -> usize {
     s.char_indices()
         .nth(max_chars)
         .map_or(s.len(), |(idx, _)| idx)
 }
 
-/// Strip control characters and bound `raw` to `max_chars` Unicode scalar values.
-pub fn bounded_text(raw: &str, max_chars: usize) -> ClassifierProjection {
-    let cleaned = strip_control_chars(raw);
+fn bound_clean_text(cleaned: String, max_chars: usize, force_truncated: bool) -> ClassifierProjection {
     let total_chars = cleaned.chars().count();
     if total_chars <= max_chars {
         return ClassifierProjection {
             text: cleaned,
-            truncated: false,
+            truncated: force_truncated,
         };
     }
     let cut_bytes = prefix_char_bytes(&cleaned, max_chars);
@@ -112,10 +127,24 @@ pub fn bounded_text(raw: &str, max_chars: usize) -> ClassifierProjection {
     }
 }
 
+/// Strip control characters and bound `raw` to `max_chars` Unicode scalar values.
+pub fn bounded_text(raw: &str, max_chars: usize) -> ClassifierProjection {
+    bound_clean_text(strip_control_chars(raw), max_chars, false)
+}
+
 /// Redact sensitive content, strip control characters, and bound to `max_chars` scalar values.
 pub fn redact_and_bound(raw: &str, max_chars: usize) -> ClassifierProjection {
     let redacted = redact_sensitive_text(raw);
-    bounded_text(&redacted, max_chars)
+    bound_clean_text(redacted, max_chars, false)
+}
+
+/// Redact sensitive content while preserving newlines/tabs for line-sensitive inputs like shell
+/// commands. Any other control character (bare `\r`, `\0`, ANSI escapes) replaces with `' '`
+/// and marks `truncated = true` so manual review is required.
+pub fn redact_and_bound_multiline(raw: &str, max_chars: usize) -> ClassifierProjection {
+    let (cleaned, had_control) = strip_control_chars_multiline(raw);
+    let redacted = redact_sensitive_patterns(&cleaned);
+    bound_clean_text(redacted, max_chars, had_control)
 }
 
 fn split_key_tokens(key: &str) -> Vec<String> {
@@ -252,7 +281,11 @@ fn preceded_by_authorization(text: &str, match_start: usize) -> bool {
 /// Strip control characters and redact common credential patterns while preserving context.
 pub fn redact_sensitive_text(raw: &str) -> String {
     let text = strip_control_chars(raw);
-    let text = PEM_PRIVATE_KEY_RE.replace_all(&text, REDACTED);
+    redact_sensitive_patterns(&text)
+}
+
+fn redact_sensitive_patterns(text: &str) -> String {
+    let text = PEM_PRIVATE_KEY_RE.replace_all(text, REDACTED);
     let text = URL_USERINFO_RE.replace_all(&text, format!("$1{REDACTED}@"));
     let text_snapshot = text.into_owned();
     let text = AUTH_SCHEME_RE.replace_all(&text_snapshot, |caps: &Captures| {

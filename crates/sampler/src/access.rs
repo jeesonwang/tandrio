@@ -128,6 +128,13 @@ impl SamplingPermit {
     pub fn auth_generation(&self) -> u64 {
         self.snapshot.auth_generation
     }
+
+    pub(crate) fn clone_for_revalidation(&self) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            handle: self.handle.clone(),
+        }
+    }
 }
 impl fmt::Debug for SamplingPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

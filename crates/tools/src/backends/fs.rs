@@ -302,6 +302,15 @@ pub trait FileBackend: Send + Sync {
         true
     }
 
+    /// Compare commit-time resolved identity with the remote identity approved at preflight.
+    fn matches_approved_identity(
+        &self,
+        resolved: &PathIdentity,
+        approved: &PathIdentity,
+    ) -> bool {
+        resolved == approved
+    }
+
     /// Optional write-authorized absence check. It must neither follow the leaf nor read content.
     async fn is_absent_for_write(
         &self,

@@ -99,6 +99,14 @@ pub struct RequestAnchor {
     pub notice_seq: u64,
 }
 
+/// Bounded recent non-excluded conversation items for background session titling.
+#[derive(Debug, Clone)]
+pub struct AutoTitleContext {
+    pub history_epoch: u64,
+    pub meta_count: usize,
+    pub dialog_items: Vec<ConversationItem>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompactSnapshot {
     pub revision: u64,

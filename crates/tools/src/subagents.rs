@@ -548,6 +548,11 @@ pub trait AgentControl: Send + Sync {
     /// or file bytes.
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError>;
 
+    /// Resolve a role's configured default model token for preflight/classifier preview.
+    fn role_default_model(&self, _agent_type: Option<&str>) -> Option<String> {
+        None
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError>;
 
     async fn read_tree_task_log_page(
@@ -797,6 +802,55 @@ impl Tool for SpawnAgentTool {
             );
             truncated |= role.truncated;
             obj.insert("agent_type".into(), serde_json::Value::String(role.text));
+        }
+        let fork_turns_value = match args
+            .fork_turns
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => "all".to_string(),
+            Some(raw) => {
+                let bound = crate::classifier_input::redact_and_bound(
+                    raw,
+                    crate::classifier_input::MAX_NAME_CHARS,
+                );
+                truncated |= bound.truncated;
+                bound.text
+            }
+        };
+        obj.insert(
+            "fork_turns".into(),
+            serde_json::Value::String(fork_turns_value),
+        );
+        if let Some(model) = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bound = crate::classifier_input::redact_and_bound(
+                model,
+                crate::classifier_input::MAX_NAME_CHARS,
+            );
+            truncated |= bound.truncated;
+            obj.insert("model".into(), serde_json::Value::String(bound.text));
+        }
+        if let Some(effort) = args
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bound = crate::classifier_input::redact_and_bound(
+                effort,
+                crate::classifier_input::MAX_NAME_CHARS,
+            );
+            truncated |= bound.truncated;
+            obj.insert(
+                "reasoning_effort".into(),
+                serde_json::Value::String(bound.text),
+            );
         }
         obj.insert(
             "task_name".into(),

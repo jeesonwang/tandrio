@@ -356,6 +356,9 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     assert!(!spawn_proj.truncated);
     let spawn_json: Value = serde_json::from_str(&spawn_proj.text).expect("valid spawn JSON");
     assert_eq!(spawn_json["agent_type"], "explorer");
+    assert_eq!(spawn_json["fork_turns"], "none");
+    assert_eq!(spawn_json["model"], "fast");
+    assert_eq!(spawn_json["reasoning_effort"], "low");
     assert_eq!(spawn_json["task_name"], "worker");
     let spawn_msg = spawn_json["message"].as_str().expect("spawn message");
     assert!(spawn_msg.contains("Bearer [REDACTED]"), "{spawn_msg}");
@@ -482,8 +485,8 @@ fn multibyte_utf8_and_control_chars_bounded_without_panic() {
     let cmd = parsed["command"].as_str().expect("command");
     assert!(!cmd
         .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
-    assert!(cmd.ends_with("…[truncated 4004 chars]"));
+        .any(|c| !matches!(c, '\n' | '\t') && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))));
+    assert!(cmd.ends_with("…[truncated 4003 chars]"));
 
     // Ensure exported constants and helpers match §5.3.2 contract
     assert_eq!(MAX_NAME_CHARS, 200);
@@ -502,4 +505,63 @@ fn multibyte_utf8_and_control_chars_bounded_without_panic() {
         &json!({"ok": true}),
     );
     assert!(!mcp_proj.truncated);
+}
+
+#[test]
+fn bash_multiline_preserves_newlines_and_marks_disallowed_control_chars_truncated() {
+    let bash = make_bash_tool();
+    let multiline = bash.classifier_projection(&BashArgs {
+        command: "API_KEY=secret123\necho ok # comment\nrm -rf /tmp/x".into(),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(!multiline.truncated);
+    let parsed: Value = serde_json::from_str(&multiline.text).unwrap();
+    assert_eq!(
+        parsed["command"],
+        "API_KEY=[REDACTED]\necho ok # comment\nrm -rf /tmp/x"
+    );
+
+    // Header regex does not match across a newline onto line 2.
+    let multiline_header = bash.classifier_projection(&BashArgs {
+        command: "echo Authorization:\nrm -rf /tmp/x".into(),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(!multiline_header.truncated);
+    let parsed_header: Value = serde_json::from_str(&multiline_header.text).unwrap();
+    assert_eq!(
+        parsed_header["command"],
+        "echo Authorization:\nrm -rf /tmp/x"
+    );
+
+    // Disallowed control characters (bare CR, NUL) force truncated = true (manual review).
+    let with_cr = bash.classifier_projection(&BashArgs {
+        command: "echo ok\rrm -rf /".into(),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(with_cr.truncated);
+}
+
+#[test]
+fn spawn_agent_projection_includes_default_fork_turns_and_optional_model_fields() {
+    let control: Arc<dyn AgentControl> = Arc::new(NoopAgentControl);
+    let spawn_tool = SpawnAgentTool::new(control);
+    let defaulted = spawn_tool.classifier_projection(&SpawnAgentArgs {
+        task_name: "child".into(),
+        message: "inspect repo".into(),
+        agent_type: None,
+        fork_turns: None,
+        model: None,
+        reasoning_effort: None,
+    });
+    assert!(!defaulted.truncated);
+    let parsed: Value = serde_json::from_str(&defaulted.text).unwrap();
+    assert_eq!(parsed["fork_turns"], "all");
+    assert!(parsed.get("model").is_none());
+    assert!(parsed.get("reasoning_effort").is_none());
 }

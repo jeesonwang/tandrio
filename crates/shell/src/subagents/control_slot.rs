@@ -150,6 +150,12 @@ impl AgentControl for AgentControlSlot {
         self.bound()?.read_transcript(target_path)
     }
 
+    fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
+        self.bound()
+            .ok()
+            .and_then(|control| control.role_default_model(agent_type))
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         self.bound()?.list_tree_tasks().await
     }

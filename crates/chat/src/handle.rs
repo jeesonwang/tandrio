@@ -784,16 +784,32 @@ impl ChatStateHandle {
         self.push(item).await
     }
 
+    pub async fn auto_title_context(
+        &self,
+        max_messages: usize,
+    ) -> ChatResult<Option<crate::AutoTitleContext>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AutoTitleContext {
+                max_messages,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn push_auto_title_if_unset(
         &self,
         title: String,
         expected_meta_count: usize,
+        expected_history_epoch: u64,
     ) -> ChatResult<bool> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::PushAutoTitleIfUnset {
                 title,
                 expected_meta_count,
+                expected_history_epoch,
                 reply: reply_tx,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -2683,27 +2699,28 @@ mod tests {
         chat.push_indexed_user_message("hello".into(), p1)
             .await
             .unwrap();
+        let epoch0 = chat.history_epoch().await.unwrap();
 
         // Stale expected_meta_count is rejected cleanly without mutating history.
         assert!(!chat
-            .push_auto_title_if_unset("Should Be Rejected".into(), 1)
+            .push_auto_title_if_unset("Should Be Rejected".into(), 1, epoch0)
             .await
             .unwrap());
 
-        // Matching expected_meta_count with no blocking SessionMeta commits once.
+        // Matching expected_meta_count and epoch with no blocking SessionMeta commits once.
         assert!(chat
-            .push_auto_title_if_unset("Initial Auto Title".into(), 0)
+            .push_auto_title_if_unset("Initial Auto Title".into(), 0, epoch0)
             .await
             .unwrap());
 
         // Re-attempting with the same stale count or even updated count is rejected because
         // a non-empty auto title already exists.
         assert!(!chat
-            .push_auto_title_if_unset("Duplicate Auto Title".into(), 0)
+            .push_auto_title_if_unset("Duplicate Auto Title".into(), 0, epoch0)
             .await
             .unwrap());
         assert!(!chat
-            .push_auto_title_if_unset("Overwrite Existing Auto".into(), 1)
+            .push_auto_title_if_unset("Overwrite Existing Auto".into(), 1, epoch0)
             .await
             .unwrap());
 
@@ -2715,11 +2732,11 @@ mod tests {
         .await
         .unwrap();
         assert!(!chat
-            .push_auto_title_if_unset("Late Auto Overwrite".into(), 0)
+            .push_auto_title_if_unset("Late Auto Overwrite".into(), 0, epoch0)
             .await
             .unwrap());
         assert!(!chat
-            .push_auto_title_if_unset("Late Auto Overwrite 2".into(), 2)
+            .push_auto_title_if_unset("Late Auto Overwrite 2".into(), 2, epoch0)
             .await
             .unwrap());
 
@@ -2733,15 +2750,12 @@ mod tests {
             .push_indexed_user_message("fix auth".into(), r1)
             .await
             .unwrap();
-        // Before `/rename --reset`, snapshot expected_meta_count == 0.
-        let snapshot_meta_count = reset_chat
-            .items()
+        let reset_ctx = reset_chat
+            .auto_title_context(40)
             .await
             .unwrap()
-            .iter()
-            .filter(|i| matches!(i, ConversationItem::SessionMeta(_)))
-            .count();
-        assert_eq!(snapshot_meta_count, 0);
+            .expect("title context");
+        assert_eq!(reset_ctx.meta_count, 0);
 
         // User runs `/rename --reset` while background generation runs.
         reset_chat
@@ -2754,13 +2768,17 @@ mod tests {
 
         // Late auto-title with pre-reset snapshot count MUST return Ok(false).
         assert!(!reset_chat
-            .push_auto_title_if_unset("Stale Auto After Reset".into(), snapshot_meta_count)
+            .push_auto_title_if_unset(
+                "Stale Auto After Reset".into(),
+                reset_ctx.meta_count,
+                reset_ctx.history_epoch,
+            )
             .await
             .unwrap());
 
         // Whitespace-only auto title also returns Ok(false).
         assert!(!reset_chat
-            .push_auto_title_if_unset("   ".into(), 1)
+            .push_auto_title_if_unset("   ".into(), 1, reset_ctx.history_epoch)
             .await
             .unwrap());
 
@@ -2789,5 +2807,106 @@ mod tests {
             })
             .collect();
         assert_eq!(reset_titles, vec![(None, false)]);
+    }
+
+    #[tokio::test]
+    async fn push_auto_title_if_unset_rejects_stale_title_after_rewind_with_same_meta_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_title_rewind.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+
+        let p1 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("old branch task".into(), p1)
+            .await
+            .unwrap();
+        let before = chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("initial title context");
+        assert_eq!(before.meta_count, 0);
+
+        // Simulate rewind replacing items while SessionMeta count stays 0.
+        let mut replacement = vec![ConversationItem::system("sys")];
+        let p2 = chat.reserve_prompt_index().await.unwrap();
+        replacement.push(ConversationItem::User(protocol::UserItem {
+            content: "new branch task".into(),
+            images: vec![],
+            prompt_index: Some(p2),
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+            client_message: None,
+            user_authored_text: None,
+        }));
+        chat.replace_items(replacement).await.unwrap();
+        let after = chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("rewound title context");
+        assert_eq!(after.meta_count, 0);
+        assert_ne!(after.history_epoch, before.history_epoch);
+
+        // Old title generated before rewind MUST be rejected despite matching meta_count=0.
+        assert!(!chat
+            .push_auto_title_if_unset(
+                "Old Branch Stale Title".into(),
+                before.meta_count,
+                before.history_epoch,
+            )
+            .await
+            .unwrap());
+
+        // New title for the post-rewind history succeeds cleanly.
+        assert!(chat
+            .push_auto_title_if_unset(
+                "New Branch Title".into(),
+                after.meta_count,
+                after.history_epoch,
+            )
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn auto_title_context_excludes_rejected_turns_and_skips_when_title_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_title_excluded.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+
+        let p1 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("kept turn".into(), p1)
+            .await
+            .unwrap();
+        let p2 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("rejected secret turn".into(), p2)
+            .await
+            .unwrap();
+        chat.associate_prompt_id("turn-2", p2).await.unwrap();
+        chat.exclude_turn_from_model_context("turn-2")
+            .await
+            .unwrap();
+
+        let ctx = chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("context should keep non-excluded turn");
+        let texts: Vec<String> = ctx
+            .dialog_items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) => Some(u.content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["kept turn".to_string()]);
+
+        assert!(chat
+            .push_auto_title_if_unset("Kept Turn Title".into(), ctx.meta_count, ctx.history_epoch)
+            .await
+            .unwrap());
+        assert!(chat.auto_title_context(40).await.unwrap().is_none());
     }
 }
