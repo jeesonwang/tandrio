@@ -502,6 +502,8 @@ impl SessionFactory for ShellSessionFactory {
         }
         let mut definition = agent::AgentDefinition::builtin();
         definition.permission_mode = self.permission_mode;
+        definition.interaction_mode = agent::InteractionMode::Acp;
+        wiring = wiring.with_interaction_mode(agent::InteractionMode::Acp);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
             definition,

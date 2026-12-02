@@ -531,6 +531,12 @@ async fn make_turn_ctx(
         auto_title_enabled: true,
         aux_model: TurnCtx::idle_aux_model(),
         effort_auto: TurnCtx::idle_effort_auto(),
+        agents_md_enabled: true,
+        discovery_files: None,
+        role_catalog: TurnCtx::idle_role_catalog(),
+        system_prompt_spec: None,
+        agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+        agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
     };
     (ctx, chat, rx)
 }

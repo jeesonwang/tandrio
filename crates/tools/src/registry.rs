@@ -10,7 +10,7 @@ use crate::deferred::{
     plan_surface, render_deferred_tools_reminder, DeferredToolSummary, ToolSurfacePlan, ToolsConfig,
 };
 use crate::dispatch::ErasedTool;
-use crate::rules::{accesses_for, ToolAccess};
+use crate::rules::{accesses_for_with_home, ToolAccess};
 use crate::subagents::ToolScope;
 use crate::tool::{ToolContext, ToolRunResult};
 
@@ -104,6 +104,15 @@ impl RegisteredTool {
         cwd: &Path,
         args: serde_json::Value,
     ) -> Result<PreparedAccess, PrepareError> {
+        self.prepare_access_with_home(cwd, None, args)
+    }
+
+    pub fn prepare_access_with_home(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        args: serde_json::Value,
+    ) -> Result<PreparedAccess, PrepareError> {
         match (&self.origin, &self.access) {
             (ToolOrigin::Mcp { server, tool, .. }, RegistrationAccess::Mcp) => Ok(PreparedAccess {
                 accesses: vec![ToolAccess::Mcp {
@@ -113,7 +122,7 @@ impl RegisteredTool {
                 invocation: PreparedInvocation::ToolArgs(args),
             }),
             (ToolOrigin::Builtin, RegistrationAccess::Builtin) => Ok(PreparedAccess {
-                accesses: accesses_for(cwd, self.tool.id(), &args),
+                accesses: accesses_for_with_home(cwd, session_home, self.tool.id(), &args),
                 invocation: PreparedInvocation::ToolArgs(args),
             }),
             (ToolOrigin::SkillLoader, RegistrationAccess::Skill { catalog }) => {
@@ -251,6 +260,10 @@ impl ToolSnapshot {
 
     pub fn deferred_summaries(&self) -> Vec<DeferredToolSummary> {
         self.plan_surface().deferred_summaries.clone()
+    }
+
+    pub fn dropped_without_bridge(&self) -> BTreeSet<String> {
+        self.plan_surface().dropped_without_bridge.clone()
     }
 
     pub fn render_deferred_tools_reminder(&self) -> String {

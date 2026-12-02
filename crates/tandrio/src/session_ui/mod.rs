@@ -45,9 +45,7 @@ mod runtime;
 mod session_ops;
 
 pub(crate) use crate::ui::UiOperation;
-pub use crate::ui::{
-    ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission,
-};
+pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};
 #[cfg(test)]
 pub(crate) use crate::ui::{RewindPick, SkillsOverlayItem};
 pub use shell::{QueuedKind, QueuedPromptView};
@@ -607,7 +605,9 @@ mod tests {
             description: "Review the diff.".into(),
             path: PathBuf::from("/repo/.tandrio/skills/review/SKILL.md"),
             base_directory: PathBuf::from("/repo/.tandrio/skills/review"),
+            model_base_directory: ".tandrio/skills/review".into(),
             source: "/repo/.tandrio/skills".into(),
+            model_source: ".tandrio/skills".into(),
             hash: "h".into(),
             enabled: true,
             user_invocable: true,
@@ -719,6 +719,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &[disabled],
             &mut view,
@@ -746,6 +747,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &[ready],
             &mut view,
@@ -883,6 +885,7 @@ mod tests {
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
                 skills_rx: &skills_rx,
+                reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
                 skills_cache: &mut skills,
                 config_path: Some(config_path.as_path()),
@@ -909,6 +912,7 @@ mod tests {
             &handle,
             &mut queue,
             &mut echoed,
+            &None,
             &rewind_rx,
             &skills,
             &mut view,
@@ -953,6 +957,7 @@ mod tests {
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
                 skills_rx: &skills_rx,
+                reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
                 skills_cache: &mut skills,
                 config_path: Some(config_path.as_path()),
@@ -1038,6 +1043,9 @@ mod tests {
         }
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
+        }
+        fn clear_cancelling(&mut self) {
+            self.inner.clear_cancelling();
         }
         fn set_queue(&mut self, queue: &PromptQueueView) {
             self.inner.set_queue(queue);
@@ -1292,6 +1300,7 @@ name = "GPT-5 Mini"
             &None,
             &None,
             &None,
+            &None,
             None,
             &mut catalog,
             &mut memory,
@@ -1313,6 +1322,7 @@ name = "GPT-5 Mini"
             &handle,
             Some("default/not-listed".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1340,6 +1350,7 @@ name = "GPT-5 Mini"
             &handle,
             Some("nope".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1374,6 +1385,7 @@ name = "GPT-5 Mini"
             &handle,
             Some("gpt-5-mini".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1531,6 +1543,7 @@ name = "GPT-5 last"
             &None,
             &None,
             &None,
+            &None,
             None,
             &mut catalog,
             &mut memory,
@@ -1574,6 +1587,7 @@ name = "GPT-5 last"
             &handle,
             Some("other-model".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1636,6 +1650,7 @@ name = "GPT-5 last"
             &None,
             &None,
             &None,
+            &None,
             None,
             &mut catalog,
             &mut memory,
@@ -1681,6 +1696,7 @@ name = "GPT-5 last"
             &None,
             &None,
             &None,
+            &None,
             None,
             &mut catalog,
             &mut memory,
@@ -1697,6 +1713,7 @@ name = "GPT-5 last"
             &handle,
             Some("gpt-5-mini".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1746,6 +1763,7 @@ name = "GPT-5 last"
             &None,
             &None,
             &None,
+            &None,
             None,
             &mut catalog,
             &mut memory,
@@ -1766,6 +1784,7 @@ name = "GPT-5 last"
             &handle,
             Some("gpt-5".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1804,6 +1823,7 @@ name = "GPT-5 last"
             &handle,
             Some("gpt-5".into()),
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1864,6 +1884,7 @@ context_window = 9000
             &handle,
             None,
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -1944,6 +1965,7 @@ id = "gpt-5"
             &None,
             &None,
             &None,
+            &None,
             Some(path.as_path()),
             &mut catalog,
             &mut memory,
@@ -1962,7 +1984,10 @@ id = "gpt-5"
                 .clone()
         };
         assert_eq!(url_of("default", "gpt-5"), "https://override.example/v1");
-        assert_eq!(url_of("default", "gpt-5-mini"), "https://override.example/v1");
+        assert_eq!(
+            url_of("default", "gpt-5-mini"),
+            "https://override.example/v1"
+        );
         assert_eq!(url_of("openai", "gpt-5"), "https://named.example/v1");
         let startup = routes
             .iter()
@@ -2256,6 +2281,7 @@ id = "gpt-5-mini"
             &handle,
             None,
             &queue,
+            &None,
             &None,
             &None,
             &None,
@@ -2870,6 +2896,7 @@ id = "gpt-5-mini"
         let mut skills_rx = None;
         let mut skill_toggle_rx = None;
         let mut skills_cache = handle.skills_status();
+        let mut reload_rx = None;
         let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
@@ -2889,6 +2916,7 @@ id = "gpt-5-mini"
             &mut skills_rx,
             &mut skill_toggle_rx,
             &mut skills_cache,
+            &mut reload_rx,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,
@@ -2952,6 +2980,7 @@ id = "gpt-5-mini"
         let mut skills_rx = None;
         let mut skill_toggle_rx = None;
         let mut skills_cache = Vec::new();
+        let mut reload_rx = None;
         let mut delete_rx = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
@@ -2971,6 +3000,7 @@ id = "gpt-5-mini"
             &mut skills_rx,
             &mut skill_toggle_rx,
             &mut skills_cache,
+            &mut reload_rx,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,

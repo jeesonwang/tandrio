@@ -671,6 +671,66 @@ async fn holding_release_blocks_idle_queue_send_now() {
 }
 
 #[tokio::test]
+async fn holding_release_cancel_keep_queue_prevents_auto_start_on_release() {
+    let budget = request_budget();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("first", vec![]),
+            }],
+        },
+        completed_text("should-not-start"),
+    ];
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+    let first = send_prompt(&handle, "p-hold", "first prompt");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample starts");
+    let mut second = send_prompt(&handle, "p-queued", "queued prompt");
+    release.notify_one();
+    let first_outcome = timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first turn")
+        .unwrap();
+    assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
+
+    // Hold ReleaseTurn via budget pressure so holding_release remains active when Cancel arrives.
+    let pressure = event_pressure(&budget, 64, 32 * 1024);
+    let submits = probe.submits.load(Ordering::SeqCst);
+    handle.queue_send_now("p-queued".into());
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("idle holding_release cancel ack")
+        .unwrap();
+
+    drop(pressure);
+    release_turn(&handle, "p-hold");
+    assert!(
+        timeout(Duration::from_millis(150), &mut second)
+            .await
+            .is_err(),
+        "ReleaseTurn after Cancel(drop_queue=false) must not auto-start p-queued"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), submits);
+    handle.send(SessionCommand::Shutdown);
+    drain.abort();
+}
+
+#[tokio::test]
 async fn merged_text_keeps_content_reservation_until_flushed() {
     let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());

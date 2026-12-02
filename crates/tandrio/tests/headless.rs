@@ -625,3 +625,92 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
         .is_some_and(|id| !id.is_empty()));
     assert_eq!(started_corr.tool_call_id.as_deref(), Some("c-bg-1"));
 }
+
+#[tokio::test]
+async fn headless_mode_omits_ask_user_and_instructs_non_interactive() {
+    let cwd = cwd();
+    let (sampler, probe) = scripted_handle(vec![completed_text("headless-ok")]);
+    let mut def = AgentDefinition::builtin();
+    def.interaction_mode = agent::InteractionMode::Headless;
+    // Intentionally leave ToolScope::All on wiring to verify defensive stripping in AgentHost.
+    let provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "gpt-5",
+        "https://example.invalid/v1",
+    )
+    .unwrap();
+    let sampler_cfg = SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: Some("k".into()),
+        model: "gpt-5".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        context_window: 256_000,
+        context_window_overridden: true,
+        max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: true,
+        accepts_images: true,
+        generation: 0,
+        provider_scope: provider_scope.clone(),
+    };
+    let wiring = SessionWiring::new(provider_scope)
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_interaction_mode(agent::InteractionMode::Headless)
+        .with_sampler_override(sampler)
+        .with_background_task_auto_wake(false);
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        def,
+        sampler_cfg,
+        Arc::new(HeadlessPermission::new(true)),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "run non-interactively".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+
+    let reqs = probe.captured_requests();
+    let tools: std::collections::BTreeSet<String> =
+        reqs[0].tools.iter().map(|t| t.name.clone()).collect();
+    assert!(
+        !tools.contains("ask_user"),
+        "headless mode must strip ask_user: {tools:?}"
+    );
+    let sys = match reqs[0].items.first() {
+        Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+        other => panic!("missing system: {other:?}"),
+    };
+    assert!(
+        sys.contains("Non-interactive headless run: no user reply can follow this turn."),
+        "{sys}"
+    );
+    assert!(
+        sys.contains("Never ask questions or wait for user confirmation"),
+        "{sys}"
+    );
+}

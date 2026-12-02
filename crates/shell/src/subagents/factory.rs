@@ -273,6 +273,8 @@ pub struct ChildSessionFactory {
     protected_skill_roots: Vec<PathBuf>,
     small_model: crate::aux_model::SmallModelRoute,
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
+    host_interaction_mode: agent::InteractionMode,
+    host_tool_scope: tools::ToolScope,
 }
 
 impl ChildSessionFactory {
@@ -295,6 +297,8 @@ impl ChildSessionFactory {
             protected_skill_roots: Vec::new(),
             small_model: crate::aux_model::SmallModelRoute::Unconfigured,
             aux_llm_client: None,
+            host_interaction_mode: agent::InteractionMode::Interactive,
+            host_tool_scope: tools::ToolScope::All,
         }
     }
 
@@ -316,6 +320,27 @@ impl ChildSessionFactory {
     pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
         self.aux_llm_client = Some(client);
         self
+    }
+
+    pub fn with_host_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
+        self.host_interaction_mode = mode;
+        self
+    }
+
+    pub fn with_host_tool_scope(mut self, scope: tools::ToolScope) -> Self {
+        self.host_tool_scope = scope;
+        self
+    }
+
+    fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
+        config.definition.interaction_mode = self.host_interaction_mode;
+        config.effective_tool_scope = config
+            .effective_tool_scope
+            .without_tool("ask_user")
+            .intersect(&self.host_tool_scope);
+        config.reload_spec.definition =
+            super::config::PersistedAgentDefinition::from_definition(&config.definition);
+        config.reload_spec.effective_tool_scope = config.effective_tool_scope.clone();
     }
 
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
@@ -505,6 +530,7 @@ impl ChildSessionFactory {
             req.live_root_policy.as_ref(),
             route_from_catalog,
         );
+        self.enforce_host_constraints(&mut config);
         prepare_child_discovery(&mut config, self.inherited.as_ref())
             .await
             .map_err(|err| match err {
@@ -692,6 +718,7 @@ impl ChildSessionFactory {
         let caller_taint = req
             .caller_taint
             .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
+        self.enforce_host_constraints(&mut req.config);
         self.start(
             &mut req.config,
             req.session_path,

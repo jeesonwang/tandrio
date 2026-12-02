@@ -13,6 +13,327 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+pub fn resolve_session_path(cwd: &Path, session_home: Option<&Path>, raw: &str) -> PathBuf {
+    if raw.is_empty() || raw == "." {
+        return cwd.to_path_buf();
+    }
+    if let Some(home) = session_home {
+        if !home.as_os_str().is_empty() {
+            if matches!(raw, "~" | "$HOME" | "${HOME}") {
+                return home.to_path_buf();
+            }
+            if let Some(rest) = raw
+                .strip_prefix("~/")
+                .or_else(|| raw.strip_prefix("$HOME/"))
+                .or_else(|| raw.strip_prefix("${HOME}/"))
+            {
+                return if rest.is_empty() {
+                    home.to_path_buf()
+                } else {
+                    home.join(rest)
+                };
+            }
+        }
+    }
+    resolve_path(cwd, raw)
+}
+
+pub fn format_session_display_path(cwd: &Path, session_home: Option<&Path>, path: &Path) -> String {
+    format_session_display_path_inner(cwd, session_home, path, true)
+}
+
+pub fn format_session_display_path_lexical(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    path: &Path,
+) -> String {
+    format_session_display_path_inner(cwd, session_home, path, false)
+}
+
+fn format_session_display_path_inner(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    path: &Path,
+    allow_canonicalize: bool,
+) -> String {
+    let resolved = if path.as_os_str().is_empty() {
+        cwd.to_path_buf()
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let norm = normalize_lexically(&resolved);
+    if norm.as_os_str().is_empty() {
+        return ".".to_string();
+    }
+    if !cwd.as_os_str().is_empty() {
+        if let Some(rel) = strip_relative_to_root(&norm, &resolved, cwd, allow_canonicalize) {
+            return if rel.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                path_to_unix(&rel)
+            };
+        }
+    }
+    if let Some(home) = session_home {
+        if !home.as_os_str().is_empty() && home.is_absolute() {
+            if let Some(rel) = strip_relative_to_root(&norm, &resolved, home, allow_canonicalize) {
+                return if rel.as_os_str().is_empty() {
+                    "$HOME".to_string()
+                } else {
+                    format!("$HOME/{}", path_to_unix(&rel))
+                };
+            }
+        }
+    }
+    path_to_unix(&norm)
+}
+
+pub fn scrub_home_dir_text(text: &str, session_home: Option<&Path>) -> String {
+    scrub_home_dir_text_with_mode(text, session_home, true)
+}
+
+pub fn scrub_home_dir_text_lexical(text: &str, session_home: Option<&Path>) -> String {
+    scrub_home_dir_text_with_mode(text, session_home, false)
+}
+
+fn is_home_dir_path(home: &Path) -> bool {
+    if home.as_os_str().is_empty() {
+        return false;
+    }
+    if home.is_absolute() {
+        return true;
+    }
+    let s = home.to_string_lossy();
+    let bare = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(&s);
+    bare.len() >= 2 && bare.as_bytes()[0].is_ascii_alphabetic() && bare.as_bytes()[1] == b':'
+}
+
+pub fn scrub_home_dir_text_with_mode(
+    text: &str,
+    session_home: Option<&Path>,
+    allow_canonicalize: bool,
+) -> String {
+    let Some(home) = session_home else {
+        return text.to_string();
+    };
+    if !is_home_dir_path(home) {
+        return text.to_string();
+    }
+    let mut candidates = Vec::new();
+    let push_candidate = |out: &mut Vec<String>, p: &Path| {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']).to_string();
+        let bare = trimmed
+            .strip_prefix(r"\\?\")
+            .or_else(|| trimmed.strip_prefix("//?/"))
+            .unwrap_or(&trimmed);
+        let is_drive_root = bare.len() == 2
+            && bare.as_bytes()[0].is_ascii_alphabetic()
+            && bare.as_bytes()[1] == b':';
+        if trimmed.is_empty() || trimmed == "/" || is_drive_root {
+            return;
+        }
+        if !out.contains(&trimmed) {
+            out.push(trimmed.clone());
+        }
+        if trimmed.contains('\\') {
+            let unix = trimmed.replace('\\', "/");
+            if !out.contains(&unix) {
+                out.push(unix);
+            }
+        } else if trimmed.contains('/')
+            && bare.len() >= 2
+            && bare.as_bytes()[0].is_ascii_alphabetic()
+            && bare.as_bytes()[1] == b':'
+        {
+            let win = trimmed.replace('/', "\\");
+            if !out.contains(&win) {
+                out.push(win);
+            }
+        }
+    };
+    push_candidate(&mut candidates, &normalize_lexically(home));
+    push_candidate(&mut candidates, home);
+    if allow_canonicalize {
+        if let Ok(canon) = std::fs::canonicalize(home) {
+            push_candidate(&mut candidates, &canon);
+        }
+    }
+    if candidates.is_empty() {
+        return text.to_string();
+    }
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+    let mut out = text.to_string();
+    for needle in candidates {
+        out = replace_home_prefix_boundary(&out, &needle);
+    }
+    out
+}
+
+fn replace_home_prefix_boundary(input: &str, needle: &str) -> String {
+    let Some(first_ch) = needle.chars().next() else {
+        return input.to_string();
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let prev_char = rest[..idx]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
+        let left_boundary_ok = prev_char
+            .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.' | '/' | '\\'));
+        let right_boundary_ok = after
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.'));
+        out.push_str(&rest[..idx]);
+        if left_boundary_ok && right_boundary_ok {
+            out.push_str("$HOME");
+            rest = after;
+        } else {
+            out.push(first_ch);
+            rest = &rest[idx + first_ch.len_utf8()..];
+        }
+    }
+    if out.is_empty() {
+        return input.to_string();
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_lexical_prefix(
+    norm_path: &Path,
+    norm_root: &Path,
+    root_is_empty: bool,
+) -> Option<PathBuf> {
+    if root_is_empty {
+        return None;
+    }
+    if norm_root.as_os_str().is_empty() {
+        return (!norm_path.is_absolute()
+            && !matches!(
+                norm_path.components().next(),
+                Some(std::path::Component::ParentDir)
+            ))
+        .then(|| norm_path.to_path_buf());
+    }
+    if norm_path.is_absolute() != norm_root.is_absolute() {
+        return None;
+    }
+    norm_path
+        .strip_prefix(norm_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+fn resolve_local_canonical_or_ancestor(raw_path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(raw_path) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    let mut missing_depth = 0usize;
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    if let Ok(canon) = std::fs::canonicalize(".") {
+                        cur = canon;
+                    } else {
+                        cur.push(".");
+                    }
+                }
+            }
+            std::path::Component::ParentDir => {
+                if missing_depth > 0 {
+                    cur.pop();
+                    missing_depth -= 1;
+                } else {
+                    if cur.as_os_str().is_empty() {
+                        if let Ok(canon) = std::fs::canonicalize(".") {
+                            cur = canon;
+                        }
+                    }
+                    cur.push("..");
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else {
+                        missing_depth = 1;
+                    }
+                }
+            }
+            std::path::Component::Normal(part) => {
+                if cur.as_os_str().is_empty() && !raw_path.is_absolute() {
+                    if let Ok(canon) = std::fs::canonicalize(".") {
+                        cur = canon;
+                    }
+                }
+                if missing_depth == 0 {
+                    let next = cur.join(part);
+                    if let Ok(canon) = std::fs::canonicalize(&next) {
+                        cur = canon;
+                    } else {
+                        cur = next;
+                        missing_depth = 1;
+                    }
+                } else {
+                    cur.push(part);
+                    missing_depth += 1;
+                }
+            }
+        }
+    }
+    cur
+}
+
+fn strip_relative_to_root(
+    norm_path: &Path,
+    raw_path: &Path,
+    root: &Path,
+    allow_canonicalize: bool,
+) -> Option<PathBuf> {
+    let norm_root = normalize_lexically(root);
+    if !allow_canonicalize {
+        return strip_lexical_prefix(norm_path, &norm_root, root.as_os_str().is_empty());
+    }
+    let has_parent_dir = raw_path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir));
+    if !has_parent_dir {
+        if let Some(rel) = strip_lexical_prefix(norm_path, &norm_root, root.as_os_str().is_empty())
+        {
+            return Some(rel);
+        }
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        if !has_parent_dir {
+            if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
+                return Some(rel.to_path_buf());
+            }
+        }
+        let canon_or_ancestor = resolve_local_canonical_or_ancestor(raw_path);
+        if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
+            return Some(rel.to_path_buf());
+        }
+        return None;
+    }
+    strip_lexical_prefix(norm_path, &norm_root, root.as_os_str().is_empty())
+}
+
 pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
@@ -178,4 +499,160 @@ pub fn ceil_char_boundary(s: &str, index: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod path_regression_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn format_session_display_path_lexical_never_canonicalizes_and_local_keeps_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real");
+        let link_root = tmp.path().join("link");
+        std::fs::create_dir_all(real_root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        let target = real_root.join("sub/file.txt");
+        std::fs::write(&target, "hi").unwrap();
+
+        assert_eq!(
+            format_session_display_path(&link_root, None, &target),
+            "sub/file.txt"
+        );
+        let lexical = format_session_display_path_lexical(&link_root, None, &target);
+        assert_ne!(lexical, "sub/file.txt");
+        assert!(lexical.ends_with("/real/sub/file.txt"), "{lexical}");
+        assert_eq!(
+            format_session_display_path_lexical(&link_root, None, &link_root.join("sub/file.txt")),
+            "sub/file.txt"
+        );
+        assert_eq!(
+            format_session_display_path(&link_root, None, &real_root.join("missing/next.txt")),
+            "missing/next.txt"
+        );
+    }
+
+    #[test]
+    fn scrub_home_dir_text_enforces_left_and_right_boundaries() {
+        let home = Path::new("/Users/alice");
+        let input = "/Users/alice/work \"/Users/alice/.env\" foo/Users/alice/bar my_prefix/Users/alice/baz /Users/alice_extra/x";
+        let scrubbed = scrub_home_dir_text(input, Some(home));
+        assert_eq!(
+            scrubbed,
+            "$HOME/work \"$HOME/.env\" foo/Users/alice/bar my_prefix/Users/alice/baz /Users/alice_extra/x"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_relative_to_root_resolves_dotdot_in_missing_subtree_under_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let target = link
+            .join("missing_a")
+            .join("..")
+            .join("missing_b")
+            .join("f.txt");
+        let norm_target = normalize_lexically(&target);
+        assert_eq!(
+            strip_relative_to_root(&norm_target, &target, &real, true),
+            Some(PathBuf::from("missing_b/f.txt"))
+        );
+        assert_eq!(
+            strip_relative_to_root(&norm_target, &target, &real, false),
+            None
+        );
+    }
+
+    #[test]
+    fn scrub_home_dir_text_skips_drive_root_and_scrubs_forward_slash_variant() {
+        let drive_root = Path::new(r"C:\");
+        let input = r"C:\work\file";
+        assert_eq!(scrub_home_dir_text(input, Some(drive_root)), input);
+
+        let win_home = Path::new(r"C:\Users\alice");
+        assert_eq!(
+            scrub_home_dir_text("path C:/Users/alice/repo here", Some(win_home)),
+            "path $HOME/repo here"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_relative_to_root_rejects_dot_root_against_abs_and_handles_symlink_dotdot() {
+        assert_eq!(
+            format_session_display_path(
+                Path::new("."),
+                Some(Path::new("/Users/alice")),
+                Path::new("/Users/alice/.env")
+            ),
+            "$HOME/.env"
+        );
+        assert_eq!(
+            format_session_display_path(
+                Path::new("/tmp"),
+                Some(Path::new(".")),
+                Path::new("/etc/passwd")
+            ),
+            "/etc/passwd"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        let nested = outside.join("nested");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&nested, repo.join("link")).unwrap();
+
+        let escaping = repo.join("link").join("..").join("secret.txt");
+        let norm_escaping = normalize_lexically(&escaping);
+        assert_eq!(
+            strip_relative_to_root(&norm_escaping, &escaping, &repo, true),
+            None
+        );
+        let displayed = format_session_display_path(&repo, None, &escaping);
+        assert_ne!(
+            displayed, "secret.txt",
+            "escaping symlink/.. collapsed into cwd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrub_home_dir_text_edge_cases_and_lexical_mode() {
+        let verbatim = Path::new(r"\\?\C:\");
+        assert_eq!(
+            scrub_home_dir_text(r"\\?\C:\secret", Some(verbatim)),
+            r"\\?\C:\secret"
+        );
+
+        let forward_win = Path::new("C:/Users/alice");
+        assert_eq!(
+            scrub_home_dir_text(r"at C:\Users\alice\repo\a.rs", Some(forward_win)),
+            r"at $HOME\repo\a.rs"
+        );
+
+        let overlap_home = Path::new("/Users/a /Users/a");
+        assert_eq!(
+            scrub_home_dir_text("foo/Users/a /Users/a /Users/a/file", Some(overlap_home)),
+            "foo/Users/a $HOME/file"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real_msg = format!("missing {}/f.txt", real.display());
+        assert_eq!(
+            scrub_home_dir_text_lexical(&real_msg, Some(&link)),
+            real_msg
+        );
+    }
 }

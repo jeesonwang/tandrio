@@ -326,7 +326,13 @@ impl FileBackend for McpWorkspaceBackend {
                             }
                         })?;
                     match current.get("missing") {
-                        Some(Value::Bool(true)) => {}
+                        Some(Value::Bool(true)) => {
+                            if !current.get("revision").is_none_or(Value::is_null) {
+                                return Err(BackendError::io(
+                                    "workspace revision response contradicts missing flag",
+                                ));
+                            }
+                        }
                         None | Some(Value::Bool(false)) => {
                             return Err(BackendError::conflict(
                                 "file already exists; read it before overwriting",
@@ -496,8 +502,21 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        if value.get("missing").and_then(Value::as_bool) == Some(true) {
-            return Err(BackendError::not_found("binary resource is missing"));
+        match value.get("missing") {
+            Some(Value::Bool(true)) => {
+                if value.get("bytes").is_some_and(|v| !v.is_null()) {
+                    return Err(BackendError::io(
+                        "workspace binary response contradicts missing flag",
+                    ));
+                }
+                return Err(BackendError::not_found("binary resource is missing"));
+            }
+            None | Some(Value::Bool(false)) => {}
+            Some(_) => {
+                return Err(BackendError::io(
+                    "workspace binary missing flag is not boolean",
+                ));
+            }
         }
         let encoded = value
             .get("bytes")
@@ -526,51 +545,87 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        let entries = value
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| BackendError::io("workspace directory response is missing entries"))?;
-        let parent = tools::logical_workspace_path(Path::new("."), &path.logical_path);
-        let mut seen = HashSet::new();
-        entries
-            .iter()
-            .map(|entry| {
-                let raw = entry
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|path| !path.is_empty())
-                    .ok_or_else(|| {
-                        BackendError::io("workspace directory entry is missing a path")
-                    })?;
-                let raw = Path::new(raw);
-                if raw
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir))
-                {
-                    return Err(BackendError::io(
-                        "workspace directory entry is not a direct child",
-                    ));
-                }
-                let child = tools::logical_workspace_path(&parent, raw);
-                if child.parent() != Some(parent.as_path()) || !seen.insert(child.clone()) {
-                    return Err(BackendError::io(
-                        "workspace directory entry is not a unique direct child",
-                    ));
-                }
-                let kind = match entry.get("kind").and_then(Value::as_str) {
-                    Some("file") => DirectoryEntryKind::File,
-                    Some("directory") => DirectoryEntryKind::Directory,
-                    Some("symlink") => DirectoryEntryKind::Symlink,
-                    _ => {
-                        return Err(BackendError::io(
-                            "workspace directory entry has an unknown kind",
-                        ))
-                    }
-                };
-                Ok(DirectoryEntry { path: child, kind })
-            })
-            .collect()
+        directory_entries_from_value(&value, &path.logical_path).map_err(|err| *err)
     }
+}
+
+fn directory_entries_from_value(
+    value: &Value,
+    logical_path: &Path,
+) -> Result<Vec<DirectoryEntry>, Box<BackendError>> {
+    match value.get("missing") {
+        Some(Value::Bool(true)) => {
+            let valid_empty = match value.get("entries") {
+                None | Some(Value::Null) => true,
+                Some(Value::Array(arr)) => arr.is_empty(),
+                Some(_) => false,
+            };
+            if !valid_empty {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory response contradicts missing flag",
+                )));
+            }
+            return Err(Box::new(BackendError::not_found(
+                "directory resource is missing",
+            )));
+        }
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(Box::new(BackendError::io(
+                "workspace directory missing flag is not boolean",
+            )));
+        }
+    }
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Box::new(BackendError::io(
+                "workspace directory response is missing entries",
+            ))
+        })?;
+    let parent = tools::logical_workspace_path(Path::new("."), logical_path);
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let raw = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    Box::new(BackendError::io(
+                        "workspace directory entry is missing a path",
+                    ))
+                })?;
+            let raw = Path::new(raw);
+            if raw
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory entry is not a direct child",
+                )));
+            }
+            let child = tools::logical_workspace_path(&parent, raw);
+            if child.parent() != Some(parent.as_path()) || !seen.insert(child.clone()) {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory entry is not a unique direct child",
+                )));
+            }
+            let kind = match entry.get("kind").and_then(Value::as_str) {
+                Some("file") => DirectoryEntryKind::File,
+                Some("directory") => DirectoryEntryKind::Directory,
+                Some("symlink") => DirectoryEntryKind::Symlink,
+                _ => {
+                    return Err(Box::new(BackendError::io(
+                        "workspace directory entry has an unknown kind",
+                    )))
+                }
+            };
+            Ok(DirectoryEntry { path: child, kind })
+        })
+        .collect()
 }
 
 // Custom workspace results must not claim success and failure at once.
@@ -582,8 +637,23 @@ fn has_failure_indicator(value: &Value) -> bool {
 }
 
 fn snapshot_from_value(value: &Value) -> Result<TextSnapshot, Box<BackendError>> {
-    if value.get("missing").and_then(Value::as_bool) == Some(true) {
-        return Ok(TextSnapshot::Missing);
+    match value.get("missing") {
+        Some(Value::Bool(true)) => {
+            if value.get("text").is_some_and(|v| !v.is_null())
+                || value.get("revision").is_some_and(|v| !v.is_null())
+            {
+                return Err(Box::new(BackendError::io(
+                    "workspace snapshot response contradicts missing flag",
+                )));
+            }
+            return Ok(TextSnapshot::Missing);
+        }
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(Box::new(BackendError::io(
+                "workspace snapshot missing flag is not boolean",
+            )));
+        }
     }
     let Some(text) = value.get("text").and_then(Value::as_str) else {
         return Err(BackendError::io("workspace snapshot is missing text").into());
@@ -625,5 +695,48 @@ fn backend_rpc(err: McpRpcError) -> BackendError {
         BackendError::cancelled()
     } else {
         BackendError::io(err.to_string()).with_untrusted_detail()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_entries_from_value_maps_missing_sentinel_to_not_found() {
+        let err = directory_entries_from_value(
+            &json!({"missing": true}),
+            Path::new("/remote/ws/.agents/skills"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), tools::BackendErrorKind::NotFound);
+    }
+
+    #[test]
+    fn missing_sentinel_rejects_non_bool_and_contradictory_payloads() {
+        let path = Path::new("/remote/ws/file.txt");
+        let empty_missing =
+            directory_entries_from_value(&json!({"missing": true, "entries": []}), path)
+                .unwrap_err();
+        assert_eq!(empty_missing.kind(), tools::BackendErrorKind::NotFound);
+
+        for bad in [
+            json!({"missing": "true", "entries": []}),
+            json!({"missing": 1, "entries": []}),
+            json!({"missing": true, "entries": [{"path": "/remote/ws/a", "kind": "file"}]}),
+        ] {
+            let err = directory_entries_from_value(&bad, path).unwrap_err();
+            assert_ne!(err.kind(), tools::BackendErrorKind::NotFound, "{bad}");
+        }
+
+        for bad in [
+            json!({"missing": "true", "text": "ok", "revision": "r1"}),
+            json!({"missing": 1, "text": "ok", "revision": "r1"}),
+            json!({"missing": true, "text": "ok"}),
+            json!({"missing": true, "revision": "r1"}),
+        ] {
+            let err = snapshot_from_value(&bad).unwrap_err();
+            assert_ne!(err.kind(), tools::BackendErrorKind::NotFound, "{bad}");
+        }
     }
 }

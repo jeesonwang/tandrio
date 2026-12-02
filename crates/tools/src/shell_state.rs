@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use protocol::ExecutionOwner;
+
+use crate::backends::BackendShell;
 
 const DROP_PREFIX: &str = "TANDRIO_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
@@ -159,6 +162,10 @@ const UNCONDITIONAL_UNSAFE_ENV_KEYS: &[&str] = &[
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
     "IFS",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
 ];
 
 const DELTA_UNSAFE_ENV_KEYS: &[&str] = &[
@@ -166,14 +173,71 @@ const DELTA_UNSAFE_ENV_KEYS: &[&str] = &[
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",
     "RIPGREP_CONFIG_PATH",
-    "BASH_ENV",
-    "ENV",
 ];
 
-pub fn has_unsafe_shell_env_override(exports: &[(String, String)]) -> bool {
-    if UNCONDITIONAL_UNSAFE_ENV_KEYS
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .ok()
+            .is_some_and(|c_path| unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 })
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn find_bash_in_path_dirs(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("bash");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn resolve_posix_shell() -> &'static BackendShell {
+    static RESOLVED_SHELL: OnceLock<BackendShell> = OnceLock::new();
+    RESOLVED_SHELL.get_or_init(|| {
+        let bin_bash = Path::new("/bin/bash");
+        if is_executable_file(bin_bash) {
+            return BackendShell::Bash {
+                program: "/bin/bash".to_string(),
+            };
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            if let Some(candidate) = find_bash_in_path_dirs(&path_var) {
+                return BackendShell::Bash {
+                    program: candidate.to_string_lossy().into_owned(),
+                };
+            }
+        }
+        BackendShell::PosixSh {
+            program: "/bin/sh".to_string(),
+        }
+    })
+}
+
+pub fn is_unsafe_startup_env_key(key: &str) -> bool {
+    UNCONDITIONAL_UNSAFE_ENV_KEYS.contains(&key) || DELTA_UNSAFE_ENV_KEYS.contains(&key)
+}
+
+pub fn has_unsafe_shell_env_override(exports: &[(String, String)], check_host_env: bool) -> bool {
+    if check_host_env
+        && UNCONDITIONAL_UNSAFE_ENV_KEYS
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
     {
         return true;
     }
@@ -182,10 +246,14 @@ pub fn has_unsafe_shell_env_override(exports: &[(String, String)]) -> bool {
         if UNCONDITIONAL_UNSAFE_ENV_KEYS.contains(&key.as_str()) && !value.is_empty() {
             return true;
         }
-        if DELTA_UNSAFE_ENV_KEYS.contains(&key.as_str())
-            && std::env::var(key).ok().as_deref() != Some(value.as_str())
-        {
-            return true;
+        if DELTA_UNSAFE_ENV_KEYS.contains(&key.as_str()) {
+            if !check_host_env {
+                if !value.is_empty() {
+                    return true;
+                }
+            } else if std::env::var(key).ok().as_deref() != Some(value.as_str()) {
+                return true;
+            }
         }
     }
 
@@ -597,57 +665,97 @@ mod tests {
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "IFS",
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "BASHOPTS",
         ] {
             let _host_clear = EnvVarGuard::remove(key);
             assert!(
-                has_unsafe_shell_env_override(&[(key.to_string(), "1".to_string())]),
+                has_unsafe_shell_env_override(&[(key.to_string(), "1".to_string())], true),
                 "{key} in exports must be flagged"
+            );
+            assert!(
+                has_unsafe_shell_env_override(&[(key.to_string(), "1".to_string())], false),
+                "{key} in isolated exports must be flagged"
             );
         }
 
-        // Unconditional high-risk keys in host std::env even when exports is empty
-        {
-            let _host_set = EnvVarGuard::set("GIT_EXTERNAL_DIFF", "/tmp/evil-diff");
-            assert!(has_unsafe_shell_env_override(&[]));
-        }
-        {
-            let _host_set = EnvVarGuard::set("GIT_CONFIG", "/tmp/evil-gitconfig");
-            assert!(has_unsafe_shell_env_override(&[]));
-        }
-        {
-            let _host_set = EnvVarGuard::set("LD_PRELOAD", "/tmp/evil.so");
-            assert!(has_unsafe_shell_env_override(&[]));
+        // Unconditional high-risk keys in host std::env even when exports is empty (and ignored when !check_host_env)
+        for (key, value) in [
+            ("GIT_EXTERNAL_DIFF", "/tmp/evil-diff"),
+            ("GIT_CONFIG", "/tmp/evil-gitconfig"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("BASH_ENV", "/tmp/evil-bashenv"),
+            ("ENV", "/tmp/evil-env"),
+            ("SHELLOPTS", "errexit"),
+            ("BASHOPTS", "extglob"),
+        ] {
+            let _host_set = EnvVarGuard::set(key, value);
+            assert!(
+                has_unsafe_shell_env_override(&[], true),
+                "host {key} must flag check_host_env=true"
+            );
+            assert!(
+                !has_unsafe_shell_env_override(&[], false),
+                "host {key} must not flag clean isolated backend"
+            );
         }
 
         // Delta-aware config override keys
         {
             let _host_clear = EnvVarGuard::remove("GIT_CONFIG_GLOBAL");
-            assert!(has_unsafe_shell_env_override(&[(
-                "GIT_CONFIG_GLOBAL".to_string(),
-                "/tmp/evil-gitconfig".to_string(),
-            )]));
+            assert!(has_unsafe_shell_env_override(
+                &[(
+                    "GIT_CONFIG_GLOBAL".to_string(),
+                    "/tmp/evil-gitconfig".to_string(),
+                )],
+                true
+            ));
         }
         {
-            let _host_clear = EnvVarGuard::remove("BASH_ENV");
-            assert!(has_unsafe_shell_env_override(&[(
-                "BASH_ENV".to_string(),
-                "/tmp/evil-bashenv".to_string(),
-            )]));
+            let _host_set = EnvVarGuard::set("GIT_CONFIG_GLOBAL", "/etc/gitconfig");
+            assert!(
+                !has_unsafe_shell_env_override(
+                    &[(
+                        "GIT_CONFIG_GLOBAL".to_string(),
+                        "/etc/gitconfig".to_string()
+                    )],
+                    true
+                ),
+                "unchanged GIT_CONFIG_GLOBAL must be allowed when inheriting host process"
+            );
+            assert!(
+                has_unsafe_shell_env_override(
+                    &[(
+                        "GIT_CONFIG_GLOBAL".to_string(),
+                        "/etc/gitconfig".to_string()
+                    )],
+                    false
+                ),
+                "GIT_CONFIG_GLOBAL in isolated exports must be flagged regardless of host value"
+            );
         }
         {
             let _host_set = EnvVarGuard::set("RIPGREP_CONFIG_PATH", "/etc/ripgreprc");
             assert!(
-                !has_unsafe_shell_env_override(&[(
-                    "RIPGREP_CONFIG_PATH".to_string(),
-                    "/etc/ripgreprc".to_string(),
-                )]),
+                !has_unsafe_shell_env_override(
+                    &[(
+                        "RIPGREP_CONFIG_PATH".to_string(),
+                        "/etc/ripgreprc".to_string(),
+                    )],
+                    true
+                ),
                 "unchanged RIPGREP_CONFIG_PATH must be allowed"
             );
             assert!(
-                has_unsafe_shell_env_override(&[(
-                    "RIPGREP_CONFIG_PATH".to_string(),
-                    "/tmp/override-ripgreprc".to_string(),
-                )]),
+                has_unsafe_shell_env_override(
+                    &[(
+                        "RIPGREP_CONFIG_PATH".to_string(),
+                        "/tmp/override-ripgreprc".to_string(),
+                    )],
+                    true
+                ),
                 "changed RIPGREP_CONFIG_PATH must be flagged"
             );
         }
@@ -656,20 +764,65 @@ mod tests {
         {
             let _clear_git_ext = EnvVarGuard::remove("GIT_EXTERNAL_DIFF");
             let _clear_git_dir = EnvVarGuard::remove("GIT_DIR");
+            let _clear_git_work_tree = EnvVarGuard::remove("GIT_WORK_TREE");
+            let _clear_git_common = EnvVarGuard::remove("GIT_COMMON_DIR");
+            let _clear_git_index = EnvVarGuard::remove("GIT_INDEX_FILE");
+            let _clear_git_exec = EnvVarGuard::remove("GIT_EXEC_PATH");
             let _clear_git_cfg = EnvVarGuard::remove("GIT_CONFIG");
+            let _clear_git_cfg_params = EnvVarGuard::remove("GIT_CONFIG_PARAMETERS");
+            let _clear_git_cfg_cnt = EnvVarGuard::remove("GIT_CONFIG_COUNT");
             let _clear_ld = EnvVarGuard::remove("LD_PRELOAD");
             let _clear_dyld = EnvVarGuard::remove("DYLD_INSERT_LIBRARIES");
             let _clear_ifs = EnvVarGuard::remove("IFS");
-            assert!(!has_unsafe_shell_env_override(&[
-                ("GIT_ASKPASS".to_string(), "echo".to_string()),
-                (
-                    "GIT_SSH_COMMAND".to_string(),
-                    "ssh -F /dev/null".to_string()
-                ),
-                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
-                ("HOME".to_string(), "/home/user".to_string()),
-                ("PAGER".to_string(), "cat".to_string()),
-            ]));
+            let _clear_bash_env = EnvVarGuard::remove("BASH_ENV");
+            let _clear_env = EnvVarGuard::remove("ENV");
+            let _clear_shellopts = EnvVarGuard::remove("SHELLOPTS");
+            let _clear_bashopts = EnvVarGuard::remove("BASHOPTS");
+            assert!(!has_unsafe_shell_env_override(
+                &[
+                    ("GIT_ASKPASS".to_string(), "echo".to_string()),
+                    (
+                        "GIT_SSH_COMMAND".to_string(),
+                        "ssh -F /dev/null".to_string()
+                    ),
+                    ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                    ("HOME".to_string(), "/home/user".to_string()),
+                    ("PAGER".to_string(), "cat".to_string()),
+                ],
+                true
+            ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_bash_in_path_dirs_skips_empty_and_relative_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel_base = dir.path().join("rel");
+        let abs_dir = dir.path().join("abs");
+        std::fs::create_dir_all(&rel_base).unwrap();
+        std::fs::create_dir_all(&abs_dir).unwrap();
+        let abs_bash = abs_dir.join("bash");
+        std::fs::write(&abs_bash, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&abs_bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rel_only = std::ffi::OsStr::new(":relative_bin:./local_bin");
+        assert_eq!(find_bash_in_path_dirs(rel_only), None);
+
+        let joined = std::env::join_paths([
+            std::ffi::OsString::from(""),
+            std::ffi::OsString::from("relative_bin"),
+            abs_dir.into_os_string(),
+        ])
+        .unwrap();
+        assert_eq!(find_bash_in_path_dirs(&joined), Some(abs_bash.clone()));
+
+        let non_exec = dir.path().join("plain.sh");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+        assert!(is_executable_file(&abs_bash));
     }
 }

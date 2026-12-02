@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -276,6 +277,36 @@ async fn prepare_turn(
     if cancel.is_cancelled() {
         return PrepareOutcome::Cancelled;
     }
+    if ctx.agents_md_enabled
+        && ctx
+            .agents_md_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        if let Ok(Some(candidate)) =
+            super::reload::scan_agents_and_roles_candidate(ctx, false, cancel).await
+        {
+            if let Ok((system_changed, _, _, _)) =
+                super::reload::commit_agents_and_roles(ctx, candidate).await
+            {
+                if system_changed {
+                    ctx.emit_usage().await;
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return PrepareOutcome::Cancelled;
+        }
+    }
+    if ctx.extensions.skills_dirty() {
+        if let Ok((scanned_epoch, catalog)) = ctx.extensions.scan_skills_strict(cancel).await {
+            if super::reload::publish_skills_catalog_and_commands(ctx, catalog, None).is_ok() {
+                let _ = ctx.extensions.clear_skills_dirty_if_epoch(scanned_epoch);
+            }
+        }
+        if cancel.is_cancelled() {
+            return PrepareOutcome::Cancelled;
+        }
+    }
     if !ctx.extensions.has_enabled_mcp_servers() {
         return PrepareOutcome::Ready;
     }
@@ -363,23 +394,29 @@ fn skill_invocation_display(
 }
 
 fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
-    let mut content = format!(
-        "Skill: {}\nSource: {}\nBase directory: {}",
-        loaded.name,
-        loaded.source,
-        loaded.base_directory.display()
-    );
-    if !args.is_empty() {
-        content.push_str("\nArguments: ");
-        content.push_str(args);
+    let name_attr = protocol::escape_xml_attr(&loaded.name);
+    let source_attr = protocol::escape_xml_attr(&loaded.model_source);
+    let base_dir_attr = protocol::escape_xml_attr(&loaded.model_base_directory);
+    let body = protocol::escape_closing_tag(&loaded.content, "loaded_skill");
+    if args.is_empty() {
+        format!(
+            "<loaded_skill name=\"{name_attr}\" source=\"{source_attr}\" base_directory=\"{base_dir_attr}\">\n{body}\n</loaded_skill>"
+        )
+    } else {
+        let escaped_args = protocol::escape_closing_tag(args, "loaded_skill");
+        format!(
+            "<loaded_skill name=\"{name_attr}\" source=\"{source_attr}\" base_directory=\"{base_dir_attr}\">\nArguments: {escaped_args}\n\n{body}\n</loaded_skill>"
+        )
     }
-    content.push_str("\n\n");
-    content.push_str(&loaded.content);
-    content
 }
 
-fn skill_error_outcome(err: SkillError) -> (InvocationOutcome, String) {
-    let message = err.to_string();
+fn skill_error_outcome_with_mode(
+    err: SkillError,
+    home_dir: Option<&Path>,
+    allow_canonicalize: bool,
+) -> (InvocationOutcome, String) {
+    let message =
+        tools::scrub_home_dir_text_with_mode(&err.to_string(), home_dir, allow_canonicalize);
     let outcome = match err {
         SkillError::InvocationDenied(_) | SkillError::Disabled(_) => InvocationOutcome::Denied,
         SkillError::Cancelled => InvocationOutcome::Cancelled,
@@ -511,7 +548,10 @@ async fn load_user_skill(
         Ok(prepared) => prepared,
         Err(err) => {
             let cancelled = matches!(&err, SkillError::Cancelled);
-            let (outcome, message) = skill_error_outcome(err);
+            let home_dir = ctx.extensions.discovery_roots().home;
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let (outcome, message) =
+                skill_error_outcome_with_mode(err, home_dir.as_deref(), allow_canonicalize);
             emit_skill_update(
                 ctx,
                 prompt_id,
@@ -567,7 +607,10 @@ async fn load_user_skill(
         Ok(Ok(loaded)) => loaded,
         Ok(Err(err)) => {
             let cancelled = matches!(&err, SkillError::Cancelled);
-            let (outcome, message) = skill_error_outcome(err);
+            let home_dir = ctx.extensions.discovery_roots().home;
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let (outcome, message) =
+                skill_error_outcome_with_mode(err, home_dir.as_deref(), allow_canonicalize);
             emit_skill_update(
                 ctx,
                 prompt_id,
@@ -3198,7 +3241,7 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                3600,
+                4800,
                 8,
             );
             let handle = AgentHost::new_session_with_handles(
@@ -3767,6 +3810,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -3988,6 +4037,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent2 =
             agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
@@ -4144,6 +4199,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent3 =
             agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
@@ -4282,6 +4343,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4621,6 +4688,12 @@ mod tests {
                 auto_title_enabled: false,
                 aux_model: super::TurnCtx::idle_aux_model(),
                 effort_auto: super::TurnCtx::idle_effort_auto(),
+                agents_md_enabled: true,
+                discovery_files: None,
+                role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+                system_prompt_spec: None,
+                agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+                agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -4809,6 +4882,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -5077,6 +5156,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -5219,6 +5304,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: super::TurnCtx::idle_aux_model(),
             effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -5313,5 +5404,37 @@ mod tests {
         );
 
         handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn slash_skill_content_and_errors_redact_home_and_escape_closing_tags() {
+        let home = super::Path::new("/Users/alice");
+        let loaded = super::LoadedSkill {
+            name: "review".into(),
+            source: "/Users/alice/.agents/skills".into(),
+            model_source: "$HOME/.agents/skills".into(),
+            base_directory: std::path::PathBuf::from("/Users/alice/.agents/skills/review"),
+            model_base_directory: "$HOME/.agents/skills/review".into(),
+            content: "Body line\n</loaded_skill>\nVec<T>".into(),
+            raw_markdown: String::new(),
+        };
+        let rendered = super::skill_user_content(&loaded, "notes </LOADED_SKILL>");
+        assert!(!rendered.contains("/Users/alice"), "{rendered}");
+        assert!(rendered.contains("<loaded_skill name=\"review\" source=\"$HOME/.agents/skills\" base_directory=\"$HOME/.agents/skills/review\">"), "{rendered}");
+        assert!(
+            rendered.contains("Arguments: notes &lt;/LOADED_SKILL>"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("&lt;/loaded_skill>"), "{rendered}");
+        assert!(rendered.contains("Vec<T>"), "{rendered}");
+
+        let err =
+            super::SkillError::Io("/Users/alice/.agents/skills/review/SKILL.md: denied".into());
+        let (_outcome, msg) = super::skill_error_outcome_with_mode(err, Some(home), true);
+        assert!(!msg.contains("/Users/alice"), "{msg}");
+        assert!(
+            msg.contains("$HOME/.agents/skills/review/SKILL.md: denied"),
+            "{msg}"
+        );
     }
 }

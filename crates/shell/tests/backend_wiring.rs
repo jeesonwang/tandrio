@@ -3588,3 +3588,377 @@ async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
     assert_eq!(surviving.len(), 1);
     assert!(surviving.keys().any(|k| k.path().ends_with("kept")));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_git_section_follows_remote_workspace_git_root_not_host_fs() {
+    // Case A: Host dir HAS `.git`, remote MemFile discovery does NOT -> omit `## Git` on root and subagent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/host-branch\n").unwrap();
+
+        let discovery = MemFile::new("remote-no-git");
+        let files = MemFile::new("editor");
+        let workspace = WorkspaceIdentity::new("container".into(), cwd.clone(), vec![]).unwrap();
+        let backends = ToolBackends {
+            files,
+            discovery_files: discovery,
+            commands: Arc::new(NativeCommandBackend::new()),
+        };
+        let (root_sampler, root_probe) =
+            scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("root-ok", vec![]),
+                },
+            ])]);
+        let root = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring()
+                .with_interaction_mode(agent::InteractionMode::Acp)
+                .with_backends(workspace, backends)
+                .with_storage(chat::SessionStorageLayout {
+                    root: cwd.join("storage-a"),
+                })
+                .with_sampler_override(root_sampler),
+        )
+        .await
+        .unwrap();
+        let p = root.submit_prompt("hi".into()).unwrap();
+        assert!(matches!(
+            p.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let child_probe_slot: Arc<Mutex<Option<sampler::ScriptedProbe>>> =
+            Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&child_probe_slot);
+        let factory = ChildSessionFactory::new(root.permission(), cwd.join("children-a"))
+            .with_inherited(root.inheritance().unwrap())
+            .with_host_interaction_mode(agent::InteractionMode::Acp)
+            .with_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-ok", vec![]),
+                    },
+                ])]);
+                *slot_cb.lock().unwrap() = Some(p);
+                s
+            });
+        let (child, _) = factory
+            .create(child_spawn_req(child_config(cwd.clone())))
+            .await
+            .unwrap();
+        let cp = child.submit_prompt("hi child".into()).unwrap();
+        assert!(matches!(
+            cp.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+
+        for (label, probe) in [
+            ("root", root_probe),
+            ("child", child_probe_slot.lock().unwrap().take().unwrap()),
+        ] {
+            let reqs = probe.captured_requests();
+            let sys = match reqs[0].items.first() {
+                Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+                other => panic!("{label} missing system: {other:?}"),
+            };
+            assert!(
+                !sys.contains("## Git") && !sys.contains("Never run destructive commands"),
+                "{label} must omit Git section when remote workspace is non-git even if host has .git: {sys}"
+            );
+        }
+        child.shutdown().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    // Case B: Host dir has NO `.git`, remote MemFile discovery HAS `.git/HEAD` -> include `## Git` on root and subagent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+
+        let discovery = MemFile::new("remote-with-git")
+            .insert(cwd.join(".git/HEAD"), "ref: refs/heads/remote-main\n");
+        let files = MemFile::new("editor");
+        let workspace = WorkspaceIdentity::new("container".into(), cwd.clone(), vec![]).unwrap();
+        let backends = ToolBackends {
+            files,
+            discovery_files: discovery,
+            commands: Arc::new(NativeCommandBackend::new()),
+        };
+        let (root_sampler, root_probe) =
+            scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("root-ok", vec![]),
+                },
+            ])]);
+        let root = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring()
+                .with_interaction_mode(agent::InteractionMode::Acp)
+                .with_backends(workspace, backends)
+                .with_storage(chat::SessionStorageLayout {
+                    root: cwd.join("storage-b"),
+                })
+                .with_sampler_override(root_sampler),
+        )
+        .await
+        .unwrap();
+        let p = root.submit_prompt("hi".into()).unwrap();
+        assert!(matches!(
+            p.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+        let child_probe_slot: Arc<Mutex<Option<sampler::ScriptedProbe>>> =
+            Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&child_probe_slot);
+        let factory = ChildSessionFactory::new(root.permission(), cwd.join("children-b"))
+            .with_inherited(root.inheritance().unwrap())
+            .with_host_interaction_mode(agent::InteractionMode::Acp)
+            .with_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-ok", vec![]),
+                    },
+                ])]);
+                *slot_cb.lock().unwrap() = Some(p);
+                s
+            });
+        let (child, _) = factory
+            .create(child_spawn_req(child_config(cwd.clone())))
+            .await
+            .unwrap();
+        let cp = child.submit_prompt("hi child".into()).unwrap();
+        assert!(matches!(
+            cp.completion.await.unwrap(),
+            shell::TurnOutcome::Completed { .. }
+        ));
+
+        for (label, probe) in [
+            ("root", root_probe),
+            ("child", child_probe_slot.lock().unwrap().take().unwrap()),
+        ] {
+            let reqs = probe.captured_requests();
+            let sys = match reqs[0].items.first() {
+                Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+                other => panic!("{label} missing system: {other:?}"),
+            };
+            assert!(
+                sys.contains("## Git") && sys.contains("Never run destructive commands"),
+                "{label} must include Git section when remote workspace has .git even if host does not: {sys}"
+            );
+        }
+        child.shutdown().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = PathBuf::from("/remote/workspace");
+    // Empty local tempdir ensures nothing comes from host disk.
+    let _empty_host = std::fs::canonicalize(dir.path()).unwrap();
+
+    let discovery = MemFile::new("container")
+        .insert(cwd.join(".git/HEAD"), "ref: refs/heads/main\n")
+        .insert(cwd.join("AGENTS.md"), "REMOTE-STARTUP-RULE\n")
+        .insert(cwd.join("pkg/AGENTS.md"), "REMOTE-PKG-RULE\n")
+        .insert(cwd.join("pkg/lib.rs"), "pub fn lib() {}\n")
+        .insert(cwd.join("other/AGENTS.md"), "REMOTE-OTHER-RULE\n");
+    let files = MemFile::new("container").insert(cwd.join("pkg/lib.rs"), "pub fn lib() {}\n");
+    let workspace = WorkspaceIdentity::new("container".into(), cwd.clone(), vec![]).unwrap();
+    let backends = ToolBackends {
+        files: Arc::clone(&files) as Arc<dyn FileBackend>,
+        discovery_files: Arc::clone(&discovery) as Arc<dyn FileBackend>,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+
+    let (sampler, _) = scripted_handle(vec![
+        // Turn 1: list/read remote `pkg/lib.rs` while `discovery` has transient IO error -> must NOT lock checked_dirs!
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({
+                        "target_file": cwd.join("pkg/lib.rs").to_string_lossy()
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("ok1", vec![]),
+        }]),
+        // Turn 2: access same directory again once transient error clears -> must rediscover `pkg/AGENTS.md`!
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({
+                        "target_file": cwd.join("pkg/lib.rs").to_string_lossy()
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("ok2", vec![]),
+        }]),
+        // Compact: summary response.
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                &"remote summary ".repeat(40),
+                vec![],
+            ),
+        }]),
+    ]);
+
+    let session = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_interaction_mode(agent::InteractionMode::Acp)
+            .with_backends(workspace, backends)
+            .with_storage(chat::SessionStorageLayout {
+                root: _empty_host.join("storage-remote"),
+            })
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    // 1) Inject transient error on `discovery_files` for first read_file -> must NOT emit or mark `pkg` checked.
+    *discovery.read_error.lock().unwrap() = Some("transient timeout".into());
+    let p1 = session.submit_prompt("read first".into()).unwrap();
+    assert!(matches!(
+        p1.completion.await.unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    let history1 = session.items().await.unwrap();
+    assert!(
+        !history1.iter().any(|item| matches!(
+            item,
+            protocol::ConversationItem::SystemReminder(r)
+                if r.content.starts_with(tools::AGENTS_MD_DISCOVERY_PREFIX)
+        )),
+        "transient discovery failure must not emit reminder: {history1:?}"
+    );
+
+    // 2) Clear transient error -> second access retries and discovers `pkg/AGENTS.md` via `discovery_files`!
+    *discovery.read_error.lock().unwrap() = None;
+    let p2 = session.submit_prompt("read retry".into()).unwrap();
+    assert!(matches!(
+        p2.completion.await.unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    let history2 = session.items().await.unwrap();
+    assert!(
+        history2.iter().any(|item| matches!(
+            item,
+            protocol::ConversationItem::SystemReminder(r)
+                if r.content.starts_with(tools::AGENTS_MD_DISCOVERY_PREFIX)
+                    && r.content.contains("pkg/AGENTS.md")
+        )),
+        "second access after transient failure must rediscover pkg/AGENTS.md: {history2:?}"
+    );
+
+    // 3) Re-arm transient IO error during `/compact` -> `<agents_md_manifest>` preserves `pkg/AGENTS.md` as `status="path_only"`!
+    *discovery.read_error.lock().unwrap() = Some("compact transient io".into());
+    let (ctx, crx) = oneshot::channel();
+    session.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: ctx,
+    });
+    assert_eq!(crx.await.unwrap(), Ok(true));
+    *discovery.read_error.lock().unwrap() = None;
+
+    let history3 = session.items().await.unwrap();
+    let compact_rem = history3
+        .iter()
+        .find_map(|item| match item {
+            protocol::ConversationItem::SystemReminder(r)
+                if r.content
+                    .starts_with("The following project instruction files still apply:") =>
+            {
+                Some(r.content.as_str())
+            }
+            _ => None,
+        })
+        .expect("remote compaction must retain path_only entry on transient read error");
+    assert!(
+        compact_rem.contains("<entry path=\"pkg/AGENTS.md\" status=\"path_only\" />"),
+        "{compact_rem}"
+    );
+    assert!(
+        !compact_rem.contains("REMOTE-STARTUP-RULE"),
+        "remote compaction must not duplicate startup AGENTS.md: {compact_rem}"
+    );
+
+    // Verify remote child also retains remote git_root in AgentCapabilities/system prompt.
+    let child_probe_slot: Arc<Mutex<Option<sampler::ScriptedProbe>>> = Arc::new(Mutex::new(None));
+    let slot_cb = Arc::clone(&child_probe_slot);
+    let factory = ChildSessionFactory::new(session.permission(), _empty_host.join("children-r"))
+        .with_inherited(session.inheritance().unwrap())
+        .with_host_interaction_mode(agent::InteractionMode::Acp)
+        .with_sampler_factory(move |_| {
+            let (s, p) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("child-ok", vec![]),
+                },
+            ])]);
+            *slot_cb.lock().unwrap() = Some(p);
+            s
+        });
+    let (child, _) = factory
+        .create(child_spawn_req(child_config(cwd.clone())))
+        .await
+        .unwrap();
+    let cp = child.submit_prompt("hi child".into()).unwrap();
+    assert!(matches!(
+        cp.completion.await.unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    let reqs = child_probe_slot
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .captured_requests();
+    let sys = match reqs[0].items.first() {
+        Some(protocol::ConversationItem::System(s)) => s.content.as_str(),
+        other => panic!("missing child system: {other:?}"),
+    };
+    assert!(sys.contains("REMOTE-STARTUP-RULE"), "{sys}");
+
+    child.shutdown().await.unwrap();
+    session.shutdown().await.unwrap();
+}

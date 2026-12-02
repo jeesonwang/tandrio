@@ -395,7 +395,7 @@ struct RewindChoice {
 
 enum Intake {
     Prompt,
-    Command(String),
+    Command(shell::slash_commands::SlashCommand),
     Rewind {
         index: u64,
         epoch: u64,
@@ -1500,8 +1500,43 @@ impl SessionCell {
         let _prompt = self.inner.prompt_lock.lock().await;
         let generation = self.inner.active_generation.load(Ordering::SeqCst);
         let prompt_id = format!("p-{generation}");
-        let intake = self.intake(&request.prompt);
         let turn_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
+        let intake = if self.inner.handle.skills_dirty()
+            && Self::matches_unknown_skill_slash(&request.prompt)
+        {
+            let fresh = tokio::select! {
+                biased;
+                _ = turn_cancel.cancelled() => {
+                    return self
+                        .finish(
+                            rpc,
+                            Ok(v1::PromptResponse::new(v1::StopReason::Cancelled)),
+                            None,
+                            Vec::new(),
+                        )
+                        .await;
+                }
+                res = self.inner.handle.preview_fresh_skills(&turn_cancel) => {
+                    match res {
+                        Ok(list) => list,
+                        Err(_) if turn_cancel.is_cancelled() => {
+                            return self
+                                .finish(
+                                    rpc,
+                                    Ok(v1::PromptResponse::new(v1::StopReason::Cancelled)),
+                                    None,
+                                    Vec::new(),
+                                )
+                                .await;
+                        }
+                        Err(err) => return Err(ProtocolError::internal(err)),
+                    }
+                }
+            };
+            self.intake_with_skills(&request.prompt, Some(&fresh))
+        } else {
+            self.intake(&request.prompt)
+        };
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
         let prepared = self
@@ -1640,7 +1675,40 @@ impl SessionCell {
         }
         let generation = self.inner.messages.fetch_add(1, Ordering::Relaxed) + 1;
         let message_id = format!("u{generation}");
-        let intake = self.intake(&request.prompt);
+        let intake = if self.inner.handle.skills_dirty()
+            && Self::matches_unknown_skill_slash(&request.prompt)
+        {
+            let preview_cancel = self.inner.cancel.child_token();
+            let fresh = tokio::select! {
+                biased;
+                _ = self.v2_cancel_wait(rpc) => {
+                    preview_cancel.cancel();
+                    self.reply_v2(rpc, Err(cancelled_error()))?;
+                    share.finish();
+                    return Ok(());
+                }
+                _ = turn_cancel.cancelled() => {
+                    preview_cancel.cancel();
+                    self.reply_v2(rpc, Err(cancelled_error()))?;
+                    share.finish();
+                    return Ok(());
+                }
+                res = self.inner.handle.preview_fresh_skills(&preview_cancel) => {
+                    match res {
+                        Ok(list) => list,
+                        Err(_) if self.v2_cancelled(rpc) || turn_cancel.is_cancelled() => {
+                            self.reply_v2(rpc, Err(cancelled_error()))?;
+                            share.finish();
+                            return Ok(());
+                        }
+                        Err(err) => return Err(ProtocolError::internal(err)),
+                    }
+                }
+            };
+            self.intake_with_skills(&request.prompt, Some(&fresh))
+        } else {
+            self.intake(&request.prompt)
+        };
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
         let prepare_cancel = self.inner.cancel.child_token();
@@ -3271,7 +3339,27 @@ impl SessionCell {
         self.inner.lifecycle_hold.load(Ordering::SeqCst)
     }
 
+    fn matches_unknown_skill_slash(blocks: &[serde_json::Value]) -> bool {
+        let Some(text) = crate::commands::pure_text(blocks) else {
+            return false;
+        };
+        matches!(
+            shell::slash_commands::parse_input(&text),
+            shell::slash_commands::ParsedInput::Slash(
+                shell::slash_commands::SlashCommand::Unknown(raw)
+            ) if raw.split_whitespace().next() != Some("/skill")
+        )
+    }
+
     fn intake(&self, blocks: &[serde_json::Value]) -> Intake {
+        self.intake_with_skills(blocks, None)
+    }
+
+    fn intake_with_skills(
+        &self,
+        blocks: &[serde_json::Value],
+        skills: Option<&[shell::SkillInfo]>,
+    ) -> Intake {
         let Some(text) = crate::commands::pure_text(blocks) else {
             self.clear_rewind_choice();
             return Intake::Prompt;
@@ -3303,7 +3391,15 @@ impl SessionCell {
             }
             self.clear_rewind_choice();
         }
-        match crate::commands::resolve_line(&text, &self.inner.handle.skills_status()) {
+        let fallback;
+        let resolved = match skills {
+            Some(list) => list,
+            None => {
+                fallback = self.inner.handle.skills_status();
+                &fallback
+            }
+        };
+        match crate::commands::resolve_line(&text, resolved) {
             crate::commands::LineKind::Prompt => Intake::Prompt,
             crate::commands::LineKind::Local(command) => {
                 if matches!(
@@ -3313,7 +3409,7 @@ impl SessionCell {
                 ) {
                     self.arm_lifecycle_hold();
                 }
-                Intake::Command(text)
+                Intake::Command(command)
             }
             crate::commands::LineKind::Skill { name, args } => Intake::Skill { name, args },
         }
@@ -3987,13 +4083,17 @@ impl SessionCell {
 
     async fn execute_intake(
         &self,
-        _prompt_id: &str,
+        prompt_id: &str,
         intake: Intake,
     ) -> AcpResult<crate::commands::CommandResult> {
         let executor =
             crate::commands::CommandExecutor::new(std::sync::Arc::new(self.command_lifecycle()));
         match intake {
-            Intake::Command(text) => executor.execute(&text, self).await,
+            Intake::Command(command) => {
+                executor
+                    .execute_command_with_prompt(command, self, Some(prompt_id))
+                    .await
+            }
             Intake::Rewind {
                 index,
                 epoch,
@@ -5242,30 +5342,32 @@ async fn admit_root_envelope(
         )?;
         packet.root_prepared = true;
     }
-    if matches!(
-        &packet.event,
-        SessionEvent::Stopped { .. }
-            | SessionEvent::HistoryPosition { .. }
-            | SessionEvent::StreamStarted
-            | SessionEvent::ToolCallWriting { .. }
-            | SessionEvent::PromptQueued { .. }
-            | SessionEvent::PromptQueueState { .. }
-            | SessionEvent::PromptSteered { .. }
-            | SessionEvent::PromptCompletedBeforeStart {
-                report_idle: false,
-                ..
-            }
-            | SessionEvent::TurnPreparing { .. }
-            | SessionEvent::OperationStarted { .. }
-            | SessionEvent::OperationFinished { .. }
-            | SessionEvent::CompactionCompleted { .. }
-            | SessionEvent::ExtensionOperationUpdated { .. }
-            | SessionEvent::McpServersUpdated { .. }
-    ) {
+    let is_v2 = inner.protocol_v2.load(Ordering::SeqCst);
+    if (is_v2 && matches!(&packet.event, SessionEvent::TurnPreparing { .. }))
+        || matches!(
+            &packet.event,
+            SessionEvent::Stopped { .. }
+                | SessionEvent::HistoryPosition { .. }
+                | SessionEvent::StreamStarted
+                | SessionEvent::ToolCallWriting { .. }
+                | SessionEvent::PromptQueued { .. }
+                | SessionEvent::PromptQueueState { .. }
+                | SessionEvent::PromptSteered { .. }
+                | SessionEvent::PromptCompletedBeforeStart {
+                    report_idle: false,
+                    ..
+                }
+                | SessionEvent::OperationStarted { .. }
+                | SessionEvent::OperationFinished { .. }
+                | SessionEvent::CompactionCompleted { .. }
+                | SessionEvent::ExtensionOperationUpdated { .. }
+                | SessionEvent::McpServersUpdated { .. }
+        )
+    {
         // These translator arms only update scalar state or return no updates.
         // They cannot drain a different packet's pending fallback or compete
         // with output for fresh global content credit.
-        if inner.protocol_v2.load(Ordering::SeqCst) {
+        if is_v2 {
             let updates = inner
                 .usage_v2
                 .lock()

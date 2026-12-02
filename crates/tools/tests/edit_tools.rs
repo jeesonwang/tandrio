@@ -1276,3 +1276,113 @@ async fn commit_denied_preserves_safe_outcome_for_both_edits() {
         assert!(result.file_read_evidence.is_none());
     }
 }
+
+#[tokio::test]
+async fn home_path_preview_execution_and_write_boundary_match_target_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(cwd.join("same.txt"), "workspace-version\n").unwrap();
+    fs::write(home.join("same.txt"), "home-version\n").unwrap();
+
+    // 1. $HOME explicitly writable: preview and execution both target $HOME/same.txt.
+    let writable_policy = SessionPolicy {
+        policy: PermissionPolicy::default(),
+        writable_roots: vec![home.clone()],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let allow_home_ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+        .with_home_dir(Some(home.clone()))
+        .with_guards(
+            Some(ReadPathGuard::from_policy(&writable_policy, cwd.clone())),
+            Some(WritePathGuard::from_policy(&writable_policy, cwd.clone())),
+        );
+    for (idx, raw) in ["$HOME/same.txt", "~/same.txt"].into_iter().enumerate() {
+        let preview = tools::permission_preview(
+            &allow_home_ctx,
+            &format!("prev-{idx}"),
+            "edit_file",
+            &serde_json::json!({
+                "file_path": raw,
+                "old_string": "home-version",
+                "new_string": "home-updated"
+            }),
+        )
+        .await;
+        let Some(ToolDisplayData::Edit(diff)) = preview.display else {
+            panic!("expected preview diff for {raw}: {preview:?}");
+        };
+        assert_eq!(diff.path, "$HOME/same.txt");
+        assert!(diff
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.text == "home-updated"));
+    }
+
+    let edit_res = EditFileTool
+        .run(
+            &allow_home_ctx,
+            EditFileArgs {
+                file_path: "$HOME/same.txt".into(),
+                old_string: "home-version".into(),
+                new_string: "home-updated".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(edit_res.ok, "{}", edit_res.prompt_text);
+    assert_eq!(
+        fs::read_to_string(home.join("same.txt")).unwrap(),
+        "home-updated\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("same.txt")).unwrap(),
+        "workspace-version\n"
+    );
+
+    // 2. $HOME NOT in writable_roots: rejected without ever modifying workspace/same.txt.
+    let readonly_home_policy = SessionPolicy {
+        policy: PermissionPolicy::default(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let deny_home_ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+        .with_home_dir(Some(home.clone()))
+        .with_guards(
+            Some(ReadPathGuard::from_policy(
+                &readonly_home_policy,
+                cwd.clone(),
+            )),
+            Some(WritePathGuard::from_policy(
+                &readonly_home_policy,
+                cwd.clone(),
+            )),
+        );
+    let blocked = EditFileTool
+        .run(
+            &deny_home_ctx,
+            EditFileArgs {
+                file_path: "$HOME/same.txt".into(),
+                old_string: "home-updated".into(),
+                new_string: "hacked".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(!blocked.ok);
+    assert_eq!(
+        fs::read_to_string(home.join("same.txt")).unwrap(),
+        "home-updated\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("same.txt")).unwrap(),
+        "workspace-version\n"
+    );
+}

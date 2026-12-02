@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::{resolve_path, workspace_display_path};
+use crate::paths::resolve_session_path;
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ReadDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -27,7 +27,7 @@ pub struct ReadFileArgs {
     #[schemars(
         with = "IntegerSchema",
         default = "schema_default_offset",
-        description = "The line number to start reading from. Only provide if the file is too large to read at once."
+        description = "Optional 1-based line number to start reading from (negative counts from the end, e.g. -20 reads the last 20 lines). Ignored for image files."
     )]
     pub offset: Option<i64>,
     #[serde(
@@ -61,7 +61,8 @@ impl Tool for ReadFileTool {
          Usage:\n\
          - The target_file parameter can be a relative path in the workspace or an absolute path\n\
          - By default, it reads up to 1000 lines starting from the beginning of the file\n\
-         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end"
+         - Line numbers (1-based) appear as LINE_NUMBER|LINE_CONTENT on every returned line. offset is 1-indexed; negative counts from the end\n\
+         - Supports text files (1-based LINE_NUMBER| prefix) and common images (PNG, JPEG, GIF, WebP)."
     }
 
     fn classifier_input(&self, args: &Self::Args) -> String {
@@ -91,7 +92,7 @@ impl Tool for ReadFileTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_path(&ctx.cwd, &args.target_file);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_file);
         if ctx
             .read_guard
             .as_ref()
@@ -100,7 +101,11 @@ impl Tool for ReadFileTool {
             return permission_denied("");
         }
         if let Some(observer) = ctx.snapshot.as_ref() {
-            let _ = observer.capture_read(&ctx.cwd, &args.target_file);
+            let _ = observer.capture_read_with_home(
+                &ctx.cwd,
+                ctx.home_dir.as_deref(),
+                &args.target_file,
+            );
         }
         let (bytes, revision) = match ctx.read_binary_snapshot(&path).await {
             Ok(bytes) => (bytes, None),
@@ -113,25 +118,27 @@ impl Tool for ReadFileTool {
                     }
                     Ok(crate::TextSnapshot::Missing) => {
                         return failed_read(
+                            ctx,
                             &path,
                             std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
                         );
                     }
                     Err(err) => {
-                        return failed_read(&path, std::io::Error::other(err.user_message()));
+                        return failed_read(ctx, &path, std::io::Error::other(err.user_message()));
                     }
                 }
             }
-            Err(err) => return failed_read(&path, std::io::Error::other(err.user_message())),
+            Err(err) => return failed_read(ctx, &path, std::io::Error::other(err.user_message())),
         };
         if image_magic(&bytes) {
-            return image_read_result(ctx, &args.target_file, &bytes);
+            return image_read_result(ctx, &path, &bytes);
         }
         let raw_bytes_len = bytes.len() as u64;
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(err) => {
                 return failed_read(
+                    ctx,
                     &path,
                     std::io::Error::new(std::io::ErrorKind::InvalidData, err),
                 )
@@ -141,10 +148,11 @@ impl Tool for ReadFileTool {
     }
 }
 
-fn failed_read(path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
+fn failed_read(ctx: &ToolContext, path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
+    let display_path = ctx.format_display_path(path);
     ToolRunResult::new(
         false,
-        format!("failed to read {}: {err}", path.display()),
+        format!("failed to read {display_path}: {err}"),
         "read_file failed",
     )
 }
@@ -158,13 +166,13 @@ fn text_read_result(
     revision: Option<crate::TextRevision>,
 ) -> ToolRunResult {
     let lines: Vec<_> = text.lines().collect();
-    let total = lines.len() as i64;
+    let total = lines.len();
     let start = match args.offset {
         None | Some(0) | Some(1) => 0usize,
         Some(n) if n > 0 => (n as usize).saturating_sub(1),
         Some(n) => {
             let from_end = n.unsigned_abs() as usize;
-            total.saturating_sub(from_end as i64).max(0) as usize
+            total.saturating_sub(from_end)
         }
     };
     let limit = args.limit.unwrap_or(1000);
@@ -185,7 +193,7 @@ fn text_read_result(
     let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
     let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
     let start_line = if start < end { start + 1 } else { 0 };
-    let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
+    let display_path = ctx.format_display_path(path);
 
     let evidence = ctx
         .file_read_key(path)
@@ -220,18 +228,18 @@ fn text_read_result(
     .with_display(ToolDisplayData::Read(ReadDisplay {
         path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
         start_line,
-        total_lines: total as usize,
+        total_lines: total,
         content,
         truncated,
     }))
 }
 
-fn image_read_result(ctx: &ToolContext, raw_path: &str, bytes: &[u8]) -> ToolRunResult {
+fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) -> ToolRunResult {
     let fitted = match protocol::fit_image(bytes) {
         Ok(fitted) => fitted,
         Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
     };
-    let display_path = workspace_display_path(&ctx.cwd, raw_path);
+    let display_path = ctx.format_display_path(path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
         fitted.mime, fitted.decoded_width, fitted.decoded_height
@@ -377,6 +385,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let read = ReadFileTool
             .run(
@@ -446,6 +455,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -561,6 +571,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -610,6 +621,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -694,6 +706,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = GrepTool
             .run(
@@ -770,6 +783,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = ReadFileTool
             .run(
@@ -833,6 +847,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -901,6 +916,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = ReadFileTool
             .run(
@@ -1260,5 +1276,115 @@ mod tests {
             .and_then(|name| name.to_str())
             .unwrap();
         assert!(parent_name.ends_with(".images"), "{parent_name}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_read_file_uses_lexical_display_path_without_following_host_symlinks() {
+        struct RemoteMissingBackend;
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteMissingBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::not_found("missing"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Missing)
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("pic.png"), TINY_PNG).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let ctx = ToolContext::new(link, CancellationToken::new())
+            .with_files(Arc::new(RemoteMissingBackend));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: real.join("pic.png").to_string_lossy().into_owned(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!result.ok);
+        assert!(
+            result.prompt_text.contains("/real/pic.png"),
+            "expected lexical path without host symlink canonicalization, got: {}",
+            result.prompt_text
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_i64_min_offset_reads_from_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "first\nsecond\n").unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "a.txt".into(),
+                    offset: Some(i64::MIN),
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.summary);
+        assert!(
+            result.prompt_text.contains("1|first"),
+            "{}",
+            result.prompt_text
+        );
+        assert!(
+            result.prompt_text.contains("2|second"),
+            "{}",
+            result.prompt_text
+        );
     }
 }

@@ -303,6 +303,7 @@ pub(crate) struct SessionRuntime {
     pub skills_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: Vec<SkillInfo>,
+    pub reload_rx: Option<oneshot::Receiver<Result<String, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
     pub pending_delete: bool,
     pub pending_rewind: Option<u64>,

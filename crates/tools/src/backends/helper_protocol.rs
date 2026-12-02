@@ -163,6 +163,8 @@ pub struct HelperExit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
+    #[serde(default)]
+    pub state_captured: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

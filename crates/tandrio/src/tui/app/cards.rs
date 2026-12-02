@@ -271,7 +271,11 @@ impl TuiView {
             .filter(|_| screen.card.height > 0)
         {
             let selected = overlay.selected;
-            card_title = match overlay.title.as_deref().and_then(crate::input::sanitize_fork_title) {
+            card_title = match overlay
+                .title
+                .as_deref()
+                .and_then(crate::input::sanitize_fork_title)
+            {
                 Some(title) => format!("Fork session · {title}"),
                 None => "Fork session".to_string(),
             };

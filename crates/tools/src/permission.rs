@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use protocol::ExecutionOwner;
 use tokio_util::sync::CancellationToken;
 
-use crate::paths::{normalize_path, resolve_path};
+use crate::paths::normalize_path;
 use crate::registry::{RegisteredTool, ToolOrigin};
 
 pub const AUTO_ALLOW_TOOLS: &[&str] = &[
@@ -112,11 +112,12 @@ impl GrantKey {
 }
 
 pub fn grant_for(cwd: &Path, name: &str, args: &serde_json::Value) -> Option<PermissionGrant> {
-    grant_for_mode(cwd, name, args, false)
+    grant_for_mode(cwd, None, name, args, false)
 }
 
 fn grant_for_mode(
     cwd: &Path,
+    session_home: Option<&Path>,
     name: &str,
     args: &serde_json::Value,
     remote: bool,
@@ -125,11 +126,11 @@ fn grant_for_mode(
         "write_file" => args
             .get("path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, name, raw, remote)),
+            .map(|raw| path_grant(cwd, session_home, name, raw, remote)),
         "edit_file" => args
             .get("file_path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, "edit_file", raw, remote)),
+            .map(|raw| path_grant(cwd, session_home, "edit_file", raw, remote)),
         "bash" => args
             .get("command")
             .and_then(|value| value.as_str())
@@ -147,6 +148,16 @@ pub fn grant_for_registered_mode(
     args: &serde_json::Value,
     remote: bool,
 ) -> Option<PermissionGrant> {
+    grant_for_registered_mode_with_home(cwd, None, tool, args, remote)
+}
+
+pub fn grant_for_registered_mode_with_home(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    tool: &RegisteredTool,
+    args: &serde_json::Value,
+    remote: bool,
+) -> Option<PermissionGrant> {
     match &tool.origin {
         ToolOrigin::Mcp {
             server,
@@ -158,13 +169,19 @@ pub fn grant_for_registered_mode(
             config_fingerprint: config_fingerprint.clone(),
         }),
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => {
-            grant_for_mode(cwd, tool.tool.id(), args, remote)
+            grant_for_mode(cwd, session_home, tool.tool.id(), args, remote)
         }
     }
 }
 
-fn path_grant(cwd: &Path, tool: &str, raw: &str, remote: bool) -> PermissionGrant {
-    let path = resolve_path(cwd, raw);
+fn path_grant(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    tool: &str,
+    raw: &str,
+    remote: bool,
+) -> PermissionGrant {
+    let path = crate::paths::resolve_session_path(cwd, session_home, raw);
     let path = if remote {
         crate::paths::normalize_lexically(&path)
     } else {

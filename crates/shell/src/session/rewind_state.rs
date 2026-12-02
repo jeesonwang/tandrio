@@ -11,7 +11,7 @@ use chat::rewind::{
     snapshot_root_for, snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint,
     SnapshotOutcome,
 };
-use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
+use tools::{normalize_path, resolve_session_path, CaptureStatus, SnapshotObserver};
 
 type CancellationFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 type CancellationHook = Arc<dyn Fn() -> CancellationFuture + Send + Sync>;
@@ -157,19 +157,43 @@ impl RewindState {
     }
 
     pub fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
-        self.capture(cwd, raw_path, true)
+        self.capture(cwd, None, raw_path, true)
+    }
+
+    pub fn capture_before_with_home(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        self.capture(cwd, session_home, raw_path, true)
     }
 
     pub fn capture_read(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
-        self.capture(cwd, raw_path, false)
+        self.capture(cwd, None, raw_path, false)
     }
 
-    fn capture(&self, cwd: &Path, raw_path: &str, taint_on_failure: bool) -> CaptureStatus {
+    pub fn capture_read_with_home(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        self.capture(cwd, session_home, raw_path, false)
+    }
+
+    fn capture(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        raw_path: &str,
+        taint_on_failure: bool,
+    ) -> CaptureStatus {
         let mut active = self.active.lock().expect("rewind point");
         let Some(point) = active.current.as_mut() else {
             return CaptureStatus::Tainted;
         };
-        let resolved = resolve_path(cwd, raw_path);
+        let resolved = resolve_session_path(cwd, session_home, raw_path);
         *self.snapshot_cwd.lock().expect("snapshot cwd") = Some(cwd.to_path_buf());
         let Some(root) = snapshot_root_for(cwd, &self.extra_roots, &resolved) else {
             return Self::capture_fail(
@@ -467,8 +491,26 @@ impl SnapshotObserver for RewindState {
         RewindState::capture_before(self, cwd, raw_path)
     }
 
+    fn capture_before_with_home(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        RewindState::capture_before_with_home(self, cwd, session_home, raw_path)
+    }
+
     fn capture_read(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {
         RewindState::capture_read(self, cwd, raw_path)
+    }
+
+    fn capture_read_with_home(
+        &self,
+        cwd: &Path,
+        session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        RewindState::capture_read_with_home(self, cwd, session_home, raw_path)
     }
 }
 

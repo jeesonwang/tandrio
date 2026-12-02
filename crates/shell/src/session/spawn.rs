@@ -120,7 +120,8 @@ pub(crate) fn prepare_session(
         turn_ctx.protected_skill_roots.clone(),
         turn_ctx.repo_root.clone(),
         turn_ctx.auto_title_enabled,
-    );
+    )
+    .with_role_catalog(Arc::clone(&turn_ctx.role_catalog));
     if let Some(workspace) = workspace {
         handle = handle
             .with_workspace(workspace.clone())

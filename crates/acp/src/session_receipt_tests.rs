@@ -8750,6 +8750,11 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                 ))),
                 tasks: std::sync::Arc::new(tools::TaskRegistry::new()),
                 backend: backend.clone() as std::sync::Arc<dyn tools::CommandBackend>,
+                pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+                background_max_runtime:
+                    tools::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
+                can_background_bash: true,
+                defaults_seeded: std::sync::atomic::AtomicBool::new(false),
             };
             let ctx = tools::ToolContext::new(dir, tokio_util::sync::CancellationToken::new())
                 .with_execution(protocol::ExecutionOwner {
@@ -8775,7 +8780,6 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                         command: "true".into(),
                         timeout: Some(15_000),
                         description: None,
-                        background: None,
                         block_until_ms: None,
                     },
                 )
@@ -9599,4 +9603,346 @@ async fn multiphase_sample_with_reordered_deltas_replays_the_native_bodies_once(
         .collect();
     assert_eq!(texts, [Some("Checking."), Some("Ready.")]);
     assert_eq!(replay[0]["messageId"], live[0]["messageId"]);
+}
+
+struct GatedSkillSource {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl shell::DiscoverySource for GatedSkillSource {
+    fn read(
+        &self,
+        _path: std::path::PathBuf,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, shell::SkillSourceError>> + Send>,
+    > {
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_waiters();
+            std::future::pending().await
+        })
+    }
+
+    fn list(
+        &self,
+        _path: std::path::PathBuf,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<shell::SkillSourceEntry>, shell::SkillSourceError>,
+                > + Send,
+        >,
+    > {
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_waiters();
+            std::future::pending().await
+        })
+    }
+}
+
+async fn read_acp_frame(client: &mut tokio::io::BufReader<tokio::io::DuplexStream>) -> Value {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut line = Vec::new();
+    let count = tokio::time::timeout(Duration::from_secs(3), client.read_until(b'\n', &mut line))
+        .await
+        .expect("acp frame deadline")
+        .expect("acp frame read");
+    assert!((1..=65536).contains(&count), "acp frame size");
+    serde_json::from_slice(&line).expect("acp frame JSON")
+}
+
+async fn run_acp_dirty_skill_and_cancel_case(version: u64) {
+    use tokio::io::AsyncWriteExt;
+
+    let (sampler, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("acp fresh skill ok", vec![]),
+        },
+    ])]);
+    let (home, _gateway, cell, mut driver, mut client) = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture_for_sampler_capacity_and_id_with_writer(
+            version,
+            sampler,
+            256 * 1024,
+            None,
+            None,
+            true,
+        ),
+    )
+    .await
+    .expect("acp dirty skill fixture setup");
+    let _cleanup = AbortTaskOnDrop(Some(driver.abort_handle()));
+
+    // 1. Write new SKILL.md on disk & mark skills dirty before any idle refresh happens.
+    let skill_path = home.path().join(".tandrio/skills/acp-fresh/SKILL.md");
+    std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill_path,
+        "---\nname: acp-fresh\ndescription: acp fresh\n---\nACP-FRESH-BODY\n",
+    )
+    .unwrap();
+    cell.handle().extensions().mark_skills_dirty();
+
+    let fresh_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-fresh",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/acp-fresh"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{fresh_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        assert!(frame["error"].is_null(), "unexpected error frame: {frame}");
+        if version == 1 && frame["id"] == "p-fresh" {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+        if version == 2
+            && frame["method"] == "session/update"
+            && frame["params"]["update"]["state"] == "idle"
+        {
+            assert_eq!(frame["params"]["update"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(
+        probe
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| req.items.iter().any(|item| matches!(
+                item,
+                protocol::ConversationItem::User(u) if u.content.contains("ACP-FRESH-BODY")
+            ))),
+        "ACP v{version} dirty skill prompt must resolve ACP-FRESH-BODY"
+    );
+
+    // 2. Verify /reload command executes cleanly via ACP CommandExecutor:
+    // under non-local "receipt-phases" namespace without client FS, /reload updates skills cleanly
+    // while strictly refusing to read host disk AGENTS.md.
+    std::fs::write(home.path().join("AGENTS.md"), "ACP-RELOAD-RULE\n").unwrap();
+    std::fs::write(
+        &skill_path,
+        "---\nname: acp-fresh\ndescription: acp fresh v2\n---\nACP-FRESH-BODY\n",
+    )
+    .unwrap();
+    let reload_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-reload",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/reload"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{reload_req}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        assert!(frame["error"].is_null(), "unexpected reload error: {frame}");
+        if version == 1 && frame["id"] == "p-reload" {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+        if version == 2
+            && frame["method"] == "session/update"
+            && frame["params"]["update"]["state"] == "idle"
+        {
+            break;
+        }
+    }
+    assert!(
+        cell.handle()
+            .skills_status()
+            .iter()
+            .any(|s| s.name == "acp-fresh" && s.description == "acp fresh v2"),
+        "/reload must update skill catalog under ACP"
+    );
+    let sys0 = match &cell.handle().items().await.unwrap()[0] {
+        protocol::ConversationItem::System(s) => s.content.clone(),
+        other => panic!("expected System[0], got {other:?}"),
+    };
+    assert!(
+        !sys0.contains("ACP-RELOAD-RULE"),
+        "non-local ACP namespace without client FS must not read host disk AGENTS.md"
+    );
+
+    // 3. Cancel during hanging preview_fresh_skills must return Cancelled cleanly (never Internal error).
+    let entered = Arc::new(tokio::sync::Notify::new());
+    cell.handle()
+        .extensions()
+        .set_discovery_source(Some(Arc::new(GatedSkillSource {
+            entered: Arc::clone(&entered),
+        })));
+    cell.handle().extensions().mark_skills_dirty();
+
+    let cancel_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-cancel",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/acp-cancel-skill"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{cancel_req}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("preview_fresh_skills entered gated discovery source");
+
+    let cancel_notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": cell.native_id()}
+    });
+    client
+        .get_mut()
+        .write_all(format!("{cancel_notif}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        if frame["id"] == "p-cancel" {
+            if version == 1 {
+                assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
+                assert!(frame["error"].is_null(), "{frame}");
+            } else {
+                // v2 either replies with REQUEST_CANCELLED (-32800) before idle OR settles cleanly; must NOT be -32603 Internal error.
+                assert_ne!(frame["error"]["code"], -32603, "{frame}");
+            }
+            break;
+        }
+    }
+
+    (cell.inner.links.close_connection)();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut driver).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_agent_write_skill_md_allows_direct_slash_invocation_and_cancel_mid_turn() {
+    run_acp_dirty_skill_and_cancel_case(1).await;
+    run_acp_dirty_skill_and_cancel_case(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_deleted_dirty_skill_returns_unknown_command_instead_of_skill_turn_error() {
+    use tokio::io::AsyncWriteExt;
+
+    let (sampler, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("acp fresh skill ok", vec![]),
+        },
+    ])]);
+    let (home, _gateway, cell, mut driver, mut client) = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture_for_sampler_capacity_and_id_with_writer(1, sampler, 256 * 1024, None, None, true),
+    )
+    .await
+    .expect("acp deleted dirty skill fixture setup");
+    let _cleanup = AbortTaskOnDrop(Some(driver.abort_handle()));
+
+    let skill_path = home.path().join(".tandrio/skills/acp-fresh/SKILL.md");
+    std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill_path,
+        "---\nname: acp-fresh\ndescription: acp fresh\n---\nACP-FRESH-BODY\n",
+    )
+    .unwrap();
+    cell.handle().extensions().mark_skills_dirty();
+
+    let fresh_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-fresh",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/acp-fresh"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{fresh_req}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        assert!(frame["error"].is_null(), "unexpected error frame: {frame}");
+        if frame["id"] == "p-fresh" {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+
+    // Delete the skill on disk and mark dirty; invoking `/acp-fresh` must refresh skills first,
+    // treat `/acp-fresh` as an unknown command (local reply), and NOT return `-32600 skill prompts are turns`.
+    std::fs::remove_file(&skill_path).unwrap();
+    cell.handle().extensions().mark_skills_dirty();
+
+    let deleted_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-deleted",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/acp-fresh"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{deleted_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut saw_unknown_text = false;
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        assert!(
+            frame["error"].is_null(),
+            "deleted dirty skill must not fail with RPC error: {frame}"
+        );
+        if frame["method"] == "session/update" {
+            let chunk = frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default();
+            if chunk.contains("unknown command: /acp-fresh") {
+                saw_unknown_text = true;
+            }
+        }
+        if frame["id"] == "p-deleted" {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_unknown_text, "expected Unknown command update frame");
+    assert_eq!(
+        probe.requests.lock().unwrap().len(),
+        1,
+        "deleted skill must not reach the sampler"
+    );
+
+    (cell.inner.links.close_connection)();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut driver).await;
 }

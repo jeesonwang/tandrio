@@ -383,6 +383,16 @@ impl SessionFactory for TandrioSessionFactory {
         let mut backends = bindings.backends.clone();
         backends.files = files;
         backends.discovery_files = discovery;
+        let (skill_user_dir, skill_home, skill_config_dir) =
+            if matches!(bindings.workspace.namespace(), "native" | "local") {
+                (
+                    self.skill_user_dir.clone(),
+                    self.skill_home.clone(),
+                    self.skill_config_dir.clone(),
+                )
+            } else {
+                (None, None, None)
+            };
         wiring = wiring
             .with_policy(policy)
             .with_storage(self.storage.clone())
@@ -395,11 +405,7 @@ impl SessionFactory for TandrioSessionFactory {
             .with_active_route(startup.clone())
             .with_persisted_routes(true)
             .with_small_model(small_model)
-            .with_skill_roots(
-                self.skill_user_dir.clone(),
-                self.skill_home.clone(),
-                self.skill_config_dir.clone(),
-            )
+            .with_skill_roots(skill_user_dir, skill_home, skill_config_dir)
             .with_sampling_access(access.clone())
             .with_sampler_override(SamplerHandle::spawn_with_access(
                 scope.clone(),
@@ -425,6 +431,8 @@ impl SessionFactory for TandrioSessionFactory {
         wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         let mut definition = agent::AgentDefinition::builtin();
         definition.permission_mode = self.permission_mode;
+        definition.interaction_mode = agent::InteractionMode::Acp;
+        wiring = wiring.with_interaction_mode(agent::InteractionMode::Acp);
         let max_turns = start.max_turns.or(self.max_turns);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),

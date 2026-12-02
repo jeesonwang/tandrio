@@ -1115,7 +1115,7 @@ impl GatedTreeFixture {
             boot,
             resolver as Arc<dyn ChildConfigResolver>,
             AgentTreeManagerConfig {
-                role_catalog: RoleCatalog::builtin(),
+                role_catalog: std::sync::Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
                 default_thinking_level: ThinkingLevel::Medium,
                 max_resident_subagents: max_resident,
                 wait_bounds,
@@ -1188,6 +1188,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
                 default_reasoning_effort: None,
                 can_delegate: true,
                 can_background_bash: true,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -1730,6 +1731,7 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2128,6 +2130,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: Some(ThinkingLevel::Low),
             can_delegate: true,
             can_background_bash: true,
+            ..Default::default()
         })
         .unwrap();
     // Restricted delegating role: foreground-only bash, no skills, no write_file.
@@ -2145,6 +2148,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: true,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
     catalog
@@ -2157,6 +2161,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: true,
+            ..Default::default()
         })
         .unwrap();
     catalog
@@ -2169,6 +2174,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             default_reasoning_effort: None,
             can_delegate: false,
             can_background_bash: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2444,7 +2450,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             _ => panic!("missing system"),
         };
         assert!(!sys.contains("SECRET_SKILL_PAYLOAD"));
-        assert!(!sys.contains("<skill_catalog>"));
+        assert!(!sys.contains("<skill_catalog>\n") && !sys.contains("</skill_catalog>"));
         let last_blob = format!("{:?}", reqs.last().unwrap().items);
         assert!(
             !last_blob.contains("SECRET_SKILL_PAYLOAD"),
@@ -6625,7 +6631,7 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             calls_response(vec![tool_call(
                 "c-bg-slow",
                 "bash",
-                json!({"command": "sleep 1.2", "block_until_ms": 0}),
+                json!({"command": "i=0; while [ ! -f release_bg_gate ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done", "block_until_ms": 0}),
             )]),
             completed("p1-done"),
             // p2 (will be rewound)
@@ -6675,6 +6681,11 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
         respond_to: rw3_tx,
     });
     assert_eq!(rw3_rx.await.unwrap().message, "rewound");
+    std::fs::write(
+        f_rew.root_path.parent().unwrap().join("release_bg_gate"),
+        "go",
+    )
+    .unwrap();
 
     // Wait for slow bg task to complete and trigger BackgroundWake -> spawn_agent -> hold before wake finishes.
     timeout(Duration::from_secs(10), async {

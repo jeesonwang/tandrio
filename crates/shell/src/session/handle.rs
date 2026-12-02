@@ -632,6 +632,11 @@ pub struct SubmittedOperation {
     pub completion: oneshot::Receiver<Result<(), String>>,
 }
 
+pub struct SubmittedResourcesReload {
+    pub operation_id: String,
+    pub completion: oneshot::Receiver<Result<String, String>>,
+}
+
 pub struct SubmittedSkill {
     pub prompt_id: String,
     pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
@@ -717,6 +722,7 @@ pub struct SessionHandle {
     protected_skill_roots: Vec<PathBuf>,
     repo_root: Option<PathBuf>,
     auto_title_enabled: bool,
+    role_catalog: Arc<std::sync::RwLock<agent::RoleCatalog>>,
 }
 
 /// Cloneable control handle to a live session (without taking ownership of `event_rx`).
@@ -956,6 +962,7 @@ impl SessionHandle {
             protected_skill_roots: Vec::new(),
             repo_root: None,
             auto_title_enabled: false,
+            role_catalog: super::TurnCtx::idle_role_catalog(),
         }
     }
 
@@ -1818,6 +1825,18 @@ impl SessionHandle {
         self
     }
 
+    pub(crate) fn with_role_catalog(
+        mut self,
+        role_catalog: Arc<std::sync::RwLock<agent::RoleCatalog>>,
+    ) -> Self {
+        self.role_catalog = role_catalog;
+        self
+    }
+
+    pub fn role_catalog(&self) -> Arc<std::sync::RwLock<agent::RoleCatalog>> {
+        Arc::clone(&self.role_catalog)
+    }
+
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
         self.policy = policy;
         self
@@ -2250,6 +2269,18 @@ impl SessionHandle {
         self.extensions.skills_status()
     }
 
+    pub fn skills_dirty(&self) -> bool {
+        self.extensions.skills_dirty()
+    }
+
+    pub async fn preview_fresh_skills(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<SkillInfo>, String> {
+        let (_epoch, catalog) = self.extensions.scan_skills_strict(cancel).await?;
+        Ok(catalog.skills().cloned().collect())
+    }
+
     pub fn skills_diagnostics(&self) -> Vec<skills::SkillDiagnostic> {
         self.extensions.skills_diagnostics()
     }
@@ -2367,6 +2398,35 @@ impl SessionHandle {
             };
         }
         SubmittedOperation {
+            operation_id,
+            completion: rx,
+        }
+    }
+
+    pub fn submit_reload_resources(&self) -> SubmittedResourcesReload {
+        self.submit_reload_resources_with_local_hold(None)
+    }
+
+    pub fn submit_reload_resources_with_local_hold(
+        &self,
+        local_prompt_id: Option<String>,
+    ) -> SubmittedResourcesReload {
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let (tx, rx) = oneshot::channel();
+        let cmd = SessionCommand::ReloadResources {
+            operation_id: operation_id.clone(),
+            local_prompt_id,
+            respond_to: tx,
+        };
+        if self.cmd_tx.send(cmd).is_err() {
+            let (failed_tx, failed_rx) = oneshot::channel();
+            let _ = failed_tx.send(Err("session actor closed".into()));
+            return SubmittedResourcesReload {
+                operation_id,
+                completion: failed_rx,
+            };
+        }
+        SubmittedResourcesReload {
             operation_id,
             completion: rx,
         }

@@ -87,6 +87,11 @@ pub(crate) struct PreparedItem {
     // only successful installation merges it into actual history escrow.
     growth: Option<ContentReservation>,
 }
+
+pub(crate) enum SystemPromptSwap {
+    Replaced(Box<PreparedItem>),
+    Inserted,
+}
 impl PreparedItem {
     pub(crate) fn item(&self) -> &ConversationItem {
         &self.item
@@ -617,6 +622,66 @@ impl HistoryItems {
         self.prepare_capacity(1)?;
         self.push_prepared(prepared);
         Ok(())
+    }
+
+    pub(crate) fn begin_update_system_prompt(
+        &mut self,
+        system_prompt: String,
+    ) -> ChatResult<Option<SystemPromptSwap>> {
+        if let Some(ConversationItem::System(existing)) = self.items.first() {
+            if existing.content == system_prompt {
+                return Ok(None);
+            }
+        }
+        let mut prepared = self.prepare_item(ConversationItem::system(system_prompt), false)?;
+        crate::persist::validate_jsonl_items(std::slice::from_ref(prepared.item()))?;
+        if matches!(self.items.first(), Some(ConversationItem::System(_))) {
+            std::mem::swap(&mut self.items[0], &mut prepared.item);
+            std::mem::swap(&mut self.owners[0], &mut prepared.owner);
+            Ok(Some(SystemPromptSwap::Replaced(Box::new(prepared))))
+        } else {
+            assert!(
+                self.items.len() < self.items.capacity()
+                    && self.owners.len() < self.owners.capacity()
+            );
+            if let Some(growth) = prepared.growth.take() {
+                self.supply_growth(growth)
+                    .expect("preflight validated same-ledger history growth");
+            }
+            self.items.insert(0, prepared.item);
+            self.owners.insert(0, prepared.owner);
+            self.trim_growth();
+            Ok(Some(SystemPromptSwap::Inserted))
+        }
+    }
+
+    pub(crate) fn rollback_system_prompt(&mut self, swap: SystemPromptSwap) {
+        match swap {
+            SystemPromptSwap::Replaced(mut prev) => {
+                std::mem::swap(&mut self.items[0], &mut prev.item);
+                std::mem::swap(&mut self.owners[0], &mut prev.owner);
+                drop(prev);
+            }
+            SystemPromptSwap::Inserted => {
+                let item = self.items.remove(0);
+                let owner = self.owners.remove(0);
+                drop((item, owner));
+            }
+        }
+        self.trim_growth();
+    }
+
+    pub(crate) fn commit_system_prompt(&mut self, swap: SystemPromptSwap) -> (u64, bool) {
+        let (old_tokens, inserted) = match swap {
+            SystemPromptSwap::Replaced(old) => {
+                let tokens = crate::usage::estimate_items_tokens(std::slice::from_ref(&old.item));
+                drop(old);
+                (tokens, false)
+            }
+            SystemPromptSwap::Inserted => (0, true),
+        };
+        self.trim_growth();
+        (old_tokens, inserted)
     }
     pub(crate) fn copy_slice(
         source: &[ConversationItem],

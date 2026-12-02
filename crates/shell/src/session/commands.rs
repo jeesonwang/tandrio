@@ -385,6 +385,11 @@ pub enum SessionCommand {
         operation_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    ReloadResources {
+        operation_id: String,
+        local_prompt_id: Option<String>,
+        respond_to: oneshot::Sender<Result<String, String>>,
+    },
     SetSkillEnabled {
         name: String,
         enabled: bool,
@@ -432,6 +437,17 @@ pub enum SessionCommand {
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,
+        result: Result<std::sync::Arc<skills::SkillCatalog>, String>,
+    },
+    ReloadResourcesCompleted {
+        operation_id: String,
+        epoch: u64,
+        agents_roles: Result<Option<super::reload::AgentsAndRolesCandidate>, String>,
+        skills: Result<(u64, std::sync::Arc<skills::SkillCatalog>), String>,
+    },
+    SkillsDirtyRefreshCompleted {
+        epoch: u64,
+        scanned_epoch: u64,
         result: Result<std::sync::Arc<skills::SkillCatalog>, String>,
     },
     ExtensionCompleted {

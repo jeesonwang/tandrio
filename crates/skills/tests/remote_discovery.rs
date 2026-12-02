@@ -276,3 +276,67 @@ fn cancelled_skill_load_returns_no_body_and_preserves_cancellation_kind() {
         "skill loading must stop on the original error: {wrong:?}"
     );
 }
+
+#[test]
+fn remote_discover_with_parent_dir_config_respects_ignore_on_unnormalized_entries() {
+    struct ParentDotDotSource;
+    impl DiscoverySource for ParentDotDotSource {
+        fn read(
+            &self,
+            path: PathBuf,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
+            Box::pin(async move {
+                if path.ends_with("blocked/SKILL.md") {
+                    Ok(b"---\nname: blocked\ndescription: ignored skill\n---\nBody\n".to_vec())
+                } else if path.ends_with("kept/SKILL.md") {
+                    Ok(b"---\nname: kept\ndescription: kept skill\n---\nBody\n".to_vec())
+                } else {
+                    Err(SkillSourceError::not_found())
+                }
+            })
+        }
+        fn list(
+            &self,
+            path: PathBuf,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SkillSourceEntry>, SkillSourceError>> + Send>>
+        {
+            Box::pin(async move {
+                if path == std::path::Path::new("/remote/home/.config/../shared/skills")
+                    || path == std::path::Path::new("/remote/shared/skills")
+                {
+                    Ok(vec![
+                        SkillSourceEntry {
+                            path: path.join("blocked"),
+                            is_dir: true,
+                        },
+                        SkillSourceEntry {
+                            path: path.join("kept"),
+                            is_dir: true,
+                        },
+                    ])
+                } else if path.ends_with("blocked") || path.ends_with("kept") {
+                    Ok(vec![SkillSourceEntry {
+                        path: path.join("SKILL.md"),
+                        is_dir: false,
+                    }])
+                } else {
+                    Err(SkillSourceError::not_found())
+                }
+            })
+        }
+    }
+
+    let roots = DiscoveryRoots {
+        cwd: PathBuf::from("/remote/ws"),
+        config_dir: Some(PathBuf::from("/remote/home/.config")),
+        ..Default::default()
+    };
+    let cfg = SkillsConfig {
+        paths: vec!["../shared/skills".to_string()],
+        ignore: vec!["../shared/skills/blocked".to_string()],
+        ..SkillsConfig::default()
+    };
+    let catalog = ready(discover_with(&ParentDotDotSource, &roots, &cfg)).unwrap();
+    assert!(catalog.get("blocked").is_none());
+    assert!(catalog.get("kept").is_some());
+}

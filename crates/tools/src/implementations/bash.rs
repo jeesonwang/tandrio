@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,8 +15,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::{
-    combine_model_text, command_model_text, ByteStream, CommandBackend, CommandCompletion,
-    CommandExit, CommandHandle, CommandOutput, CommandSpec, NativeCommandBackend,
+    combine_model_text, command_model_text, BackendShell, ByteStream, CommandBackend,
+    CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec,
+    NativeCommandBackend, ReadonlyEnvPolicy,
 };
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -32,13 +36,12 @@ pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000)
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
-fn schema_default_timeout_ms() -> Option<u64> {
-    Some(120_000)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct BashArgs {
-    #[schemars(description = "The bash command to run.")]
+    #[schemars(
+        description = "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager)."
+    )]
     pub command: String,
     #[serde(
         default,
@@ -46,8 +49,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        default = "schema_default_timeout_ms",
-        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min) for foreground commands; background tasks default to a 10 hour total runtime limit."
+        description = "Optional timeout in milliseconds (max 300000). Foreground defaults to 120000 (2 min). Commands started with block_until_ms default to a 10 hour limit when timeout is omitted; any positive timeout governs total runtime across foreground, background, and pipe drain."
     )]
     pub timeout: Option<u64>,
     #[schemars(
@@ -60,7 +62,7 @@ pub struct BashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check it later with get_task_output). Do not append '&' to the command."
+        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check logs later with get_task_output — use tool_search + tool_call if deferred). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -73,6 +75,7 @@ pub struct BashTool {
     pub pipe_drain_timeout: Duration,
     pub background_max_runtime: Duration,
     pub can_background_bash: bool,
+    pub defaults_seeded: AtomicBool,
 }
 
 impl BashTool {
@@ -89,6 +92,35 @@ impl BashTool {
             pipe_drain_timeout: DEFAULT_PIPE_DRAIN,
             background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
             can_background_bash: true,
+            defaults_seeded: AtomicBool::new(false),
+        }
+    }
+
+    fn default_env_for_run(&self) -> Vec<(&'static str, &'static str)> {
+        if self.defaults_seeded.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        const ANTI_HANG_DEFAULTS: [(&str, &str); 4] = [
+            ("TERM", "dumb"),
+            ("GIT_PAGER", "cat"),
+            ("PAGER", "cat"),
+            ("NO_COLOR", "1"),
+        ];
+        match self.backend.readonly_env_policy() {
+            ReadonlyEnvPolicy::Untrusted => Vec::new(),
+            ReadonlyEnvPolicy::CleanIsolated => ANTI_HANG_DEFAULTS.to_vec(),
+            ReadonlyEnvPolicy::InheritsHostProcess => ANTI_HANG_DEFAULTS
+                .into_iter()
+                .filter(|(key, _)| std::env::var_os(key).is_none())
+                .collect(),
+        }
+    }
+
+    fn record_native_state_dump(&self, file: Option<tempfile::NamedTempFile>) {
+        if let Some(file) = file {
+            if apply_state_dump(&self.state, file.path()) {
+                self.defaults_seeded.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -299,10 +331,7 @@ fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolO
 const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
 
 enum LogSink {
-    Buffer {
-        bytes: Vec<u8>,
-        dropped: u64,
-    },
+    Buffer { bytes: Vec<u8>, dropped: u64 },
     Attached(Arc<TaskRegistry>, String),
 }
 
@@ -630,11 +659,12 @@ fn apply_snapshot(state: &Mutex<ShellState>, snapshot: &crate::ShellStateSnapsho
     guard.exports = snapshot.exports.clone();
 }
 
-fn apply_state_dump(state: &Mutex<ShellState>, path: &Path) {
-    if let Ok(bytes) = std::fs::read(path) {
-        let mut guard = state.lock().expect("shell state");
-        let _ = guard.apply_dump(&bytes);
-    }
+fn apply_state_dump(state: &Mutex<ShellState>, path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let mut guard = state.lock().expect("shell state");
+    guard.apply_dump(&bytes)
 }
 
 fn fg_result(exit: &CommandExit) -> (bool, String) {
@@ -952,9 +982,10 @@ impl BashTool {
         read_only_bash: bool,
     ) -> ToolRunResult {
         let exit = completion.exit;
-        if !read_only_bash {
+        if !read_only_bash && !exit.timed_out && !exit.cancelled {
             if let Some(shell) = &exit.shell {
                 apply_snapshot(&self.state, shell);
+                self.defaults_seeded.store(true, Ordering::Release);
             }
         }
         let output = handle.output(None).await;
@@ -1061,10 +1092,14 @@ impl BashTool {
         } else {
             args.command.clone()
         };
+        let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+        for (key, value) in self.default_env_for_run() {
+            env.insert(OsString::from(key), OsString::from(value));
+        }
         let mut spec = CommandSpec::new(
             command,
             ctx.cwd.clone(),
-            Default::default(),
+            env,
             timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(Duration::MAX),
@@ -1075,6 +1110,7 @@ impl BashTool {
         // ACP confirmation must not downgrade RequireSandbox.
         spec.acp_confirmed = ctx.acp_confirmed;
         spec.capture_shell_state = !immediate_bg && !ctx.read_only_bash;
+        spec.clean_readonly_env = ctx.read_only_bash;
         spec.stream = stream_sink(ctx);
         spec.byte_stream = byte_stream_sink(ctx);
         spec.output_observer = ctx.output_observer.clone();
@@ -1453,24 +1489,74 @@ impl Tool for BashTool {
 
     fn description(&self) -> &'static str {
         if self.can_background_bash {
-            "Run a bash command and return its output.\n\n\
-             Usage notes:\n\
-             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks default to a 10 hour total runtime limit; explicit positive timeout applies end-to-end.\n\
-             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
-             - Output exceeding 32768 bytes is truncated in the middle.\n\
-             - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
-             - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
+            "Run a shell command in a stateful session and return its output."
         } else {
-            "Run a bash command and return its output.\n\n\
-             Usage notes:\n\
-             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms.\n\
-             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
-             - Output exceeding 32768 bytes is truncated in the middle."
+            "Run a foreground shell command and return its output."
+        }
+    }
+
+    fn dynamic_description(&self) -> std::borrow::Cow<'static, str> {
+        let runs_line = match self.backend.shell_capability() {
+            BackendShell::Bash { program } => {
+                format!("Runs non-interactively via {program} -c with stdin closed")
+            }
+            BackendShell::PosixSh { program } => format!(
+                "Runs non-interactively via POSIX {program} with stdin closed (avoid bash-only syntax)"
+            ),
+            BackendShell::Unknown => {
+                "Runs non-interactively in host shell with stdin closed (prefer portable POSIX sh syntax)"
+                    .to_string()
+            }
+        };
+        if self.can_background_bash {
+            format!(
+                "Run a shell command in a stateful session and return its output.\n\n\
+                 Usage notes:\n\
+                 - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
+                 - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
+                 - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
+                 - Output capture caps at 32768 bytes; model-visible results truncate head/tail at 16384 bytes (see truncation footer for recovery/pagination hints).\n\
+                 - block_until_ms: 0 starts immediately in background without '&'; positive ms waits first then backgrounds if still running. Retrieve full logs with get_task_output (via tool_search + tool_call if deferred).\n\
+                 - Concurrency: AST-verified read-only commands without unsafe startup env overrides (such as BASH_ENV/ENV) may run concurrently without mutating persisted shell state; background tasks release the execution lock."
+            )
+            .into()
+        } else {
+            format!(
+                "Run a foreground shell command and return its output.\n\n\
+                 Usage notes:\n\
+                 - {runs_line} (avoid interactive prompts).\n\
+                 - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
+                 - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
+                 - Output capture caps at 32768 bytes; model-visible results truncate head/tail at 16384 bytes."
+            )
+            .into()
         }
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         let mut schema = crate::schema::generate_schema::<Self::Args>();
+        let command_desc = match self.backend.shell_capability() {
+            BackendShell::Bash { .. } => {
+                "The bash command to run (stdin is closed; use non-interactive flags such as -y or --no-pager)."
+            }
+            BackendShell::PosixSh { .. } | BackendShell::Unknown => {
+                "The portable POSIX shell command to run (stdin is closed; use non-interactive flags such as -y or --no-pager and avoid bash-only syntax)."
+            }
+        };
+        if let Some(props) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(cmd) = props
+                .get_mut("command")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                cmd.insert(
+                    "description".to_string(),
+                    serde_json::Value::String(command_desc.to_string()),
+                );
+            }
+        }
         if !self.can_background_bash {
             if let Some(props) = schema
                 .get_mut("properties")
@@ -1481,6 +1567,7 @@ impl Tool for BashTool {
                     .get_mut("timeout")
                     .and_then(serde_json::Value::as_object_mut)
                 {
+                    timeout.insert("default".to_string(), serde_json::json!(120_000));
                     timeout.insert(
                         "description".to_string(),
                         serde_json::Value::String(
@@ -1572,11 +1659,18 @@ impl Tool for BashTool {
         if immediate_bg {
             let reservation = reservation.unwrap();
             let wrapped = snapshot.wrap_restore_only(&args.command);
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg("-lc")
+            let shell = crate::shell_state::resolve_posix_shell();
+            let mut cmd = std::process::Command::new(shell.binary_path());
+            cmd.arg("-c")
                 .arg(&wrapped)
                 .current_dir(&ctx.cwd)
                 .stdin(Stdio::null());
+            for (key, value) in self.default_env_for_run() {
+                cmd.env(key, value);
+            }
+            if ctx.read_only_bash {
+                cmd.env_remove("BASH_ENV").env_remove("ENV");
+            }
             let (guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
                 Ok(tuple) => tuple,
                 Err(err) => {
@@ -1668,11 +1762,18 @@ impl Tool for BashTool {
             None => snapshot.wrap_restore_only(&args.command),
         };
 
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-lc")
+        let shell = crate::shell_state::resolve_posix_shell();
+        let mut cmd = std::process::Command::new(shell.binary_path());
+        cmd.arg("-c")
             .arg(&wrapped)
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null());
+        for (key, value) in self.default_env_for_run() {
+            cmd.env(key, value);
+        }
+        if ctx.read_only_bash {
+            cmd.env_remove("BASH_ENV").env_remove("ENV");
+        }
         let (mut guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
             Ok(tuple) => tuple,
             Err(err) => {
@@ -1886,9 +1987,7 @@ impl Tool for BashTool {
 
                     match leader_exit {
                         LeaderExit::Exited(0) => {
-                            if let Some(file) = state_file.take() {
-                                apply_state_dump(&self.state, file.path());
-                            }
+                            self.record_native_state_dump(state_file.take());
                             return foreground_result(
                                 !cleanup.cleanup_unconfirmed,
                                 prompt_text_from_combined(combined, "exit: 0"),
@@ -1898,9 +1997,7 @@ impl Tool for BashTool {
                             );
                         }
                         LeaderExit::Exited(code) => {
-                            if let Some(file) = state_file.take() {
-                                apply_state_dump(&self.state, file.path());
-                            }
+                            self.record_native_state_dump(state_file.take());
                             return foreground_result(
                                 false,
                                 prompt_text_from_combined(combined, format!("exit: {code}")),
@@ -1910,9 +2007,7 @@ impl Tool for BashTool {
                             );
                         }
                         LeaderExit::Signaled(sig) => {
-                            if let Some(file) = state_file.take() {
-                                apply_state_dump(&self.state, file.path());
-                            }
+                            self.record_native_state_dump(state_file.take());
                             return foreground_result(
                                 false,
                                 prompt_text_from_combined(combined, format!("signal: {sig}")),
@@ -2223,9 +2318,7 @@ impl Tool for BashTool {
 
                 match leader_exit {
                     LeaderExit::Exited(0) => {
-                        if let Some(file) = state_file.take() {
-                            apply_state_dump(&self.state, file.path());
-                        }
+                        self.record_native_state_dump(state_file.take());
                         foreground_result(
                             !cleanup.cleanup_unconfirmed,
                             prompt_text_from_combined(combined, "exit: 0"),
@@ -2235,9 +2328,7 @@ impl Tool for BashTool {
                         )
                     }
                     LeaderExit::Exited(code) => {
-                        if let Some(file) = state_file.take() {
-                            apply_state_dump(&self.state, file.path());
-                        }
+                        self.record_native_state_dump(state_file.take());
                         foreground_result(
                             false,
                             prompt_text_from_combined(combined, format!("exit: {code}")),
@@ -2247,9 +2338,7 @@ impl Tool for BashTool {
                         )
                     }
                     LeaderExit::Signaled(sig) => {
-                        if let Some(file) = state_file.take() {
-                            apply_state_dump(&self.state, file.path());
-                        }
+                        self.record_native_state_dump(state_file.take());
                         foreground_result(
                             false,
                             prompt_text_from_combined(combined, format!("signal: {sig}")),

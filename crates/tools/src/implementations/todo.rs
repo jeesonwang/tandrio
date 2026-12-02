@@ -308,7 +308,7 @@ fn default_merge() -> bool {
 pub struct TodoWriteArgs {
     #[serde(default = "default_merge")]
     #[schemars(
-        description = "Optional. When true (default), merges the provided todos into the existing list by id — send only the items you are changing, and to flip status without changing content send just id + status. When false, the provided todos replace the existing list."
+        description = "Optional. When true (default), merges the provided todos into the existing list by id — send only the items you are changing, and to flip status without changing content send just id + status. When false, replaces the existing list (except when updating only status with empty content on existing IDs, which merges safely)."
     )]
     pub merge: bool,
     #[schemars(description = "Array of todo items to write to the workspace")]
@@ -602,7 +602,11 @@ mod tests {
             )
             .await;
         assert!(!bad.ok);
-        assert_eq!(bad.prompt_text, "invalid arguments");
+        assert!(
+            bad.prompt_text.starts_with("invalid arguments:"),
+            "{}",
+            bad.prompt_text
+        );
         assert_eq!(bad.summary, "invalid arguments");
         assert_eq!(bridge.todo_items().len(), 1);
 
@@ -614,7 +618,11 @@ mod tests {
                 "c4",
             )
             .await;
-        assert_eq!(missing.prompt_text, "invalid arguments");
+        assert!(
+            missing.prompt_text.starts_with("invalid arguments:"),
+            "{}",
+            missing.prompt_text
+        );
         let bad_status = bridge
             .call(
                 ToolContext::new(cwd, CancellationToken::new()),
@@ -623,7 +631,11 @@ mod tests {
                 "c5",
             )
             .await;
-        assert_eq!(bad_status.prompt_text, "invalid arguments");
+        assert!(
+            bad_status.prompt_text.starts_with("invalid arguments:"),
+            "{}",
+            bad_status.prompt_text
+        );
         assert_eq!(bridge.todo_items().len(), 1);
 
         let defs = bridge.tool_definitions();

@@ -382,11 +382,11 @@ fn summarizer_submit_count(probe: &ScriptedProbe) -> usize {
     compact_requests(probe).len()
 }
 
-fn assert_structured_compact_request(request: &ConversationRequest) {
+fn assert_verbatim_compact_request(request: &ConversationRequest) {
     assert_eq!(request.tool_choice, ToolChoice::None);
     assert!(
         !request.tools.is_empty(),
-        "compact must send session tool defs, not tools: []"
+        "Verbatim compact must send session tool defs, not tools: []"
     );
     match request.items.first() {
         Some(ConversationItem::System(system)) => {
@@ -417,7 +417,43 @@ fn assert_structured_compact_request(request: &ConversationRequest) {
                 .items
                 .iter()
                 .any(|item| matches!(item, ConversationItem::Assistant(_))),
-        "compact request must stay a structured conversation, not one flattened user string: {:?}",
+        "Verbatim compact request must stay a structured conversation: {:?}",
+        request.items
+    );
+}
+
+fn assert_degraded_compact_request(request: &ConversationRequest) {
+    assert_eq!(request.tool_choice, ToolChoice::None);
+    assert!(
+        request.tools.is_empty(),
+        "Fitted/Lossy compact must drop tool schemas (tools = [])"
+    );
+    match request.items.first() {
+        Some(ConversationItem::System(system)) => {
+            assert!(
+                system.content.contains("summarizing conversations"),
+                "Fitted/Lossy compact must use COMPACT_SYSTEM_PROMPT: {}",
+                system.content
+            );
+        }
+        other => panic!("compact request must start with System, got {other:?}"),
+    }
+    match request.items.last() {
+        Some(ConversationItem::User(user)) => {
+            assert!(
+                user.content.contains("1. Primary Request and Intent")
+                    && user.content.contains("5. Current Work and Next Step"),
+                "trailing user must be the 5-section summarizer prompt"
+            );
+        }
+        other => panic!("compact request must end with summarizer User, got {other:?}"),
+    }
+    assert!(
+        !request
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "Fitted/Lossy compact request must project ToolResult to plain text: {:?}",
         request.items
     );
 }
@@ -1060,7 +1096,7 @@ async fn preflight_budget_compacts_before_first_user_sample() {
 
 #[tokio::test]
 async fn auto_then_tool_overflow_compacts_second_time() {
-    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 2.4k–2.7k)
+    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 3.2k–3.5k)
     // and the post-tool estimate. Window 64 always sets sticky because builtin tool
     // schemas alone exceed it (see fit_still_over_window_sets_sticky).
     let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
@@ -1073,7 +1109,7 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
         ],
-        3600,
+        4800,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1114,7 +1150,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
         ],
-        3600,
+        4800,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1889,18 +1925,17 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
 #[tokio::test]
 async fn complete_conservative_over_window_keeps_valid_text() {
     let text = "完".repeat(700);
-    // Pre-response occupancy is about 2715 and the post-response ledger is
-    // about 3100. Auto-compact is 85% of the window, and the post-response
-    // check uses the ledger, not the conservative CJK estimate (about 4000).
-    // 3000 crossed the auto line once `todo_write` joined the tool schemas.
-    // Stay under that conservative estimate so a valid completion is kept.
+    // Pre-response occupancy includes tool schemas + seed turns; auto-compact is
+    // 85% of the window, and the post-response check uses the ledger, not the
+    // conservative CJK estimate (about 4800+). Keep ledger under 85% while the
+    // conservative estimate stays above the window so a valid completion is kept.
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
             completed_text(&text),
             completed_compact_summary("should-not-compact"),
             completed_text("resampled"),
         ],
-        4200,
+        5000,
     )
     .await;
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
@@ -2100,7 +2135,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     const TOOL_PAYLOAD: usize = 20_000;
     let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3600).await;
+        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 4800).await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();
@@ -2215,7 +2250,7 @@ async fn compact_skips_verbatim_sample_when_estimate_exceeds_window() {
             );
         }
         Some(first) => {
-            assert_structured_compact_request(first);
+            assert_degraded_compact_request(first);
             assert!(
                 first.items.len() < live_len,
                 "first compact submit must already be fitted or lossy (item count {} vs live {}), not full Verbatim",
@@ -2269,8 +2304,8 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         "413 on Verbatim must demote and sample Fitted, got {} compact submits",
         compact.len()
     );
-    assert_structured_compact_request(&compact[0]);
-    assert_structured_compact_request(&compact[1]);
+    assert_verbatim_compact_request(&compact[0]);
+    assert_degraded_compact_request(&compact[1]);
     assert!(
         compact[0]
             .items
@@ -2286,11 +2321,19 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         compact[0].items.len()
     );
     assert!(
-        compact[1]
+        !compact[1]
             .items
             .iter()
             .any(|item| matches!(item, ConversationItem::ToolResult(_))),
-        "Fitted compact request must still have a standalone ToolResult, not one flattened user string: {:?}",
+        "Fitted compact request must project ToolResult to plain text: {:?}",
+        compact[1].items
+    );
+    assert!(
+        compact[1].items.iter().any(|item| match item {
+            ConversationItem::User(u) => u.content.contains("KEEP_RESULT"),
+            _ => false,
+        }),
+        "Fitted compact request must preserve KEEP_RESULT text in a plain user message: {:?}",
         compact[1].items
     );
 }
@@ -2362,7 +2405,7 @@ async fn compact_response_with_tool_calls_is_not_executed() {
         compact.len()
     );
     for request in &compact {
-        assert_structured_compact_request(request);
+        assert_verbatim_compact_request(request);
     }
 }
 
@@ -10248,5 +10291,433 @@ async fn send_now_remove_selected_then_reselect_during_preserved_compact_starts_
     );
     assert_eq!(summarizer_submit_count(&probe), 1);
     assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn manual_compact_blocks_concurrent_turn_start_from_queue_edit_and_remove() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![completed_event(&compacted_summary("manual-nested"))],
+        },
+        completed_text("from-q1"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let q1_rx = send_prompt(&h, "Q1", "draft-1", FollowUpRoute::Queue);
+    let q2_rx = send_prompt(&h, "Q2", "draft-2", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 2
+    })
+    .await;
+
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q1".into(),
+    });
+    h.send(SessionCommand::QueueEdit {
+        prompt_id: "Q1".into(),
+        text: "edited-1".into(),
+        image_spans: Vec::new(),
+        drain: true,
+    });
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q2".into(),
+    });
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "Q2".into(),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "queue edits/removals must not start turns while manual compact is active"
+    );
+
+    compact_release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), compact_rx)
+            .await
+            .expect("compact result timed out")
+            .unwrap(),
+        Ok(true)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(2), q2_rx)
+            .await
+            .expect("Q2 cancel timed out")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), q1_rx)
+            .await
+            .expect("Q1 should run after manual compact completes")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q1".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn manual_compact_send_now_promotes_and_starts_selected_after_compact() {
+    let compact_started = Arc::new(Notify::new());
+    let compact_release = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Gated {
+            started: compact_started.clone(),
+            release: compact_release.clone(),
+            events: vec![completed_event(&compacted_summary("manual-send-now"))],
+        },
+        completed_text("from-q2"),
+        completed_text("from-q1"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let q1_rx = send_prompt(&h, "Q1", "first-queued", FollowUpRoute::Queue);
+    let q2_rx = send_prompt(&h, "Q2", "second-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q1"
+            && queued[1].prompt_id == "Q2"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "Q1".into(),
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "Q2".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q2"
+            && queued[1].prompt_id == "Q1"
+    })
+    .await;
+
+    compact_release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), compact_rx)
+            .await
+            .expect("compact result timed out")
+            .unwrap(),
+        Ok(true)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), q2_rx)
+            .await
+            .expect("Q2 should start first after manual compact")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q2".into(),
+        }
+    );
+
+    h.send(SessionCommand::QueueAbortEdit { drain: true });
+    assert_eq!(
+        timeout(Duration::from_secs(5), q1_rx)
+            .await
+            .expect("Q1 should run after edit abort")
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-q1".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn manual_compact_cancel_keep_queue_does_not_auto_start_queued() {
+    let compact_started = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        gated_until_cancel(compact_started.clone()),
+        completed_text("should-not-run"),
+    ])
+    .await;
+    seed_user_turns(&chat, 3).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let (compact_tx, compact_rx) = oneshot::channel();
+    h.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("manual compact should start");
+
+    let mut q_rx = send_prompt(&h, "Q1", "stay-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "Q1"
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), compact_rx)
+            .await
+            .expect("compact reply timed out")
+            .unwrap(),
+        Err("compact cancelled".into())
+    );
+    assert!(
+        timeout(Duration::from_millis(120), &mut q_rx)
+            .await
+            .is_err(),
+        "Cancel(drop_queue=false) during manual compact must keep Q1 queued without starting"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn send_now_then_cancel_keep_queue_during_preserved_compact_aborts_compact_without_starting_selected(
+) {
+    let compact_started = Arc::new(Notify::new());
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            gated_until_cancel(compact_started.clone()),
+            completed_text("should-not-run"),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 5, &"x".repeat(2000)).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), compact_started.notified())
+        .await
+        .expect("A should enter auto-compact");
+
+    let mut w_rx = send_prompt(&h, "W", "stay-queued", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.as_deref() == Some("A") && queued.len() == 1 && queued[0].prompt_id == "W"
+    })
+    .await;
+
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "W".into(),
+    });
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    assert_eq!(
+        timeout(Duration::from_secs(2), a_rx)
+            .await
+            .expect("A should cancel")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(120), &mut w_rx)
+            .await
+            .is_err(),
+        "Cancel(drop_queue=false) after Send now must abort compact without starting W"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let items = chat.items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content == "u1")),
+        "aborted compaction must preserve original history"
+    );
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn rewind_cancel_send_now_then_remove_does_not_auto_start_remaining() {
+    let (h, probe, _) = spawn_session(vec![completed_text("should-not-run")]).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.set_rewind_test_hold(Some(shell::session::RewindTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    let (rw_tx, rw_rx) = oneshot::channel();
+    h.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: rw_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rewind hold should start");
+
+    let mut q1_rx = send_prompt(&h, "Q1", "stay-queued", FollowUpRoute::Queue);
+    let q2_rx = send_prompt(&h, "Q2", "selected-then-removed", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q1"
+            && queued[1].prompt_id == "Q2"
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    h.send(SessionCommand::QueueSendNow {
+        prompt_id: "Q2".into(),
+    });
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none()
+            && queued.len() == 2
+            && queued[0].prompt_id == "Q2"
+            && queued[1].prompt_id == "Q1"
+    })
+    .await;
+    h.send(SessionCommand::QueueRemove {
+        prompt_id: "Q2".into(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), q2_rx)
+            .await
+            .expect("removed Q2 should cancel")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+
+    release.notify_one();
+    timeout(Duration::from_secs(2), rw_rx)
+        .await
+        .expect("rewind reply timed out")
+        .unwrap();
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack timed out")
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(120), &mut q1_rx)
+            .await
+            .is_err(),
+        "removing Q2 after Cancel + Send now must not auto-start remaining Q1"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn rewind_repeated_quiet_drop_cancel_preserves_first_batch() {
+    let (h, probe, _) = spawn_session(Vec::new()).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.set_rewind_test_hold(Some(shell::session::RewindTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    }));
+    let (rw_tx, rw_rx) = oneshot::channel();
+    h.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: rw_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rewind hold should start");
+
+    let q1_rx = send_prompt(&h, "Q1", "restored-draft", FollowUpRoute::Queue);
+    wait_queue_state(&mut ev, |running, queued| {
+        running.is_none() && queued.len() == 1 && queued[0].prompt_id == "Q1"
+    })
+    .await;
+
+    let (cancel_tx_1, cancel_rx_1) = oneshot::channel();
+    let (cancel_tx_2, cancel_rx_2) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx_1,
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(2), q1_rx)
+            .await
+            .expect("Q1 should cancel")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx_2,
+    });
+    // SnapshotForSubagent executes inside poll_rewind, serving as a FIFO barrier after cancel #2.
+    let _ = timeout(Duration::from_secs(2), h.snapshot_for_subagent())
+        .await
+        .expect("snapshot barrier during rewind");
+
+    release.notify_one();
+    timeout(Duration::from_secs(2), rw_rx)
+        .await
+        .expect("rewind reply timed out")
+        .unwrap();
+    let batch1 = timeout(Duration::from_secs(2), cancel_rx_1)
+        .await
+        .expect("first cancel ack")
+        .unwrap();
+    let batch2 = timeout(Duration::from_secs(2), cancel_rx_2)
+        .await
+        .expect("second cancel ack")
+        .unwrap();
+    assert_eq!(batch1.len(), 1, "first cancel ack lost batch: {batch1:?}");
+    assert_eq!(batch1[0].text, "restored-draft");
+    assert_eq!(batch2.len(), 1, "second cancel ack lost batch: {batch2:?}");
+    assert_eq!(batch2[0].text, "restored-draft");
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
     h.send(SessionCommand::Shutdown);
 }

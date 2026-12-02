@@ -16,6 +16,9 @@ pub struct PreparedSkillCall {
     pub catalog: Arc<SkillCatalog>,
     pub name: String,
     pub path: PathBuf,
+    pub model_source: String,
+    pub model_base_directory: String,
+    pub model_path: String,
     pub expected_hash: String,
     pub args: String,
     pub source: InvocationSource,
@@ -34,9 +37,23 @@ pub fn prepare_skill_call(
     }
     let info = catalog.resolve(name)?;
     ensure_eligible(info, source)?;
+    let model_source = if info.model_source.is_empty() {
+        info.source.clone()
+    } else {
+        info.model_source.clone()
+    };
+    let model_base_directory = if info.model_base_directory.is_empty() {
+        info.base_directory.display().to_string()
+    } else {
+        info.model_base_directory.clone()
+    };
+    let model_path = format!("{model_base_directory}/SKILL.md");
     Ok(PreparedSkillCall {
         name: info.name.clone(),
         path: info.path.clone(),
+        model_source,
+        model_base_directory,
+        model_path,
         expected_hash: info.hash.clone(),
         args: args.to_string(),
         source,
@@ -72,14 +89,14 @@ pub async fn load_prepared_from(
     if bytes.len() > MAX_SKILL_FILE_BYTES {
         return Err(SkillError::Limit(format!(
             "file {} exceeds {MAX_SKILL_FILE_BYTES} bytes",
-            prepared.path.display()
+            prepared.model_path
         )));
     }
     finish_load(prepared, &bytes)
 }
 
 pub fn load_prepared(prepared: &PreparedSkillCall) -> Result<LoadedSkill, SkillError> {
-    let bytes = read_skill_bytes(&prepared.path)?;
+    let bytes = read_skill_bytes(&prepared.path, &prepared.model_path)?;
     finish_load(prepared, &bytes)
 }
 
@@ -95,6 +112,10 @@ fn finish_load(prepared: &PreparedSkillCall, bytes: &[u8]) -> Result<LoadedSkill
     let source = info
         .map(|info| info.source.clone())
         .unwrap_or_else(|| prepared.path.display().to_string());
+    let model_source = info
+        .filter(|info| !info.model_source.is_empty())
+        .map(|info| info.model_source.clone())
+        .unwrap_or_else(|| prepared.model_source.clone());
     let base_directory = info
         .map(|info| info.base_directory.clone())
         .unwrap_or_else(|| {
@@ -104,11 +125,17 @@ fn finish_load(prepared: &PreparedSkillCall, bytes: &[u8]) -> Result<LoadedSkill
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| prepared.path.clone())
         });
-    let content = expand_template(&body, &prepared.args, &base_directory)?;
+    let model_base_directory = info
+        .filter(|info| !info.model_base_directory.is_empty())
+        .map(|info| info.model_base_directory.clone())
+        .unwrap_or_else(|| prepared.model_base_directory.clone());
+    let content = expand_template(&body, &prepared.args, Path::new(&model_base_directory))?;
     Ok(LoadedSkill {
         name: prepared.name.clone(),
         source,
+        model_source,
         base_directory,
+        model_base_directory,
         content,
         raw_markdown: text.to_string(),
     })
@@ -126,45 +153,43 @@ fn ensure_eligible(info: &SkillInfo, source: InvocationSource) -> Result<(), Ski
     }
 }
 
-fn read_skill_bytes(path: &Path) -> Result<Vec<u8>, SkillError> {
-    let file = open_skill_file(path)?;
+fn read_skill_bytes(path: &Path, model_path: &str) -> Result<Vec<u8>, SkillError> {
+    let file = open_skill_file(path, model_path)?;
     let mut buf = Vec::new();
     file.take(MAX_SKILL_FILE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|err| io_error(path, err))?;
+        .map_err(|err| io_error(model_path, err))?;
     if buf.len() > MAX_SKILL_FILE_BYTES {
         return Err(SkillError::Limit(format!(
-            "file {} exceeds {MAX_SKILL_FILE_BYTES} bytes",
-            path.display()
+            "file {model_path} exceeds {MAX_SKILL_FILE_BYTES} bytes"
         )));
     }
     Ok(buf)
 }
 
-fn open_skill_file(path: &Path) -> Result<File, SkillError> {
-    let file = open_path_nofollow(path).map_err(|err| map_open_err(path, err))?;
-    let meta = file.metadata().map_err(|err| io_error(path, err))?;
+fn open_skill_file(path: &Path, model_path: &str) -> Result<File, SkillError> {
+    let file = open_path_nofollow(path).map_err(|err| map_open_err(model_path, err))?;
+    let meta = file.metadata().map_err(|err| io_error(model_path, err))?;
     if !meta.is_file() {
         return Err(SkillError::Io(format!(
-            "{} is not a regular file",
-            path.display()
+            "{model_path} is not a regular file"
         )));
     }
     Ok(file)
 }
 
-fn io_error(path: &Path, err: io::Error) -> SkillError {
-    SkillError::Io(format!("{}: {err}", path.display()))
+fn io_error(model_path: &str, err: io::Error) -> SkillError {
+    SkillError::Io(format!("{model_path}: {err}"))
 }
 
-fn map_open_err(path: &Path, err: io::Error) -> SkillError {
+fn map_open_err(model_path: &str, err: io::Error) -> SkillError {
     #[cfg(unix)]
     {
         if err.raw_os_error() == Some(libc::ELOOP) {
-            return SkillError::OutsideRoot(path.display().to_string());
+            return SkillError::OutsideRoot(model_path.to_string());
         }
     }
-    io_error(path, err)
+    io_error(model_path, err)
 }
 
 fn open_path_nofollow(path: &Path) -> io::Result<File> {

@@ -1735,7 +1735,7 @@ async fn subagent_agent_message_survives_compact_when_summary_input_cannot_fit()
     )
     .await;
     seed_compact_history(&handle).await;
-    let body = "n".repeat(8 * 1024);
+    let body = "n".repeat(20 * 1024);
     let receipt = handle
         .append_agent_message(msg_draft(
             "sess-1",

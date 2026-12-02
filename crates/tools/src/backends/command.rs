@@ -72,6 +72,7 @@ pub struct CommandSpec {
     /// Optional reliable output path; native preview callbacks remain best effort.
     pub output_observer: Option<Arc<dyn crate::tool::ToolOutputObserver>>,
     pub live_output: Option<Arc<std::sync::Mutex<String>>>,
+    pub clean_readonly_env: bool,
 }
 
 impl CommandSpec {
@@ -98,6 +99,7 @@ impl CommandSpec {
             byte_stream: None,
             output_observer: None,
             live_output: None,
+            clean_readonly_env: false,
         }
     }
 }
@@ -247,6 +249,29 @@ pub trait CommandHandle: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendShell {
+    Bash { program: String },
+    PosixSh { program: String },
+    Unknown,
+}
+
+impl BackendShell {
+    pub fn binary_path(&self) -> &str {
+        match self {
+            Self::Bash { program } | Self::PosixSh { program } => program.as_str(),
+            Self::Unknown => "/bin/sh",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadonlyEnvPolicy {
+    Untrusted,
+    CleanIsolated,
+    InheritsHostProcess,
+}
+
 #[async_trait]
 pub trait CommandBackend: Send + Sync {
     async fn spawn(
@@ -263,6 +288,14 @@ pub trait CommandBackend: Send + Sync {
 
     fn is_native(&self) -> bool {
         false
+    }
+
+    fn shell_capability(&self) -> BackendShell {
+        BackendShell::Unknown
+    }
+
+    fn readonly_env_policy(&self) -> ReadonlyEnvPolicy {
+        ReadonlyEnvPolicy::Untrusted
     }
 }
 

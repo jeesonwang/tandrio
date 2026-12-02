@@ -92,6 +92,20 @@ impl SkillCatalog {
         next
     }
 
+    pub fn apply_disabled_set(&self, disabled: &[String]) -> Self {
+        let disabled_set: std::collections::HashSet<String> = disabled
+            .iter()
+            .map(|n| normalize_skill_name(n))
+            .filter(|n| !n.is_empty())
+            .collect();
+        let mut next = self.clone();
+        for skill in next.skills.values_mut() {
+            let key = normalize_skill_name(&skill.name);
+            skill.enabled = !disabled_set.contains(&key);
+        }
+        next
+    }
+
     pub fn model_listing(&self) -> Result<String, SkillError> {
         let mut out = String::new();
         for skill in self.skills.values() {
@@ -102,7 +116,7 @@ impl SkillCatalog {
                 "<skill>\n<name>{}</name>\n<description>{}</description>\n<source>{}</source>\n</skill>\n",
                 escape_listing_field(&skill.name),
                 escape_listing_field(&skill.description),
-                escape_listing_field(&skill.source),
+                escape_listing_field(&skill.model_source),
             );
             if out.len().saturating_add(entry.len()) > MAX_MODEL_LISTING_BYTES {
                 return Err(SkillError::Limit(format!(
@@ -147,7 +161,9 @@ mod tests {
             description: description.into(),
             path: PathBuf::from(format!("/{name}/SKILL.md")),
             base_directory: PathBuf::from(format!("/{name}")),
+            model_base_directory: format!("/{name}"),
             source: "project".into(),
+            model_source: "project".into(),
             hash: "h".into(),
             enabled,
             user_invocable: true,

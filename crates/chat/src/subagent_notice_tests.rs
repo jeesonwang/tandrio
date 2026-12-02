@@ -1771,7 +1771,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
     //  TurnAborted("fork_boundary")]
     let child_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
     let inherited_user = ConversationItem::user("parent user prompt with prompt_index=None");
@@ -1847,7 +1847,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
     // [System, Env, <fork_context session_id="grandchild-1" ...>, inherited Followup(recipient_session_id="child-1"), Assistant("done")]
     let gc_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
     let mut idle_gc_items = vec![
@@ -1896,7 +1896,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
     });
     let fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
 
@@ -2054,12 +2054,12 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
     });
     let gc_fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
     let inherited_child_fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
     let inherited_child_followup = ConversationItem::AgentMessage(AgentMessageItem {
@@ -2159,7 +2159,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
     });
     let fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
-         以下为派生时继承的父会话历史\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\
          </fork_context>",
     );
 

@@ -134,9 +134,19 @@ struct InFlightExtension {
 struct InFlightSkillsReload {
     operation_id: String,
     epoch: u64,
+    scanned_epoch: u64,
     cancel: CancellationToken,
     respond_to: oneshot::Sender<Result<(), String>>,
     pending_result: Option<Result<Arc<SkillCatalog>, String>>,
+}
+
+struct InFlightResourcesReload {
+    operation_id: String,
+    epoch: u64,
+    cancel: CancellationToken,
+    cancelled_keep_queue: bool,
+    respond_to: oneshot::Sender<Result<String, String>>,
+    deferred_fork_snapshots: Vec<oneshot::Sender<Result<ForkSnapshot, String>>>,
 }
 
 pub(crate) struct SessionActor {
@@ -171,6 +181,7 @@ pub(crate) struct SessionActor {
     epoch: u64,
     extension_op: Option<InFlightExtension>,
     skills_reload: Option<InFlightSkillsReload>,
+    resources_reload: Option<InFlightResourcesReload>,
     next_turn_generation: u64,
     next_lease_id: u64,
     active_leases: HashMap<u64, ActiveSteerLease>,
@@ -197,6 +208,8 @@ pub(crate) struct SessionActor {
     client_insert_pending: bool,
     phase: CoreTurnPhase,
     holding_release: Option<String>,
+    /// True while a nested `poll_rewind` or `run_manual_compact` event loop is active.
+    nested_operation_active: bool,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
     local_finish: Option<LocalFinish>,
@@ -275,6 +288,7 @@ impl SessionActor {
             epoch: 1,
             extension_op: None,
             skills_reload: None,
+            resources_reload: None,
             next_turn_generation: 1,
             next_lease_id: 1,
             active_leases: HashMap::new(),
@@ -300,6 +314,7 @@ impl SessionActor {
             client_insert_pending: false,
             phase: CoreTurnPhase::Idle,
             holding_release: None,
+            nested_operation_active: false,
             release_starts_queue: false,
             release_selected: None,
             released_turns: HashSet::new(),
@@ -805,8 +820,19 @@ impl SessionActor {
         self.signal_cancel_worker();
     }
 
+    fn exclusive_operation_active(&self) -> bool {
+        self.nested_operation_active || self.resources_reload.is_some()
+    }
+
+    fn has_reload_in_flight(&self) -> bool {
+        self.skills_reload.is_some() || self.resources_reload.is_some()
+    }
+
     fn sampler_gate_closed(&self) -> bool {
-        self.running.is_some() || self.holding_release.is_some() || self.local_hold.is_some()
+        self.running.is_some()
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.exclusive_operation_active()
     }
 
     fn admit_steer_target(&self, expected: &TurnKey) -> bool {
@@ -881,6 +907,7 @@ impl SessionActor {
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
+        self.cancel_resources_reload(false);
     }
 
     async fn handle_insert_local(
@@ -1068,7 +1095,25 @@ impl SessionActor {
         let cancel = immediate
             .as_ref()
             .map(|owner| owner.token.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                client_submission
+                    .turn_cancel()
+                    .map_or_else(CancellationToken::new, |token| token.child_token())
+            });
+        if self.turn_ctx.extensions.skills_dirty() {
+            if let Ok((scanned_epoch, catalog)) =
+                self.turn_ctx.extensions.scan_skills_strict(&cancel).await
+            {
+                if super::reload::publish_skills_catalog_and_commands(&self.turn_ctx, catalog, None)
+                    .is_ok()
+                {
+                    let _ = self
+                        .turn_ctx
+                        .extensions
+                        .clear_skills_dirty_if_epoch(scanned_epoch);
+                }
+            }
+        }
         let loaded = super::turn::load_user_skill_for_client(
             &prompt_id,
             &name,
@@ -1352,7 +1397,11 @@ impl SessionActor {
 
     async fn drain_pending_client_insert(&mut self) {
         self.client_insert_pending = false;
-        if self.running.is_some() || self.queue_edit_hold.is_some() || self.local_hold.is_some() {
+        if self.running.is_some()
+            || self.queue_edit_hold.is_some()
+            || self.local_hold.is_some()
+            || self.exclusive_operation_active()
+        {
             return;
         }
         let Some(next) = self.queued.pop_front() else {
@@ -2859,6 +2908,9 @@ impl SessionActor {
     }
 
     async fn start_released_queue(&mut self, start: bool) {
+        if self.exclusive_operation_active() {
+            return;
+        }
         let selected = self.release_selected.take();
         if !start {
             return;
@@ -2930,7 +2982,11 @@ impl SessionActor {
     }
 
     async fn start_next_queued(&mut self) {
-        if self.waiting_user || self.holding_release.is_some() || self.local_hold.is_some() {
+        if self.waiting_user
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.exclusive_operation_active()
+        {
             return;
         }
         if self.turn_ctx.sampling_blocked {
@@ -2985,7 +3041,11 @@ impl SessionActor {
     }
 
     async fn maybe_start_next(&mut self) {
-        if self.holding_release.is_some() || self.local_hold.is_some() || self.waiting_user {
+        if self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.waiting_user
+            || self.exclusive_operation_active()
+        {
             return;
         }
         if self.queue_edit_hold.is_none() && self.running.is_none() {
@@ -3040,6 +3100,7 @@ impl SessionActor {
             || !self.queued.is_empty()
             || self.queue_edit_hold.is_some()
             || self.cancel_episode.is_some()
+            || self.exclusive_operation_active()
             || self.exit_after_transition
             || self.shutdown_finished
             || self.local_teardown_done
@@ -3461,6 +3522,12 @@ impl SessionActor {
                 self.apply_pending_send_now_order();
             }
             self.cancel_running_preserve_compact();
+        } else if self.exclusive_operation_active() {
+            if self.release_selected.is_none() {
+                self.move_queued_to_front(&prompt_id);
+                self.release_selected = Some(prompt_id);
+                self.publish_queue_state();
+            }
         } else if start_if_idle {
             if self.holding_release.is_some() {
                 if self.release_selected.is_none() {
@@ -3607,6 +3674,14 @@ impl SessionActor {
             self.queue_edit_hold = None;
         }
         if self.running.is_none() {
+            if self.holding_release.is_some() {
+                self.release_selected = None;
+                self.release_starts_queue = if drop_queue {
+                    false
+                } else {
+                    self.turn_ctx.resume_queue_after_cancel
+                };
+            }
             match &self.local_finish {
                 Some(LocalFinish::Pending(cancel)) => cancel.cancel(),
                 Some(LocalFinish::Published) => {}
@@ -3618,16 +3693,34 @@ impl SessionActor {
                 self.publish_queue_state();
                 self.cancel_extension_op();
                 self.cancel_skills_reload();
+                self.cancel_resources_reload(false);
                 let _ = respond_to.send(self.finish_cancel_episode());
             } else {
+                if self.has_reload_in_flight() {
+                    self.release_selected = None;
+                }
                 self.publish_queue_state();
                 self.cancel_extension_op();
                 self.cancel_skills_reload();
+                self.cancel_resources_reload(true);
                 let _ = respond_to.send(Vec::new());
             }
             return;
         }
         self.close_admission();
+        if !drop_queue {
+            if let Some(run) = self.running.as_mut() {
+                if matches!(
+                    run.pending,
+                    Some(PendingTurnTransition::QueueSendNow { .. })
+                ) {
+                    run.pending = Some(PendingTurnTransition::Cancel {
+                        drop_queue: false,
+                        quiet_drop: false,
+                    });
+                }
+            }
+        }
         self.merge_running_pending(PendingTurnTransition::Cancel {
             drop_queue,
             quiet_drop,
@@ -3656,10 +3749,12 @@ impl SessionActor {
         } else {
             self.cancel_extension_op();
             self.cancel_skills_reload();
+            self.cancel_resources_reload(false);
             let _ = respond_to.send(Vec::new());
             return;
         }
         self.cancel_skills_reload();
+        self.cancel_resources_reload(false);
     }
 
     fn cancel_running_preserve_compact(&mut self) {
@@ -3669,6 +3764,7 @@ impl SessionActor {
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
+        self.cancel_resources_reload(false);
     }
 
     async fn handle_turn_finished(&mut self, prompt_id: String, outcome: TurnOutcome) -> bool {
@@ -3928,6 +4024,14 @@ impl SessionActor {
                 self.finish_worker(run.prompt_id.clone(), false).await;
             }
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
+        }
+        if self.running.is_none()
+            && self.queued.is_empty()
+            && !self.exclusive_operation_active()
+            && !self.has_reload_in_flight()
+            && self.turn_ctx.extensions.skills_dirty()
+        {
+            self.spawn_idle_skills_dirty_refresh();
         }
         self.publish_queue_state();
         false
@@ -4313,6 +4417,7 @@ impl SessionActor {
             && self.running.is_none()
             && self.holding_release.is_none()
             && self.local_hold.is_none()
+            && !self.exclusive_operation_active()
         {
             let _ = accept.send(Err("route is not sampleable".into()));
             let _ = respond_to.send(TurnOutcome::Error {
@@ -4388,11 +4493,7 @@ impl SessionActor {
         };
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
-        let registered = if self.running.is_none()
-            && self.holding_release.is_none()
-            && self.local_hold.is_none()
-            && start_if_idle
-        {
+        let registered = if !self.sampler_gate_closed() && start_if_idle {
             if let Err(message) = self.flush_idle_agent_inbox().await {
                 let _ = accept.send(Err(message.clone()));
                 let _ = respond_to.send(TurnOutcome::Error { message });
@@ -4503,7 +4604,10 @@ impl SessionActor {
         let policy = self.turn_ctx.effective_policy();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();
-        let max_turns = 100;
+        let max_turns = match &self.reload_seed {
+            Some(seed) => self.turn_ctx.max_turns.unwrap_or(seed.max_turns),
+            None => 100,
+        };
         let auto_compact_threshold_percent = self.turn_ctx.sampler.auto_compact_threshold_percent();
         let mut reload_spec = match &self.reload_seed {
             Some(seed) => seed.clone(),
@@ -4768,6 +4872,11 @@ impl SessionActor {
             | SessionCommand::SkillsReload { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
+            SessionCommand::ReloadResources { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ReloadResourcesCompleted { .. }
+            | SessionCommand::SkillsDirtyRefreshCompleted { .. } => {}
             SessionCommand::ReplaceRoutes { respond_to, .. } => {
                 let _ = respond_to.send(());
             }
@@ -4862,6 +4971,13 @@ impl SessionActor {
             self.cancel_skills_reload();
             if let Some(op) = self.skills_reload.take() {
                 let _ = op.respond_to.send(Err("cancelled".into()));
+            }
+            self.cancel_resources_reload(false);
+            if let Some(op) = self.resources_reload.take() {
+                let _ = op.respond_to.send(Err("session shut down".into()));
+                for fork_tx in op.deferred_fork_snapshots {
+                    let _ = fork_tx.send(Err("session shut down".into()));
+                }
             }
             if let Err(error) = self.shutdown_extension_op().await {
                 if failure.is_none() {
@@ -5669,7 +5785,7 @@ impl SessionActor {
     fn route_switch_busy(&self) -> bool {
         self.running.is_some()
             || (self.phase != CoreTurnPhase::CommittingConfig && !self.queued.is_empty())
-            || self.skills_reload.is_some()
+            || self.has_reload_in_flight()
     }
 
     fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
@@ -6091,7 +6207,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<Result<(), String>>,
         server: Option<String>,
     ) {
-        if self.running.is_some() || self.extension_op.is_some() || self.skills_reload.is_some() {
+        if self.running.is_some() || self.extension_op.is_some() || self.has_reload_in_flight() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
@@ -6103,12 +6219,13 @@ impl SessionActor {
     }
 
     fn run_skills_reload(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
-        if self.running.is_some() || self.extension_op.is_some() || self.skills_reload.is_some() {
+        if self.running.is_some() || self.extension_op.is_some() || self.has_reload_in_flight() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
         let operation_id = uuid::Uuid::now_v7().to_string();
         let epoch = self.epoch;
+        let scanned_epoch = self.turn_ctx.extensions.skills_dirty_epoch();
         let cancel = CancellationToken::new();
         let ops = self.turn_ctx.extensions.clone();
         let cmd_tx = self.cmd_tx.clone();
@@ -6133,6 +6250,7 @@ impl SessionActor {
         self.skills_reload = Some(InFlightSkillsReload {
             operation_id,
             epoch,
+            scanned_epoch,
             cancel,
             respond_to,
             pending_result: None,
@@ -6200,31 +6318,7 @@ impl SessionActor {
         catalog: &SkillCatalog,
         change: Option<(&str, bool)>,
     ) -> Result<super::events::PreparedSessionEvent, String> {
-        use crate::slash_commands::{command_catalog_bytes, command_fields, AvailableCommand};
-        let bytes = std::mem::size_of::<SessionEvent>().saturating_add(command_catalog_bytes(
-            command_fields(catalog.skills(), change),
-        ));
-        let reservation = self
-            .turn_ctx
-            .events
-            .reserve_content(1, bytes)
-            .map_err(|_| "content budget exceeded".to_owned())?;
-        let count = command_fields(catalog.skills(), change).count();
-        let mut commands = Vec::with_capacity(count);
-        commands
-            .extend(command_fields(catalog.skills(), change).map(AvailableCommand::from_fields));
-        let mut failure = None;
-        self.turn_ctx
-            .events
-            .prepare_event_reserved(
-                SessionEvent::CommandsChanged { commands },
-                reservation,
-                &mut failure,
-            )
-            .map_err(|error| match error {
-                error if error.is_budget() => "content budget exceeded".to_owned(),
-                _ => "session event channel closed".to_owned(),
-            })
+        super::reload::prepare_commands_change_event(&self.turn_ctx, catalog, change)
     }
 
     fn finish_skills_reload(
@@ -6236,27 +6330,259 @@ impl SessionActor {
             let _ = op.respond_to.send(Err("cancelled".into()));
             return;
         }
+        if self.turn_ctx.extensions.skills_dirty()
+            && op.scanned_epoch != self.turn_ctx.extensions.skills_dirty_epoch()
+        {
+            let _ = op.respond_to.send(Err(
+                "skills changed while reload was in flight; retry".into()
+            ));
+            return;
+        }
         match result {
             Ok(catalog) => {
-                let notification = match self.prepare_commands_change(&catalog, None) {
-                    Ok(notification) => notification,
-                    Err(error) => {
-                        let _ = op.respond_to.send(Err(error));
-                        return;
-                    }
-                };
-                self.turn_ctx.extensions.replace_skills(catalog);
-                self.turn_ctx
-                    .extensions
-                    .publish_skills(&self.turn_ctx.bridge);
-                let mut failure = None;
-                let result = notification
-                    .send(&mut failure)
-                    .map_err(|_| "command catalog delivery failed".to_owned());
-                let _ = op.respond_to.send(result);
+                let res = super::reload::publish_skills_catalog_and_commands(
+                    &self.turn_ctx,
+                    catalog,
+                    None,
+                )
+                .map(|_| {
+                    let _ = self
+                        .turn_ctx
+                        .extensions
+                        .clear_skills_dirty_if_epoch(op.scanned_epoch);
+                });
+                let _ = op.respond_to.send(res);
             }
             Err(error) => {
                 let _ = op.respond_to.send(Err(error));
+            }
+        }
+    }
+
+    fn run_resources_reload(
+        &mut self,
+        local_prompt_id: Option<String>,
+        respond_to: oneshot::Sender<Result<String, String>>,
+    ) {
+        let local_hold_mismatch = match (self.local_hold.as_deref(), local_prompt_id.as_deref()) {
+            (Some(held), Some(req)) => held != req,
+            (None, None) => false,
+            _ => true,
+        };
+        if self.running.is_some()
+            || self.holding_release.is_some()
+            || local_hold_mismatch
+            || self.waiting_user
+            || !self.queued.is_empty()
+            || self.exclusive_operation_active()
+            || self.extension_op.is_some()
+            || self.has_reload_in_flight()
+        {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        let local_cancel_parent = if local_prompt_id.is_some() {
+            match &self.local_finish {
+                Some(LocalFinish::Pending(local_cancel)) => {
+                    if local_cancel.is_cancelled() {
+                        let _ = respond_to.send(Err("cancelled".into()));
+                        return;
+                    }
+                    Some(local_cancel.clone())
+                }
+                Some(LocalFinish::Published) => {
+                    let _ = respond_to.send(Err("cancelled".into()));
+                    return;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let epoch = self.epoch;
+        let cancel = local_cancel_parent
+            .map(|tok| tok.child_token())
+            .unwrap_or_else(CancellationToken::new);
+        let ctx = self.turn_ctx.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        let worker_id = operation_id.clone();
+        let worker_cancel = cancel.clone();
+        drop(tokio::spawn(async move {
+            let agents_roles =
+                super::reload::scan_agents_and_roles_candidate(&ctx, true, &worker_cancel).await;
+            let skills_git_root = agents_roles
+                .as_ref()
+                .ok()
+                .and_then(|cand| cand.as_ref())
+                .map(|cand| cand.git_root.clone());
+            let skills = ctx
+                .extensions
+                .scan_skills_strict_with_git_root(skills_git_root, &worker_cancel)
+                .await;
+            let _ = cmd_tx.send(SessionCommand::ReloadResourcesCompleted {
+                operation_id: worker_id,
+                epoch,
+                agents_roles,
+                skills,
+            });
+        }));
+        self.resources_reload = Some(InFlightResourcesReload {
+            operation_id,
+            epoch,
+            cancel,
+            cancelled_keep_queue: false,
+            respond_to,
+            deferred_fork_snapshots: Vec::new(),
+        });
+    }
+
+    fn cancel_resources_reload(&mut self, keep_queue: bool) {
+        if let Some(op) = self.resources_reload.as_mut() {
+            op.cancelled_keep_queue = keep_queue;
+            op.cancel.cancel();
+        }
+    }
+
+    async fn apply_resources_reload_completed(
+        &mut self,
+        operation_id: String,
+        epoch: u64,
+        agents_roles: Result<Option<super::reload::AgentsAndRolesCandidate>, String>,
+        skills: Result<(u64, Arc<SkillCatalog>), String>,
+    ) {
+        let matches = self
+            .resources_reload
+            .as_ref()
+            .is_some_and(|op| op.operation_id == operation_id);
+        if !matches {
+            return;
+        }
+        let op = self
+            .resources_reload
+            .take()
+            .expect("matched resources reload");
+        if op.epoch != epoch || op.epoch != self.epoch || op.cancel.is_cancelled() {
+            let _ = op.respond_to.send(Err("cancelled".into()));
+            for fork_tx in op.deferred_fork_snapshots {
+                self.answer_fork_snapshot(fork_tx).await;
+            }
+            let _ = self.flush_idle_agent_inbox().await;
+            let start_next = self.release_selected.is_some()
+                || !op.cancelled_keep_queue
+                || self.turn_ctx.resume_queue_after_cancel;
+            if self.client_insert_pending {
+                self.drain_pending_client_insert().await;
+            } else {
+                self.start_released_queue(start_next).await;
+            }
+            return;
+        }
+
+        let mut report = super::reload::ResourcesReloadReport::default();
+        match agents_roles {
+            Ok(Some(candidate)) => {
+                match super::reload::commit_agents_and_roles(&self.turn_ctx, candidate).await {
+                    Ok((agents_changed, roles_changed, agents_count, roles_count)) => {
+                        report.agents_changed = agents_changed;
+                        report.roles_changed = roles_changed;
+                        report.agents_count = agents_count;
+                        report.roles_count = roles_count;
+                        if agents_changed || roles_changed {
+                            self.turn_ctx.emit_usage().await;
+                        }
+                    }
+                    Err(err) => report.errors.push(err),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => report.errors.push(err),
+        }
+
+        match skills {
+            Ok((scanned_epoch, catalog)) => {
+                if self.turn_ctx.extensions.skills_dirty()
+                    && scanned_epoch != self.turn_ctx.extensions.skills_dirty_epoch()
+                {
+                    report
+                        .errors
+                        .push("skills changed while reload was in flight; retry".into());
+                } else {
+                    match super::reload::publish_skills_catalog_and_commands(
+                        &self.turn_ctx,
+                        catalog,
+                        None,
+                    ) {
+                        Ok((changed, count)) => {
+                            report.skills_changed = changed;
+                            report.skills_count = count;
+                            let _ = self
+                                .turn_ctx
+                                .extensions
+                                .clear_skills_dirty_if_epoch(scanned_epoch);
+                        }
+                        Err(err) => report.errors.push(err),
+                    }
+                }
+            }
+            Err(err) => report.errors.push(err),
+        }
+
+        let _ = op.respond_to.send(report.format_outcome());
+        for fork_tx in op.deferred_fork_snapshots {
+            self.answer_fork_snapshot(fork_tx).await;
+        }
+        let _ = self.flush_idle_agent_inbox().await;
+        if self.client_insert_pending {
+            self.drain_pending_client_insert().await;
+        } else {
+            self.start_released_queue(true).await;
+        }
+    }
+
+    fn spawn_idle_skills_dirty_refresh(&self) {
+        let ops = self.turn_ctx.extensions.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        let epoch = self.epoch;
+        let cancel = ops.lifetime_token();
+        drop(tokio::spawn(async move {
+            let res = ops.scan_skills_strict(&cancel).await;
+            let (scanned_epoch, result) = match res {
+                Ok((scanned_epoch, catalog)) => (scanned_epoch, Ok(catalog)),
+                Err(err) => (ops.skills_dirty_epoch(), Err(err)),
+            };
+            let _ = cmd_tx.send(SessionCommand::SkillsDirtyRefreshCompleted {
+                epoch,
+                scanned_epoch,
+                result,
+            });
+        }));
+    }
+
+    fn apply_skills_dirty_refresh_completed(
+        &mut self,
+        epoch: u64,
+        scanned_epoch: u64,
+        result: Result<Arc<SkillCatalog>, String>,
+    ) {
+        if epoch != self.epoch
+            || self.running.is_some()
+            || self.waiting_user
+            || self.exclusive_operation_active()
+            || self.has_reload_in_flight()
+            || !self.turn_ctx.extensions.skills_dirty()
+            || scanned_epoch != self.turn_ctx.extensions.skills_dirty_epoch()
+        {
+            return;
+        }
+        if let Ok(catalog) = result {
+            if super::reload::publish_skills_catalog_and_commands(&self.turn_ctx, catalog, None)
+                .is_ok()
+            {
+                let _ = self
+                    .turn_ctx
+                    .extensions
+                    .clear_skills_dirty_if_epoch(scanned_epoch);
             }
         }
     }
@@ -6334,7 +6660,92 @@ impl SessionActor {
         self.sync_aux_live_slot();
         self.publish_live_config();
     }
+}
 
+struct NestedLoopState {
+    cancel: CancellationToken,
+    include_compact: bool,
+    cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    quiet_cancel_batch: Option<Vec<RestoredQueueItem>>,
+    shutting_down: bool,
+    mailbox_closed: bool,
+    delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    cancelled_keep_queue: bool,
+}
+
+impl NestedLoopState {
+    fn new(cancel: CancellationToken, include_compact: bool) -> Self {
+        Self {
+            cancel,
+            include_compact,
+            cancel_acks: Vec::new(),
+            quiet_cancel_batch: None,
+            shutting_down: false,
+            mailbox_closed: false,
+            delete_reply: None,
+            cancelled_keep_queue: false,
+        }
+    }
+}
+
+impl SessionActor {
+    fn handle_nested_shutdown(&mut self, state: &mut NestedLoopState) {
+        state.shutting_down = true;
+        self.release_selected = None;
+        self.fail_queue(TurnOutcome::Cancelled);
+        self.publish_queue_state();
+        state.cancel.cancel();
+        if state.include_compact {
+            self.turn_ctx.cancel_active_requests(true);
+        }
+    }
+
+    fn handle_nested_cancel(
+        &mut self,
+        state: &mut NestedLoopState,
+        drop_queue: bool,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        self.coordinator
+            .lock()
+            .unwrap()
+            .set_auto_wake_suppressed(true);
+        self.release_selected = None;
+        if let Some(LocalFinish::Pending(local_cancel)) = &self.local_finish {
+            local_cancel.cancel();
+        }
+        if drop_queue {
+            if quiet_drop {
+                let dropped = self.quiet_drop_queue();
+                state
+                    .quiet_cancel_batch
+                    .get_or_insert_with(Vec::new)
+                    .extend(dropped);
+            } else {
+                self.fail_queue(TurnOutcome::Cancelled);
+                state.quiet_cancel_batch = None;
+            }
+            self.publish_queue_state();
+        } else {
+            self.queue_edit_hold = None;
+            state.cancelled_keep_queue = true;
+            self.publish_queue_state();
+        }
+        self.cancel_extension_op();
+        state.cancel.cancel();
+        if state.include_compact {
+            self.turn_ctx.cancel_active_requests(true);
+        }
+        state.cancel_acks.push(respond_to);
+    }
+
+    async fn handle_nested_send_now(&mut self, prompt_id: String) {
+        self.queue_send_now(prompt_id, false).await;
+    }
+}
+
+impl SessionActor {
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
         let ctx = self.turn_ctx.clone();
         let current = self.current_route_memory();
@@ -6373,14 +6784,33 @@ impl SessionActor {
             } else {
                 None
             };
-            (report, bind, origin)
+            let rewound_skills =
+                if report.message == "rewound" && !reconciliation_cancel.is_cancelled() {
+                    let rewound_git_root = if let Ok(Some(candidate)) =
+                        super::reload::scan_agents_and_roles_candidate(
+                            &ctx,
+                            true,
+                            &reconciliation_cancel,
+                        )
+                        .await
+                    {
+                        let git_root = candidate.git_root.clone();
+                        let _ = super::reload::commit_agents_and_roles(&ctx, candidate).await;
+                        Some(git_root)
+                    } else {
+                        None
+                    };
+                    ctx.extensions
+                        .scan_skills_strict_with_git_root(rewound_git_root, &reconciliation_cancel)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+            (report, bind, origin, rewound_skills)
         };
         tokio::pin!(work);
-        let mut cancel_acks = Vec::new();
-        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
-        let mut shutting_down = false;
-        let mut mailbox_closed = false;
-        let mut delete_reply = None;
+        let mut nested = NestedLoopState::new(cancel.clone(), false);
         enum PendingEffortChange {
             Fixed(protocol::ThinkingLevel, oneshot::Sender<Result<(), String>>),
             Auto(bool, oneshot::Sender<Result<(), String>>),
@@ -6388,7 +6818,8 @@ impl SessionActor {
         let mut pending_efforts: Vec<PendingEffortChange> = Vec::new();
 
         let mut fork_snapshots = Vec::new();
-        let (report, bind, origin) = loop {
+        self.nested_operation_active = true;
+        let (report, bind, origin, rewound_skills) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
                 task_event = self.task_event_rx.recv() => {
@@ -6396,53 +6827,35 @@ impl SessionActor {
                         self.handle_task_event_sync(event);
                     }
                 }
-                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
                     None => {
-                        mailbox_closed = true;
-                        cancel.cancel();
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        nested.mailbox_closed = true;
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Shutdown) => {
-                        cancel.cancel();
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
                         self.note_shutdown_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
                     }
                     Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
                         self.note_shutdown_with_report_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
                     }
                     Some(SessionCommand::SnapshotForFork { respond_to }) => {
-                        // The rewrite future is polled by this actor. Never wait on
-                        // a publication guard owned by that suspended future.
-                        if self.turn_ctx.bridge.file_read_initialization().try_lock().is_err() {
-                            fork_snapshots.push(respond_to);
-                        } else {
-                            self.answer_fork_snapshot(respond_to).await;
-                        }
+                        fork_snapshots.push(respond_to);
                     }
                     Some(SessionCommand::DrainAgentInbox {
                         wake_if_idle,
@@ -6458,7 +6871,7 @@ impl SessionActor {
                             execution_permit,
                             accept,
                             true,
-                            shutting_down,
+                            nested.shutting_down,
                         )
                         .await;
                     }
@@ -6517,18 +6930,7 @@ impl SessionActor {
                         quiet_drop,
                         respond_to,
                     }) => {
-                        if drop_queue {
-                            if quiet_drop {
-                                quiet_cancel_batch = Some(self.quiet_drop_queue());
-                            } else {
-                                self.fail_queue(TurnOutcome::Cancelled);
-                                quiet_cancel_batch = None;
-                            }
-                            self.publish_queue_state();
-                        }
-                        self.cancel_extension_op();
-                        cancel.cancel();
-                        cancel_acks.push(respond_to);
+                        self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id).await;
@@ -6554,7 +6956,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false).await;
+                        self.handle_nested_send_now(prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -6572,8 +6974,8 @@ impl SessionActor {
                         reason,
                     }) => {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            cancel.cancel();
-                            shutting_down = true;
+                            nested.cancel.cancel();
+                            nested.shutting_down = true;
                         }
                     }
                     #[cfg(feature = "test-local-accepted")]
@@ -6639,11 +7041,8 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
-                        cancel.cancel();
-                        shutting_down = true;
-                        delete_reply = Some(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
+                        nested.delete_reply = Some(respond_to);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
@@ -6651,6 +7050,9 @@ impl SessionActor {
                     | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
                     | Some(SessionCommand::SetModel { respond_to, .. })
                     | Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::ReloadResources { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SetEffort { level, respond_to }) => {
@@ -6681,7 +7083,9 @@ impl SessionActor {
                         let _ = respond_to
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
-                    Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::SkillsReloadCompleted { .. })
+                    | Some(SessionCommand::ReloadResourcesCompleted { .. })
+                    | Some(SessionCommand::SkillsDirtyRefreshCompleted { .. }) => {}
                     Some(SessionCommand::ListTasks { respond_to }) => {
                         let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
                         let _ = respond_to.send(Ok(snapshots));
@@ -6741,12 +7145,29 @@ impl SessionActor {
                 },
             }
         };
-        for respond_to in fork_snapshots {
-            self.answer_fork_snapshot(respond_to).await;
-        }
-        if !shutting_down {
+        self.nested_operation_active = false;
+        if !nested.shutting_down {
             if let Some(bind) = bind {
                 self.apply_route_bind(bind, origin).await;
+            }
+            if report.message == "rewound" {
+                if let Some((scanned_epoch, catalog)) = rewound_skills {
+                    if super::reload::publish_skills_catalog_and_commands(
+                        &self.turn_ctx,
+                        catalog,
+                        None,
+                    )
+                    .is_ok()
+                    {
+                        let _ = self
+                            .turn_ctx
+                            .extensions
+                            .clear_skills_dirty_if_epoch(scanned_epoch);
+                    }
+                }
+            }
+            for respond_to in fork_snapshots {
+                self.answer_fork_snapshot(respond_to).await;
             }
             for pending in pending_efforts {
                 match pending {
@@ -6759,6 +7180,9 @@ impl SessionActor {
                 }
             }
         } else {
+            for respond_to in fork_snapshots {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
             for pending in pending_efforts {
                 let respond_to = match pending {
                     PendingEffortChange::Fixed(_, respond_to)
@@ -6768,16 +7192,16 @@ impl SessionActor {
             }
         }
 
-        let batch = quiet_cancel_batch.unwrap_or_default();
-        for ack in cancel_acks {
+        let batch = nested.quiet_cancel_batch.unwrap_or_default();
+        for ack in nested.cancel_acks {
             let _ = ack.send(batch.clone());
         }
-        if shutting_down {
-            if let Some(reply) = delete_reply {
+        if nested.shutting_down {
+            if let Some(reply) = nested.delete_reply {
                 self.delete_reply = Some(reply);
             }
             let clean = self.shutdown_session().await;
-            return (clean || mailbox_closed, report);
+            return (clean || nested.mailbox_closed, report);
         }
         if report.message == "rewound" {
             self.refresh_live_epoch().await;
@@ -6785,7 +7209,10 @@ impl SessionActor {
         self.commit_pending_config().await;
         self.drain_task_events();
         let _ = self.flush_idle_agent_inbox().await;
-        self.maybe_start_next().await;
+        let start_next = self.release_selected.is_some()
+            || !nested.cancelled_keep_queue
+            || self.turn_ctx.resume_queue_after_cancel;
+        self.start_released_queue(start_next).await;
         self.publish_queue_state();
         (false, report)
     }
@@ -6817,13 +7244,10 @@ impl SessionActor {
             sampling.as_ref(),
         );
         tokio::pin!(work);
-        let mut cancel_acks = Vec::new();
-        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
-        let mut shutting_down = false;
-        let mut mailbox_closed = false;
-        let mut delete_reply = None;
+        let mut nested = NestedLoopState::new(cancel.clone(), true);
 
         let mut fork_snapshots = Vec::new();
+        self.nested_operation_active = true;
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
@@ -6832,45 +7256,29 @@ impl SessionActor {
                         self.handle_task_event_sync(event);
                     }
                 }
-                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
                     Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
                         self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
                     }
                     Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
 
                     None => {
-                        mailbox_closed = true;
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        nested.mailbox_closed = true;
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Shutdown) => {
-                        shutting_down = true;
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
-                        shutting_down = true;
                         self.note_shutdown_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
                         let _ = respond_to.send(Err("session is busy".into()));
                     }
                     Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
-                        shutting_down = true;
                         self.note_shutdown_with_report_reply(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
@@ -6898,7 +7306,7 @@ impl SessionActor {
                             execution_permit,
                             accept,
                             true,
-                            shutting_down,
+                            nested.shutting_down,
                         )
                         .await;
                     }
@@ -6957,19 +7365,7 @@ impl SessionActor {
                         quiet_drop,
                         respond_to,
                     }) => {
-                        if drop_queue {
-                            if quiet_drop {
-                                quiet_cancel_batch = Some(self.quiet_drop_queue());
-                            } else {
-                                self.fail_queue(TurnOutcome::Cancelled);
-                                quiet_cancel_batch = None;
-                            }
-                            self.publish_queue_state();
-                        }
-                        self.cancel_extension_op();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
-                        cancel_acks.push(respond_to);
+                        self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
                         self.queue_remove(prompt_id).await;
@@ -6995,7 +7391,7 @@ impl SessionActor {
                         self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false).await;
+                        self.handle_nested_send_now(prompt_id).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -7013,8 +7409,8 @@ impl SessionActor {
                         reason,
                     }) => {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            shutting_down = true;
-                            cancel.cancel();
+                            nested.shutting_down = true;
+                            nested.cancel.cancel();
                             self.turn_ctx.cancel_active_requests(true);
                         }
                     }
@@ -7081,12 +7477,8 @@ impl SessionActor {
                         let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::Delete { respond_to }) => {
-                        shutting_down = true;
-                        delete_reply = Some(respond_to);
-                        self.fail_queue(TurnOutcome::Cancelled);
-                        self.publish_queue_state();
-                        cancel.cancel();
-                        self.turn_ctx.cancel_active_requests(true);
+                        nested.delete_reply = Some(respond_to);
+                        self.handle_nested_shutdown(&mut nested);
                     }
                     Some(SessionCommand::Reconnect { respond_to, .. })
                     | Some(SessionCommand::Reload { respond_to, .. })
@@ -7094,6 +7486,9 @@ impl SessionActor {
                     | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
                     | Some(SessionCommand::SetModel { respond_to, .. })
                     | Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::ReloadResources { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SetEffort { level, respond_to }) => {
@@ -7123,7 +7518,9 @@ impl SessionActor {
                         let _ = respond_to
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
-                    Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::SkillsReloadCompleted { .. })
+                    | Some(SessionCommand::ReloadResourcesCompleted { .. })
+                    | Some(SessionCommand::SkillsDirtyRefreshCompleted { .. }) => {}
                     Some(SessionCommand::ListTasks { respond_to }) => {
                         let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
                         let _ = respond_to.send(Ok(snapshots));
@@ -7183,6 +7580,7 @@ impl SessionActor {
                 },
             }
         };
+        self.nested_operation_active = false;
 
         for respond_to in fork_snapshots {
             self.answer_fork_snapshot(respond_to).await;
@@ -7215,24 +7613,27 @@ impl SessionActor {
             }) => Err(format_unconfirmed(id, message, terminal_undelivered)),
             Err(error) => Err(error.to_string()),
         };
-        if !shutting_down {
+        if !nested.shutting_down {
             let _ = self.flush_idle_agent_inbox().await;
         }
         let _ = respond_to.send(command_result);
-        let batch = quiet_cancel_batch.unwrap_or_default();
-        for ack in cancel_acks {
+        let batch = nested.quiet_cancel_batch.unwrap_or_default();
+        for ack in nested.cancel_acks {
             let _ = ack.send(batch.clone());
         }
 
-        if shutting_down {
-            if let Some(reply) = delete_reply {
+        if nested.shutting_down {
+            if let Some(reply) = nested.delete_reply {
                 self.delete_reply = Some(reply);
             }
             let clean = self.shutdown_session().await;
-            return clean || mailbox_closed;
+            return clean || nested.mailbox_closed;
         }
         self.commit_pending_config().await;
-        self.maybe_start_next().await;
+        let start_next = self.release_selected.is_some()
+            || !nested.cancelled_keep_queue
+            || self.turn_ctx.resume_queue_after_cancel;
+        self.start_released_queue(start_next).await;
         self.publish_queue_state();
         false
     }
@@ -7472,11 +7873,14 @@ impl SessionActor {
                         .await;
                 }
                 Some(SessionCommand::Compact { focus, respond_to }) => {
-                    if self.extension_op.is_some() || self.skills_reload.is_some() {
+                    if self.extension_op.is_some() || self.has_reload_in_flight() {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                         continue;
                     }
-                    if self.running.is_some() || !self.queued.is_empty() {
+                    if self.running.is_some()
+                        || self.holding_release.is_some()
+                        || !self.queued.is_empty()
+                    {
                         let _ = respond_to
                             .send(Err("a turn or queued prompt is already pending".into()));
                         continue;
@@ -7486,11 +7890,14 @@ impl SessionActor {
                     }
                 }
                 Some(SessionCommand::Rewind { target, respond_to }) => {
-                    if self.extension_op.is_some() || self.skills_reload.is_some() {
+                    if self.extension_op.is_some() || self.has_reload_in_flight() {
                         let _ = respond_to.send(RewindReport::error(EXTENSION_BUSY));
                         continue;
                     }
-                    if self.running.is_some() || !self.queued.is_empty() {
+                    if self.running.is_some()
+                        || self.holding_release.is_some()
+                        || !self.queued.is_empty()
+                    {
                         let _ = respond_to.send(RewindReport::error(
                             "a turn or queued prompt is already pending",
                         ));
@@ -7614,12 +8021,19 @@ impl SessionActor {
                 Some(SessionCommand::SkillsReload { respond_to, .. }) => {
                     self.run_skills_reload(respond_to);
                 }
+                Some(SessionCommand::ReloadResources {
+                    local_prompt_id,
+                    respond_to,
+                    ..
+                }) => {
+                    self.run_resources_reload(local_prompt_id, respond_to);
+                }
                 Some(SessionCommand::SetSkillEnabled {
                     name,
                     enabled,
                     respond_to,
                 }) => {
-                    if self.running.is_some() || self.skills_reload.is_some() {
+                    if self.running.is_some() || self.has_reload_in_flight() {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                         continue;
                     }
@@ -7732,6 +8146,27 @@ impl SessionActor {
                 }) => {
                     self.apply_skills_reload_completed(operation_id, epoch, result);
                 }
+                Some(SessionCommand::ReloadResourcesCompleted {
+                    operation_id,
+                    epoch,
+                    agents_roles,
+                    skills,
+                }) => {
+                    self.apply_resources_reload_completed(
+                        operation_id,
+                        epoch,
+                        agents_roles,
+                        skills,
+                    )
+                    .await;
+                }
+                Some(SessionCommand::SkillsDirtyRefreshCompleted {
+                    epoch,
+                    scanned_epoch,
+                    result,
+                }) => {
+                    self.apply_skills_dirty_refresh_completed(epoch, scanned_epoch, result);
+                }
                 Some(SessionCommand::ExtensionCompleted {
                     operation_id,
                     epoch,
@@ -7758,7 +8193,7 @@ impl SessionActor {
                     if self.running.is_some()
                         || !self.queued.is_empty()
                         || !self.config_queue.is_empty()
-                        || self.skills_reload.is_some()
+                        || self.has_reload_in_flight()
                         || self.extension_op.is_some()
                         || self.committing_prompt.is_some()
                         || self.exit_after_transition
@@ -7791,7 +8226,11 @@ impl SessionActor {
                     self.answer_snapshot(respond_to);
                 }
                 Some(SessionCommand::SnapshotForFork { respond_to }) => {
-                    self.answer_fork_snapshot(respond_to).await;
+                    if let Some(op) = self.resources_reload.as_mut() {
+                        op.deferred_fork_snapshots.push(respond_to);
+                    } else {
+                        self.answer_fork_snapshot(respond_to).await;
+                    }
                 }
                 Some(SessionCommand::DrainAgentInbox {
                     wake_if_idle,
@@ -7800,13 +8239,14 @@ impl SessionActor {
                     execution_permit,
                     accept,
                 }) => {
+                    let resources_busy = self.resources_reload.is_some();
                     self.handle_drain_agent_inbox(
                         wake_if_idle,
                         turn_id,
                         origin_message_id,
                         execution_permit,
                         accept,
-                        false,
+                        resources_busy,
                         false,
                     )
                     .await;
@@ -9370,6 +9810,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: TurnCtx::idle_aux_model(),
             effort_auto: TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9630,6 +10076,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: TurnCtx::idle_aux_model(),
             effort_auto: TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9766,6 +10218,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: TurnCtx::idle_aux_model(),
             effort_auto: TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -9956,6 +10414,12 @@ mod tests {
             auto_title_enabled: false,
             aux_model: TurnCtx::idle_aux_model(),
             effort_auto: TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
             .tools(bridge)
@@ -10354,6 +10818,150 @@ mod tests {
             !items.iter().any(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "must not persist")),
             "failed idle inbox flush must fail before persisting UserItem"
         );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_resources_reload_returns_busy_during_waiting_user_and_foreign_local_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("reload-busy.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+
+        actor.waiting_user = true;
+        let (tx1, rx1) = oneshot::channel();
+        actor.run_resources_reload(None, tx1);
+        assert_eq!(rx1.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+        actor.waiting_user = false;
+
+        actor.local_hold = Some("other-prompt".into());
+        let (tx2, rx2) = oneshot::channel();
+        actor.run_resources_reload(None, tx2);
+        assert_eq!(rx2.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        let (tx3, rx3) = oneshot::channel();
+        actor.run_resources_reload(Some("different-prompt".into()), tx3);
+        assert_eq!(rx3.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        let (tx4, mut rx4) = oneshot::channel();
+        actor.run_resources_reload(Some("other-prompt".into()), tx4);
+        assert!(
+            actor.has_reload_in_flight(),
+            "matching local_prompt_id must admit reload instead of rejecting as busy"
+        );
+        assert!(matches!(
+            rx4.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        actor.cancel_resources_reload(false);
+        actor.local_hold = None;
+
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_resources_reload_guards_cancelled_or_stale_local_hold_and_keep_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("reload-cancel-queue.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+
+        // 1. Stale `local_prompt_id` when `local_hold` is already released (`None`) must reject.
+        let (tx_stale, rx_stale) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_stale);
+        assert_eq!(rx_stale.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        // 2. Cancelled `LocalFinish::Pending` must return `cancelled` without admitting reload.
+        let local_cancel = CancellationToken::new();
+        local_cancel.cancel();
+        actor.local_hold = Some("p1".into());
+        actor.local_finish = Some(super::LocalFinish::Pending(local_cancel));
+        let (tx_pre_cancel, rx_pre_cancel) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_pre_cancel);
+        assert_eq!(rx_pre_cancel.await.unwrap().unwrap_err(), "cancelled");
+        assert!(!actor.has_reload_in_flight());
+
+        // 3. Active `local_cancel` child token propagates cancellation to in-flight reload.
+        let active_cancel = CancellationToken::new();
+        actor.local_finish = Some(super::LocalFinish::Pending(active_cancel.clone()));
+        let (tx_child, _rx_child) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_child);
+        assert!(actor.has_reload_in_flight());
+        active_cancel.cancel();
+        assert!(
+            actor
+                .resources_reload
+                .as_ref()
+                .expect("in-flight reload")
+                .cancel
+                .is_cancelled(),
+            "cancelling local_cancel must cancel in-flight resources_reload"
+        );
+        actor.resources_reload = None;
+        actor.local_hold = None;
+        actor.local_finish = None;
+
+        // 4. `cancel_resources_reload(true)` (keep_queue) must not auto-start queued prompt
+        // when `resume_queue_after_cancel == false`.
+        actor.turn_ctx.resume_queue_after_cancel = false;
+        let (r_tx, r_rx) = oneshot::channel();
+        actor.run_resources_reload(None, r_tx);
+        let op_id = actor
+            .resources_reload
+            .as_ref()
+            .expect("in-flight reload")
+            .operation_id
+            .clone();
+        let (q_tx, mut q_rx) = oneshot::channel();
+        actor.queued.push_back(QueuedPrompt {
+            prompt_id: "q1".into(),
+            request: TurnRequest::Prompt {
+                text: "queued".into(),
+                image_spans: Vec::new(),
+            },
+            respond_to: q_tx,
+            inject_target: None,
+            lease_id: None,
+            client_submission: None,
+            accepted_to: None,
+            persisted_prompt_index: None,
+            local_only: false,
+            release_to_turn: false,
+        });
+        let epoch = actor.epoch;
+        actor.cancel_resources_reload(true);
+        actor
+            .apply_resources_reload_completed(
+                op_id,
+                epoch,
+                Err("cancelled".into()),
+                Err("cancelled".into()),
+            )
+            .await;
+        assert_eq!(r_rx.await.unwrap().unwrap_err(), "cancelled");
+        assert!(
+            actor.running.is_none(),
+            "keep_queue cancel must not start queued turn"
+        );
+        assert_eq!(actor.queued.len(), 1);
+        assert!(q_rx.try_recv().is_err());
+
         actor.shutdown_session().await;
     }
 }

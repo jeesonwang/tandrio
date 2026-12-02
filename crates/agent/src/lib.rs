@@ -3,15 +3,30 @@ mod builder;
 mod config;
 mod prompt;
 mod roles;
+mod roles_md;
 
 pub use agent::Agent;
 pub use builder::AgentBuilder;
-pub use config::{AgentDefinition, PermissionMode, PromptMode};
+pub use config::{AgentDefinition, InteractionMode, PermissionMode, PromptAudience, PromptMode};
 pub use prompt::{
-    collect_agents_md, collect_agents_md_with_user_dir, render_current_environment_context,
-    render_current_remote_environment_context, render_environment_context,
-    render_fork_boundary_message, render_remote_environment_context, render_skill_catalog,
-    render_system_prompt, render_system_prompt_with_capabilities, tandrio_user_dir,
-    BUILTIN_SYSTEM_PROMPT, SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
+    collect_agents_md, collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,
+    render_current_environment_context, render_current_environment_context_with_shell,
+    render_current_remote_environment_context,
+    render_current_remote_environment_context_with_shell, render_environment_context,
+    render_environment_context_with_shell, render_fork_boundary_message,
+    render_remote_environment_context, render_remote_environment_context_with_shell,
+    render_skill_catalog, render_system_prompt, render_system_prompt_with_capabilities,
+    render_system_prompt_with_capabilities_and_agents_and_git, tandrio_user_dir,
+    try_collect_startup_agents_md_with_roots, BUILTIN_SYSTEM_PROMPT,
+    MAX_AVAILABLE_ROLES_PROMPT_BYTES, SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED,
+    SKILL_CATALOG_END, SUBAGENT_SYSTEM_PROMPT,
 };
-pub use roles::{AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
+pub use roles::{
+    sanitize_role_description, validate_role_model, validate_role_name, AgentCapabilities,
+    AgentRole, ModelOptionInfo, RoleCatalog, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+};
+pub use roles_md::{
+    discover_agent_role_dirs, discover_custom_roles_local, discover_custom_roles_with,
+    normalize_role_model, normalize_role_tool_name, parse_agent_role_markdown,
+    RoleDiscoveryOutcome, MAX_ROLE_FILE_BYTES,
+};

@@ -19,7 +19,9 @@ pub enum InvocationSource {
 pub struct LoadedSkill {
     pub name: String,
     pub source: String,
+    pub model_source: String,
     pub base_directory: PathBuf,
+    pub model_base_directory: String,
     /// Frontmatter-stripped, template-expanded body for the model.
     pub content: String,
     /// Raw SKILL.md (including YAML) for TUI file view.
@@ -32,7 +34,9 @@ pub struct SkillInfo {
     pub description: String,
     pub path: PathBuf,
     pub base_directory: PathBuf,
+    pub model_base_directory: String,
     pub source: String,
+    pub model_source: String,
     pub hash: String,
     pub enabled: bool,
     pub user_invocable: bool,

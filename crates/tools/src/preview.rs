@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use crate::backends::{BackendErrorKind, TextSnapshot};
 use crate::implementations::edit_file::{cap_hunks, structured_edit, EditFileArgs};
-use crate::paths::{resolve_path, workspace_display_path};
+use crate::paths::{
+    format_session_display_path, format_session_display_path_lexical, resolve_session_path,
+};
 use crate::registry::RegisteredTool;
 use crate::tool::ToolContext;
 use crate::{
@@ -19,7 +21,7 @@ pub async fn permission_preview(
     name: &str,
     args: &Value,
 ) -> PermissionPreview {
-    permission_preview_checked(ctx, call_id, name, args, None).await
+    permission_preview_checked(ctx, call_id, name, args, None, None).await
 }
 
 async fn permission_preview_checked(
@@ -28,9 +30,10 @@ async fn permission_preview_checked(
     name: &str,
     args: &Value,
     checked: Option<&EditPrecondition>,
+    approved_target: Option<&std::path::Path>,
 ) -> PermissionPreview {
     let (summary, display) = match name {
-        "edit_file" => edit_file_preview(ctx, args, checked).await,
+        "edit_file" => edit_file_preview(ctx, args, checked, approved_target).await,
         "bash" => (
             args.get("description")
                 .and_then(Value::as_str)
@@ -46,7 +49,14 @@ async fn permission_preview_checked(
             }),
         ),
         _ => (
-            history_summary(&ctx.cwd, name, args).unwrap_or_default(),
+            history_summary_with_home_and_mode(
+                &ctx.cwd,
+                ctx.home_dir.as_deref(),
+                ctx.is_local_native_file_io(),
+                name,
+                args,
+            )
+            .unwrap_or_default(),
             None,
         ),
     };
@@ -70,6 +80,17 @@ pub async fn permission_preview_for_checked(
     args: &Value,
     checked: Option<&EditPrecondition>,
 ) -> PermissionPreview {
+    permission_preview_for_checked_target(ctx, call_id, registered, args, checked, None).await
+}
+
+pub async fn permission_preview_for_checked_target(
+    ctx: &ToolContext,
+    call_id: &str,
+    registered: &RegisteredTool,
+    args: &Value,
+    checked: Option<&EditPrecondition>,
+    approved_target: Option<&std::path::Path>,
+) -> PermissionPreview {
     if let Some(display) = mcp_display_from_origin(&registered.origin, args, None) {
         let (server, tool) = match &display {
             ToolDisplayData::Mcp(mcp) => (mcp.server.clone(), mcp.tool.clone()),
@@ -86,23 +107,70 @@ pub async fn permission_preview_for_checked(
             classifier_reason: None,
         };
     }
-    permission_preview_checked(ctx, call_id, registered.tool.id(), args, checked).await
+    permission_preview_checked(
+        ctx,
+        call_id,
+        registered.tool.id(),
+        args,
+        checked,
+        approved_target,
+    )
+    .await
 }
 
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
         "edit_file" => edit_file_summary(ctx, args).await,
-        _ => history_summary(&ctx.cwd, name, args).unwrap_or_default(),
+        _ => history_summary_with_home_and_mode(
+            &ctx.cwd,
+            ctx.home_dir.as_deref(),
+            ctx.is_local_native_file_io(),
+            name,
+            args,
+        )
+        .unwrap_or_default(),
     }
 }
 
 pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Option<String> {
-    if let Some(summary) = tool_argument_summary(cwd, name, args) {
+    history_summary_with_home(cwd, None, name, args)
+}
+
+pub fn history_summary_with_home(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    history_summary_with_home_and_mode(cwd, session_home, true, name, args)
+}
+
+pub fn history_summary_with_home_and_mode(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    if let Some(summary) =
+        tool_argument_summary_with_home_and_mode(cwd, session_home, allow_canonicalize, name, args)
+    {
         return Some(summary);
     }
     match name {
-        "write_file" => Some(write_file_summary(args)),
-        "edit_file" => Some(path_argument_summary(cwd, args, "file_path")),
+        "write_file" => Some(write_file_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+        )),
+        "edit_file" => Some(path_argument_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+            "file_path",
+        )),
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
         "todo_write" => Some("todos".to_string()),
@@ -111,10 +179,41 @@ pub fn history_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Optio
 }
 
 pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) -> Option<String> {
+    tool_argument_summary_with_home(cwd, None, name, args)
+}
+
+pub fn tool_argument_summary_with_home(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    tool_argument_summary_with_home_and_mode(cwd, session_home, true, name, args)
+}
+
+pub fn tool_argument_summary_with_home_and_mode(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
     match name {
-        "read_file" => Some(path_argument_summary(cwd, args, "target_file")),
-        "list_dir" => Some(path_argument_summary(cwd, args, "target_directory")),
-        "grep" => Some(grep_summary(cwd, args)),
+        "read_file" => Some(path_argument_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+            "target_file",
+        )),
+        "list_dir" => Some(path_argument_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+            "target_directory",
+        )),
+        "grep" => Some(grep_summary(cwd, session_home, allow_canonicalize, args)),
         "load_skill" => Some(
             args.get("name")
                 .and_then(Value::as_str)
@@ -137,14 +236,36 @@ pub fn tool_argument_summary(cwd: &std::path::Path, name: &str, args: &Value) ->
     }
 }
 
-fn path_argument_summary(cwd: &std::path::Path, args: &Value, key: &str) -> String {
+fn path_argument_summary(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    args: &Value,
+    key: &str,
+) -> String {
     args.get(key)
         .and_then(Value::as_str)
-        .map(|path| workspace_display_path(cwd, path))
+        .map(|raw| {
+            if raw.is_empty() {
+                String::new()
+            } else {
+                let resolved = resolve_session_path(cwd, session_home, raw);
+                if allow_canonicalize {
+                    format_session_display_path(cwd, session_home, &resolved)
+                } else {
+                    format_session_display_path_lexical(cwd, session_home, &resolved)
+                }
+            }
+        })
         .unwrap_or_default()
 }
 
-fn grep_summary(cwd: &std::path::Path, args: &Value) -> String {
+fn grep_summary(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    args: &Value,
+) -> String {
     let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
     let glob = args
         .get("glob")
@@ -160,12 +281,17 @@ fn grep_summary(cwd: &std::path::Path, args: &Value) -> String {
         }
         summary
     };
-    if let Some(path) = args
+    if let Some(raw) = args
         .get("path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
     {
-        let path = workspace_display_path(cwd, path);
+        let resolved = resolve_session_path(cwd, session_home, raw);
+        let path = if allow_canonicalize {
+            format_session_display_path(cwd, session_home, &resolved)
+        } else {
+            format_session_display_path_lexical(cwd, session_home, &resolved)
+        };
         if path != "." {
             if !summary.is_empty() {
                 summary.push_str(" in ");
@@ -191,8 +317,23 @@ fn task_id_summary(args: &Value) -> String {
     }
 }
 
-fn write_file_summary(args: &Value) -> String {
-    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+fn write_file_summary(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    args: &Value,
+) -> String {
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
+    let path = if raw.is_empty() {
+        String::new()
+    } else {
+        let resolved = resolve_session_path(cwd, session_home, raw);
+        if allow_canonicalize {
+            format_session_display_path(cwd, session_home, &resolved)
+        } else {
+            format_session_display_path_lexical(cwd, session_home, &resolved)
+        }
+    };
     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
     let n = content.lines().count();
     format!("{path} ({n} lines)")
@@ -207,7 +348,7 @@ fn bash_summary(args: &Value) -> String {
 }
 
 async fn edit_file_summary(ctx: &ToolContext, args: &Value) -> String {
-    let (summary, display) = edit_file_preview(ctx, args, None).await;
+    let (summary, display) = edit_file_preview(ctx, args, None, None).await;
     plain_text_preview(&PermissionPreview {
         call_id: String::new(),
         summary,
@@ -255,8 +396,9 @@ async fn edit_file_preview(
     ctx: &ToolContext,
     args: &Value,
     checked: Option<&EditPrecondition>,
+    approved_target: Option<&std::path::Path>,
 ) -> (String, Option<ToolDisplayData>) {
-    match edit_file_edit(ctx, args, checked).await {
+    match edit_file_edit(ctx, args, checked, approved_target).await {
         Ok(edit) => (
             mark_disk_edit(ctx, edit.path.clone()),
             Some(ToolDisplayData::Edit(edit)),
@@ -277,6 +419,7 @@ async fn edit_file_edit(
     ctx: &ToolContext,
     args: &Value,
     checked: Option<&EditPrecondition>,
+    approved_target: Option<&std::path::Path>,
 ) -> Result<EditDisplay, String> {
     let EditFileArgs {
         file_path,
@@ -287,39 +430,42 @@ async fn edit_file_edit(
         Ok(args) => args,
         Err(_) => return Err("invalid arguments".to_string()),
     };
-    let path = resolve_path(&ctx.cwd, &file_path);
+    let path = approved_target
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &file_path));
+    let display_path = ctx.format_display_path(&path);
     if ctx
         .read_guard
         .as_ref()
         .is_some_and(|g| g.blocks_read(&path, &ctx.read_phase))
     {
-        return Err(format!("{file_path}: permission denied"));
+        return Err(format!("{display_path}: permission denied"));
     }
     if old_string.is_empty() {
         return Err(format!(
-            "{file_path}: old_string must not be empty; use write_file to replace the whole file"
+            "{display_path}: old_string must not be empty; use write_file to replace the whole file"
         ));
     }
     let src = match checked {
         Some(EditPrecondition::Verified { text, .. }) => Cow::Borrowed(text.as_str()),
         Some(EditPrecondition::Missing) => {
-            return Err(format!("{file_path}: failed to read: not found"))
+            return Err(format!("{display_path}: failed to read: not found"))
         }
         Some(EditPrecondition::DeferredReadApproval | EditPrecondition::ConfidentialWrite) => {
-            return Err(format!("{file_path}: permission denied"))
+            return Err(format!("{display_path}: permission denied"))
         }
         Some(EditPrecondition::Untracked | EditPrecondition::VerifiedUnchanged { .. }) | None => {
             match ctx.read_text_snapshot(&path).await {
                 Ok(TextSnapshot::Present { text, .. }) => Cow::Owned(text),
                 Ok(TextSnapshot::Missing) => {
-                    return Err(format!("{file_path}: failed to read: not found"))
+                    return Err(format!("{display_path}: failed to read: not found"))
                 }
                 Err(err) if err.kind() == BackendErrorKind::Cancelled => {
-                    return Err(format!("{file_path}: cancelled"))
+                    return Err(format!("{display_path}: cancelled"))
                 }
                 Err(err) => {
                     return Err(format!(
-                        "{file_path}: failed to read: {}",
+                        "{display_path}: failed to read: {}",
                         err.user_message()
                     ))
                 }
@@ -328,11 +474,13 @@ async fn edit_file_edit(
     };
     let count = src.matches(&old_string).count();
     if count == 0 {
-        return Err(format!("{file_path}: old_string not found in {file_path}"));
+        return Err(format!(
+            "{display_path}: old_string not found in {display_path}"
+        ));
     }
     if !replace_all && count > 1 {
         return Err(format!(
-            "{file_path}: old_string matched {count} times; pass replace_all=true or provide a larger unique string"
+            "{display_path}: old_string matched {count} times; pass replace_all=true or provide a larger unique string"
         ));
     }
     let next = if replace_all {
@@ -342,7 +490,7 @@ async fn edit_file_edit(
     };
     let (hunks, additions, deletions) = structured_edit(&src, &next);
     Ok(EditDisplay {
-        path: clamp_display_text(&file_path, MAX_DISPLAY_BYTES),
+        path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
         kind: EditKind::Update,
         prior_existence_unknown: false,
         hunks: cap_hunks(hunks),
@@ -389,6 +537,7 @@ mod permission_preview_tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         }
     }
 
@@ -447,12 +596,17 @@ mod permission_preview_tests {
         };
         let args =
             serde_json::json!({"file_path":"not-on-disk","old_string":"old","new_string":"new"});
-        let (_, display) = edit_file_preview(&ctx, &args, Some(&checked)).await;
+        let (_, display) = edit_file_preview(&ctx, &args, Some(&checked), None).await;
         assert!(
             matches!(display, Some(ToolDisplayData::Edit(edit)) if edit.additions == 1 && edit.deletions == 1)
         );
-        let (_, deferred) =
-            edit_file_preview(&ctx, &args, Some(&EditPrecondition::DeferredReadApproval)).await;
+        let (_, deferred) = edit_file_preview(
+            &ctx,
+            &args,
+            Some(&EditPrecondition::DeferredReadApproval),
+            None,
+        )
+        .await;
         assert!(deferred.is_none());
     }
 
@@ -468,5 +622,96 @@ mod permission_preview_tests {
         .await;
         assert!(preview.summary.contains("failed to read"));
         assert!(preview.display.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_permission_preview_uses_lexical_paths_without_host_symlink_collapse() {
+        struct RemoteMissingBackend;
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteMissingBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote-host".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::not_found("missing"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Missing)
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let outside_alias = real.join("a.rs").to_string_lossy().into_owned();
+
+        let remote_ctx = ToolContext::new(link, tokio_util::sync::CancellationToken::new())
+            .with_files(std::sync::Arc::new(RemoteMissingBackend));
+        let edit_preview = permission_preview(
+            &remote_ctx,
+            "e1",
+            "edit_file",
+            &serde_json::json!({"file_path": outside_alias, "old_string": "a", "new_string": "b"}),
+        )
+        .await;
+        assert!(
+            edit_preview.summary.contains("/real/a.rs"),
+            "expected lexical path without host symlink collapse: {}",
+            edit_preview.summary
+        );
+
+        let write_preview = permission_preview(
+            &remote_ctx,
+            "w1",
+            "write_file",
+            &serde_json::json!({"path": outside_alias, "content": "hi"}),
+        )
+        .await;
+        assert!(
+            write_preview.summary.contains("/real/a.rs"),
+            "expected lexical path in write_file preview: {}",
+            write_preview.summary
+        );
     }
 }

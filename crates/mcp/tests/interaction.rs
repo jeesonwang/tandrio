@@ -1527,6 +1527,28 @@ async fn review_fix_sent_write_errors_are_commit_unknown() {
 }
 
 #[tokio::test]
+async fn create_if_absent_rejects_contradictory_missing_true_with_revision() {
+    let transport = Arc::new(ResultTransport::new(|method, _params| {
+        Ok(match method {
+            "workspace/revision" => json!({"missing": true, "revision": "rev-1"}),
+            other => json!({"unexpected": other}),
+        })
+    }));
+    let backend = workspace_backend(transport.clone());
+    let err = backend
+        .write_text(
+            &workspace_identity("create-if-absent-contradictory.txt"),
+            "new body",
+            WritePrecondition::CreateIfAbsent,
+            &operation(CancellationToken::new()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::Io);
+    assert_eq!(transport.methods(), vec!["workspace/revision"]);
+}
+
+#[tokio::test]
 async fn omitted_methods_are_not_called_and_text_does_not_prove_them() {
     let transport = Arc::new(ResultTransport::new(|method, _params| {
         Ok(match method {

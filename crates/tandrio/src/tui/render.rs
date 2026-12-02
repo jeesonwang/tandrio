@@ -26,8 +26,8 @@ use super::TranscriptModel;
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase,
-    SystemKind, ToastKind, ToolStatus, TranscriptEntry, WrappedRow, ACCENT_ERROR,
-    ACCENT_PRIMARY, DIM, TIMESTAMP_COLS, TOOL_PATH, WRITING,
+    SystemKind, ToastKind, ToolStatus, TranscriptEntry, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY,
+    DIM, TIMESTAMP_COLS, TOOL_PATH, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -1680,9 +1680,7 @@ fn edit_header_display<'a>(
     display: Option<&'a ToolDisplayData>,
 ) -> Option<&'a EditDisplay> {
     match display {
-        Some(ToolDisplayData::Edit(edit))
-            if name == "edit_file" || !edit.hunks.is_empty() =>
-        {
+        Some(ToolDisplayData::Edit(edit)) if name == "edit_file" || !edit.hunks.is_empty() => {
             Some(edit)
         }
         _ => None,
@@ -2224,10 +2222,7 @@ fn paint_tool_output(
     } else {
         ToolFrame::rail(status, 0)
     };
-    if matches!(
-        name,
-        "read_file" | "grep" | "edit_file" | "write_file"
-    ) {
+    if matches!(name, "read_file" | "grep" | "edit_file" | "write_file") {
         lines.push(tool_output_spacer(spacer_frame));
     }
     if command.is_some() && !owns_command && !prelude_has_blank && content_count > 0 {
@@ -3300,13 +3295,19 @@ mod tests {
 
     #[test]
     fn footer_model_label_qualifies_two_providers_and_keeps_implicit_bare() {
-        assert_eq!(model_footer_label("openai", "gpt-5.1", false), "openai/gpt-5.1");
+        assert_eq!(
+            model_footer_label("openai", "gpt-5.1", false),
+            "openai/gpt-5.1"
+        );
         assert_eq!(model_footer_label("default", "gpt-5", true), "gpt-5");
         assert_eq!(
             model_status_label("instruct_model", "xisoft", 1),
             "instruct_model"
         );
-        assert_eq!(model_status_label("gpt-5.1", "openai", 2), "(openai) gpt-5.1");
+        assert_eq!(
+            model_status_label("gpt-5.1", "openai", 2),
+            "(openai) gpt-5.1"
+        );
     }
 
     #[test]

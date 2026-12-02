@@ -1246,6 +1246,17 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn update_system_prompt(&self, system_prompt: String) -> ChatResult<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::UpdateSystemPrompt {
+                system_prompt,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn record_usage(&self, usage: Option<TokenUsage>) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx

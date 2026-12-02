@@ -22,7 +22,7 @@ use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
-    notify_user, refresh_mcps_overlay, refresh_skills_overlay, show_rewind_report,
+    notify_user, refresh_mcps_overlay, show_rewind_report, sync_skills_cache_and_view,
     SkillReloadContext,
 };
 use super::runtime::{
@@ -92,6 +92,19 @@ fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionV
     }
     queue.clear_unconfirmed();
     view.set_queue(queue);
+}
+
+fn maybe_clear_idle_cancelling(rt: &SessionRuntime, view: &mut dyn SessionView) {
+    if rt.cancel_wait.is_none()
+        && rt.replace_phase.is_none()
+        && rt.queue.running_prompt_id.is_none()
+        && rt.compact_rx.is_none()
+        && rt.mcp_rx.is_none()
+        && rt.skills_rx.is_none()
+        && rt.reload_rx.is_none()
+    {
+        view.clear_cancelling();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -262,6 +275,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache,
+        reload_rx: None,
         delete_rx: None,
         pending_delete: false,
         pending_rewind: None,
@@ -456,9 +470,20 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             }
                         }
                     }
+                    if matches!(event, SessionEvent::CommandsChanged { .. }) {
+                        sync_skills_cache_and_view(
+                            view,
+                            &rt.handle,
+                            &mut rt.skills_cache,
+                            None,
+                            rt.skill_user_dir.as_deref(),
+                            rt.skill_home.as_deref(),
+                        );
+                    }
                     if matches!(event, SessionEvent::PromptQueueState { .. }) {
                         rt.queue.apply(&event);
                         view.set_queue(&rt.queue);
+                        maybe_clear_idle_cancelling(&rt, view);
                     }
                     if let SessionEvent::SkillInvocationUpdated {
                         prompt_id,
@@ -489,6 +514,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     view,
                                     ack_clears_unconfirmed,
                                 );
+                                maybe_clear_idle_cancelling(&rt, view);
                                 if exit_ack {
                                     maybe_enter_creating_from_cancel(
                                         &mut rt.replace_phase,
@@ -538,6 +564,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             view,
                         );
                     }
+                    maybe_clear_idle_cancelling(&rt, view);
                     if let Some(code) = apply_after_cancel(
                         &mut rt.after_cancel,
                         &rt.handle,
@@ -563,6 +590,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
                     Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
                 }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             mcp = async {
                 match rt.mcp_rx.as_mut() {
@@ -595,6 +623,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         &mcp_tools_map(&rt.handle),
                     );
                 }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             skills = async {
                 match rt.skills_rx.as_mut() {
@@ -622,6 +651,29 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     },
                     result,
                 );
+                maybe_clear_idle_cancelling(&rt, view);
+            },
+            reload = async {
+                match rt.reload_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.reload_rx.is_some() => {
+                rt.reload_rx = None;
+                sync_skills_cache_and_view(
+                    view,
+                    &rt.handle,
+                    &mut rt.skills_cache,
+                    None,
+                    rt.skill_user_dir.as_deref(),
+                    rt.skill_home.as_deref(),
+                );
+                match reload {
+                    Some(Ok(Ok(summary))) => view.system(&summary, SystemKind::Info),
+                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
+                    Some(Err(_)) | None => view.system("reload failed", SystemKind::Error),
+                }
+                maybe_clear_idle_cancelling(&rt, view);
             },
             skill_toggle = async {
                 match rt.skill_toggle_rx.as_mut() {
@@ -632,17 +684,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 rt.skill_toggle_rx = None;
                 match skill_toggle {
                     Some(Ok(Ok(()))) => {
-                        rt.skills_cache = rt.handle.skills_status();
-                        view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
-                        if view.overlay_open(OverlayKind::Skills) {
-                            refresh_skills_overlay(
-                                view,
-                                &rt.skills_cache,
-                                &rt.handle.skills_diagnostics(),
-                                rt.skill_user_dir.as_deref(),
-                                rt.skill_home.as_deref(),
-                            );
-                        }
+                        sync_skills_cache_and_view(
+                            view,
+                            &rt.handle,
+                            &mut rt.skills_cache,
+                            None,
+                            rt.skill_user_dir.as_deref(),
+                            rt.skill_home.as_deref(),
+                        );
                     }
                     Some(Ok(Err(err))) if err == "busy" => {
                         let skills_open = view.overlay_open(OverlayKind::Skills);
@@ -799,6 +848,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             &mut rt.skills_rx,
                             &mut rt.skill_toggle_rx,
                             &mut rt.skills_cache,
+                            &mut rt.reload_rx,
                             &mut rt.delete_rx,
                             &mut rt.pending_line,
                             &mut rt.pending_rewind,

@@ -168,6 +168,11 @@ fn apply_untrusted_tool_image_notice(messages: &mut Vec<Value>) {
         .find(|message| message["role"].as_str() == Some("system"))
     {
         let content = system["content"].as_str().unwrap_or("");
+        if content.contains(crate::HOST_SECURITY_INVARIANTS)
+            || content.contains(UNTRUSTED_TOOL_IMAGE_PARAGRAPH)
+        {
+            return;
+        }
         let updated = if content.is_empty() {
             UNTRUSTED_TOOL_IMAGE_PARAGRAPH.to_string()
         } else {

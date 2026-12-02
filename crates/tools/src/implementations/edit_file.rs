@@ -4,7 +4,7 @@ use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
-use crate::paths::resolve_path;
+use crate::paths::resolve_session_path;
 use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{
     clamp_display_text, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
@@ -24,7 +24,9 @@ pub struct EditFileArgs {
         description = "The non-empty text to match exactly, including whitespace and indentation. Must be unique unless replace_all is true; no match is an error."
     )]
     pub old_string: String,
-    #[schemars(description = "The text to replace it with (must be different from old_string)")]
+    #[schemars(
+        description = "The replacement text (pass an empty string to delete matched text)."
+    )]
     pub new_string: String,
     #[serde(
         default,
@@ -37,6 +39,14 @@ pub struct EditFileArgs {
 impl EditFileArgs {
     /// Apply the builtin's exact, unique-or-replace-all matching contract.
     pub fn apply_exact(&self, src: &str) -> Result<String, String> {
+        self.apply_exact_with_display(src, &self.file_path)
+    }
+
+    pub(crate) fn apply_exact_with_display(
+        &self,
+        src: &str,
+        display_path: &str,
+    ) -> Result<String, String> {
         if self.old_string.is_empty() {
             return Err(
                 "old_string must not be empty; use write_file to replace the whole file".into(),
@@ -44,7 +54,7 @@ impl EditFileArgs {
         }
         let count = src.matches(&self.old_string).count();
         if count == 0 {
-            return Err(format!("old_string not found in {}", self.file_path));
+            return Err(format!("old_string not found in {display_path}"));
         }
         if !self.replace_all && count > 1 {
             return Err(format!("old_string matched {count} times; pass replace_all=true or provide a larger unique string"));
@@ -104,7 +114,8 @@ impl Tool for EditFileTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        let path = resolve_path(&ctx.cwd, &args.file_path);
+        let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
+        let display_path = ctx.format_display_path(&path);
         if let Err(error) = ctx.check_write_path(&path) {
             return EditGuardError::Backend(error.into()).tool_result("");
         }
@@ -137,7 +148,7 @@ impl Tool for EditFileTool {
                     Err(err) => {
                         return ToolRunResult::new(
                             false,
-                            format!("failed to read {}: {}", path.display(), err.user_message()),
+                            format!("failed to read {display_path}: {}", err.user_message()),
                             String::new(),
                         )
                     }
@@ -154,12 +165,12 @@ impl Tool for EditFileTool {
         else {
             return ToolRunResult::new(
                 false,
-                format!("failed to read {}: not found", path.display()),
+                format!("failed to read {display_path}: not found"),
                 String::new(),
             );
         };
 
-        let new = match args.apply_exact(&src) {
+        let new = match args.apply_exact_with_display(&src, &display_path) {
             Ok(new) => new,
             Err(message) => return ToolRunResult::new(false, message, String::new()),
         };
@@ -243,23 +254,23 @@ impl Tool for EditFileTool {
         if let Err(err) = write_result {
             return ToolRunResult::from_outcome(
                 failure_outcome,
-                format!("failed to write {}: {err}", path.display()),
+                format!("failed to write {display_path}: {err}"),
                 String::new(),
             );
         }
 
         let (hunks, additions, deletions) = structured_edit(&src, &new);
-        let diff = unified_summary(&args.file_path, &hunks);
+        let diff = unified_summary(&display_path, &hunks);
 
         ToolRunResult::new(
             true,
-            format!("updated {}", args.file_path),
-            format!("{}\n{diff}", args.file_path),
+            format!("updated {display_path}"),
+            format!("{display_path}\n{diff}"),
         )
         .with_file_read_evidence(evidence)
         .with_local_read_cache(local_cache)
         .with_display(ToolDisplayData::Edit(EditDisplay {
-            path: clamp_display_text(&args.file_path, MAX_DISPLAY_BYTES),
+            path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
             kind: EditKind::Update,
             prior_existence_unknown: false,
             hunks: cap_hunks(hunks),
@@ -513,6 +524,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let result = EditFileTool
             .run(
@@ -591,6 +603,7 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

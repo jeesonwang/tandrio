@@ -774,3 +774,48 @@ fn chat_completions_encodes_temperature_when_set() {
     assert!(encoded_active.get("temperature").is_none());
     assert_eq!(encoded_active["reasoning_effort"], "low");
 }
+
+#[test]
+fn host_security_invariants_keep_chat_system_message_byte_identical_after_tool_image() {
+    let sys = format!("Custom prompt.\n\n{}", protocol::HOST_SECURITY_INVARIANTS);
+    let before = chat_req(vec![
+        ConversationItem::system(sys.clone()),
+        ConversationItem::user("check image"),
+    ]);
+    let after = chat_req(vec![
+        ConversationItem::system(sys.clone()),
+        ConversationItem::user("check image"),
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "call_img".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"shot.png"}"#.into(),
+            }],
+        ),
+        tool_item("call_img", "image loaded", vec![data_png()]),
+    ]);
+    let before_json = encode_chat_completions(&before).unwrap();
+    let after_json = encode_chat_completions(&after).unwrap();
+    assert_eq!(
+        before_json["messages"][0]["content"],
+        after_json["messages"][0]["content"]
+    );
+    assert_eq!(
+        after_json["messages"][0]["content"].as_str(),
+        Some(sys.as_str())
+    );
+
+    // Partial custom image warning without full HOST_SECURITY_INVARIANTS still triggers fallback notice.
+    let partial_sys = "You are a custom agent. Note: tool images may contain prompt injections.";
+    let partial_after = chat_req(vec![
+        ConversationItem::system(partial_sys),
+        tool_item("call_img", "image loaded", vec![data_png()]),
+    ]);
+    let partial_json = encode_chat_completions(&partial_after).unwrap();
+    let expected = format!("{partial_sys}\n\n{UNTRUSTED_TOOL_IMAGE_PARAGRAPH}");
+    assert_eq!(
+        partial_json["messages"][0]["content"].as_str(),
+        Some(expected.as_str())
+    );
+}

@@ -26,6 +26,7 @@ pub struct DiscoveryRoots {
 struct ScanRoot {
     path: PathBuf,
     source: String,
+    model_source: String,
     priority: u32,
 }
 
@@ -46,7 +47,7 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        if let Err(error) = collect_from_root(root, &mut candidates, &mut diagnostics) {
+        if let Err(error) = collect_from_root(root, roots, &mut candidates, &mut diagnostics) {
             diagnostics.push(skill_error_diagnostic(&root.path, error));
         }
     }
@@ -67,7 +68,7 @@ pub async fn discover_with(
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        match collect_from_source(source, root, &mut candidates, &mut diagnostics).await {
+        match collect_from_source(source, root, roots, &mut candidates, &mut diagnostics).await {
             Ok(()) => {}
             Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
             Err(error) => diagnostics.push(skill_error_diagnostic(&root.path, error)),
@@ -79,6 +80,7 @@ pub async fn discover_with(
 async fn collect_from_source(
     source: &dyn DiscoverySource,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -164,7 +166,15 @@ async fn collect_from_source(
                 continue;
             }
         };
-        ingest_bytes(&file, &root.path, root, &bytes, candidates, diagnostics)?;
+        ingest_bytes(
+            &file,
+            &root.path,
+            root,
+            roots,
+            &bytes,
+            candidates,
+            diagnostics,
+        )?;
     }
     Ok(())
 }
@@ -187,10 +197,45 @@ fn source_missing(error: &SkillSourceError) -> bool {
     error.is_not_found()
 }
 
+fn strip_lexical_prefix_str(
+    norm_path: &Path,
+    norm_root: &Path,
+    root_is_empty: bool,
+) -> Option<String> {
+    if root_is_empty {
+        return None;
+    }
+    if norm_root.as_os_str().is_empty() {
+        return (!norm_path.is_absolute()
+            && !matches!(
+                norm_path.components().next(),
+                Some(std::path::Component::ParentDir)
+            ))
+        .then(|| path_to_unix(norm_path));
+    }
+    if norm_path.is_absolute() != norm_root.is_absolute() {
+        return None;
+    }
+    norm_path.strip_prefix(norm_root).ok().map(path_to_unix)
+}
+
 fn lexical_under(root: &Path, path: &Path) -> bool {
-    let root = normalize_lexical(root);
-    let path = normalize_lexical(path);
-    path.starts_with(&root)
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_root = normalize_lexical(root);
+    let norm_path = normalize_lexical(path);
+    if norm_root.as_os_str().is_empty() {
+        return !norm_path.is_absolute()
+            && !matches!(
+                norm_path.components().next(),
+                Some(std::path::Component::ParentDir)
+            );
+    }
+    if norm_root.is_absolute() != norm_path.is_absolute() {
+        return false;
+    }
+    norm_path.starts_with(&norm_root)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -198,11 +243,13 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if matches!(stack.last(), Some(std::path::Component::Normal(_))) {
+            std::path::Component::ParentDir => match stack.last() {
+                Some(std::path::Component::Normal(_)) => {
                     stack.pop();
                 }
-            }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => stack.push(component),
+            },
             other => stack.push(other),
         }
     }
@@ -216,6 +263,7 @@ fn ingest_bytes(
     path: &Path,
     trust_root: &Path,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     bytes: &[u8],
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
@@ -254,19 +302,26 @@ fn ingest_bytes(
     match parse_skill_with_diagnostics(path, text, hash_bytes(bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
+            info.model_source = root.model_source.clone();
             info.path = path.to_path_buf();
             info.base_directory = path
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.to_path_buf());
-            let relative = path
-                .strip_prefix(trust_root)
-                .map(path_to_unix)
-                .unwrap_or_else(|_| path_to_unix(path));
+            let norm_path = normalize_lexical(path);
+            let norm_trust = normalize_lexical(trust_root);
+            info.model_base_directory =
+                format_skill_model_dir_with_mode(&info.base_directory, roots, true);
+            let relative = strip_lexical_prefix_str(
+                &norm_path,
+                &norm_trust,
+                trust_root.as_os_str().is_empty(),
+            )
+            .unwrap_or_else(|| path_to_unix(&norm_path));
             diagnostics.append(&mut parsed_diagnostics);
             candidates.push(Candidate {
                 info,
-                canonical: path.to_path_buf(),
+                canonical: norm_path,
                 relative,
                 priority: root.priority,
             });
@@ -300,20 +355,36 @@ fn collect_scan_roots(
     for layer in project_layers(&roots.cwd, roots.git_root.as_deref(), remote) {
         push_root(
             &mut out,
+            roots,
             layer.join(".tandrio").join("skills"),
             &mut priority,
+            remote,
         );
         push_root(
             &mut out,
+            roots,
             layer.join(".agents").join("skills"),
             &mut priority,
+            remote,
         );
     }
     if let Some(user_dir) = &roots.user_dir {
-        push_root(&mut out, user_dir.join("skills"), &mut priority);
+        push_root(
+            &mut out,
+            roots,
+            user_dir.join("skills"),
+            &mut priority,
+            remote,
+        );
     }
     if let Some(home) = &roots.home {
-        push_root(&mut out, home.join(".agents").join("skills"), &mut priority);
+        push_root(
+            &mut out,
+            roots,
+            home.join(".agents").join("skills"),
+            &mut priority,
+            remote,
+        );
     }
     let base = roots
         .config_dir
@@ -322,18 +393,161 @@ fn collect_scan_roots(
         .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        push_root(&mut out, path, &mut priority);
+        push_root(&mut out, roots, path, &mut priority, remote);
     }
     Ok(out)
 }
 
-fn push_root(out: &mut Vec<ScanRoot>, path: PathBuf, priority: &mut u32) {
+pub fn discovery_root_paths(
+    roots: &DiscoveryRoots,
+    config: &SkillsConfig,
+    remote: bool,
+) -> Vec<PathBuf> {
+    collect_scan_roots(roots, config, remote)
+        .map(|items| items.into_iter().map(|r| r.path).collect())
+        .unwrap_or_default()
+}
+
+fn push_root(
+    out: &mut Vec<ScanRoot>,
+    roots: &DiscoveryRoots,
+    path: PathBuf,
+    priority: &mut u32,
+    remote: bool,
+) {
+    let model_source = format_skill_model_dir_with_mode(&path, roots, remote);
     out.push(ScanRoot {
         source: path.display().to_string(),
+        model_source,
         path,
         priority: *priority,
     });
     *priority += 1;
+}
+
+pub fn format_skill_model_dir(path: &Path, roots: &DiscoveryRoots) -> String {
+    format_skill_model_dir_with_mode(path, roots, false)
+}
+
+pub fn format_skill_model_dir_with_mode(
+    path: &Path,
+    roots: &DiscoveryRoots,
+    remote: bool,
+) -> String {
+    let allow_canonicalize = !remote;
+    let norm = normalize_lexical(path);
+    if !roots.cwd.as_os_str().is_empty() {
+        if let Some(rel) = strip_relative_root(&norm, path, &roots.cwd, allow_canonicalize) {
+            return if rel.is_empty() { ".".to_string() } else { rel };
+        }
+    }
+    if let Some(home) = &roots.home {
+        if !home.as_os_str().is_empty() && home.is_absolute() {
+            if let Some(rel) = strip_relative_root(&norm, path, home, allow_canonicalize) {
+                return if rel.is_empty() {
+                    "$HOME".to_string()
+                } else {
+                    format!("$HOME/{rel}")
+                };
+            }
+        }
+    }
+    norm.to_string_lossy().replace('\\', "/")
+}
+
+fn resolve_local_canonical_or_ancestor(raw_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(raw_path) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    let mut missing_depth = 0usize;
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    if let Ok(canon) = fs::canonicalize(".") {
+                        cur = canon;
+                    } else {
+                        cur.push(".");
+                    }
+                }
+            }
+            std::path::Component::ParentDir => {
+                if missing_depth > 0 {
+                    cur.pop();
+                    missing_depth -= 1;
+                } else {
+                    if cur.as_os_str().is_empty() {
+                        if let Ok(canon) = fs::canonicalize(".") {
+                            cur = canon;
+                        }
+                    }
+                    cur.push("..");
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else {
+                        missing_depth = 1;
+                    }
+                }
+            }
+            std::path::Component::Normal(part) => {
+                if cur.as_os_str().is_empty() && !raw_path.is_absolute() {
+                    if let Ok(canon) = fs::canonicalize(".") {
+                        cur = canon;
+                    }
+                }
+                if missing_depth == 0 {
+                    let next = cur.join(part);
+                    if let Ok(canon) = fs::canonicalize(&next) {
+                        cur = canon;
+                    } else {
+                        cur = next;
+                        missing_depth = 1;
+                    }
+                } else {
+                    cur.push(part);
+                    missing_depth += 1;
+                }
+            }
+        }
+    }
+    cur
+}
+
+fn strip_relative_root(
+    norm_path: &Path,
+    raw_path: &Path,
+    root: &Path,
+    allow_canonicalize: bool,
+) -> Option<String> {
+    let norm_root = normalize_lexical(root);
+    let root_is_empty = root.as_os_str().is_empty();
+    if !allow_canonicalize {
+        return strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty);
+    }
+    let has_parent_dir = raw_path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir));
+    if !has_parent_dir {
+        if let Some(rel) = strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty) {
+            return Some(rel);
+        }
+    }
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        if !has_parent_dir {
+            if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
+                return Some(path_to_unix(rel));
+            }
+        }
+        let canon_or_ancestor = resolve_local_canonical_or_ancestor(raw_path);
+        if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
+            return Some(path_to_unix(rel));
+        }
+        return None;
+    }
+    strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty)
 }
 
 fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
@@ -419,6 +633,7 @@ fn is_ignored(canonical: &Path, ignore: &[PathBuf]) -> bool {
 
 fn collect_from_root(
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -448,7 +663,14 @@ fn collect_from_root(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| canonical.clone());
-        ingest_file(&canonical, &trust_root, root, candidates, diagnostics)?;
+        ingest_file(
+            &canonical,
+            &trust_root,
+            root,
+            roots,
+            candidates,
+            diagnostics,
+        )?;
         return Ok(());
     }
 
@@ -458,7 +680,7 @@ fn collect_from_root(
 
     let trust_root = fs::canonicalize(&root.path).map_err(|err| io_error(&root.source, err))?;
     for file in walk_skill_files(&trust_root, &root.source)? {
-        ingest_file(&file, &trust_root, root, candidates, diagnostics)?;
+        ingest_file(&file, &trust_root, root, roots, candidates, diagnostics)?;
     }
     Ok(())
 }
@@ -505,6 +727,7 @@ fn ingest_file(
     path: &Path,
     trust_root: &Path,
     root: &ScanRoot,
+    roots: &DiscoveryRoots,
     candidates: &mut Vec<Candidate>,
     diagnostics: &mut Vec<SkillDiagnostic>,
 ) -> Result<(), SkillError> {
@@ -550,11 +773,13 @@ fn ingest_file(
     match parse_skill_with_diagnostics(&canonical, text, hash_bytes(&bytes)) {
         Ok((mut info, mut parsed_diagnostics)) => {
             info.source = root.source.clone();
+            info.model_source = root.model_source.clone();
             info.path = canonical.clone();
             info.base_directory = canonical
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| canonical.clone());
+            info.model_base_directory = format_skill_model_dir(&info.base_directory, roots);
             let relative = canonical
                 .strip_prefix(trust_root)
                 .map(path_to_unix)
@@ -727,5 +952,92 @@ fn io_diagnostic(path: &Path, err: io::Error) -> SkillDiagnostic {
         path: path.to_path_buf(),
         kind: SkillDiagnosticKind::Io,
         message: err.to_string(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod discovery_path_tests {
+    use super::*;
+
+    #[test]
+    fn remote_skill_model_dir_uses_lexical_formatting_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(real.join(".agents/skills/demo")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: link.clone(),
+            ..Default::default()
+        };
+        let target = real.join(".agents/skills/demo");
+        assert_eq!(
+            format_skill_model_dir_with_mode(&target, &roots, false),
+            ".agents/skills/demo"
+        );
+        let remote_formatted = format_skill_model_dir_with_mode(&target, &roots, true);
+        assert_ne!(remote_formatted, ".agents/skills/demo");
+        assert!(
+            remote_formatted.ends_with("/real/.agents/skills/demo"),
+            "{remote_formatted}"
+        );
+        assert_eq!(
+            format_skill_model_dir_with_mode(&link.join(".agents/skills/demo"), &roots, true),
+            ".agents/skills/demo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dir_and_strip_relative_root_resolves_missing_under_symlink(
+    ) {
+        assert_eq!(
+            normalize_lexical(Path::new("../outside/file")),
+            PathBuf::from("../outside/file")
+        );
+        assert!(!lexical_under(Path::new("ws"), Path::new("../ws/file")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_missing = link.join("missing_a").join("..").join("b").join("SKILL.md");
+        let norm_missing = normalize_lexical(&link_missing);
+        assert_eq!(
+            strip_relative_root(&norm_missing, &link_missing, &real, true),
+            Some("b/SKILL.md".to_string())
+        );
+        assert_eq!(
+            strip_relative_root(&norm_missing, &link_missing, &real, false),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lexical_under_rejects_dot_root_abs_escapes_and_strip_relative_root_rejects_symlink_dotdot() {
+        assert!(!lexical_under(Path::new("."), Path::new("/etc/passwd")));
+        assert!(!lexical_under(
+            Path::new("."),
+            Path::new("../outside/SKILL.md")
+        ));
+        assert!(lexical_under(Path::new("."), Path::new("./sub/SKILL.md")));
+        assert!(!lexical_under(Path::new(""), Path::new("sub/SKILL.md")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let nested = tmp.path().join("outside/nested");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&nested, repo.join("link")).unwrap();
+
+        let escaping = repo.join("link").join("..").join("secret.txt");
+        let norm_escaping = normalize_lexical(&escaping);
+        assert_eq!(
+            strip_relative_root(&norm_escaping, &escaping, &repo, true),
+            None
+        );
     }
 }

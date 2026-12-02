@@ -143,20 +143,64 @@ impl ReplayCandidates {
 
 struct ReplayScope<'a> {
     cwd: &'a Path,
+    session_home: Option<std::path::PathBuf>,
     workspace: Option<&'a WorkspaceIdentity>,
     path_mode: FileReadPathMode,
     native_fallback: bool,
 }
 
 impl ReplayScope<'_> {
+    #[cfg(test)]
     fn key(&self, path: &str) -> Option<FileReadKey> {
+        self.key_for_home(path, self.session_home.as_deref())
+    }
+
+    fn key_for_home(&self, raw: &str, home: Option<&Path>) -> Option<FileReadKey> {
+        let resolved = tools::resolve_session_path(self.cwd, home, raw);
         admissible_track_key(
             self.cwd,
             self.workspace,
             self.path_mode,
-            Path::new(path),
+            &resolved,
             self.native_fallback,
         )
+    }
+
+    fn resolve_call_key(
+        &self,
+        raw: &str,
+        proof_key: Option<&FileReadKey>,
+    ) -> Option<(FileReadKey, Option<&Path>)> {
+        let key_without_home = self.key_for_home(raw, None);
+        let home = self.session_home.as_deref();
+        match proof_key {
+            Some(pk) => {
+                if let Some(h) = home {
+                    if let Some(with_home) = self.key_for_home(raw, Some(h)) {
+                        if &with_home == pk {
+                            return Some((with_home, Some(h)));
+                        }
+                    }
+                }
+                key_without_home.map(|k| (k, None))
+            }
+            None => key_without_home.map(|k| (k, None)),
+        }
+    }
+
+    fn open_edit_candidates(&self, raw: &str) -> Vec<FileReadKey> {
+        let mut keys = Vec::new();
+        if let Some(k) = self.key_for_home(raw, None) {
+            keys.push(k);
+        }
+        if let Some(h) = self.session_home.as_deref() {
+            if let Some(k) = self.key_for_home(raw, Some(h)) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
     }
 }
 
@@ -311,6 +355,8 @@ fn read_display(
     result: &ToolResultItem,
     args: &ReadFileArgs,
     scope: &ReplayScope<'_>,
+    effective_session_home: Option<&Path>,
+    has_proof: bool,
     truncated_for_context: bool,
 ) -> Option<(tools::ReadDisplay, Option<std::ops::RangeInclusive<usize>>)> {
     let ToolDisplayData::Read(display) =
@@ -318,8 +364,18 @@ fn read_display(
     else {
         return None;
     };
+    let resolved =
+        tools::resolve_session_path(scope.cwd, effective_session_home, &args.target_file);
+    let expected_modern = if matches!(scope.path_mode, FileReadPathMode::Logical) {
+        tools::format_session_display_path_lexical(scope.cwd, effective_session_home, &resolved)
+    } else {
+        tools::format_session_display_path(scope.cwd, effective_session_home, &resolved)
+    };
+    let expected_legacy = tools::workspace_display_path(scope.cwd, &resolved.to_string_lossy());
     if !result.images.is_empty()
-        || display.path != tools::workspace_display_path(scope.cwd, &args.target_file)
+        || (display.path != expected_modern
+            && !((has_proof || effective_session_home.is_none())
+                && display.path == expected_legacy))
     {
         return None;
     }
@@ -460,7 +516,8 @@ fn apply_call(
             let Ok(args) = serde_json::from_value::<ReadFileArgs>(raw_args) else {
                 return None;
             };
-            let key = scope.key(&args.target_file)?;
+            let proof_key = proof.as_ref().map(FileReadEvidence::key);
+            let (key, effective_home) = scope.resolve_call_key(&args.target_file, proof_key)?;
             let truncated_for_context = matches!(
                 proof,
                 Some(FileReadEvidence::Read {
@@ -468,7 +525,14 @@ fn apply_call(
                     ..
                 })
             );
-            let (display, range) = read_display(result, &args, scope, truncated_for_context)?;
+            let (display, range) = read_display(
+                result,
+                &args,
+                scope,
+                effective_home,
+                proof.is_some(),
+                truncated_for_context,
+            )?;
             let full = !truncated_for_context
                 && (display.total_lines == 0 || range == Some(1..=display.total_lines));
             let terminated = if full && display.total_lines > 0 {
@@ -549,7 +613,8 @@ fn apply_call(
             let Ok(args) = serde_json::from_value::<WriteFileArgs>(raw_args) else {
                 return None;
             };
-            let key = scope.key(&args.path)?;
+            let proof_key = proof.as_ref().map(FileReadEvidence::key);
+            let (key, _) = scope.resolve_call_key(&args.path, proof_key)?;
             if let Some(p) = proof {
                 if !matches!(p,FileReadEvidence::Write{key:ref k,digest,total_lines} if *k == key && digest == file_read_digest(&args.content) && total_lines == args.content.lines().count())
                 {
@@ -568,7 +633,8 @@ fn apply_call(
             if args.old_string.is_empty() {
                 return None;
             }
-            let key = scope.key(&args.file_path)?;
+            let proof_key = proof.as_ref().map(FileReadEvidence::key);
+            let (key, _) = scope.resolve_call_key(&args.file_path, proof_key)?;
             for lane in lanes {
                 let predecessor = lane.state.get(&key);
                 let body = lane.bodies.remove(&key).filter(|s| {
@@ -645,6 +711,7 @@ mod tests;
 fn scope(ctx: &TurnCtx) -> ReplayScope<'_> {
     ReplayScope {
         cwd: &ctx.cwd,
+        session_home: ctx.extensions.discovery_roots().home,
         native_fallback: ctx.bridge.files().is_none(),
         workspace: ctx.workspace.as_ref(),
         path_mode: FileReadPathMode::for_workspace(
@@ -844,6 +911,7 @@ pub(crate) struct ForkReadHistory {
     excluded: BTreeSet<u64>,
     committed: FileReadSnapshot,
     cwd: std::path::PathBuf,
+    session_home: Option<std::path::PathBuf>,
     workspace: Option<WorkspaceIdentity>,
     path_mode: FileReadPathMode,
     native_fallback: bool,
@@ -856,6 +924,7 @@ impl ForkReadHistory {
             excluded,
             committed: ctx.bridge.file_reads().snapshot(),
             cwd: ctx.cwd.clone(),
+            session_home: ctx.extensions.discovery_roots().home,
             workspace: ctx.workspace.clone(),
             path_mode: scope(ctx).path_mode,
             native_fallback: ctx.bridge.files().is_none(),
@@ -873,6 +942,7 @@ impl ForkReadHistory {
         }
         let scope = ReplayScope {
             cwd: &self.cwd,
+            session_home: self.session_home.clone(),
             native_fallback: self.native_fallback,
             workspace: self.workspace.as_ref(),
             path_mode: self.path_mode,
@@ -1031,6 +1101,7 @@ pub(crate) fn restrict_copied_file_reads(
 fn key_from_effective_call(
     scope: &ReplayScope<'_>,
     effective: Option<(&'static str, serde_json::Value)>,
+    proof_key: Option<&FileReadKey>,
 ) -> Option<FileReadKey> {
     let (name, args) = effective?;
     let path = match name {
@@ -1043,7 +1114,7 @@ fn key_from_effective_call(
         "edit_file" => serde_json::from_value::<EditFileArgs>(args).ok()?.file_path,
         _ => return None,
     };
-    scope.key(&path)
+    scope.resolve_call_key(&path, proof_key).map(|(k, _)| k)
 }
 
 fn observed_call_key(
@@ -1051,7 +1122,19 @@ fn observed_call_key(
     call: &ToolCall,
     result: &ToolResultItem,
 ) -> Option<FileReadKey> {
-    key_from_effective_call(scope, effective_observed_file_tool_call(call, result))
+    let proof_key = result
+        .display
+        .as_ref()
+        .and_then(|v| v.get("file_read_evidence"))
+        .filter(|v| v["version"] == 1)
+        .and_then(|v| FileReadEvidence::deserialize(v).ok())
+        .filter(FileReadEvidence::fits_display_metadata)
+        .map(|proof| proof.key().clone());
+    key_from_effective_call(
+        scope,
+        effective_observed_file_tool_call(call, result),
+        proof_key.as_ref(),
+    )
 }
 
 fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<FileReadKey> {
@@ -1081,7 +1164,7 @@ fn open_edit_keys(bundle: &ReplayHistoryBundle, scope: &ReplayScope<'_>) -> Vec<
                         _ => None,
                     });
                     if let Some(path) = path {
-                        targets.extend(scope.key(&path));
+                        targets.extend(scope.open_edit_candidates(&path));
                     }
                 }
             }

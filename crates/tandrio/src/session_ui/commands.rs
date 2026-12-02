@@ -29,7 +29,8 @@ use super::overlay_build::{
     handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
     mcp_tools_map, model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
     open_tasks_overlay, rewind_picks_from_items, show_help, start_mcp_reconnect,
-    start_skills_reload, try_invoke_skill, unknown_skill_parts,
+    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
+    unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -430,7 +431,8 @@ impl SessionRuntime {
                     view.system(reject_rewind_message(true), SystemKind::Error);
                     return None;
                 }
-                let busy = self.queue.busy();
+                let busy =
+                    self.queue.busy() || self.compact_rx.is_some() || self.reload_rx.is_some();
                 if !busy {
                     view.echo_user(&text);
                     view.begin_turn();
@@ -438,8 +440,8 @@ impl SessionRuntime {
                 let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(force_steer));
                 if !busy {
                     self.echoed.insert(prompt_id.clone());
+                    self.queue.mark_submitted(prompt_id.clone());
                 }
-                self.queue.mark_submitted(prompt_id.clone());
                 self.queue.note_unconfirmed(prompt_id);
                 view.set_queue(&self.queue);
             }
@@ -480,6 +482,10 @@ impl SessionRuntime {
                 open_session_picker(view, &self.handle.session_path());
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
+                if self.reload_rx.is_some() {
+                    view.system("cannot fork while reload is running", SystemKind::Error);
+                    return None;
+                }
                 let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
                     view.system(
@@ -546,6 +552,10 @@ impl SessionRuntime {
                 }
             }
             ParsedInput::Slash(SlashCommand::Compact { focus }) => {
+                if self.reload_rx.is_some() {
+                    view.system("cannot compact while reload is running", SystemKind::Error);
+                    return None;
+                }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
                         reject_compact_message(self.compact_rx.is_some()),
@@ -561,6 +571,10 @@ impl SessionRuntime {
                 self.compact_rx = Some(rx);
             }
             ParsedInput::Slash(SlashCommand::Rewind) => {
+                if self.reload_rx.is_some() {
+                    view.system("cannot rewind while reload is running", SystemKind::Error);
+                    return None;
+                }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
                         reject_rewind_message(self.rewind_rx.is_some()),
@@ -602,6 +616,10 @@ impl SessionRuntime {
                 }));
             }
             ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
+                if self.reload_rx.is_some() {
+                    view.system("cannot clear while reload is running", SystemKind::Error);
+                    return None;
+                }
                 if session_is_empty(&self.handle).await {
                     if self.status.effort_auto {
                         let _ = self.handle.set_effort_auto(false).await;
@@ -631,6 +649,8 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::Delete) => {
                 if self.rewind_rx.is_some() {
                     view.system("cannot delete while rewind is running", SystemKind::Error);
+                } else if self.reload_rx.is_some() {
+                    view.system("cannot delete while reload is running", SystemKind::Error);
                 } else {
                     self.pending_delete = true;
                     let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Delete));
@@ -660,6 +680,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.reload_rx,
                     &mut self.mcp_rx,
                     view,
                     server,
@@ -679,21 +700,47 @@ impl SessionRuntime {
                     self.skill_home.as_deref(),
                 );
             }
+            ParsedInput::Slash(SlashCommand::Reload) => {
+                start_resources_reload(
+                    &self.handle,
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &self.mcp_rx,
+                    &self.skills_rx,
+                    &self.skill_toggle_rx,
+                    &mut self.reload_rx,
+                    view,
+                );
+            }
             ParsedInput::Slash(SlashCommand::SkillsReload) => {
                 start_skills_reload(
                     &self.handle,
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.reload_rx,
                     &mut self.skills_rx,
                     view,
                 );
             }
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
+                if self.reload_rx.is_some() {
+                    view.system("reload is already running", SystemKind::Error);
+                    return None;
+                }
+                if self
+                    .ensure_fresh_skill_for_dirty(view, &name)
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
                 try_invoke_skill(
                     &self.handle,
                     &mut self.queue,
                     &mut self.echoed,
+                    &self.compact_rx,
                     &self.rewind_rx,
                     &self.skills_cache,
                     view,
@@ -723,6 +770,7 @@ impl SessionRuntime {
                     &self.compact_rx,
                     &self.rewind_rx,
                     &self.skills_rx,
+                    &self.reload_rx,
                     self.config_path.as_deref(),
                     &mut self.catalog,
                     &mut self.route_memory,
@@ -794,11 +842,23 @@ impl SessionRuntime {
                     return None;
                 }
                 if let Some((name, args)) = unknown_skill_parts(&cmd) {
+                    if self
+                        .ensure_fresh_skill_for_dirty(view, &name)
+                        .await
+                        .is_err()
+                    {
+                        return None;
+                    }
                     if cached_skill(&self.skills_cache, &name).is_some() {
+                        if self.reload_rx.is_some() {
+                            view.system("reload is already running", SystemKind::Error);
+                            return None;
+                        }
                         try_invoke_skill(
                             &self.handle,
                             &mut self.queue,
                             &mut self.echoed,
+                            &self.compact_rx,
                             &self.rewind_rx,
                             &self.skills_cache,
                             view,
@@ -814,6 +874,36 @@ impl SessionRuntime {
             }
         }
         None
+    }
+
+    async fn ensure_fresh_skill_for_dirty(
+        &mut self,
+        view: &mut dyn SessionView,
+        _name: &str,
+    ) -> Result<(), ()> {
+        if self.rewind_rx.is_none() && self.handle.skills_dirty() {
+            match self
+                .handle
+                .preview_fresh_skills(&tokio_util::sync::CancellationToken::new())
+                .await
+            {
+                Ok(fresh) => {
+                    sync_skills_cache_and_view(
+                        view,
+                        &self.handle,
+                        &mut self.skills_cache,
+                        Some(fresh),
+                        self.skill_user_dir.as_deref(),
+                        self.skill_home.as_deref(),
+                    );
+                }
+                Err(err) => {
+                    view.system(&err, SystemKind::Error);
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn handle_submission(
@@ -840,10 +930,22 @@ impl SessionRuntime {
         } = submission;
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
+                if self.reload_rx.is_some() {
+                    view.system("reload is already running", SystemKind::Error);
+                    return None;
+                }
+                if self
+                    .ensure_fresh_skill_for_dirty(view, &name)
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
                 try_invoke_skill(
                     &self.handle,
                     &mut self.queue,
                     &mut self.echoed,
+                    &self.compact_rx,
                     &self.rewind_rx,
                     &self.skills_cache,
                     view,
@@ -854,21 +956,35 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
-                if let Some((name, args)) = unknown_skill_parts(&cmd) {
-                    if cached_skill(&self.skills_cache, &name).is_some() {
-                        try_invoke_skill(
-                            &self.handle,
-                            &mut self.queue,
-                            &mut self.echoed,
-                            &self.rewind_rx,
-                            &self.skills_cache,
-                            view,
-                            name,
-                            args,
-                            text,
-                            image_spans,
-                        );
-                        return None;
+                if !is_removed_skill_slash(&cmd) {
+                    if let Some((name, args)) = unknown_skill_parts(&cmd) {
+                        if self
+                            .ensure_fresh_skill_for_dirty(view, &name)
+                            .await
+                            .is_err()
+                        {
+                            return None;
+                        }
+                        if cached_skill(&self.skills_cache, &name).is_some() {
+                            if self.reload_rx.is_some() {
+                                view.system("reload is already running", SystemKind::Error);
+                                return None;
+                            }
+                            try_invoke_skill(
+                                &self.handle,
+                                &mut self.queue,
+                                &mut self.echoed,
+                                &self.compact_rx,
+                                &self.rewind_rx,
+                                &self.skills_cache,
+                                view,
+                                name,
+                                args,
+                                text,
+                                image_spans,
+                            );
+                            return None;
+                        }
                     }
                 }
                 self.send_image_prompt(text, image_spans, view, force_steer);
@@ -891,7 +1007,7 @@ impl SessionRuntime {
             view.system(reject_rewind_message(true), SystemKind::Error);
             return;
         }
-        let busy = self.queue.busy();
+        let busy = self.queue.busy() || self.compact_rx.is_some() || self.reload_rx.is_some();
         if !busy {
             view.echo_user(&text);
             view.begin_turn();
@@ -904,8 +1020,8 @@ impl SessionRuntime {
         );
         if !busy {
             self.echoed.insert(prompt_id.clone());
+            self.queue.mark_submitted(prompt_id.clone());
         }
-        self.queue.mark_submitted(prompt_id.clone());
         self.queue.note_unconfirmed(prompt_id);
         view.set_queue(&self.queue);
     }

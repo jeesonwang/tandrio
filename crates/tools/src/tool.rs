@@ -44,10 +44,28 @@ pub enum CaptureStatus {
 pub trait SnapshotObserver: Send + Sync {
     fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus;
 
+    fn capture_before_with_home(
+        &self,
+        cwd: &Path,
+        _session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        self.capture_before(cwd, raw_path)
+    }
+
     /// First-wins before-image for a read. Must not taint: a later mutation
     /// still captures, and a failed read must not refuse rewind of other files.
     fn capture_read(&self, _cwd: &Path, _raw_path: &str) -> CaptureStatus {
         CaptureStatus::Tainted
+    }
+
+    fn capture_read_with_home(
+        &self,
+        cwd: &Path,
+        _session_home: Option<&Path>,
+        raw_path: &str,
+    ) -> CaptureStatus {
+        self.capture_read(cwd, raw_path)
     }
 }
 
@@ -123,6 +141,7 @@ pub struct ToolContext {
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub tool_snapshot: Option<crate::ToolSnapshot>,
     pub read_only_bash: bool,
+    pub home_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -147,6 +166,7 @@ impl std::fmt::Debug for ToolContext {
             .field("turn_id", &self.turn_id)
             .field("has_output_pump_slot", &self.output_pump_slot.is_some())
             .field("read_only_bash", &self.read_only_bash)
+            .field("has_home_dir", &self.home_dir.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -183,7 +203,13 @@ impl ToolContext {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            home_dir: None,
         }
+    }
+
+    pub fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
+        self.home_dir = home_dir;
+        self
     }
 
     pub fn with_read_only_bash(mut self, read_only: bool) -> Self {
@@ -296,6 +322,18 @@ impl ToolContext {
                 .files
                 .as_ref()
                 .is_none_or(|b| matches!(b.authority().as_str(), "native" | "local"))
+    }
+
+    pub fn format_display_path(&self, path: &Path) -> String {
+        if self.is_local_native_file_io() {
+            crate::paths::format_session_display_path(&self.cwd, self.home_dir.as_deref(), path)
+        } else {
+            crate::paths::format_session_display_path_lexical(
+                &self.cwd,
+                self.home_dir.as_deref(),
+                path,
+            )
+        }
     }
 
     pub fn with_guards(
@@ -1218,6 +1256,9 @@ pub trait Tool: Send + Sync + 'static {
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    fn dynamic_description(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(self.description())
+    }
     fn should_defer(&self) -> bool {
         false
     }

@@ -526,9 +526,7 @@ fn running_tool_label(tool: &RunningToolState) -> String {
 fn writing_tool_label(name: Option<&str>) -> String {
     match name {
         Some("write_file" | "write") => "Writing file…".to_string(),
-        Some("edit_file" | "edit" | "apply_patch" | "hashline_edit") => {
-            "Writing edit…".to_string()
-        }
+        Some("edit_file" | "edit" | "apply_patch" | "hashline_edit") => "Writing edit…".to_string(),
         Some("bash" | "run_terminal_command" | "run_terminal_cmd") => {
             "Writing command…".to_string()
         }

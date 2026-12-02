@@ -486,6 +486,13 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         sig.cancel();
     });
 
+    definition.interaction_mode = agent::InteractionMode::Headless;
+    let updated_scope = wiring.tool_scope().without_tool("ask_user");
+    let headless_wiring = wiring
+        .with_interaction_mode(agent::InteractionMode::Headless)
+        .with_tool_scope(updated_scope)
+        .with_background_task_auto_wake(false);
+
     match AgentHost::new_session_with_max_turns(
         cwd,
         definition,
@@ -493,7 +500,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         permission,
         plan.resume_path,
         cli.max_turns,
-        wiring.with_background_task_auto_wake(false),
+        headless_wiring,
     )
     .await
     {

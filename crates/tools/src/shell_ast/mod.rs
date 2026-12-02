@@ -897,10 +897,7 @@ fn has_mutating_shell_expansion(node: Node<'_>) -> bool {
     false
 }
 
-fn collect_substitutions<'a>(
-    node: Node<'a>,
-    worklist: &mut Vec<Node<'a>>,
-) -> ShellCommandSafety {
+fn collect_substitutions<'a>(node: Node<'a>, worklist: &mut Vec<Node<'a>>) -> ShellCommandSafety {
     let mut result = if has_mutating_shell_expansion(node) {
         ShellCommandSafety::Unknown
     } else {

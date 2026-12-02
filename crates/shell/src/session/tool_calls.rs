@@ -8,16 +8,18 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    format_agents_md_discovery_reminder, grant_for_registered_mode, history_summary, is_auto_allow,
-    is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for_checked,
-    resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
-    truncate_head_tail, ApprovedAccessSet, EditOpKind, ExecutionOwner, FileOpLockReleaser,
-    FileReadEvidence, FileReadPathMode, FileReadState, LoadSkillTool, McpResultPreview,
-    PendingFileOpLock, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
-    ReadGuardPhase, ReadPathGuard, RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry,
-    ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
-    WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
+    format_agents_md_discovery_reminder, grant_for_registered_mode_with_home,
+    history_summary_with_home_and_mode, is_auto_allow, is_edit_tool, mcp_display_from_origin,
+    mcp_header_summary, mcp_status_label, normalize_path, permission::approval_scope,
+    permission_preview_for_checked_target, resolve_session_path, skill_header_summary,
+    skill_status_label, started_display_for_with_home_and_mode, started_display_with_home_and_mode,
+    truncate_head_tail, ApprovedAccessSet, BackendOperationContext, EditOpKind, ExecutionOwner,
+    FileIntent, FileOpLockReleaser, FileReadEvidence, FileReadPathMode, FileReadState,
+    LoadSkillTool, McpResultPreview, PendingFileOpLock, PermissionDecision, PolicyEvaluation,
+    PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard, RegisteredTool,
+    SandboxRequirement, SessionPolicy, TaskRegistry, ToolAccess, ToolBridge, ToolContext,
+    ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
+    MCP_STATUS_RUNNING,
 };
 
 use super::events::SessionSendError;
@@ -412,6 +414,14 @@ struct PreparedCall {
     invocation: PreparedInvocation,
 }
 
+#[derive(Clone, Debug)]
+enum DiscoveryTarget {
+    Local(std::path::PathBuf),
+    LogicalDir(std::path::PathBuf),
+    LogicalParent(std::path::PathBuf),
+    LogicalGrep(std::path::PathBuf),
+}
+
 struct ExecutedCall {
     evidence: Option<FileReadEvidence>,
     local_cache: Option<tools::LocalReadCache>,
@@ -423,7 +433,7 @@ struct ExecutedCall {
     preview: String,
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
-    discovery_targets: Vec<std::path::PathBuf>,
+    discovery_targets: Vec<DiscoveryTarget>,
     todo_list: Option<tools::TodoListSnapshot>,
     images: Vec<ImageRef>,
     control: Option<tools::ToolControl>,
@@ -485,13 +495,26 @@ impl ExecutedCall {
         debug_assert_eq!(result.ok, result.outcome == InvocationOutcome::Succeeded);
         let (preview, preview_truncated) = tool_result_preview(name, &result.prompt_text);
         let preview = preview.to_string();
+        const MAX_SKILL_PROMPT_BYTES: usize = 64 * 1024;
         // Head/tail truncation drops middle todo lines or tool_search <functions> blocks,
         // corrupting the pane snapshot and breaking reviewed declaration replay.
         let preserve_full_text = matches!(name, "todo_write" | "tool_search");
+        let max_prompt_bytes = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill"
+        {
+            MAX_SKILL_PROMPT_BYTES
+        } else {
+            MAX_DISPLAY_BYTES
+        };
         let content = if preserve_full_text {
             result.prompt_text.clone()
         } else {
-            truncate_head_tail(&result.prompt_text, MAX_DISPLAY_BYTES)
+            truncate_tool_output_with_hint(
+                name,
+                origin,
+                &result.prompt_text,
+                max_prompt_bytes,
+                args,
+            )
         };
         let evidence = (result.ok
             && matches!(origin, ToolOrigin::Builtin)
@@ -506,7 +529,7 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
-            content_truncated: !preserve_full_text && result.prompt_text.len() > MAX_DISPLAY_BYTES,
+            content_truncated: !preserve_full_text && result.prompt_text.len() > max_prompt_bytes,
             summary: result.summary,
             preview,
             preview_truncated,
@@ -527,6 +550,63 @@ impl ExecutedCall {
         }
         executed
     }
+}
+
+fn floor_char_boundary_str(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary_str(s: &str, min_bytes: usize) -> usize {
+    let mut start = min_bytes.min(s.len());
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+fn truncate_tool_output_with_hint(
+    name: &str,
+    origin: &ToolOrigin,
+    text: &str,
+    max: usize,
+    args: &serde_json::Value,
+) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let hint = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill" {
+        "Read remaining sections of <base_directory>/SKILL.md in chunks with read_file(offset, limit)"
+    } else if name == "get_task_output"
+        || (name == "bash"
+            && (args.get("block_until_ms").is_some_and(|v| !v.is_null())
+                || text.contains("task_id: ")))
+    {
+        "Paginate full disk log with get_task_output(task_id=..., offset=..., length=...)"
+    } else if matches!(name, "bash" | "grep") {
+        "Re-run with a narrower path, glob, or pipeline filter"
+    } else {
+        return truncate_head_tail(text, max);
+    };
+
+    let worst_footer = format!("\n\n[truncated {} bytes; {hint}]\n\n", text.len());
+    if worst_footer.len() >= max {
+        let mut fallback = format!("\n\n[truncated {} bytes; {hint}]", text.len());
+        if fallback.len() > max {
+            let end = floor_char_boundary_str(&fallback, max);
+            fallback.truncate(end);
+        }
+        return fallback;
+    }
+    let keep = max.saturating_sub(worst_footer.len()) / 2;
+    let head = floor_char_boundary_str(text, keep);
+    let tail_start = ceil_char_boundary_str(text, text.len().saturating_sub(keep)).max(head);
+    let omitted = tail_start.saturating_sub(head);
+    let footer = format!("\n\n[truncated {omitted} bytes; {hint}]\n\n");
+    format!("{}{}{}", &text[..head], footer, &text[tail_start..])
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -735,7 +815,17 @@ async fn classify_builtin_bash_lock_key(
         };
         (state.cwd.clone(), state.exports.clone(), parsed)
     };
-    if tools::has_unsafe_shell_env_override(&parsed_exports) {
+    let env_policy = ctx.bridge.commands().readonly_env_policy();
+    let unsafe_env = match env_policy {
+        tools::ReadonlyEnvPolicy::Untrusted => return Some((MutationLockKey::Exclusive, None)),
+        tools::ReadonlyEnvPolicy::InheritsHostProcess => {
+            tools::has_unsafe_shell_env_override(&parsed_exports, true)
+        }
+        tools::ReadonlyEnvPolicy::CleanIsolated => {
+            tools::has_unsafe_shell_env_override(&parsed_exports, false)
+        }
+    };
+    if unsafe_env {
         return Some((MutationLockKey::Exclusive, None));
     }
     let proof = BashReadOnlyProof {
@@ -784,9 +874,20 @@ async fn classify_builtin_bash_lock_key(
     }
 }
 
+#[cfg(test)]
 fn mutation_lock_key(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
+    args: &serde_json::Value,
+    remote: bool,
+) -> MutationLockKey {
+    mutation_lock_key_with_home(tool, cwd, None, args, remote)
+}
+
+fn mutation_lock_key_with_home(
+    tool: &RegisteredTool,
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     remote: bool,
 ) -> MutationLockKey {
@@ -798,12 +899,13 @@ fn mutation_lock_key(
             env: Some(Vec::new()),
         }
     });
-    mutation_lock_key_with_probe(tool, cwd, args, remote, bash_probe)
+    mutation_lock_key_with_probe(tool, cwd, session_home, args, remote, bash_probe)
 }
 
 fn mutation_lock_key_with_probe(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     remote: bool,
     bash_probe: Result<tools::GitConfigProbe<'_>, ()>,
@@ -811,11 +913,13 @@ fn mutation_lock_key_with_probe(
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
-            "read_file" => lock_shared_path_key(cwd, args, &["target_file"], remote),
-            "list_dir" => lock_shared_path_key(cwd, args, &["target_directory"], remote),
+            "read_file" => lock_shared_path_key(cwd, session_home, args, &["target_file"], remote),
+            "list_dir" => {
+                lock_shared_path_key(cwd, session_home, args, &["target_directory"], remote)
+            }
             "grep" => {
                 let path = match args.get("path").and_then(serde_json::Value::as_str) {
-                    Some(raw) if !raw.is_empty() => resolve_path(cwd, raw),
+                    Some(raw) if !raw.is_empty() => resolve_session_path(cwd, session_home, raw),
                     _ => cwd.to_path_buf(),
                 };
                 let normalized = if remote {
@@ -825,8 +929,10 @@ fn mutation_lock_key_with_probe(
                 };
                 MutationLockKey::SharedPath(normalized.to_string_lossy().into_owned())
             }
-            "write_file" => lock_write_path_key(cwd, args, &["path"], remote),
-            "edit_file" => lock_write_path_key(cwd, args, &["file_path", "path"], remote),
+            "write_file" => lock_write_path_key(cwd, session_home, args, &["path"], remote),
+            "edit_file" => {
+                lock_write_path_key(cwd, session_home, args, &["file_path", "path"], remote)
+            }
             "bash" if matches!(tool.origin, ToolOrigin::Builtin) => {
                 let Ok(probe) = bash_probe else {
                     return MutationLockKey::Exclusive;
@@ -851,6 +957,7 @@ fn mutation_lock_key_with_probe(
 
 fn lock_shared_path_key(
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     keys: &[&str],
     remote: bool,
@@ -858,7 +965,7 @@ fn lock_shared_path_key(
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
             if !raw.is_empty() || *key == "target_directory" {
-                let path = resolve_path(cwd, raw);
+                let path = resolve_session_path(cwd, session_home, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
                 } else {
@@ -873,6 +980,7 @@ fn lock_shared_path_key(
 
 fn lock_write_path_key(
     cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
     args: &serde_json::Value,
     keys: &[&str],
     remote: bool,
@@ -880,7 +988,7 @@ fn lock_write_path_key(
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
             if !raw.is_empty() {
-                let path = resolve_path(cwd, raw);
+                let path = resolve_session_path(cwd, session_home, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
                 } else {
@@ -2001,11 +2109,24 @@ fn emit_prepared(
         }
         None => (call.name.clone(), tools.get(&call.name), parsed_raw),
     };
+    let session_home = ctx.extensions.discovery_roots().home;
+    let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
     let display = match (registered.as_ref(), parsed.as_ref()) {
-        (Some(registered), Some(args)) => {
-            started_display_for(&registered.origin, &prepared_name, args)
-        }
-        (_, Some(args)) => started_display(&prepared_name, args),
+        (Some(registered), Some(args)) => started_display_for_with_home_and_mode(
+            &registered.origin,
+            &ctx.cwd,
+            session_home.as_deref(),
+            allow_canonicalize,
+            &prepared_name,
+            args,
+        ),
+        (_, Some(args)) => started_display_with_home_and_mode(
+            &ctx.cwd,
+            session_home.as_deref(),
+            allow_canonicalize,
+            &prepared_name,
+            args,
+        ),
         _ => None,
     };
     let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
@@ -2014,8 +2135,14 @@ fn emit_prepared(
         skill_header_summary(&skill.name, tools::SKILL_STATUS_LOADING)
     } else {
         match &parsed {
-            Some(args) => history_summary(&ctx.cwd, &prepared_name, args)
-                .unwrap_or_else(|| prepared_name.clone()),
+            Some(args) => history_summary_with_home_and_mode(
+                &ctx.cwd,
+                session_home.as_deref(),
+                allow_canonicalize,
+                &prepared_name,
+                args,
+            )
+            .unwrap_or_else(|| prepared_name.clone()),
             None => prepared_name.clone(),
         }
     };
@@ -2096,11 +2223,16 @@ impl SelectedCall {
             return None;
         }
         let logical = logical_operation(ctx, false);
-        let key = mutation_lock_key(&tool, &ctx.cwd, &args, logical);
+        let session_home = ctx.extensions.discovery_roots().home;
+        let key =
+            mutation_lock_key_with_home(&tool, &ctx.cwd, session_home.as_deref(), &args, logical);
         // A split editor reads lexical aliases while disk writes lock canonical paths.
-        let editor =
-            (!logical && reads.mode == FileReadPathMode::Logical && logical_operation(ctx, true))
-                .then(|| mutation_lock_key(&tool, &ctx.cwd, &args, true));
+        let editor = (!logical
+            && reads.mode == FileReadPathMode::Logical
+            && logical_operation(ctx, true))
+        .then(|| {
+            mutation_lock_key_with_home(&tool, &ctx.cwd, session_home.as_deref(), &args, true)
+        });
         Some((key, editor))
     }
 }
@@ -3173,8 +3305,9 @@ fn classify_call(
         })?;
         (call.name.clone(), registered, raw_args, false)
     };
+    let session_home = ctx.extensions.discovery_roots().home;
     let prepared = registered
-        .prepare_access(&ctx.cwd, args.clone())
+        .prepare_access_with_home(&ctx.cwd, session_home.as_deref(), args.clone())
         .map_err(|error| {
             let raw_msg = error.to_string();
             let message = if bridged_via_tool_call
@@ -3240,7 +3373,13 @@ fn classify_call(
             tool: registered.tool.id().to_owned(),
             path: path.to_string_lossy().into_owned(),
         }),
-        None => grant_for_registered_mode(&ctx.cwd, &registered, &args, logical),
+        None => grant_for_registered_mode_with_home(
+            &ctx.cwd,
+            session_home.as_deref(),
+            &registered,
+            &args,
+            logical,
+        ),
     };
     let remembered = grant.as_ref().map(|grant| {
         let scope = approval_scope(
@@ -3377,10 +3516,11 @@ async fn preflight_one(
         };
         match tools::validate_edit_precondition(&tool_ctx, path, op).await {
             Ok(tools::EditPrecondition::Missing) if op == EditOpKind::EditFile => {
+                let display_path = tool_ctx.format_display_path(path);
                 return Preflight::Ready(ExecutedCall::terminal(
                     &effective_name,
                     InvocationOutcome::Failed,
-                    format!("failed to read {}: not found", path.display()),
+                    format!("failed to read {display_path}: not found"),
                 ));
             }
             Ok(checked) => Some(checked),
@@ -3397,9 +3537,15 @@ async fn preflight_one(
         None
     };
     let create_only = checked == Some(tools::EditPrecondition::Missing);
-    let mut preview =
-        permission_preview_for_checked(&tool_ctx, display_id, registered, args, checked.as_ref())
-            .await;
+    let mut preview = permission_preview_for_checked_target(
+        &tool_ctx,
+        display_id,
+        registered,
+        args,
+        checked.as_ref(),
+        admission.approved_target.as_deref(),
+    )
+    .await;
     let summary = preview.summary.clone();
     let mut approved_remote_target: Option<tools::PathIdentity> = None;
     let (decision, approval_origin) = if let Some(origin) =
@@ -3700,7 +3846,13 @@ async fn preflight_one(
                     classified
                 } else {
                     (
-                        mutation_lock_key(&registered, &ctx.cwd, &args, logical),
+                        mutation_lock_key_with_home(
+                            &registered,
+                            &ctx.cwd,
+                            tool_ctx.home_dir.as_deref(),
+                            &args,
+                            logical,
+                        ),
                         None,
                     )
                 };
@@ -4058,7 +4210,16 @@ async fn execute_prepared(
         (effective_policy, latest_evaluated)
     };
     let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
-    let started = started_display_for(&prepared.origin, &name, &prepared.args);
+    let session_home = ctx.extensions.discovery_roots().home;
+    let allow_canonicalize = !super::compact::uses_remote_agents_paths(&ctx);
+    let started = started_display_for_with_home_and_mode(
+        &prepared.origin,
+        &ctx.cwd,
+        session_home.as_deref(),
+        allow_canonicalize,
+        &name,
+        &prepared.args,
+    );
     let started_summary = if let Some(ToolDisplayData::Mcp(mcp)) = &started {
         mcp_header_summary(&mcp.server, &mcp.tool, MCP_STATUS_RUNNING)
     } else if let Some(ToolDisplayData::Skill(skill)) = &started {
@@ -4223,11 +4384,6 @@ async fn execute_prepared(
             stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
                 && prepared
                     .args
-                    .get("background")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
-                && prepared
-                    .args
                     .get("block_until_ms")
                     .is_none_or(serde_json::Value::is_null),
         };
@@ -4293,10 +4449,170 @@ async fn execute_prepared(
             .mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
-    if !logical_operation(&ctx, standalone) {
-        executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
+    if executed.ok && !matches!(executed.control, Some(tools::ToolControl::Rejected { .. })) {
+        if matches!(name.as_str(), "write_file" | "edit_file") {
+            mark_self_edit_dirty(&ctx, &prepared.accesses);
+        }
+        if ctx.agents_md_enabled {
+            let is_logical = super::compact::uses_remote_agents_paths(&ctx);
+            executed.discovery_targets =
+                discovery_targets(&ctx, &name, &prepared.accesses, is_logical);
+        }
     }
     ExecuteOutcome::Finished(executed)
+}
+
+fn mark_self_edit_dirty(ctx: &TurnCtx, accesses: &[ToolAccess]) {
+    for access in accesses {
+        let ToolAccess::Edit(path) = access else {
+            continue;
+        };
+        if super::reload::path_in_startup_agents_scope(ctx, path) {
+            ctx.agents_md_dirty_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            ctx.agents_md_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if super::reload::path_in_skills_scope(ctx, path) {
+            ctx.extensions.mark_skills_dirty();
+        }
+    }
+}
+
+struct InFlightLogicalDirsGuard<'a> {
+    bridge: &'a ToolBridge,
+    remaining: Vec<std::path::PathBuf>,
+}
+
+impl<'a> InFlightLogicalDirsGuard<'a> {
+    fn new(bridge: &'a ToolBridge, dirs: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            bridge,
+            remaining: dirs,
+        }
+    }
+
+    fn take(&mut self, dir: &std::path::Path) {
+        self.remaining.retain(|d| d != dir);
+    }
+}
+
+impl Drop for InFlightLogicalDirsGuard<'_> {
+    fn drop(&mut self) {
+        if !self.remaining.is_empty() {
+            self.bridge.release_in_flight_logical_dirs(&self.remaining);
+        }
+    }
+}
+
+async fn resolve_logical_grep_start_dir(
+    discovery: &Arc<dyn tools::FileBackend>,
+    workspace: &protocol::WorkspaceIdentity,
+    target: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Option<std::path::PathBuf> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let norm = protocol::workspace::normalize_lexically(target);
+    let inside = workspace
+        .roots()
+        .iter()
+        .any(|root| norm.starts_with(protocol::workspace::normalize_lexically(root)));
+    if !inside {
+        return None;
+    }
+    let parent_or_norm = || {
+        norm.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| norm.clone())
+    };
+    let op = BackendOperationContext {
+        owner: crate::discovery_backend::startup_owner(),
+        cancel: cancel.clone(),
+        phase: ReadGuardPhase::Preview,
+    };
+    let identity = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            discovery.resolve(&norm, FileIntent::Read, &op),
+        ) => res,
+    } {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                tools::BackendErrorKind::NotFound | tools::BackendErrorKind::Denied
+            ) =>
+        {
+            return Some(parent_or_norm());
+        }
+        Ok(Err(_)) | Err(_) => return None,
+    };
+    if identity.authority != discovery.authority() || identity.logical_path != norm {
+        return Some(parent_or_norm());
+    }
+    match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            discovery.list_dir(&identity, &op),
+        ) => res,
+    } {
+        Ok(Ok(_)) => Some(norm),
+        Ok(Err(err)) if err.kind() == tools::BackendErrorKind::Cancelled => None,
+        Ok(Err(_)) => Some(parent_or_norm()),
+        Err(_) => None,
+    }
+}
+
+async fn probe_logical_dirs(
+    ctx: &TurnCtx,
+    discovery: &Arc<dyn tools::FileBackend>,
+    workspace: &protocol::WorkspaceIdentity,
+    git_root: Option<&std::path::Path>,
+    probe_cancel: &CancellationToken,
+    dirs: Vec<std::path::PathBuf>,
+    discovered: &mut Vec<std::path::PathBuf>,
+) {
+    let mut guard = InFlightLogicalDirsGuard::new(&ctx.bridge, dirs.clone());
+    for dir in dirs {
+        if probe_cancel.is_cancelled() {
+            break;
+        }
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::discovery_backend::probe_allowed_agent_file(
+                Arc::clone(discovery),
+                Some(workspace),
+                git_root,
+                &dir,
+                probe_cancel,
+            ),
+        )
+        .await
+        .unwrap_or(crate::discovery_backend::RemoteAgentProbe::TransientErr);
+        match probe {
+            crate::discovery_backend::RemoteAgentProbe::Present(path) => {
+                guard.take(&dir);
+                if let Some(key) = ctx.bridge.commit_checked_logical_dir(&dir, Some(path)) {
+                    discovered.push(key);
+                }
+            }
+            crate::discovery_backend::RemoteAgentProbe::Missing
+            | crate::discovery_backend::RemoteAgentProbe::DisallowedOrRedirected => {
+                guard.take(&dir);
+                let _ = ctx.bridge.commit_checked_logical_dir(&dir, None);
+            }
+            crate::discovery_backend::RemoteAgentProbe::TransientErr => {
+                // Leave in `guard.remaining` so Drop releases `in_flight_dirs`
+                // WITHOUT marking `dir` in `checked_dirs`.
+            }
+        }
+    }
 }
 
 async fn persist_slots(
@@ -4306,14 +4622,140 @@ async fn persist_slots(
     force_cancel: bool,
     rejected: bool,
 ) -> ToolBatch {
-    let mut discovered = Vec::new();
+    let mut local_targets = Vec::new();
+    let mut logical_targets = Vec::new();
     for slot in &mut slots {
         if let Some(handle) = slot.handle.take() {
             let _ = handle.await;
         }
         if let Some(outcome) = &mut slot.outcome {
-            for target in &outcome.discovery_targets {
-                discovered.extend(ctx.bridge.discover_agents_md(target));
+            if ctx.agents_md_enabled
+                && outcome.ok
+                && !matches!(outcome.control, Some(tools::ToolControl::Rejected { .. }))
+            {
+                for target in &outcome.discovery_targets {
+                    match target {
+                        DiscoveryTarget::Local(path) => local_targets.push(path.clone()),
+                        other => logical_targets.push(other.clone()),
+                    }
+                }
+            }
+        }
+    }
+    let mut discovered = Vec::new();
+    for target in &local_targets {
+        discovered.extend(ctx.bridge.discover_agents_md(target));
+    }
+    if ctx.agents_md_enabled
+        && !logical_targets.is_empty()
+        && !force_cancel
+        && !cancel.is_cancelled()
+    {
+        if let (Some(discovery), Some(workspace)) = (&ctx.discovery_files, &ctx.workspace) {
+            let lifetime = ctx.extensions.lifetime_token();
+            let probe_cancel = cancel.child_token();
+            let git_root = ctx
+                .bridge
+                .agents_md_git_root()
+                .or_else(|| ctx.extensions.discovery_roots().git_root);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = lifetime.cancelled() => {}
+                _ = async {
+                    let mut start_dirs = Vec::new();
+                    for target in &logical_targets {
+                        let dir = match target {
+                            DiscoveryTarget::LogicalDir(path) => {
+                                protocol::workspace::normalize_lexically(path)
+                            }
+                            DiscoveryTarget::LogicalParent(path) => {
+                                let norm = protocol::workspace::normalize_lexically(path);
+                                norm.parent()
+                                    .map(std::path::Path::to_path_buf)
+                                    .unwrap_or(norm)
+                            }
+                            DiscoveryTarget::LogicalGrep(path) => {
+                                let Some(dir) = resolve_logical_grep_start_dir(
+                                    discovery,
+                                    workspace,
+                                    path,
+                                    &probe_cancel,
+                                )
+                                .await
+                                else {
+                                    continue;
+                                };
+                                dir
+                            }
+                            DiscoveryTarget::Local(_) => continue,
+                        };
+                        if !start_dirs.contains(&dir) {
+                            start_dirs.push(dir);
+                        }
+                    }
+
+                    let mut initial_reserved = Vec::new();
+                    for dir in &start_dirs {
+                        for pending in ctx
+                            .bridge
+                            .pending_unchecked_logical_dirs(dir, workspace.roots())
+                        {
+                            if !initial_reserved.contains(&pending) {
+                                initial_reserved.push(pending);
+                            }
+                        }
+                    }
+                    let attempted: std::collections::HashSet<std::path::PathBuf> =
+                        initial_reserved.iter().cloned().collect();
+                    if !initial_reserved.is_empty() {
+                        probe_logical_dirs(
+                            ctx,
+                            discovery,
+                            workspace,
+                            git_root.as_deref(),
+                            &probe_cancel,
+                            initial_reserved,
+                            &mut discovered,
+                        )
+                        .await;
+                    }
+                    // Re-check once for dirs that were in-flight in a concurrent branch and released
+                    // via transient error without entering `checked_dirs`, skipping dirs this batch
+                    // already attempted.
+                    let mut followup_reserved = Vec::new();
+                    let mut skipped_attempted = Vec::new();
+                    for dir in &start_dirs {
+                        for pending in ctx
+                            .bridge
+                            .pending_unchecked_logical_dirs(dir, workspace.roots())
+                        {
+                            if attempted.contains(&pending) {
+                                if !skipped_attempted.contains(&pending) {
+                                    skipped_attempted.push(pending);
+                                }
+                            } else if !followup_reserved.contains(&pending) {
+                                followup_reserved.push(pending);
+                            }
+                        }
+                    }
+                    if !skipped_attempted.is_empty() {
+                        ctx.bridge
+                            .release_in_flight_logical_dirs(&skipped_attempted);
+                    }
+                    if !followup_reserved.is_empty() {
+                        probe_logical_dirs(
+                            ctx,
+                            discovery,
+                            workspace,
+                            git_root.as_deref(),
+                            &probe_cancel,
+                            followup_reserved,
+                            &mut discovered,
+                        )
+                        .await;
+                    }
+                } => {}
             }
         }
     }
@@ -4584,6 +5026,9 @@ pub(crate) fn guarded_context(
     if let Some(workspace) = &ctx.workspace {
         context = context.with_workspace(workspace.clone());
     }
+    if let Some(home) = ctx.extensions.discovery_roots().home {
+        context = context.with_home_dir(Some(home));
+    }
     if let Some(ledger) = &ctx.changes {
         context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
     }
@@ -4651,16 +5096,8 @@ async fn restore_agents_md_history(ctx: &TurnCtx) {
     }
     match ctx.chat.items().await {
         Ok(items) => {
-            let mut paths = Vec::new();
-            for item in &items {
-                let ConversationItem::SystemReminder(reminder) = item else {
-                    continue;
-                };
-                let Some(found) = parse_agents_md_discovery_reminder(&reminder.content) else {
-                    continue;
-                };
-                paths.extend(found);
-            }
+            let (_startup_set, paths) =
+                super::compact::collect_validated_agents_md_paths(ctx, &items, false).await;
             if paths.is_empty() {
                 ctx.bridge.mark_agents_md_history_restored();
             } else {
@@ -4675,12 +5112,41 @@ fn discovery_targets(
     ctx: &TurnCtx,
     name: &str,
     accesses: &[ToolAccess],
-) -> Vec<std::path::PathBuf> {
+    is_logical: bool,
+) -> Vec<DiscoveryTarget> {
     let mut paths = Vec::new();
+    let to_logical = |raw: &std::path::Path| {
+        if raw.is_absolute() {
+            protocol::workspace::normalize_lexically(raw)
+        } else {
+            protocol::workspace::normalize_lexically(&ctx.cwd.join(raw))
+        }
+    };
+    let push_path = |out: &mut Vec<DiscoveryTarget>, path: std::path::PathBuf| {
+        if is_logical {
+            let logical = to_logical(&path);
+            let target = match name {
+                "list_dir" | "bash" => DiscoveryTarget::LogicalDir(logical),
+                "grep" => DiscoveryTarget::LogicalGrep(logical),
+                _ => DiscoveryTarget::LogicalParent(logical),
+            };
+            out.push(target);
+        } else {
+            out.push(DiscoveryTarget::Local(path));
+        }
+    };
     for access in accesses {
         match access {
-            ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => paths.push(path.clone()),
-            ToolAccess::Read(None) => paths.push(ctx.cwd.clone()),
+            ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => {
+                push_path(&mut paths, path.clone())
+            }
+            ToolAccess::Read(None) => {
+                if is_logical {
+                    paths.push(DiscoveryTarget::LogicalDir(to_logical(&ctx.cwd)));
+                } else {
+                    paths.push(DiscoveryTarget::Local(ctx.cwd.clone()));
+                }
+            }
             ToolAccess::Bash(_) | ToolAccess::Mcp { .. } => {}
         }
     }
@@ -4693,7 +5159,7 @@ fn discovery_targets(
             .map(|state| state.cwd.clone())
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| ctx.cwd.clone());
-        paths.push(shell_cwd);
+        push_path(&mut paths, shell_cwd);
     }
     paths
 }
@@ -4780,6 +5246,11 @@ fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    fn host_env_lock() -> &'static tokio::sync::RwLock<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn completed_future_keeps_paid_slot_until_box_is_dropped() {
         use std::sync::atomic::Ordering;
@@ -6274,6 +6745,12 @@ pub(super) mod tests {
             auto_title_enabled: false,
             aux_model: TurnCtx::idle_aux_model(),
             effort_auto: TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         (ctx, chat, rx)
     }
@@ -7687,6 +8164,36 @@ pub(super) mod tests {
             );
         }
 
+        // 8. $HOME and ~/ paths share the exact same path lock identity.
+        let home = std::path::Path::new("/tmp/tandrio-lock-home-test");
+        let write_home_key = super::mutation_lock_key_with_home(
+            &edit_file,
+            cwd,
+            Some(home),
+            &serde_json::json!({"file_path": "$HOME/same.txt"}),
+            true,
+        );
+        let read_tilde_key = super::mutation_lock_key_with_home(
+            &read_file,
+            cwd,
+            Some(home),
+            &serde_json::json!({"target_file": "~/same.txt"}),
+            true,
+        );
+        let expected_path = home.join("same.txt").to_string_lossy().into_owned();
+        assert_eq!(
+            write_home_key,
+            super::MutationLockKey::WritePath(expected_path.clone())
+        );
+        assert_eq!(
+            read_tilde_key,
+            super::MutationLockKey::SharedPath(expected_path.clone())
+        );
+        assert!(tools::file_paths_overlap(
+            std::path::Path::new(&expected_path),
+            std::path::Path::new(&expected_path)
+        ));
+
         // Iterate ToolBridge::mvp().tool_definitions() PLUS explicit companion list
         // asserting all hit explicit expected classifications rather than _ => Exclusive
         let mvp_defs = ToolBridge::mvp().tool_definitions();
@@ -8523,6 +9030,10 @@ pub(super) mod tests {
             true
         }
 
+        fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+            tools::ReadonlyEnvPolicy::InheritsHostProcess
+        }
+
         async fn spawn(
             &self,
             spec: tools::CommandSpec,
@@ -8783,6 +9294,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn readonly_bash_calls_execute_in_parallel_and_with_read_file() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -8800,6 +9312,8 @@ pub(super) mod tests {
             true,
         )
         .await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
 
         let batch_handle = tokio::spawn({
             let ctx = ctx.clone();
@@ -9498,6 +10012,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn persisted_unsafe_shell_exports_downgrade_readonly_bash_to_exclusive() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -9568,7 +10083,7 @@ pub(super) mod tests {
         {
             let state_lock = ctx.bridge.shell_state();
             let mut state = state_lock.lock().unwrap();
-            state.exports.clear();
+            state.exports = "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
             state.cwd = external_repo;
         }
         assert_eq!(
@@ -9937,6 +10452,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn lock_wait_rechecks_git_config_and_upgrades_to_exclusive() {
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -9951,6 +10467,8 @@ pub(super) mod tests {
         let (ctx, _chat, _event_rx) =
             turn_ctx_with_backends(cwd.clone(), permission, None, backend, lock.clone(), true)
                 .await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
 
         let tools_snap = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);
@@ -10130,6 +10648,8 @@ pub(super) mod tests {
             true,
         )
         .await;
+        ctx.bridge.shell_state().lock().unwrap().exports =
+            "export PATH='/usr/bin:/bin:/usr/local/bin'\n".to_string();
 
         let tools_snap = ctx.bridge.snapshot();
         let reads = super::committed_reads(&ctx);
@@ -10381,5 +10901,711 @@ pub(super) mod tests {
             ),
             super::LiveAutoCheck::ExplicitDenied(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn readonly_env_policy_gates_shared_read_for_untrusted_clean_isolated_and_host_process() {
+        struct EnvVarGuard(&'static str, Option<std::ffi::OsString>);
+        impl EnvVarGuard {
+            fn set(key: &'static str, value: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self(key, prev)
+            }
+        }
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(prev) => std::env::set_var(self.0, prev),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        struct PolicyBackend(tools::ReadonlyEnvPolicy);
+        #[async_trait]
+        impl tools::CommandBackend for PolicyBackend {
+            fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+                self.0
+            }
+            async fn spawn(
+                &self,
+                _spec: tools::CommandSpec,
+                _cancel: CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                Err(tools::BackendError::unsupported("unused"))
+            }
+        }
+
+        let _lock = host_env_lock().write().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let perm: Arc<dyn PermissionHandle> = Arc::new(AtomicPermission::allow_all());
+        let args = serde_json::json!({"command": "echo hi"});
+
+        // 1. Untrusted (ClientTerminalBackend): always Exclusive even when host env is clean.
+        {
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd.clone(),
+                Arc::clone(&perm),
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::Untrusted)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+            let got = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.0, super::MutationLockKey::Exclusive);
+        }
+
+        // 2. CleanIsolated (RemoteHelperBackend): ignores host BASH_ENV, but rejects same-value GIT_CONFIG_GLOBAL in remote exports.
+        {
+            let _host_bash_env = EnvVarGuard::set("BASH_ENV", "/tmp/host-bash-env");
+            let _host_git_cfg = EnvVarGuard::set("GIT_CONFIG_GLOBAL", "/etc/shared-gitconfig");
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd.clone(),
+                Arc::clone(&perm),
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::CleanIsolated)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+
+            // Clean remote exports -> SharedRead even though host BASH_ENV is set.
+            let got_clean = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got_clean.0, super::MutationLockKey::SharedRead);
+
+            // Remote export sets GIT_CONFIG_GLOBAL to the exact same value as host -> still Exclusive!
+            {
+                let state_lock = ctx.bridge.shell_state();
+                let mut st = state_lock.lock().unwrap();
+                st.exports = "export GIT_CONFIG_GLOBAL='/etc/shared-gitconfig'\n".into();
+            }
+            let got_git_cfg = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got_git_cfg.0, super::MutationLockKey::Exclusive);
+        }
+
+        // 3. InheritsHostProcess: host BASH_ENV forces Exclusive.
+        {
+            let _host_bash_env = EnvVarGuard::set("BASH_ENV", "/tmp/host-bash-env");
+            let (ctx, _, _) = turn_ctx_with_backends(
+                cwd,
+                perm,
+                None,
+                Arc::new(PolicyBackend(tools::ReadonlyEnvPolicy::InheritsHostProcess)),
+                tools::FileOpLock::new(),
+                false,
+            )
+            .await;
+            let got = super::classify_builtin_bash_lock_key(
+                &ctx,
+                &args,
+                false,
+                super::AheadMutation::None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.0, super::MutationLockKey::Exclusive);
+        }
+    }
+
+    #[test]
+    fn agent_builder_and_bash_tool_surface_follow_backend_shell_capability() {
+        struct CapBackend(tools::BackendShell);
+        #[async_trait]
+        impl tools::CommandBackend for CapBackend {
+            fn shell_capability(&self) -> tools::BackendShell {
+                self.0.clone()
+            }
+            async fn spawn(
+                &self,
+                _spec: tools::CommandSpec,
+                _cancel: CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                Err(tools::BackendError::unsupported("unused"))
+            }
+        }
+
+        for (cap, expected_tool_word, expected_env_word) in [
+            (
+                tools::BackendShell::Bash {
+                    program: "bash".into(),
+                },
+                "via bash",
+                "<shell>bash</shell>",
+            ),
+            (
+                tools::BackendShell::PosixSh {
+                    program: "/bin/sh".into(),
+                },
+                "POSIX /bin/sh",
+                "<shell>/bin/sh</shell>",
+            ),
+            (
+                tools::BackendShell::Unknown,
+                "host shell",
+                "<shell>unknown</shell>",
+            ),
+        ] {
+            let bridge = Arc::new(ToolBridge::mvp_with(
+                None,
+                Arc::new(CapBackend(cap.clone())),
+                tools::FileOpLock::new(),
+            ));
+            let bash_def = bridge
+                .tool_definitions()
+                .into_iter()
+                .find(|d| d.name == "bash")
+                .expect("bash definition");
+            assert!(
+                bash_def.description.contains(expected_tool_word),
+                "unexpected bash description for {cap:?}: {}",
+                bash_def.description
+            );
+            let built = agent::AgentBuilder::new(
+                PathBuf::from("/workspace"),
+                agent::AgentDefinition::builtin(),
+            )
+            .tools(Arc::clone(&bridge))
+            .build();
+            assert!(
+                built.environment_context.contains(expected_env_word),
+                "unexpected environment context shell line for {cap:?}: {}",
+                built.environment_context
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_tool_output_with_hint_respects_skill_64k_and_bash_16k_caps() {
+        let skill_ok = format!(
+            "<loaded_skill name=\"big\" source=\"cwd\" base_directory=\".agents/skills/big\">\n{}\n</loaded_skill>",
+            "a".repeat(40_000)
+        );
+        let exec_ok = super::ExecutedCall::from_result(
+            "load_skill",
+            ToolRunResult::new(true, skill_ok.clone(), "loaded"),
+            &ToolOrigin::SkillLoader,
+            &serde_json::json!({"name": "big"}),
+        );
+        assert!(!exec_ok.content_truncated);
+        assert_eq!(exec_ok.content, skill_ok);
+
+        let skill_over = format!(
+            "<loaded_skill name=\"big\" source=\"cwd\" base_directory=\".agents/skills/big\">\n{}\n</loaded_skill>",
+            "b".repeat(80_000)
+        );
+        let exec_over = super::ExecutedCall::from_result(
+            "load_skill",
+            ToolRunResult::new(true, skill_over, "loaded"),
+            &ToolOrigin::SkillLoader,
+            &serde_json::json!({"name": "big"}),
+        );
+        assert!(exec_over.content_truncated);
+        assert!(exec_over.content.len() <= 64 * 1024);
+        assert!(exec_over
+            .content
+            .contains("base_directory=\".agents/skills/big\""));
+        assert!(exec_over.content.contains("read_file"));
+
+        let bash_over = "c".repeat(30_000);
+        let exec_bash = super::ExecutedCall::from_result(
+            "bash",
+            ToolRunResult::new(true, bash_over, "bash"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({"command": "cat big"}),
+        );
+        assert!(exec_bash.content_truncated);
+        assert!(exec_bash.content.len() <= super::MAX_DISPLAY_BYTES);
+        assert!(exec_bash.content.contains("narrower path"));
+    }
+
+    #[tokio::test]
+    async fn resolve_logical_grep_start_dir_handles_dir_file_timeout_and_cancel() {
+        enum Mode {
+            Dir,
+            File,
+            SlowResolve,
+        }
+        struct MockGrepDiscovery(Mode);
+        #[async_trait]
+        impl tools::FileBackend for MockGrepDiscovery {
+            fn authority(&self) -> String {
+                "remote-test".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                if op.cancel.is_cancelled() {
+                    return Err(tools::BackendError::cancelled());
+                }
+                if matches!(self.0, Mode::SlowResolve) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                Err(tools::BackendError::unsupported("read"))
+            }
+            async fn list_dir(
+                &self,
+                path: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                match self.0 {
+                    Mode::Dir => Ok(vec![tools::DirectoryEntry {
+                        path: path.logical_path.join("a.rs"),
+                        kind: tools::DirectoryEntryKind::File,
+                    }]),
+                    Mode::File => Err(tools::BackendError::io("ENOTDIR")),
+                    Mode::SlowResolve => Ok(vec![]),
+                }
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let ws =
+            protocol::WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/ws"), vec![])
+                .unwrap();
+        let target = PathBuf::from("/remote/ws/sub/item");
+        let dir_backend: Arc<dyn tools::FileBackend> = Arc::new(MockGrepDiscovery(Mode::Dir));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &dir_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            Some(target.clone())
+        );
+
+        let file_backend: Arc<dyn tools::FileBackend> = Arc::new(MockGrepDiscovery(Mode::File));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &file_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            Some(PathBuf::from("/remote/ws/sub"))
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(&dir_backend, &ws, &target, &cancelled).await,
+            None
+        );
+
+        tokio::time::pause();
+        let slow_backend: Arc<dyn tools::FileBackend> =
+            Arc::new(MockGrepDiscovery(Mode::SlowResolve));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &slow_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_targets_maps_unpathed_logical_grep_to_cwd_and_persist_slots_avoids_retry_or_leak(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientListBackend {
+            read_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl tools::FileBackend for TransientListBackend {
+            fn authority(&self) -> String {
+                "remote-test".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                Err(tools::BackendError::io("transient read"))
+            }
+            async fn list_dir(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                Err(tools::BackendError::io("transient list"))
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = PathBuf::from("/remote/ws");
+        let sub_dir = ws_root.join("sub");
+        let ws =
+            protocol::WorkspaceIdentity::new("remote".into(), ws_root.clone(), vec![]).unwrap();
+        let backend = Arc::new(TransientListBackend {
+            read_calls: AtomicUsize::new(0),
+        });
+        let (mut ctx, _, _) = turn_ctx_with_backends(
+            tmp.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        ctx.bridge
+            .seed_agents_md(Vec::new(), Some(ws_root.clone()), vec![ws_root], None);
+        ctx.cwd = sub_dir.clone();
+        ctx.workspace = Some(ws.clone());
+        ctx.discovery_files = Some(Arc::clone(&backend) as Arc<dyn tools::FileBackend>);
+        ctx.agents_md_enabled = true;
+
+        let targets =
+            super::discovery_targets(&ctx, "grep", &[tools::ToolAccess::Read(None)], true);
+        assert!(
+            matches!(targets.as_slice(), [super::DiscoveryTarget::LogicalDir(p)] if p == &sub_dir),
+            "expected single LogicalDir({sub_dir:?}), got non-matching targets"
+        );
+
+        let mut exec = super::ExecutedCall::from_result(
+            "list_dir",
+            ToolRunResult::new(true, "ok", "ok"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({}),
+        );
+        exec.discovery_targets = targets;
+        let slot = super::Slot {
+            lock_key: super::MutationLockKey::SharedRead,
+            applied: false,
+            selected_call_matches: true,
+            bridged: false,
+            id: "s1".into(),
+            display_id: "s1".into(),
+            binding: None,
+            batch_seq: None,
+            name: "list_dir".into(),
+            origin: Some(ToolOrigin::Builtin),
+            args: serde_json::json!({}),
+            outcome: Some(exec),
+            handle: None,
+            lock_releaser: None,
+            mutating: false,
+            finished: true,
+        };
+        super::persist_slots(vec![slot], &ctx, &CancellationToken::new(), false, false).await;
+
+        assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctx.bridge
+                .pending_unchecked_logical_dirs(&sub_dir, ws.roots()),
+            vec![sub_dir]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_logical_grep_start_dir_and_persist_slots_preempt_on_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HangingBackend {
+            read_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl tools::FileBackend for HangingBackend {
+            fn authority(&self) -> String {
+                "remote-test".into()
+            }
+            async fn resolve(
+                &self,
+                _: &std::path::Path,
+                _: tools::FileIntent,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn list_dir(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let ws_root = PathBuf::from("/remote/ws");
+        let target = ws_root.join("sub");
+        let ws =
+            protocol::WorkspaceIdentity::new("remote".into(), ws_root.clone(), vec![]).unwrap();
+        let backend = Arc::new(HangingBackend {
+            read_calls: AtomicUsize::new(0),
+        });
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            super::resolve_logical_grep_start_dir(
+                &(Arc::clone(&backend) as Arc<dyn tools::FileBackend>),
+                &ws,
+                &target,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("resolve_logical_grep_start_dir must preempt cleanly on cancel");
+        assert_eq!(res, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ctx, _, _) = turn_ctx_with_backends(
+            tmp.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        ctx.bridge
+            .seed_agents_md(Vec::new(), Some(ws_root.clone()), vec![ws_root], None);
+        ctx.cwd = target.clone();
+        ctx.workspace = Some(ws);
+        ctx.discovery_files = Some(Arc::clone(&backend) as Arc<dyn tools::FileBackend>);
+        ctx.agents_md_enabled = true;
+
+        let mut exec = super::ExecutedCall::from_result(
+            "list_dir",
+            ToolRunResult::new(true, "ok", "ok"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({}),
+        );
+        exec.discovery_targets = vec![super::DiscoveryTarget::LogicalDir(target)];
+        let slot = super::Slot {
+            lock_key: super::MutationLockKey::SharedRead,
+            applied: false,
+            selected_call_matches: true,
+            bridged: false,
+            id: "s1".into(),
+            display_id: "s1".into(),
+            binding: None,
+            batch_seq: None,
+            name: "list_dir".into(),
+            origin: Some(ToolOrigin::Builtin),
+            args: serde_json::json!({}),
+            outcome: Some(exec),
+            handle: None,
+            lock_releaser: None,
+            mutating: false,
+            finished: true,
+        };
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        super::persist_slots(vec![slot], &ctx, &pre_cancelled, false, false).await;
+        assert_eq!(backend.read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn local_acp_client_files_override_keeps_local_agents_md_discovery_targets() {
+        struct ClientOverrideBackend;
+        #[async_trait]
+        impl tools::FileBackend for ClientOverrideBackend {
+            fn authority(&self) -> String {
+                "acp-client".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "local".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                Ok(tools::TextSnapshot::Missing)
+            }
+            async fn list_dir(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                Err(tools::BackendError::not_found("missing"))
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().to_path_buf();
+        let sub_file = ws_root.join("pkg/lib.rs");
+        let ws = protocol::WorkspaceIdentity::new("local".into(), ws_root.clone(), vec![]).unwrap();
+        let (mut ctx, _, _) = turn_ctx_with_backends(
+            ws_root.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(Arc::new(ClientOverrideBackend)),
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        ctx.workspace = Some(ws);
+        ctx.discovery_files = None;
+        ctx.agents_md_enabled = true;
+
+        let is_logical = super::super::compact::uses_remote_agents_paths(&ctx);
+        assert!(
+            !is_logical,
+            "local ACP with native discovery must use local mode"
+        );
+        let targets = super::discovery_targets(
+            &ctx,
+            "read_file",
+            &[tools::ToolAccess::Read(Some(sub_file))],
+            is_logical,
+        );
+        assert!(
+            matches!(targets.as_slice(), [super::DiscoveryTarget::Local(p)] if p.ends_with("pkg/lib.rs")),
+            "expected DiscoveryTarget::Local for local ACP FS override"
+        );
     }
 }

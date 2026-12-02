@@ -38,6 +38,7 @@ pub trait SessionView: Send {
         let _ = show;
     }
     fn set_cancelling(&mut self);
+    fn clear_cancelling(&mut self) {}
     fn set_queue(&mut self, queue: &PromptQueueView);
     fn set_model(&mut self, model: &str);
     /// Status-bar model and active thinking level.

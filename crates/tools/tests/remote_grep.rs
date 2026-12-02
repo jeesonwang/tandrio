@@ -1109,3 +1109,96 @@ async fn remote_directory_path_budget_is_checked_before_ignore_file_reads() {
         reads.len()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_grep_missing_anchor_uses_lexical_display_path_without_following_host_symlinks() {
+    struct MissingAnchorBackend {
+        entry_path: PathBuf,
+    }
+
+    #[async_trait]
+    impl FileBackend for MissingAnchorBackend {
+        fn authority(&self) -> String {
+            "remote-host".to_string()
+        }
+        async fn resolve(
+            &self,
+            path: &Path,
+            _: FileIntent,
+            _: &BackendOperationContext,
+        ) -> BackendResult<PathIdentity> {
+            Ok(PathIdentity {
+                authority: self.authority(),
+                namespace: "remote-host".into(),
+                logical_path: path.to_path_buf(),
+                verified: "v1".into(),
+            })
+        }
+        async fn list_dir(
+            &self,
+            _: &PathIdentity,
+            _: &BackendOperationContext,
+        ) -> BackendResult<Vec<DirectoryEntry>> {
+            Ok(vec![DirectoryEntry {
+                path: self.entry_path.clone(),
+                kind: DirectoryEntryKind::File,
+            }])
+        }
+        async fn read_text(
+            &self,
+            _: &PathIdentity,
+            _: &BackendOperationContext,
+        ) -> BackendResult<TextSnapshot> {
+            Ok(TextSnapshot::Missing)
+        }
+        async fn write_text(
+            &self,
+            _: &PathIdentity,
+            _: &str,
+            _: WritePrecondition,
+            _: &BackendOperationContext,
+        ) -> BackendResult<WriteReceipt> {
+            Err(BackendError::unsupported("write"))
+        }
+        async fn read_binary(
+            &self,
+            _: &PathIdentity,
+            _: &BackendOperationContext,
+        ) -> BackendResult<Vec<u8>> {
+            Err(BackendError::unsupported("bin"))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    let link = tmp.path().join("link");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("note.txt"), "needle\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let workspace =
+        tools::WorkspaceIdentity::new("remote-host".into(), link.clone(), vec![real.clone()])
+            .unwrap();
+    let ctx = ToolContext::new(link.clone(), CancellationToken::new())
+        .with_files(Arc::new(MissingAnchorBackend {
+            entry_path: real.join("note.txt"),
+        }))
+        .with_workspace(workspace);
+    let actual = GrepTool
+        .run(
+            &ctx,
+            args(serde_json::json!({
+                "pattern": "needle",
+                "path": real.to_string_lossy().to_string()
+            })),
+        )
+        .await;
+    assert!(!actual.ok);
+    assert!(
+        actual.prompt_text.contains("/real/note.txt")
+            && !actual.prompt_text.contains("failed to read note.txt"),
+        "expected lexical /real/note.txt without symlink alias collapse, got: {}",
+        actual.prompt_text
+    );
+}

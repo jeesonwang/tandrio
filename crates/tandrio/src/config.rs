@@ -523,12 +523,18 @@ struct SubagentRoleFileConfig {
     description: String,
     #[serde(default)]
     instructions: String,
+    #[serde(alias = "tools")]
     allowed_tools: Option<Vec<String>>,
+    disallowed_tools: Option<Vec<String>>,
+    #[serde(alias = "model")]
     default_model: Option<String>,
+    #[serde(alias = "reasoning_effort")]
     default_reasoning_effort: Option<String>,
     #[serde(default)]
     can_delegate: bool,
     can_background_bash: Option<bool>,
+    max_turns: Option<u32>,
+    prompt_mode: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -3231,13 +3237,34 @@ fn parse_subagents_config(
                 )));
             }
         }
-        if let Some(ref tools) = role_cfg.allowed_tools {
-            if tools.iter().any(|tool| tool.trim().is_empty()) {
-                return Err(ConfigError::BadSubagentConfig(format!(
-                    "role '{key}' contains an empty tool name in allowed_tools"
-                )));
+        let allowed_tools = match role_cfg.allowed_tools {
+            Some(tools) => {
+                let mut normalized = Vec::with_capacity(tools.len());
+                for tool in tools {
+                    normalized.push(agent::normalize_role_tool_name(&tool).map_err(|_| {
+                        ConfigError::BadSubagentConfig(format!(
+                            "role '{key}' contains an empty tool name in allowed_tools"
+                        ))
+                    })?);
+                }
+                Some(normalized)
             }
-        }
+            None => None,
+        };
+        let disallowed_tools = match role_cfg.disallowed_tools {
+            Some(tools) => {
+                let mut normalized = BTreeSet::new();
+                for tool in tools {
+                    normalized.insert(agent::normalize_role_tool_name(&tool).map_err(|_| {
+                        ConfigError::BadSubagentConfig(format!(
+                            "role '{key}' contains an empty tool name in disallowed_tools"
+                        ))
+                    })?);
+                }
+                normalized
+            }
+            None => BTreeSet::new(),
+        };
         let default_reasoning_effort = match role_cfg.default_reasoning_effort {
             Some(raw_level) => {
                 let trimmed = raw_level.trim();
@@ -3250,21 +3277,44 @@ fn parse_subagents_config(
             }
             None => None,
         };
+        let prompt_mode = match role_cfg.prompt_mode {
+            Some(raw_mode) => {
+                let trimmed = raw_mode.trim().to_ascii_lowercase();
+                match trimmed.as_str() {
+                    "extend" => Some(agent::PromptMode::Extend),
+                    "full" => Some(agent::PromptMode::Full),
+                    _ => {
+                        return Err(ConfigError::BadSubagentConfig(format!(
+                            "role '{key}' has invalid prompt_mode '{raw_mode}'"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
         let can_background_bash = role_cfg.can_background_bash.unwrap_or_else(|| {
-            role_cfg
-                .allowed_tools
-                .as_ref()
-                .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
+            !disallowed_tools.contains("bash")
+                && allowed_tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
         });
+        let default_model = match role_cfg.default_model.as_deref() {
+            Some(raw) => agent::validate_role_model(raw)
+                .map_err(|err| ConfigError::BadSubagentConfig(format!("role '{key}': {err}")))?,
+            None => None,
+        };
         let role = AgentRole {
             name: key,
-            description: role_cfg.description,
+            description: agent::sanitize_role_description(&role_cfg.description),
             instructions: role_cfg.instructions,
-            allowed_tools: role_cfg.allowed_tools,
-            default_model: nonempty(role_cfg.default_model.as_deref()),
+            allowed_tools,
+            disallowed_tools,
+            default_model,
             default_reasoning_effort,
             can_delegate: role_cfg.can_delegate,
             can_background_bash,
+            max_turns: role_cfg.max_turns,
+            prompt_mode,
         };
         role_catalog
             .register(role)
@@ -3361,7 +3411,10 @@ pub(crate) fn session_policy_for_workspace(
     })
 }
 
-pub(crate) fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+pub(crate) fn resolve_writable_roots(
+    cwd: &Path,
+    roots: &[PathBuf],
+) -> Result<Vec<PathBuf>, ConfigError> {
     let cwd = canonicalize_nearest_existing(cwd)
         .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
     roots
@@ -4591,7 +4644,11 @@ id = "gpt-5"
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[[providers]]\nid = \"openai\"\napi_key = \"secret\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "[[providers]]\nid = \"openai\"\napi_key = \"secret\"\n",
+        )
+        .unwrap();
         write_top_level_string(&path, "theme", "terminal").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("theme = \"terminal\""));

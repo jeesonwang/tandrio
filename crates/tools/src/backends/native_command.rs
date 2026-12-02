@@ -152,6 +152,14 @@ impl CommandBackend for NativeCommandBackend {
         true
     }
 
+    fn shell_capability(&self) -> super::BackendShell {
+        crate::shell_state::resolve_posix_shell().clone()
+    }
+
+    fn readonly_env_policy(&self) -> super::ReadonlyEnvPolicy {
+        super::ReadonlyEnvPolicy::InheritsHostProcess
+    }
+
     async fn spawn(
         &self,
         spec: CommandSpec,
@@ -172,7 +180,7 @@ impl CommandBackend for NativeCommandBackend {
             Some(dump) => append_shell_state_capture(&spec.command, dump.path()),
             None => spec.command.clone(),
         };
-        let mut child = spawn_shell(&command, &spec.cwd, &spec.env)
+        let mut child = spawn_shell(&command, &spec.cwd, &spec.env, spec.clean_readonly_env)
             .map_err(|err| BackendError::io(err.to_string()))?;
         let Some(pid) = child.id() else {
             return Err(BackendError::io("no pid"));
@@ -284,9 +292,11 @@ fn spawn_shell(
     command: &str,
     cwd: &Path,
     env: &BTreeMap<OsString, OsString>,
+    clean_readonly_env: bool,
 ) -> std::io::Result<Child> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-lc")
+    let shell = crate::shell_state::resolve_posix_shell();
+    let mut cmd = Command::new(shell.binary_path());
+    cmd.arg("-c")
         .arg(command)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -296,6 +306,9 @@ fn spawn_shell(
         .kill_on_drop(true);
     for (key, value) in env {
         cmd.env(key, value);
+    }
+    if clean_readonly_env {
+        cmd.env_remove("BASH_ENV").env_remove("ENV");
     }
     cmd.spawn()
 }

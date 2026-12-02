@@ -296,31 +296,33 @@ impl WorkspaceServer {
                     .map_err(backend_error)?;
                 json!({"bytes":base64::engine::general_purpose::STANDARD.encode(bytes)})
             }
-            DIRECTORY => {
-                let entries = files
-                    .list_dir(&identity, &op)
-                    .await
-                    .map_err(backend_error)?;
-                // Cap wire expansion too; path lengths can exceed the entry count budget.
-                let mut used = 32usize;
-                let mut result = Vec::new();
-                for entry in entries {
-                    let path = entry.path.to_str().ok_or_else(invalid)?;
-                    used = used
-                        .checked_add(path.len().saturating_mul(6).saturating_add(64))
-                        .ok_or_else(limited)?;
-                    if used > self.max_result_bytes {
-                        return Err(limited());
+            DIRECTORY => match files.list_dir(&identity, &op).await {
+                Ok(entries) => {
+                    // Cap wire expansion too; path lengths can exceed the entry count budget.
+                    let mut used = 32usize;
+                    let mut result = Vec::new();
+                    for entry in entries {
+                        let path = entry.path.to_str().ok_or_else(invalid)?;
+                        used = used
+                            .checked_add(path.len().saturating_mul(6).saturating_add(64))
+                            .ok_or_else(limited)?;
+                        if used > self.max_result_bytes {
+                            return Err(limited());
+                        }
+                        let kind = match entry.kind {
+                            DirectoryEntryKind::File => "file",
+                            DirectoryEntryKind::Directory => "directory",
+                            DirectoryEntryKind::Symlink => "symlink",
+                        };
+                        result.push(json!({"path":path,"kind":kind}));
                     }
-                    let kind = match entry.kind {
-                        DirectoryEntryKind::File => "file",
-                        DirectoryEntryKind::Directory => "directory",
-                        DirectoryEntryKind::Symlink => "symlink",
-                    };
-                    result.push(json!({"path":path,"kind":kind}));
+                    json!({"entries":result})
                 }
-                json!({"entries":result})
-            }
+                Err(error) if error.kind() == BackendErrorKind::NotFound => {
+                    json!({"missing": true})
+                }
+                Err(error) => return Err(backend_error(error)),
+            },
             WRITE => {
                 let text = params.text.as_deref().ok_or_else(invalid)?;
                 let receipt = files

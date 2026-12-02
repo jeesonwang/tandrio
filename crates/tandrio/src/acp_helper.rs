@@ -1252,7 +1252,7 @@ async fn run_manifest_with(
         cmd.current_dir(&manifest.cwd);
     }
     for (key, value) in &manifest.env {
-        if key.starts_with("TANDRIO_") {
+        if key.starts_with("TANDRIO_") || tools::is_unsafe_startup_env_key(key) {
             continue;
         }
         cmd.env(key, value);
@@ -1319,17 +1319,22 @@ async fn run_manifest_with(
     };
     let _ = stdout_task.await;
     let _ = stderr_task.await;
+    let mut state_captured = false;
     if let Ok(bytes) = fs::read(&dump) {
         let mut captured = tools::ShellState::new(manifest.shell_cwd.clone());
         if captured.apply_dump(&bytes) {
             let snap = captured.snapshot();
-            let _ = write_json_0600(
+            if write_json_0600(
                 &dir.join("state.json"),
                 &StateWire {
                     cwd: snap.cwd,
                     exports: snap.exports,
                 },
-            );
+            )
+            .is_ok()
+            {
+                state_captured = true;
+            }
         }
     }
     let _ = fs::remove_file(&script_path);
@@ -1339,6 +1344,7 @@ async fn run_manifest_with(
         code: status.code(),
         signal: status.signal(),
         timed_out,
+        state_captured,
     };
     write_json_0600(&dir.join("exit.json"), &exit)
         .map_err(|_| "helper exit status unavailable".to_string())?;

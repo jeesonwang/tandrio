@@ -72,12 +72,18 @@ impl ErasedTool for ReadMcpResourceTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "read_mcp_resource".into(),
-            description: "Read one resource from an explicit MCP server and uri.".into(),
+            description: "Read one resource from a configured MCP server by explicit server name and URI (use URIs from [resource_link ...] tool outputs or user instructions).".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string"},
-                    "uri": {"type": "string"}
+                    "server": {
+                        "type": "string",
+                        "description": "Configured MCP server name."
+                    },
+                    "uri": {
+                        "type": "string",
+                        "description": "Exact resource URI to read (for example from a prior MCP tool's [resource_link <uri>] output or user instructions)."
+                    }
                 },
                 "required": ["server", "uri"],
                 "additionalProperties": false
@@ -127,8 +133,8 @@ impl ErasedTool for ReadMcpResourceTool {
         let (Some(server), Some(uri)) = (server, uri) else {
             return ToolRunResult::new(
                 false,
-                "read_mcp_resource requires server and uri",
-                "permission denied",
+                "invalid arguments: missing required server or uri",
+                "invalid arguments",
             );
         };
         if (self.role_of)(server) != McpServerRole::ModelTools {

@@ -186,11 +186,31 @@ async fn commit_rewind(
     match history {
         RewindHistory::Original => {}
         RewindHistory::Unconfirmed => {
+            ctx.extensions.mark_skills_dirty();
+            if ctx.agents_md_enabled {
+                ctx.agents_md_dirty_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ctx.agents_md_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                ctx.bridge.on_agents_md_compaction();
+            }
             ctx.bridge.file_reads().replace(Default::default());
             ctx.bridge.reviewed_declarations().clear();
             *init = tools::FileReadInitialization::UnconfirmedRewind;
         }
         RewindHistory::Committed => {
+            ctx.extensions.mark_skills_dirty();
+            if ctx.agents_md_enabled {
+                ctx.agents_md_dirty_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ctx.agents_md_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                ctx.bridge.on_agents_md_compaction();
+                let (_startup, surviving_agents) =
+                    super::compact::collect_validated_agents_md_paths(ctx, surviving_items, false)
+                        .await;
+                ctx.bridge.restore_agents_md_reminded(surviving_agents);
+            }
             ctx.bridge.file_reads().replace(Default::default());
             ctx.bridge.reviewed_declarations().clear();
             *init = tools::FileReadInitialization::Pending;
