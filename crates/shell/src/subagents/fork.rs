@@ -578,6 +578,7 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
         .with_session_home(config.discovery_roots.home.clone())
+        .with_user_dir(config.discovery_roots.user_dir.clone())
         .tools(Arc::clone(&bridge))
         .with_capabilities(caps);
     if remote_workspace {

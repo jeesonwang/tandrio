@@ -1390,21 +1390,22 @@ pub(crate) fn validate_restored_agents_md_path(
         return false;
     }
     if remote {
+        let Some(ws) = ctx.workspace.as_ref() else {
+            return false;
+        };
         let git_root = ctx
             .bridge
             .agents_md_git_root()
             .or_else(|| roots.git_root.clone())
             .map(|p| protocol::workspace::normalize_lexically(&p));
         let in_git = git_root.as_ref().is_some_and(|root| key.starts_with(root));
-        let in_user = roots
-            .user_dir
-            .as_ref()
-            .is_some_and(|user| key.starts_with(protocol::workspace::normalize_lexically(user)));
-        let in_workspace = ctx.workspace.as_ref().is_some_and(|ws| {
-            ws.roots()
-                .iter()
-                .any(|root| key.starts_with(protocol::workspace::normalize_lexically(root)))
+        let in_user = roots.user_dir.as_ref().is_some_and(|user| {
+            protocol::workspace::normalize_lexically(&user.join(AGENTS_MD_FILENAME)) == key
         });
+        let in_workspace = ws
+            .roots()
+            .iter()
+            .any(|root| key.starts_with(protocol::workspace::normalize_lexically(root)));
         if !((in_git && in_workspace) || in_user) {
             return false;
         }
@@ -1421,7 +1422,7 @@ pub(crate) fn validate_restored_agents_md_path(
     let fallback_user = agent::tandrio_user_dir();
     let user_dir = roots.user_dir.as_deref().or(fallback_user.as_deref());
     let in_user =
-        user_dir.is_some_and(|user| key.starts_with(tools::normalize_path(user.to_path_buf())));
+        user_dir.is_some_and(|user| tools::normalize_path(user.join(AGENTS_MD_FILENAME)) == key);
     if !in_git && !in_user {
         return false;
     }
@@ -1577,17 +1578,19 @@ async fn build_compaction_agents_plan(
     let mut loaded = Vec::new();
     for path in candidates {
         let outcome = if remote {
-            if let Some(files) = ctx.discovery_files.as_ref() {
-                let mut allowed = Vec::new();
-                if let Some(ws) = &ctx.workspace {
-                    allowed.extend(
-                        ws.roots()
-                            .iter()
-                            .map(|r| protocol::workspace::normalize_lexically(r)),
-                    );
-                }
+            if let (Some(files), Some(ws)) = (ctx.discovery_files.as_ref(), ctx.workspace.as_ref())
+            {
+                let mut allowed: Vec<PathBuf> = ws
+                    .roots()
+                    .iter()
+                    .map(|r| protocol::workspace::normalize_lexically(r))
+                    .collect();
                 if let Some(u) = &roots.user_dir {
-                    allowed.push(protocol::workspace::normalize_lexically(u));
+                    let user_file =
+                        protocol::workspace::normalize_lexically(&u.join(AGENTS_MD_FILENAME));
+                    if protocol::workspace::normalize_lexically(&path) == user_file {
+                        allowed.push(protocol::workspace::normalize_lexically(u));
+                    }
                 }
                 match crate::discovery_backend::read_remote_agent_file(
                     Arc::clone(files),
@@ -5086,6 +5089,40 @@ mod tests {
             &roots,
             &HashSet::new(),
             true,
+        ));
+        assert!(!validate_restored_agents_md_path(
+            &ctx,
+            Path::new("/remote/user/AGENTS.md"),
+            &skills::DiscoveryRoots {
+                cwd: PathBuf::from("/remote/repo"),
+                user_dir: Some(PathBuf::from("/remote/user")),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            true,
+        ));
+
+        let user_dir = dir.path().join("user_cfg");
+        let sub_agents = normalized_agents_key(user_dir.join("sub/AGENTS.md"), false);
+        let exact_user_agents = normalized_agents_key(user_dir.join("AGENTS.md"), false);
+        let local_roots = skills::DiscoveryRoots {
+            cwd: dir.path().join("proj"),
+            user_dir: Some(user_dir.clone()),
+            ..Default::default()
+        };
+        assert!(!validate_restored_agents_md_path(
+            &ctx,
+            &sub_agents,
+            &local_roots,
+            &HashSet::new(),
+            false,
+        ));
+        assert!(validate_restored_agents_md_path(
+            &ctx,
+            &exact_user_agents,
+            &local_roots,
+            &HashSet::new(),
+            false,
         ));
     }
 }

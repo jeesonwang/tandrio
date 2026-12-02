@@ -2346,10 +2346,18 @@ impl SessionHandle {
     }
 
     pub fn submit_reload_resources(&self) -> SubmittedResourcesReload {
+        self.submit_reload_resources_with_local_hold(None)
+    }
+
+    pub fn submit_reload_resources_with_local_hold(
+        &self,
+        local_prompt_id: Option<String>,
+    ) -> SubmittedResourcesReload {
         let operation_id = uuid::Uuid::now_v7().to_string();
         let (tx, rx) = oneshot::channel();
         let cmd = SessionCommand::ReloadResources {
             operation_id: operation_id.clone(),
+            local_prompt_id,
             respond_to: tx,
         };
         if self.cmd_tx.send(cmd).is_err() {

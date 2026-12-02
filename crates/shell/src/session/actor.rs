@@ -6245,9 +6245,16 @@ impl SessionActor {
         }
     }
 
-    fn run_resources_reload(&mut self, respond_to: oneshot::Sender<Result<String, String>>) {
+    fn run_resources_reload(
+        &mut self,
+        local_prompt_id: Option<String>,
+        respond_to: oneshot::Sender<Result<String, String>>,
+    ) {
+        let foreign_local_hold =
+            self.local_hold.is_some() && self.local_hold.as_deref() != local_prompt_id.as_deref();
         if self.running.is_some()
             || self.holding_release.is_some()
+            || foreign_local_hold
             || self.waiting_user
             || !self.queued.is_empty()
             || self.exclusive_operation_active()
@@ -7808,8 +7815,12 @@ impl SessionActor {
                 Some(SessionCommand::SkillsReload { respond_to, .. }) => {
                     self.run_skills_reload(respond_to);
                 }
-                Some(SessionCommand::ReloadResources { respond_to, .. }) => {
-                    self.run_resources_reload(respond_to);
+                Some(SessionCommand::ReloadResources {
+                    local_prompt_id,
+                    respond_to,
+                    ..
+                }) => {
+                    self.run_resources_reload(local_prompt_id, respond_to);
                 }
                 Some(SessionCommand::SetSkillEnabled {
                     name,
@@ -10575,7 +10586,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_resources_reload_returns_busy_during_waiting_user() {
+    async fn run_resources_reload_returns_busy_during_waiting_user_and_foreign_local_hold() {
         let dir = tempfile::tempdir().unwrap();
         let jsonl = dir.path().join("reload-busy.jsonl");
         let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
@@ -10591,9 +10602,31 @@ mod tests {
 
         actor.waiting_user = true;
         let (tx1, rx1) = oneshot::channel();
-        actor.run_resources_reload(tx1);
+        actor.run_resources_reload(None, tx1);
         assert_eq!(rx1.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
         actor.waiting_user = false;
+
+        actor.local_hold = Some("other-prompt".into());
+        let (tx2, rx2) = oneshot::channel();
+        actor.run_resources_reload(None, tx2);
+        assert_eq!(rx2.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        let (tx3, rx3) = oneshot::channel();
+        actor.run_resources_reload(Some("different-prompt".into()), tx3);
+        assert_eq!(rx3.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        let (tx4, mut rx4) = oneshot::channel();
+        actor.run_resources_reload(Some("other-prompt".into()), tx4);
+        assert!(
+            actor.has_reload_in_flight(),
+            "matching local_prompt_id must admit reload instead of rejecting as busy"
+        );
+        assert!(matches!(
+            rx4.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        actor.cancel_resources_reload();
+        actor.local_hold = None;
 
         actor.shutdown_session().await;
     }

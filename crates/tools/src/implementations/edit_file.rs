@@ -4,7 +4,7 @@ use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
-use crate::paths::{format_session_display_path, resolve_session_path};
+use crate::paths::resolve_session_path;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{
     clamp_display_text, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind, ToolDisplayData,
@@ -93,7 +93,7 @@ impl Tool for EditFileTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.file_path);
-        let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &path);
+        let display_path = ctx.format_display_path(&path);
         if let Err(error) = ctx.check_write_path(&path) {
             return EditGuardError::Backend(error.into()).tool_result("");
         }

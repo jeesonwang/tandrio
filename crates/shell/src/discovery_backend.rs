@@ -226,7 +226,7 @@ pub async fn try_workspace_git_root(
             let identity = match files.resolve(&current, FileIntent::Read, &op).await {
                 Ok(identity) => identity,
                 Err(error) if error.kind() == BackendErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.user_message()),
             };
             if validate_discovery_identity(files.as_ref(), &current, &identity).is_err() {
                 return Ok(None);
@@ -234,7 +234,7 @@ pub async fn try_workspace_git_root(
             let entries = match files.list_dir(&identity, &op).await {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == BackendErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.user_message()),
             };
             let expected = current.join(".git");
             if entries
@@ -819,6 +819,29 @@ mod discovery_error_tests {
             try_workspace_git_root(err_backend, &ws, Path::new("/remote/project"), cancel,)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn try_workspace_git_root_redacts_untrusted_detail_via_user_message() {
+        let ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/project"), vec![])
+            .unwrap();
+        let canary = "SECRET_REMOTE_GIT_ROOT_CANARY";
+        let err_backend = Arc::new(FaultyBackend {
+            error: BackendError::io(canary).with_untrusted_detail(),
+            fail_list: true,
+        });
+        let err = try_workspace_git_root(
+            err_backend,
+            &ws,
+            Path::new("/remote/project/sub"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.contains(canary),
+            "untrusted backend error leaked into diagnostics: {err}"
         );
     }
 }

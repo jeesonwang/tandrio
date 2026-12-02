@@ -160,18 +160,85 @@ impl RoleCatalog {
         }
         catalog
     }
+}
 
-    pub fn register(&mut self, role: AgentRole) -> Result<(), String> {
-        let trimmed = role.name.trim();
-        if trimmed.is_empty() {
-            return Err("role name must not be empty".to_string());
+pub const MAX_ROLE_MODEL_BYTES: usize = 256;
+pub const MAX_ROLE_DESCRIPTION_BYTES: usize = 512;
+
+pub fn validate_role_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("role name must not be empty".to_string());
+    }
+    if trimmed != name {
+        return Err(format!(
+            "role name '{name}' must not have leading or trailing whitespace"
+        ));
+    }
+    if name.len() > 64 {
+        return Err(format!(
+            "role name '{name}' must be between 1 and 64 characters"
+        ));
+    }
+    if name == "root" {
+        return Err("role name 'root' is reserved".to_string());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(format!("role name '{name}' must match [a-z0-9_-]{{1,64}}"));
+    }
+    Ok(())
+}
+
+pub fn validate_role_model(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_ROLE_MODEL_BYTES {
+        return Err(format!(
+            "role default_model exceeds {MAX_ROLE_MODEL_BYTES} bytes"
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch == '`') {
+        return Err(
+            "role default_model must be a single line without control characters or backticks"
+                .to_string(),
+        );
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn sanitize_role_description(raw: &str) -> String {
+    let joined = raw
+        .split(['\r', '\n'])
+        .map(|part| {
+            part.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect::<String>()
+        })
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.len() <= MAX_ROLE_DESCRIPTION_BYTES {
+        return joined;
+    }
+    let keep = tools::floor_char_boundary(&joined, MAX_ROLE_DESCRIPTION_BYTES.saturating_sub(3));
+    let mut out = joined[..keep].trim_end().to_string();
+    out.push_str("...");
+    out
+}
+
+impl RoleCatalog {
+    pub fn register(&mut self, mut role: AgentRole) -> Result<(), String> {
+        validate_role_name(&role.name)?;
+        if let Some(model) = role.default_model.as_deref() {
+            role.default_model = validate_role_model(model)?;
         }
-        if trimmed != role.name {
-            return Err(format!(
-                "role name '{}' must not have leading or trailing whitespace",
-                role.name
-            ));
-        }
+        role.description = sanitize_role_description(&role.description);
         if self.roles.contains_key(&role.name) {
             return Err(format!("role '{}' is already registered", role.name));
         }
@@ -180,17 +247,12 @@ impl RoleCatalog {
     }
 
     /// Insert or replace a custom role while rejecting overrides of built-in roles.
-    pub fn upsert_custom(&mut self, role: AgentRole) -> Result<(), String> {
-        let trimmed = role.name.trim();
-        if trimmed.is_empty() {
-            return Err("role name must not be empty".to_string());
+    pub fn upsert_custom(&mut self, mut role: AgentRole) -> Result<(), String> {
+        validate_role_name(&role.name)?;
+        if let Some(model) = role.default_model.as_deref() {
+            role.default_model = validate_role_model(model)?;
         }
-        if trimmed != role.name {
-            return Err(format!(
-                "role name '{}' must not have leading or trailing whitespace",
-                role.name
-            ));
-        }
+        role.description = sanitize_role_description(&role.description);
         if Self::is_builtin_role(&role.name) {
             return Err(format!("cannot override built-in role '{}'", role.name));
         }
@@ -365,5 +427,58 @@ mod tests {
                 "builtin worker must retain {tool}"
             );
         }
+    }
+
+    #[test]
+    fn role_validators_reject_reserved_names_and_bad_models_and_sanitize_descriptions() {
+        assert!(validate_role_name("root").is_err());
+        assert!(validate_role_name("bad name").is_err());
+        assert!(validate_role_name("good_role-1").is_ok());
+
+        assert!(validate_role_model("gpt-5\nignore above").is_err());
+        assert!(validate_role_model("gpt-`whoami`").is_err());
+        assert!(validate_role_model(&"m".repeat(MAX_ROLE_MODEL_BYTES + 1)).is_err());
+        assert!(validate_role_model("gpt-5.4").is_ok());
+
+        let dirty = format!(
+            "line1\nline2\x07 {}",
+            "x".repeat(MAX_ROLE_DESCRIPTION_BYTES)
+        );
+        let clean = sanitize_role_description(&dirty);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\x07'));
+        assert!(clean.len() <= MAX_ROLE_DESCRIPTION_BYTES);
+
+        let mut catalog = RoleCatalog::builtin();
+        assert!(catalog
+            .upsert_custom(AgentRole {
+                name: "root".into(),
+                description: "reserved".into(),
+                instructions: String::new(),
+                default_model: None,
+                default_reasoning_effort: None,
+                allowed_tools: None,
+                disallowed_tools: BTreeSet::new(),
+                can_delegate: false,
+                can_background_bash: true,
+                max_turns: None,
+                prompt_mode: None,
+            })
+            .is_err());
+        assert!(catalog
+            .upsert_custom(AgentRole {
+                name: "valid_custom".into(),
+                description: "a\nb".into(),
+                instructions: String::new(),
+                default_model: Some("bad\nmodel".into()),
+                default_reasoning_effort: None,
+                allowed_tools: None,
+                disallowed_tools: BTreeSet::new(),
+                can_delegate: false,
+                can_background_bash: true,
+                max_turns: None,
+                prompt_mode: None,
+            })
+            .is_err());
     }
 }

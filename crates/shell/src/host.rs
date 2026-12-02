@@ -569,6 +569,7 @@ fn build_agent_and_bridge(
     let mut builder = AgentBuilder::new(cwd, definition)
         .tools(Arc::clone(&bridge))
         .with_session_home(wiring.skill_home.clone())
+        .with_user_dir(wiring.skill_user_dir.clone())
         .with_capabilities(caps);
     if let Some(extras) = extras {
         if extras.remote_workspace {

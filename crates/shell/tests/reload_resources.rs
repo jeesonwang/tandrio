@@ -1816,3 +1816,43 @@ async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_mi
     assert!(sys.contains("added_role"));
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_resources_discovers_parent_roles_after_git_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let parent_repo = root.join("mono");
+    let sub_ws = parent_repo.join("apps/web");
+    fs::create_dir_all(&sub_ws).unwrap();
+    write(
+        &parent_repo.join(".tandrio/agents/parent_role.md"),
+        "---\ndescription: Parent repo role\n---\nParent role\n",
+    );
+
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let handle = AgentHost::new_session(
+        sub_ws,
+        AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_skill_roots(
+                Some(root.join("u-skills")),
+                None,
+                Some(root.join("c-skills")),
+            )
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    assert!(!system_text(&handle).await.contains("parent_role"));
+
+    // Initialize `.git` at the parent directory mid-session; `/reload` must pick up `parent_role`.
+    fs::create_dir_all(parent_repo.join(".git")).unwrap();
+    let report = reload_resources(&handle).await.unwrap();
+    assert!(report.contains("roles ("), "unexpected report: {report}");
+    assert!(system_text(&handle).await.contains("parent_role"));
+    let _ = handle.shutdown().await;
+}

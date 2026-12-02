@@ -101,8 +101,20 @@ pub fn scrub_home_dir_text(text: &str, session_home: Option<&Path>) -> String {
     let push_candidate = |out: &mut Vec<String>, p: &Path| {
         let s = p.to_string_lossy();
         let trimmed = s.trim_end_matches(['/', '\\']).to_string();
-        if !trimmed.is_empty() && trimmed != "/" && !out.contains(&trimmed) {
-            out.push(trimmed);
+        let is_drive_root = trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':';
+        if trimmed.is_empty() || trimmed == "/" || is_drive_root {
+            return;
+        }
+        if !out.contains(&trimmed) {
+            out.push(trimmed.clone());
+        }
+        if trimmed.contains('\\') {
+            let unix = trimmed.replace('\\', "/");
+            if !out.contains(&unix) {
+                out.push(unix);
+            }
         }
     };
     push_candidate(&mut candidates, &normalize_lexically(home));
@@ -169,7 +181,8 @@ fn strip_relative_to_root(
         if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
             return Some(rel.to_path_buf());
         }
-        let canon_or_ancestor = normalize_path(raw_path.to_path_buf());
+        let canon_or_ancestor = std::fs::canonicalize(raw_path)
+            .unwrap_or_else(|_| normalize_path(norm_path.to_path_buf()));
         if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
             return Some(rel.to_path_buf());
         }
@@ -384,6 +397,44 @@ mod path_regression_tests {
         assert_eq!(
             scrubbed,
             "$HOME/work \"$HOME/.env\" foo/Users/alice/bar my_prefix/Users/alice/baz /Users/alice_extra/x"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_relative_to_root_resolves_dotdot_in_missing_subtree_under_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let target = link
+            .join("missing_a")
+            .join("..")
+            .join("missing_b")
+            .join("f.txt");
+        let norm_target = normalize_lexically(&target);
+        assert_eq!(
+            strip_relative_to_root(&norm_target, &target, &real, true),
+            Some(PathBuf::from("missing_b/f.txt"))
+        );
+        assert_eq!(
+            strip_relative_to_root(&norm_target, &target, &real, false),
+            None
+        );
+    }
+
+    #[test]
+    fn scrub_home_dir_text_skips_drive_root_and_scrubs_forward_slash_variant() {
+        let drive_root = Path::new(r"C:\");
+        let input = r"C:\work\file";
+        assert_eq!(scrub_home_dir_text(input, Some(drive_root)), input);
+
+        let win_home = Path::new(r"C:\Users\alice");
+        assert_eq!(
+            scrub_home_dir_text("path C:/Users/alice/repo here", Some(win_home)),
+            "path $HOME/repo here"
         );
     }
 }

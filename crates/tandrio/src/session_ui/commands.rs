@@ -845,12 +845,9 @@ impl SessionRuntime {
     async fn ensure_fresh_skill_for_dirty(
         &mut self,
         view: &mut dyn SessionView,
-        name: &str,
+        _name: &str,
     ) -> Result<(), ()> {
-        if self.rewind_rx.is_none()
-            && self.handle.skills_dirty()
-            && super::overlay_build::preview_skill_invoke(&self.skills_cache, name).is_err()
-        {
+        if self.rewind_rx.is_none() && self.handle.skills_dirty() {
             match self
                 .handle
                 .preview_fresh_skills(&tokio_util::sync::CancellationToken::new())

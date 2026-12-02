@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::{format_session_display_path, resolve_session_path};
+use crate::paths::resolve_session_path;
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ReadDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -123,7 +123,7 @@ impl Tool for ReadFileTool {
 }
 
 fn failed_read(ctx: &ToolContext, path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
-    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
+    let display_path = ctx.format_display_path(path);
     ToolRunResult::new(
         false,
         format!("failed to read {display_path}: {err}"),
@@ -167,7 +167,7 @@ fn text_read_result(
     let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
     let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
     let start_line = if start < end { start + 1 } else { 0 };
-    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
+    let display_path = ctx.format_display_path(path);
 
     let evidence = ctx
         .file_read_key(path)
@@ -213,7 +213,7 @@ fn image_read_result(ctx: &ToolContext, path: &std::path::Path, bytes: &[u8]) ->
         Ok(fitted) => fitted,
         Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
     };
-    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), path);
+    let display_path = ctx.format_display_path(path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
         fitted.mime, fitted.decoded_width, fitted.decoded_height
@@ -1250,5 +1250,87 @@ mod tests {
             .and_then(|name| name.to_str())
             .unwrap();
         assert!(parent_name.ends_with(".images"), "{parent_name}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_read_file_uses_lexical_display_path_without_following_host_symlinks() {
+        struct RemoteMissingBackend;
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteMissingBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::not_found("missing"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Missing)
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("pic.png"), TINY_PNG).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let ctx = ToolContext::new(link, CancellationToken::new())
+            .with_files(Arc::new(RemoteMissingBackend));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: real.join("pic.png").to_string_lossy().into_owned(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!result.ok);
+        assert!(
+            result.prompt_text.contains("/real/pic.png"),
+            "expected lexical path without host symlink canonicalization, got: {}",
+            result.prompt_text
+        );
     }
 }

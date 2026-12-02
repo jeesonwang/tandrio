@@ -387,6 +387,7 @@ pub enum SessionCommand {
     },
     ReloadResources {
         operation_id: String,
+        local_prompt_id: Option<String>,
         respond_to: oneshot::Sender<Result<String, String>>,
     },
     SetSkillEnabled {

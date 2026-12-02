@@ -2571,3 +2571,37 @@ disallowed_tools = ["bash"]
     let role = cfg.role_catalog.get("no_bash_role").unwrap();
     assert!(!role.can_background_bash);
 }
+
+#[test]
+fn custom_role_toml_rejects_reserved_name_and_unsafe_model_and_sanitizes_description() {
+    let bad_root = r#"
+api_key = "test-key"
+
+[subagents.roles.root]
+description = "Reserved"
+"#;
+    assert!(load_config(&empty_cli(), &EnvSnapshot::default(), Some(bad_root)).is_err());
+
+    for bad_model in [
+        "\"gpt\\nline\"",
+        "\"gpt`x`\"",
+        &format!("\"{}\"", "a".repeat(300)),
+    ] {
+        let toml = format!(
+            "api_key = \"test-key\"\n\n[subagents.roles.custom_r]\ndescription = \"ok\"\ndefault_model = {bad_model}\n"
+        );
+        assert!(
+            load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).is_err(),
+            "expected error for model {bad_model}"
+        );
+    }
+
+    let multiline_desc = format!(
+        "api_key = \"test-key\"\n\n[subagents.roles.custom_clean]\ndescription = \"line1\\nline2 {}\"\n",
+        "z".repeat(600)
+    );
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&multiline_desc)).unwrap();
+    let role = cfg.role_catalog.get("custom_clean").unwrap();
+    assert!(!role.description.contains('\n'));
+    assert!(role.description.len() <= agent::MAX_ROLE_DESCRIPTION_BYTES);
+}

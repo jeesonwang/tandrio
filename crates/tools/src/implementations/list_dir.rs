@@ -6,7 +6,7 @@ use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::paths::{format_session_display_path, resolve_session_path};
+use crate::paths::resolve_session_path;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ListDisplay, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 
@@ -53,7 +53,7 @@ impl Tool for ListDirTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let root = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.target_directory);
-        let summary_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root);
+        let summary_path = ctx.format_display_path(&root);
         if ctx
             .read_guard
             .as_ref()
@@ -172,7 +172,7 @@ fn compute_display_path(ctx: &ToolContext, target: &str, root: &Path) -> String 
     } else {
         root.to_path_buf()
     };
-    format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &resolved)
+    ctx.format_display_path(&resolved)
 }
 
 fn blocked(ctx: &ToolContext, path: &Path) -> bool {

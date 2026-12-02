@@ -228,13 +228,17 @@ async fn scan_agents_for_reload(
 async fn scan_roles_for_reload(
     ctx: &TurnCtx,
     spec: &super::SystemPromptRebuildSpec,
+    agents_git_root: Option<&std::path::Path>,
     cancel: &CancellationToken,
 ) -> Result<RoleCatalog, String> {
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
     let mut catalog = RoleCatalog::builtin();
-    let roots = ctx.extensions.discovery_roots();
+    let mut roots = ctx.extensions.discovery_roots();
+    if ctx.agents_md_enabled {
+        roots.git_root = agents_git_root.map(std::path::Path::to_path_buf);
+    }
     let explicit_source: Option<Arc<dyn DiscoverySource>> =
         ctx.extensions.discovery_source().or_else(|| {
             ctx.discovery_files.as_ref().map(|files| {
@@ -313,7 +317,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
         return Ok(None);
     };
     let new_roles = if reload_roles {
-        scan_roles_for_reload(ctx, spec, cancel).await?
+        scan_roles_for_reload(ctx, spec, agents_scan.git_root.as_deref(), cancel).await?
     } else {
         ctx.role_catalog
             .read()

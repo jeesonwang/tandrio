@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
+#[cfg(not(unix))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use protocol::ThinkingLevel;
@@ -77,15 +79,10 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
             .map(str::to_string)
             .ok_or_else(|| format!("{}: cannot determine role name from path", path.display()))?,
     };
-    validate_role_name(path, &name)?;
+    crate::roles::validate_role_name(&name).map_err(|err| format!("{}: {err}", path.display()))?;
 
     let raw_description = optional_string_aliases(&mapping, &["description"])?.unwrap_or_default();
-    let description = raw_description
-        .split(['\r', '\n'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let description = crate::roles::sanitize_role_description(&raw_description);
     let body_trimmed = body.trim();
     let instructions = if !body_trimmed.is_empty() {
         body_trimmed.to_string()
@@ -105,13 +102,14 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
     .into_iter()
     .collect::<BTreeSet<_>>();
 
-    let default_model = normalize_role_model(
-        optional_string_aliases(
-            &mapping,
-            &["default_model", "default-model", "defaultModel", "model"],
-        )?
-        .as_deref(),
-    );
+    let default_model = match optional_string_aliases(
+        &mapping,
+        &["default_model", "default-model", "defaultModel", "model"],
+    )? {
+        Some(raw) => crate::roles::validate_role_model(&raw)
+            .map_err(|err| format!("{}: role '{name}': {err}", path.display()))?,
+        None => None,
+    };
 
     let default_reasoning_effort = match optional_string_aliases(
         &mapping,
@@ -331,49 +329,95 @@ pub fn discover_custom_roles_local(
                 );
                 continue;
             }
-            let meta = match fs::metadata(&canonical) {
-                Ok(meta) => meta,
+            #[cfg(unix)]
+            let bytes = match tools::read_regular_bounded_nofollow(
+                &trust_root,
+                &canonical,
+                MAX_ROLE_FILE_BYTES,
+            ) {
+                Ok(tools::BoundedRegularRead::Bytes(bytes)) => bytes,
+                Ok(tools::BoundedRegularRead::TooLarge { limit }) => {
+                    push_role_notice(
+                        &mut outcome,
+                        format!("{}: role file exceeds {limit} bytes", path.display()),
+                    );
+                    continue;
+                }
+                Ok(tools::BoundedRegularRead::NotRegularFile) => {
+                    push_role_notice(
+                        &mut outcome,
+                        format!("{}: role entry is not a regular file", path.display()),
+                    );
+                    continue;
+                }
+                Ok(tools::BoundedRegularRead::NotUnderRoot) => {
+                    push_role_notice(
+                        &mut outcome,
+                        format!(
+                            "{}: role symlink escapes authorized directory {}",
+                            path.display(),
+                            dir.display()
+                        ),
+                    );
+                    continue;
+                }
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => {
                     outcome.had_io_error = true;
                     outcome.diagnostics.push(format!(
-                        "{}: failed to inspect role file metadata: {err}",
+                        "{}: failed to read role file: {err}",
                         path.display()
                     ));
                     continue;
                 }
             };
-            if !meta.is_file() {
-                push_role_notice(
-                    &mut outcome,
-                    format!("{}: role entry is not a regular file", path.display()),
-                );
-                continue;
-            }
-            let file = match fs::File::open(&canonical) {
-                Ok(file) => file,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
+            #[cfg(not(unix))]
+            let bytes = {
+                let meta = match fs::metadata(&canonical) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        outcome.had_io_error = true;
+                        outcome.diagnostics.push(format!(
+                            "{}: failed to inspect role file metadata: {err}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if !meta.is_file() {
+                    push_role_notice(
+                        &mut outcome,
+                        format!("{}: role entry is not a regular file", path.display()),
+                    );
+                    continue;
+                }
+                let file = match fs::File::open(&canonical) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        outcome.had_io_error = true;
+                        outcome.diagnostics.push(format!(
+                            "{}: failed to open role file: {err}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let mut bytes = Vec::new();
+                if let Err(err) = file
+                    .take((MAX_ROLE_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                {
                     outcome.had_io_error = true;
                     outcome.diagnostics.push(format!(
-                        "{}: failed to open role file: {err}",
+                        "{}: failed to read role file: {err}",
                         path.display()
                     ));
                     continue;
                 }
+                bytes
             };
-            let mut bytes = Vec::new();
-            if let Err(err) = file
-                .take((MAX_ROLE_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-            {
-                outcome.had_io_error = true;
-                outcome.diagnostics.push(format!(
-                    "{}: failed to read role file: {err}",
-                    path.display()
-                ));
-                continue;
-            }
             ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
         }
     }
@@ -448,28 +492,6 @@ pub async fn discover_custom_roles_with(
 fn push_role_notice(outcome: &mut RoleDiscoveryOutcome, message: String) {
     outcome.diagnostics.push(message.clone());
     outcome.user_notices.push(message);
-}
-
-fn validate_role_name(path: &Path, name: &str) -> Result<(), String> {
-    if name.is_empty() || name.len() > 64 {
-        return Err(format!(
-            "{}: role name '{name}' must be between 1 and 64 characters",
-            path.display()
-        ));
-    }
-    if name == "root" {
-        return Err(format!("{}: role name 'root' is reserved", path.display()));
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-    {
-        return Err(format!(
-            "{}: role name '{name}' must match [a-z0-9_-]{{1,64}}",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 fn ingest_role_bytes(
@@ -848,7 +870,7 @@ mod tests {
     fn roles_md_validation_caps_symlink_escape_multiline_desc_and_bash_disallowed() {
         for bad in ["../evil", "root", "Upper", "has space", &"a".repeat(65)] {
             assert!(
-                validate_role_name(Path::new("/tmp/test.md"), bad).is_err(),
+                crate::roles::validate_role_name(bad).is_err(),
                 "expected {bad:?} to be rejected"
             );
         }
@@ -924,5 +946,48 @@ mod tests {
             "{:?}",
             cap_outcome.diagnostics
         );
+    }
+
+    #[test]
+    fn discover_custom_roles_local_rejects_reserved_root_bad_model_and_non_regular_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".tandrio/agents");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("root.md"), "---\ndescription: reserved\n---\nbody").unwrap();
+        fs::write(
+            dir.join("bad_model.md"),
+            "---\ndescription: ok\nmodel: \"gpt`evil`\"\n---\nbody",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("long_model.md"),
+            format!(
+                "---\ndescription: ok\nmodel: {}\n---\nbody",
+                "a".repeat(300)
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.md");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed: {status}");
+        }
+
+        let roots = DiscoveryRoots {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut catalog = RoleCatalog::builtin();
+        let outcome = discover_custom_roles_local(&roots, &mut catalog);
+        assert!(catalog.get("root").is_none());
+        assert!(catalog.get("bad_model").is_none());
+        assert!(catalog.get("long_model").is_none());
+        assert!(catalog.get("pipe").is_none());
+        assert!(!outcome.diagnostics.is_empty());
     }
 }

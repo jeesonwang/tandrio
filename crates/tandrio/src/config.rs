@@ -3160,13 +3160,18 @@ fn parse_subagents_config(
                     .as_ref()
                     .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
         });
+        let default_model = match role_cfg.default_model.as_deref() {
+            Some(raw) => agent::validate_role_model(raw)
+                .map_err(|err| ConfigError::BadSubagentConfig(format!("role '{key}': {err}")))?,
+            None => None,
+        };
         let role = AgentRole {
             name: key,
-            description: role_cfg.description,
+            description: agent::sanitize_role_description(&role_cfg.description),
             instructions: role_cfg.instructions,
             allowed_tools,
             disallowed_tools,
-            default_model: agent::normalize_role_model(role_cfg.default_model.as_deref()),
+            default_model,
             default_reasoning_effort,
             can_delegate: role_cfg.can_delegate,
             can_background_bash,

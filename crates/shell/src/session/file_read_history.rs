@@ -366,8 +366,11 @@ fn read_display(
     };
     let resolved =
         tools::resolve_session_path(scope.cwd, effective_session_home, &args.target_file);
-    let expected_modern =
-        tools::format_session_display_path(scope.cwd, effective_session_home, &resolved);
+    let expected_modern = if matches!(scope.path_mode, FileReadPathMode::Logical) {
+        tools::format_session_display_path_lexical(scope.cwd, effective_session_home, &resolved)
+    } else {
+        tools::format_session_display_path(scope.cwd, effective_session_home, &resolved)
+    };
     let expected_legacy = tools::workspace_display_path(scope.cwd, &resolved.to_string_lossy());
     if !result.images.is_empty()
         || (display.path != expected_modern

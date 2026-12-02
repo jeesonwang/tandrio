@@ -222,6 +222,15 @@ pub fn build_gitignore(repo_root: &Path) -> Option<Gitignore> {
 }
 
 pub fn is_ignored(gitignore: &Gitignore, path: &Path, git_root: Option<&Path>) -> bool {
+    is_ignored_with_is_dir(gitignore, path, git_root, path.is_dir())
+}
+
+pub fn is_ignored_with_is_dir(
+    gitignore: &Gitignore,
+    path: &Path,
+    git_root: Option<&Path>,
+    is_dir: bool,
+) -> bool {
     let check_path = match git_root {
         Some(root) => match path.strip_prefix(root) {
             Ok(relative) => relative,
@@ -235,7 +244,7 @@ pub fn is_ignored(gitignore: &Gitignore, path: &Path, git_root: Option<&Path>) -
         }
     };
     gitignore
-        .matched_path_or_any_parents(check_path, check_path.is_dir())
+        .matched_path_or_any_parents(check_path, is_dir)
         .is_ignore()
 }
 
@@ -589,7 +598,7 @@ impl AgentsMdTracker {
         let Some(gi) = &self.gitignore else {
             return false;
         };
-        is_ignored(gi, path, self.git_root.as_deref())
+        is_ignored_with_is_dir(gi, path, self.git_root.as_deref(), false)
     }
 }
 
@@ -703,5 +712,21 @@ unvisited/AGENTS.md\n\
         assert!(tracker
             .pending_unchecked_logical_dirs(&target, &[root])
             .is_empty());
+    }
+
+    #[test]
+    fn tracker_is_ignored_uses_non_dir_logical_semantics() {
+        let root = PathBuf::from("/remote/repo");
+        let mut builder = GitignoreBuilder::new(&root);
+        builder.add_line(None, "only_dir/\n").unwrap();
+        let gi = builder.build().unwrap();
+
+        let target = root.join("only_dir");
+        assert!(!is_ignored_with_is_dir(&gi, &target, Some(&root), false));
+        assert!(is_ignored_with_is_dir(&gi, &target, Some(&root), true));
+
+        let mut tracker = AgentsMdTracker::new();
+        tracker.seed(Vec::new(), Some(root.clone()), vec![root], Some(gi));
+        assert!(!tracker.is_ignored(&target));
     }
 }

@@ -395,7 +395,7 @@ struct RewindChoice {
 
 enum Intake {
     Prompt,
-    Command(String),
+    Command(shell::slash_commands::SlashCommand),
     Rewind {
         index: u64,
         epoch: u64,
@@ -3409,7 +3409,7 @@ impl SessionCell {
                 ) {
                     self.arm_lifecycle_hold();
                 }
-                Intake::Command(text)
+                Intake::Command(command)
             }
             crate::commands::LineKind::Skill { name, args } => Intake::Skill { name, args },
         }
@@ -4083,13 +4083,17 @@ impl SessionCell {
 
     async fn execute_intake(
         &self,
-        _prompt_id: &str,
+        prompt_id: &str,
         intake: Intake,
     ) -> AcpResult<crate::commands::CommandResult> {
         let executor =
             crate::commands::CommandExecutor::new(std::sync::Arc::new(self.command_lifecycle()));
         match intake {
-            Intake::Command(text) => executor.execute(&text, self).await,
+            Intake::Command(command) => {
+                executor
+                    .execute_command_with_prompt(command, self, Some(prompt_id))
+                    .await
+            }
             Intake::Rewind {
                 index,
                 epoch,

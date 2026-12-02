@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
-use crate::paths::{format_session_display_path, resolve_session_path};
+use crate::paths::resolve_session_path;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::{
@@ -43,7 +43,7 @@ impl Tool for WriteFileTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let path = resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &args.path);
-        let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &path);
+        let display_path = ctx.format_display_path(&path);
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
             Ok(checked) => checked,
             Err(error) => return error.tool_result("write_file failed"),

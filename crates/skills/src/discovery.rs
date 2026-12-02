@@ -208,11 +208,13 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if matches!(stack.last(), Some(std::path::Component::Normal(_))) {
+            std::path::Component::ParentDir => match stack.last() {
+                Some(std::path::Component::Normal(_)) => {
                     stack.pop();
                 }
-            }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => stack.push(component),
+            },
             other => stack.push(other),
         }
     }
@@ -431,7 +433,8 @@ fn strip_relative_root(
         if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
             return Some(path_to_unix(rel));
         }
-        let canon_or_ancestor = normalize_existing_or_ancestor(raw_path);
+        let canon_or_ancestor = fs::canonicalize(raw_path)
+            .unwrap_or_else(|_| normalize_existing_or_ancestor(norm_path));
         if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
             return Some(path_to_unix(rel));
         }
@@ -899,6 +902,33 @@ mod discovery_path_tests {
         assert_eq!(
             format_skill_model_dir_with_mode(&link.join(".agents/skills/demo"), &roots, true),
             ".agents/skills/demo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dir_and_strip_relative_root_resolves_missing_under_symlink(
+    ) {
+        assert_eq!(
+            normalize_lexical(Path::new("../outside/file")),
+            PathBuf::from("../outside/file")
+        );
+        assert!(!lexical_under(Path::new("ws"), Path::new("../ws/file")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_missing = link.join("missing_a").join("..").join("b").join("SKILL.md");
+        let norm_missing = normalize_lexical(&link_missing);
+        assert_eq!(
+            strip_relative_root(&norm_missing, &link_missing, &real, true),
+            Some("b/SKILL.md".to_string())
+        );
+        assert_eq!(
+            strip_relative_root(&norm_missing, &link_missing, &real, false),
+            None
         );
     }
 }

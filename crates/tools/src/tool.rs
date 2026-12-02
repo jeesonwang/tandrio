@@ -324,6 +324,18 @@ impl ToolContext {
                 .is_none_or(|b| matches!(b.authority().as_str(), "native" | "local"))
     }
 
+    pub fn format_display_path(&self, path: &Path) -> String {
+        if self.is_local_native_file_io() {
+            crate::paths::format_session_display_path(&self.cwd, self.home_dir.as_deref(), path)
+        } else {
+            crate::paths::format_session_display_path_lexical(
+                &self.cwd,
+                self.home_dir.as_deref(),
+                path,
+            )
+        }
+    }
+
     pub fn with_guards(
         mut self,
         read_guard: Option<ReadPathGuard>,

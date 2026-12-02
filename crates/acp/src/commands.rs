@@ -175,14 +175,15 @@ impl CommandExecutor {
             LineKind::Skill { .. } => {
                 Err(ProtocolError::invalid_request("skill prompts are turns"))
             }
-            LineKind::Local(command) => self.execute_command(command, cell).await,
+            LineKind::Local(command) => self.execute_command_with_prompt(command, cell, None).await,
         }
     }
 
-    async fn execute_command(
+    pub(crate) async fn execute_command_with_prompt(
         &self,
         command: SlashCommand,
         cell: &SessionCell,
+        local_prompt_id: Option<&str>,
     ) -> AcpResult<CommandResult> {
         match command {
             SlashCommand::Help => Ok(done(help_text())),
@@ -211,7 +212,7 @@ impl CommandExecutor {
             SlashCommand::McpReconnect(server) => self.reconnect(cell, server).await,
             SlashCommand::SkillsList => Ok(done(skills_text(cell))),
             SlashCommand::SkillsReload => self.reload_skills(cell).await,
-            SlashCommand::Reload => self.reload_resources(cell).await,
+            SlashCommand::Reload => self.reload_resources(cell, local_prompt_id).await,
             SlashCommand::SkillInvoke { .. } => {
                 Err(ProtocolError::invalid_request("skill prompts are turns"))
             }
@@ -457,8 +458,14 @@ impl CommandExecutor {
         }
     }
 
-    async fn reload_resources(&self, cell: &SessionCell) -> AcpResult<CommandResult> {
-        let submitted = cell.handle().submit_reload_resources();
+    async fn reload_resources(
+        &self,
+        cell: &SessionCell,
+        local_prompt_id: Option<&str>,
+    ) -> AcpResult<CommandResult> {
+        let submitted = cell
+            .handle()
+            .submit_reload_resources_with_local_hold(local_prompt_id.map(str::to_string));
         match submitted.completion.await {
             Ok(Ok(summary)) => Ok(done(summary)),
             Ok(Err(error)) => Err(extension_operation_error(error)),

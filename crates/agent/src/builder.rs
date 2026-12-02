@@ -23,6 +23,7 @@ pub struct AgentBuilder {
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     workspace_git_root: Option<Option<PathBuf>>,
     session_home: Option<Option<PathBuf>>,
+    user_dir: Option<Option<PathBuf>>,
     remote_workspace: bool,
     capabilities: Option<AgentCapabilities>,
 }
@@ -37,6 +38,7 @@ impl AgentBuilder {
             agent_paths: None,
             workspace_git_root: None,
             session_home: None,
+            user_dir: None,
             remote_workspace: false,
             capabilities: None,
         }
@@ -44,6 +46,11 @@ impl AgentBuilder {
 
     pub fn with_session_home(mut self, session_home: Option<PathBuf>) -> Self {
         self.session_home = Some(session_home);
+        self
+    }
+
+    pub fn with_user_dir(mut self, user_dir: Option<PathBuf>) -> Self {
+        self.user_dir = Some(user_dir);
         self
     }
 
@@ -102,7 +109,7 @@ impl AgentBuilder {
                 self.agents_text
             } else if self.agents_text.is_none() && !self.remote_workspace {
                 let home = self.session_home.clone().unwrap_or_else(dirs::home_dir);
-                let user_dir = tandrio_user_dir();
+                let user_dir = self.user_dir.clone().unwrap_or_else(tandrio_user_dir);
                 let formatted = collect_startup_agents_md_with_roots(
                     &self.cwd,
                     user_dir.as_deref(),
@@ -205,5 +212,48 @@ impl AgentBuilder {
             tools,
         };
         (agent, initial_agents_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_user_dir_overrides_default_user_agents_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let user_dir = tmp.path().join("custom_user_dir");
+        let empty_home = tmp.path().join("empty_home");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&empty_home).unwrap();
+        std::fs::write(
+            user_dir.join("AGENTS.md"),
+            "CUSTOM-USER-DIR-AGENTS-MARKER\n",
+        )
+        .unwrap();
+
+        let (_agent, agents_text) = AgentBuilder::new(proj.clone(), AgentDefinition::builtin())
+            .with_session_home(Some(empty_home.clone()))
+            .with_user_dir(Some(user_dir))
+            .build_with_agents_text();
+        assert!(
+            agents_text
+                .as_deref()
+                .is_some_and(|t| t.contains("CUSTOM-USER-DIR-AGENTS-MARKER")),
+            "expected overridden user_dir AGENTS.md, got: {agents_text:?}"
+        );
+
+        let (_agent_none, none_text) = AgentBuilder::new(proj, AgentDefinition::builtin())
+            .with_session_home(Some(empty_home))
+            .with_user_dir(None)
+            .build_with_agents_text();
+        assert!(
+            !none_text
+                .as_deref()
+                .is_some_and(|t| t.contains("CUSTOM-USER-DIR-AGENTS-MARKER")),
+            "expected None user_dir to omit custom marker"
+        );
     }
 }

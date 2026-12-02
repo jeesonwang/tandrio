@@ -193,6 +193,19 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+pub fn find_bash_in_path_dirs(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("bash");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub fn resolve_posix_shell() -> &'static BackendShell {
     static RESOLVED_SHELL: OnceLock<BackendShell> = OnceLock::new();
     RESOLVED_SHELL.get_or_init(|| {
@@ -203,13 +216,10 @@ pub fn resolve_posix_shell() -> &'static BackendShell {
             };
         }
         if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("bash");
-                if is_executable_file(&candidate) {
-                    return BackendShell::Bash {
-                        program: candidate.to_string_lossy().into_owned(),
-                    };
-                }
+            if let Some(candidate) = find_bash_in_path_dirs(&path_var) {
+                return BackendShell::Bash {
+                    program: candidate.to_string_lossy().into_owned(),
+                };
             }
         }
         BackendShell::PosixSh {
@@ -781,5 +791,31 @@ mod tests {
                 true
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_bash_in_path_dirs_skips_empty_and_relative_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel_base = dir.path().join("rel");
+        let abs_dir = dir.path().join("abs");
+        std::fs::create_dir_all(&rel_base).unwrap();
+        std::fs::create_dir_all(&abs_dir).unwrap();
+        let abs_bash = abs_dir.join("bash");
+        std::fs::write(&abs_bash, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&abs_bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rel_only = std::ffi::OsStr::new(":relative_bin:./local_bin");
+        assert_eq!(find_bash_in_path_dirs(rel_only), None);
+
+        let joined = std::env::join_paths([
+            std::ffi::OsString::from(""),
+            std::ffi::OsString::from("relative_bin"),
+            abs_dir.into_os_string(),
+        ])
+        .unwrap();
+        assert_eq!(find_bash_in_path_dirs(&joined), Some(abs_bash));
     }
 }

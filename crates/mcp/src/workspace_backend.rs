@@ -496,8 +496,21 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        if value.get("missing").and_then(Value::as_bool) == Some(true) {
-            return Err(BackendError::not_found("binary resource is missing"));
+        match value.get("missing") {
+            Some(Value::Bool(true)) => {
+                if value.get("bytes").is_some_and(|v| !v.is_null()) {
+                    return Err(BackendError::io(
+                        "workspace binary response contradicts missing flag",
+                    ));
+                }
+                return Err(BackendError::not_found("binary resource is missing"));
+            }
+            None | Some(Value::Bool(false)) => {}
+            Some(_) => {
+                return Err(BackendError::io(
+                    "workspace binary missing flag is not boolean",
+                ));
+            }
         }
         let encoded = value
             .get("bytes")
@@ -534,10 +547,28 @@ fn directory_entries_from_value(
     value: &Value,
     logical_path: &Path,
 ) -> Result<Vec<DirectoryEntry>, Box<BackendError>> {
-    if value.get("missing").and_then(Value::as_bool) == Some(true) {
-        return Err(Box::new(BackendError::not_found(
-            "directory resource is missing",
-        )));
+    match value.get("missing") {
+        Some(Value::Bool(true)) => {
+            let valid_empty = match value.get("entries") {
+                None | Some(Value::Null) => true,
+                Some(Value::Array(arr)) => arr.is_empty(),
+                Some(_) => false,
+            };
+            if !valid_empty {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory response contradicts missing flag",
+                )));
+            }
+            return Err(Box::new(BackendError::not_found(
+                "directory resource is missing",
+            )));
+        }
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(Box::new(BackendError::io(
+                "workspace directory missing flag is not boolean",
+            )));
+        }
     }
     let entries = value
         .get("entries")
@@ -600,8 +631,23 @@ fn has_failure_indicator(value: &Value) -> bool {
 }
 
 fn snapshot_from_value(value: &Value) -> Result<TextSnapshot, Box<BackendError>> {
-    if value.get("missing").and_then(Value::as_bool) == Some(true) {
-        return Ok(TextSnapshot::Missing);
+    match value.get("missing") {
+        Some(Value::Bool(true)) => {
+            if value.get("text").is_some_and(|v| !v.is_null())
+                || value.get("revision").is_some_and(|v| !v.is_null())
+            {
+                return Err(Box::new(BackendError::io(
+                    "workspace snapshot response contradicts missing flag",
+                )));
+            }
+            return Ok(TextSnapshot::Missing);
+        }
+        None | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(Box::new(BackendError::io(
+                "workspace snapshot missing flag is not boolean",
+            )));
+        }
     }
     let Some(text) = value.get("text").and_then(Value::as_str) else {
         return Err(BackendError::io("workspace snapshot is missing text").into());
@@ -658,5 +704,33 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), tools::BackendErrorKind::NotFound);
+    }
+
+    #[test]
+    fn missing_sentinel_rejects_non_bool_and_contradictory_payloads() {
+        let path = Path::new("/remote/ws/file.txt");
+        let empty_missing =
+            directory_entries_from_value(&json!({"missing": true, "entries": []}), path)
+                .unwrap_err();
+        assert_eq!(empty_missing.kind(), tools::BackendErrorKind::NotFound);
+
+        for bad in [
+            json!({"missing": "true", "entries": []}),
+            json!({"missing": 1, "entries": []}),
+            json!({"missing": true, "entries": [{"path": "/remote/ws/a", "kind": "file"}]}),
+        ] {
+            let err = directory_entries_from_value(&bad, path).unwrap_err();
+            assert_ne!(err.kind(), tools::BackendErrorKind::NotFound, "{bad}");
+        }
+
+        for bad in [
+            json!({"missing": "true", "text": "ok", "revision": "r1"}),
+            json!({"missing": 1, "text": "ok", "revision": "r1"}),
+            json!({"missing": true, "text": "ok"}),
+            json!({"missing": true, "revision": "r1"}),
+        ] {
+            let err = snapshot_from_value(&bad).unwrap_err();
+            assert_ne!(err.kind(), tools::BackendErrorKind::NotFound, "{bad}");
+        }
     }
 }

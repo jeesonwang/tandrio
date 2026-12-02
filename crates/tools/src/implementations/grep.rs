@@ -1392,7 +1392,7 @@ async fn remote_grep(
                     None => match remote_read(ctx, &path, deadline).await? {
                         TextSnapshot::Present { text, .. } => text,
                         TextSnapshot::Missing => {
-                            let display_missing = format_session_display_path(
+                            let display_missing = crate::paths::format_session_display_path_lexical(
                                 &ctx.cwd,
                                 ctx.home_dir.as_deref(),
                                 &path,
