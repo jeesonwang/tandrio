@@ -1158,7 +1158,11 @@ async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
         assert!(ls_res.content.contains("needle.txt"));
         let bash_res = tool_result_for(&items, "ex-bash-denied");
         assert_eq!(bash_res.ok, Some(false));
-        assert!(bash_res.content.contains("not registered"));
+        assert!(
+            bash_res.content.contains("not allowed"),
+            "{}",
+            bash_res.content
+        );
 
         handle.shutdown().await.unwrap();
     }

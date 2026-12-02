@@ -92,12 +92,15 @@ pub fn resolve_deferred_tool_call(
         ToolNameResolution::NotFound => {
             let candidate = strip_matching_quotes(raw_name);
             let stripped = strip_mcp_prefix(candidate);
-            let disallowed_match = snapshot.registered_or_declared_names().into_iter().find(|n| {
-                !snapshot.scope().allows(n)
-                    && (n == candidate
-                        || n.eq_ignore_ascii_case(candidate)
-                        || stripped.is_some_and(|s| n == s || n.eq_ignore_ascii_case(s)))
-            });
+            let disallowed_match = snapshot
+                .registered_or_declared_names()
+                .into_iter()
+                .find(|n| {
+                    !snapshot.scope().allows(n)
+                        && (n == candidate
+                            || n.eq_ignore_ascii_case(candidate)
+                            || stripped.is_some_and(|s| n == s || n.eq_ignore_ascii_case(s)))
+                });
             if let Some(disallowed_name) = disallowed_match {
                 return Err(bridge_refusal(
                     InvocationOutcome::Denied,

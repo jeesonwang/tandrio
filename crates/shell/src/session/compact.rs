@@ -1783,8 +1783,13 @@ fn fit_agents_md_compaction_reminder(
     if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
         r.content = manifest_only;
     }
-    if estimate_candidate_request_tokens(&fitted, tool_defs, extension_context, scope, accepts_images)
-        <= context_window
+    if estimate_candidate_request_tokens(
+        &fitted,
+        tool_defs,
+        extension_context,
+        scope,
+        accepts_images,
+    ) <= context_window
     {
         return fitted;
     }

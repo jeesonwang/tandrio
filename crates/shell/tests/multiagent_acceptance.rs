@@ -351,7 +351,8 @@ async fn wait_for_settled_message(
     expected_status: AgentStatus,
     expected_message: &str,
 ) -> AgentSnapshot {
-    timeout(Duration::from_secs(20), async {
+    let mut last_snap = None;
+    let res = timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
                 if let Some(snap) = snaps
@@ -363,14 +364,15 @@ async fn wait_for_settled_message(
                     {
                         return snap;
                     }
+                    last_snap = Some(snap);
                 }
             }
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("timed out waiting for {canonical_path} to settle {expected_status:?} with {expected_message:?}")
+    .await;
+    res.unwrap_or_else(|_| {
+        panic!("timed out waiting for {canonical_path} to settle {expected_status:?} with {expected_message:?}; last observed: {last_snap:?}")
     })
 }
 
@@ -924,6 +926,7 @@ impl HostFixture {
                 cfg.route.endpoint.context_window,
                 cfg.route.endpoint.max_completion_tokens,
             );
+            sampler.set_auto_compact_threshold_percent(cfg.auto_compact_threshold_percent);
             {
                 let mut probes = cp_f.lock().unwrap();
                 probes
@@ -1787,32 +1790,6 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
                 ),
             ]),
             completed("parent-after-parallel-forks"),
-            // Prompt 4: test min_skeleton > child_window rejection and async first-turn compaction!
-            calls_response(vec![
-                tool_call(
-                    "p-spawn-too-small",
-                    "spawn_agent",
-                    json!({
-                        "task_name": "too_small",
-                        "message": "reject me",
-                        "agent_type": "tiny_role",
-                        "fork_turns": "none",
-                        "model": "tiny-window-model"
-                    }),
-                ),
-                tool_call(
-                    "p-spawn-compact-fit",
-                    "spawn_agent",
-                    json!({
-                        "task_name": "compact_fit",
-                        "message": "compact on first turn",
-                        "agent_type": "tiny_role",
-                        "fork_turns": "all",
-                        "model": "compact-fit-model"
-                    }),
-                ),
-            ]),
-            completed("parent-after-window-tests"),
         ],
         vec![
             (
@@ -1866,12 +1843,13 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         ],
         Arc::clone(&perm) as Arc<dyn PermissionHandle>,
         |w, _| {
-            w.with_route_catalog(
-                vec![large_route.clone(), small_route, compact_route],
-                ThinkingLevel::Medium,
-            )
-            .with_role_catalog(catalog)
-            .with_background_task_auto_wake(false)
+            w.with_active_route(large_route.clone())
+                .with_route_catalog(
+                    vec![large_route.clone(), small_route, compact_route],
+                    ThinkingLevel::Medium,
+                )
+                .with_role_catalog(catalog)
+                .with_background_task_auto_wake(false)
         },
     )
     .await;
@@ -2045,25 +2023,43 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
     assert!(last_turn_anchor_index(&none_items_done).is_some());
     assert!(chat::is_compactable(&none_items_done));
 
-    // Lower auto_compact threshold to 45% so `compact_fit` (window=8_000, inherited > 3_600 tokens)
-    // passes skeleton check AND triggers async first-turn compaction!
+    // Switch parent route to compact_route (8k window), lower auto_compact threshold to 45% (3_600 tokens),
+    // and spawn from idle checkpoint 4 so `too_small` (window=120) rejects pre-accept and
+    // `compact_fit` (`fork_turns="all"`, no explicit model) triggers async first-turn auto-compaction!
+    f.root_handle
+        .set_route("compact_fit".into(), "compact-fit-model".into())
+        .await
+        .unwrap();
     f.root_handle.set_auto_compact_threshold(45);
-    let o4 = prompt_outcome(
-        &f.root_handle,
-        "p4",
-        "test window preflight & first-turn compact",
-    )
-    .await;
-    assert!(matches!(o4, TurnOutcome::Completed { .. }), "{o4:?}");
+    assert_eq!(
+        f.root_handle
+            .auto_compact_threshold_percent()
+            .await
+            .unwrap(),
+        45
+    );
+    f.root_handle.begin_idle_checkpoint_for_test(4);
+    let cancel_p4 = CancellationToken::new();
 
-    // 1. too_small (window=120 < min_skeleton) was rejected pre-accept without falling back to empty context!
-    let root_reqs = f.root_probe.captured_requests();
-    let last_root_req = root_reqs.last().unwrap();
-    assert!(last_root_req.items.iter().any(|i| matches!(
-        i,
-        ConversationItem::ToolResult(r)
-            if r.tool_call_id == "p-spawn-too-small" && r.ok == Some(false) && r.content.contains("invalid_arguments")
-    )));
+    // 1. too_small (window=120 < min_skeleton) is rejected pre-accept without falling back to empty context!
+    let too_small_err = ctrl
+        .spawn_agent(
+            "too_small",
+            "reject me".into(),
+            Some("tiny_role"),
+            Some(ForkTurns::None),
+            Some("tiny-window-model"),
+            None,
+            None,
+            "p-spawn-too-small",
+            &cancel_p4,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(too_small_err, SubagentError::InvalidArguments(_)),
+        "expected InvalidArguments for tiny window, got {too_small_err:?}"
+    );
     assert!(
         ctrl.snapshots()
             .await
@@ -2073,8 +2069,21 @@ async fn s9_02_fork_all_vs_none_and_unclosed_tool_boundary() {
         "pre-accept rejected spawn must not create /root/too_small"
     );
 
-    // 2. compact_fit succeeded preflight and ran async first-turn compaction on its first turn,
+    // 2. compact_fit succeeds preflight and runs async first-turn compaction on its first turn,
     //    preserving <environment_context>, fork boundary, and Followup anchor!
+    ctrl.spawn_agent(
+        "compact_fit",
+        "compact on first turn".into(),
+        Some("tiny_role"),
+        Some(ForkTurns::All),
+        None,
+        None,
+        None,
+        "p-spawn-compact-fit",
+        &cancel_p4,
+    )
+    .await
+    .expect("compact_fit spawn must pass preflight");
     let compact_snap = wait_for_settled_message(
         ctrl.as_ref(),
         "/root/compact_fit",
@@ -2767,11 +2776,11 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         .cloned()
         .expect("captured no_delegate ChildSessionConfig");
     assert!(!nd_cfg.reload_spec.can_delegate);
-    let worker_role = RoleCatalog::builtin().get("worker").unwrap().clone();
-    assert!(worker_role.can_delegate);
+    let default_role = RoleCatalog::builtin().get("default").unwrap().clone();
+    assert!(default_role.can_delegate);
     let inherited_descendant_scope = nd_cfg
         .effective_tool_scope
-        .intersect(&worker_role.tool_scope());
+        .intersect(&default_role.tool_scope());
     for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
             !inherited_descendant_scope.allows(coord_tool),
@@ -6134,12 +6143,23 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
         ],
         Arc::new(AtomicPermission::allow_all()),
         |w, _| {
-            w.with_wait_bounds(WaitBounds {
-                min_ms: 50,
-                default_ms: 100,
-                max_ms: 5_000,
-            })
-            .with_max_resident_subagents(8)
+            let mut roles = RoleCatalog::builtin();
+            roles
+                .register(AgentRole {
+                    name: "worker".into(),
+                    description: "Custom delegating test worker.".into(),
+                    can_delegate: true,
+                    can_background_bash: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            w.with_role_catalog(roles)
+                .with_wait_bounds(WaitBounds {
+                    min_ms: 50,
+                    default_ms: 100,
+                    max_ms: 5_000,
+                })
+                .with_max_resident_subagents(8)
         },
     )
     .await;
@@ -6516,11 +6536,11 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             calls_response(vec![tool_call(
                 "c-wake-spawn",
                 "spawn_agent",
-                json!({"task_name": "bgchild", "message": "check wake", "agent_type": "worker", "fork_turns": "none"}),
+                json!({"task_name": "bgchild", "message": "check wake", "agent_type": "default", "fork_turns": "none"}),
             )]),
             completed("wake-spawned"),
         ],
-        vec![("worker", vec![vec![completed("bgchild-ok")]])],
+        vec![("default", vec![vec![completed("bgchild-ok")]])],
         Arc::new(AtomicPermission::allow_all()),
         |w, _| w,
     )
@@ -6643,7 +6663,7 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             calls_response(vec![tool_call(
                 "c-wake-spawn-shut",
                 "spawn_agent",
-                json!({"task_name": "shut_worker", "message": "do work", "agent_type": "worker", "fork_turns": "none"}),
+                json!({"task_name": "shut_worker", "message": "do work", "agent_type": "default", "fork_turns": "none"}),
             )]),
             gated_text(
                 Arc::clone(&hold_wake_started),
@@ -6651,7 +6671,7 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
                 "wake-after-shut",
             ),
         ],
-        vec![("worker", vec![vec![completed("child-shut-done")]])],
+        vec![("default", vec![vec![completed("child-shut-done")]])],
         Arc::new(AtomicPermission::allow_all()),
         |w, _| w,
     )
@@ -6849,4 +6869,550 @@ async fn sibling_write_invalidates_another_childs_shared_file_baseline() {
         [(Some("/root/writer".into()), "write_file".into())]
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
+}
+
+// ============================================================================
+// MultiAgent V2 Delta E2E Acceptance Coverage
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let (root_sampler, root_probe) = scripted_handle_with_limits(
+        vec![
+            calls_response(vec![tool_call(
+                "sp-all",
+                "spawn_agent",
+                // Omitted `fork_turns` resolves via role(None) -> default `all`.
+                json!({"task_name": "cached_child", "message": "continue with full cache"}),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-all",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("root-finished"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_flags: Arc<Mutex<HashMap<String, (bool, bool)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let flags_obs = Arc::clone(&child_flags);
+    let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed("first-child-turn")],
+        vec![completed("evictor-turn")],
+        vec![completed("reloaded-child-turn")],
+    ])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout {
+        root: sessions_dir.clone(),
+    })
+    .with_max_resident_subagents(1)
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_child_sampler_factory(move |cfg| {
+        let batch = child_batches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![completed("fallback")]);
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs.lock().unwrap().push(p);
+        s
+    })
+    .with_child_observer(move |h| {
+        flags_obs
+            .lock()
+            .unwrap()
+            .insert(h.session_id(), (h.effort_auto(), h.auto_title_enabled()));
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd.clone(),
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    // Enable effort_auto on root so `fork_turns="all"` captures post-effort_auto thinking level
+    // while keeping child effort_auto == false & auto_title_enabled == false.
+    root_handle.set_effort_auto(true).await.unwrap();
+
+    let out = prompt_outcome(&root_handle, "p-root", "delegate with cache").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = root_handle.agent_control().unwrap();
+    let child_snap =
+        wait_for_status(ctrl.as_ref(), "/root/cached_child", AgentStatus::Completed).await;
+    let root_reqs = root_probe.captured_requests();
+    let c_probes = child_probes.lock().unwrap().clone();
+    assert_eq!(c_probes.len(), 1);
+    let child_reqs = c_probes[0].captured_requests();
+    assert_eq!(child_reqs.len(), 1);
+
+    // 1. Byte-identical tools, System item, and <environment_context> for prompt cache prefix!
+    assert_eq!(child_reqs[0].tools, root_reqs[0].tools);
+    assert_eq!(child_reqs[0].items.first(), root_reqs[0].items.first());
+    assert_eq!(child_reqs[0].items.get(1), root_reqs[0].items.get(1));
+
+    // 2. Trailing <fork_context> right after TurnAborted("fork_boundary"), before Followup.
+    let child_history = read_jsonl_items(Path::new(child_snap.session_path.as_deref().unwrap()));
+    let aborted_idx = child_history
+        .iter()
+        .position(|i| matches!(i, ConversationItem::TurnAborted(t) if t.reason == "fork_boundary"))
+        .expect("TurnAborted fork_boundary marker");
+    assert!(
+        is_fork_boundary_reminder(&child_history[aborted_idx + 1]),
+        "<fork_context> must appear immediately after TurnAborted(fork_boundary)"
+    );
+    assert!(matches!(
+        &child_history[aborted_idx + 2],
+        ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::Followup
+    ));
+
+    // 3. Child effort_auto & auto_title_enabled stay false, and `.fork_surface.json` is 0o600.
+    let (child_effort_auto, child_auto_title) = child_flags.lock().unwrap()[&child_snap.session_id];
+    assert!(!child_effort_auto);
+    assert!(!child_auto_title);
+
+    let store = SubagentStore::open(root_handle.session_path()).unwrap();
+    let surface_path = store.fork_surface_path(&child_snap.session_id).unwrap();
+    let mode = std::fs::metadata(&surface_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, ".fork_surface.json must use 0o600 permissions");
+
+    // 4. Write new `.md` role on disk, reload root, evict `cached_child`, and cold-reload it;
+    //    `fork_turns="all"` child keeps frozen inherited System prompt & tools from `.fork_surface.json`.
+    let new_agent_dir = cwd.join(".tandrio/agents");
+    std::fs::create_dir_all(&new_agent_dir).unwrap();
+    std::fs::write(
+        new_agent_dir.join("added_after_spawn.md"),
+        "---\nname: added_after_spawn\ndescription: added later\n---\nnew role\n",
+    )
+    .unwrap();
+    let _ = root_handle.submit_reload().completion.await.unwrap();
+    root_handle.begin_idle_checkpoint_for_test(2);
+    ctrl.spawn_agent(
+        "evictor",
+        "evict cached child".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "c-evict",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/evictor", AgentStatus::Completed).await;
+    wait_for_resident(ctrl.as_ref(), "/root/cached_child", false).await;
+
+    ctrl.send_agent_message(
+        "/root/cached_child",
+        "second turn".into(),
+        AgentMessageMode::Queue,
+        None,
+        "msg-after-reload",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/cached_child", AgentStatus::Completed).await;
+    let reloaded_probe = child_probes.lock().unwrap()[2].clone();
+    let child_reqs_after = reloaded_probe.captured_requests();
+    assert_eq!(
+        child_reqs_after[0].items.first(),
+        root_reqs[0].items.first(),
+        "cold-reloaded fork_turns=all child must keep inherited System prompt frozen"
+    );
+    assert_eq!(child_reqs_after[0].tools, root_reqs[0].tools);
+
+    let root_path = root_handle.session_path();
+    root_handle.shutdown_tree_with_report().await.unwrap();
+    root_handle.shutdown_history().await.unwrap();
+    drop(root_handle);
+
+    // 5. Deleting `.fork_surface.json` maps boot recovery to MissingForkSurface while history remains readable.
+    std::fs::remove_file(&surface_path).unwrap();
+    let (resumed_sampler, _) = scripted_handle_with_limits(vec![], 64_000, 512);
+    let wiring_resumed = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_sampler_override(resumed_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(resolver as Arc<dyn ChildConfigResolver>);
+    let resumed_host = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        shell::sampler_config_from_route(
+            &plain_route("startup", "startup-model", 64_000, true),
+            75,
+        )
+        .unwrap(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(root_path),
+        None,
+        wiring_resumed,
+    )
+    .await
+    .unwrap();
+    let missing_snap = resumed_host
+        .agent_control()
+        .unwrap()
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.session_id == child_snap.session_id)
+        .expect("resumed child snapshot");
+    assert_eq!(
+        missing_snap.reload_failure.as_deref(),
+        Some("missing_fork_surface")
+    );
+    assert!(!missing_snap.resumable);
+    assert!(!read_jsonl_items(Path::new(missing_snap.session_path.as_deref().unwrap())).is_empty());
+    resumed_host.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
+    let custom_model = plain_route("custom", "custom-model", 64_000, true);
+    let f = HostFixture::new(
+        vec![
+            // 1. Spawn `reviewer` (role fork_turns=none) omitting fork_turns + explicit model -> OK & valid JSON completes.
+            calls_response(vec![tool_call(
+                "sp-rev-ok",
+                "spawn_agent",
+                json!({
+                    "task_name": "rev_ok",
+                    "message": "review ok",
+                    "agent_type": "reviewer",
+                    "model": "custom/custom-model"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-1",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            // 2. At resident cap = 1, explicit `fork_turns: "all"` overrides `reviewer` and rejects explicit `model`
+            //    ("custom/custom-model", "inherit", "  ") pre-reservation WITHOUT evicting `rev_ok`!
+            calls_response(vec![
+                tool_call(
+                    "sp-all-explicit",
+                    "spawn_agent",
+                    json!({
+                        "task_name": "rev_bad_m1",
+                        "message": "bad",
+                        "agent_type": "reviewer",
+                        "fork_turns": "all",
+                        "model": "custom/custom-model"
+                    }),
+                ),
+                tool_call(
+                    "sp-all-inherit",
+                    "spawn_agent",
+                    json!({
+                        "task_name": "rev_bad_m2",
+                        "message": "bad",
+                        "agent_type": "default",
+                        "fork_turns": "all",
+                        "model": "inherit"
+                    }),
+                ),
+                tool_call(
+                    "sp-all-blank",
+                    "spawn_agent",
+                    json!({
+                        "task_name": "rev_bad_m3",
+                        "message": "bad",
+                        "agent_type": "default",
+                        "fork_turns": "all",
+                        "model": "   "
+                    }),
+                ),
+            ]),
+            // 3. Spawn `reviewer` returning invalid JSON -> Errored without retry, <= 8 KiB explanation + raw text.
+            calls_response(vec![tool_call(
+                "sp-rev-bad-json",
+                "spawn_agent",
+                json!({
+                    "task_name": "rev_bad_json",
+                    "message": "review bad json",
+                    "agent_type": "reviewer"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-2",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("all-checked"),
+        ],
+        vec![(
+            "reviewer",
+            vec![
+                vec![completed(
+                    r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#,
+                )],
+                vec![completed("NOT VALID JSON {unclosed")],
+            ],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        move |w, _| {
+            let startup = plain_route("startup", "startup-model", 64_000, true);
+            w.with_route_catalog(vec![startup, custom_model.clone()], ThinkingLevel::Medium)
+                .with_subagent_origins(builtin_origins(&["startup", "custom"]))
+                .with_max_resident_subagents(1)
+        },
+    )
+    .await;
+
+    let out = prompt_outcome(&f.root_handle, "p-check", "run precedence and output tests").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = f.control();
+    let rev_ok = wait_for_status(ctrl.as_ref(), "/root/rev_ok", AgentStatus::Completed).await;
+    assert_eq!(
+        rev_ok.message.as_deref(),
+        Some(r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#)
+    );
+    let rev_bad = wait_for_status(ctrl.as_ref(), "/root/rev_bad_json", AgentStatus::Errored).await;
+    let err_body = rev_bad.message.as_deref().unwrap_or_default();
+    assert!(err_body.len() <= NOTICE_CAP);
+    assert!(err_body.contains("NOT VALID JSON {unclosed"), "{err_body}");
+    assert!(
+        err_body.to_lowercase().contains("json") || err_body.to_lowercase().contains("schema"),
+        "Errored TurnResult must explain JSON/schema failure: {err_body}"
+    );
+    // No retry prompt was issued for invalid structured output.
+    let reviewer_req_count = f.child_probes.lock().unwrap()["reviewer"][1]
+        .captured_requests()
+        .len();
+    assert_eq!(reviewer_req_count, 1);
+
+    // Pre-reservation rejections must not have created nodes for rev_bad_m1..3 or evicted before step 3.
+    let snaps = ctrl.snapshots().await.unwrap();
+    assert!(!snaps.iter().any(|s| s.canonical_path.contains("rev_bad_m")));
+    let root_items = f.root_chat.items().await.unwrap();
+    for cid in ["sp-all-explicit", "sp-all-inherit", "sp-all-blank"] {
+        assert!(root_items.iter().any(|i| matches!(
+            i,
+            ConversationItem::ToolResult(r)
+                if r.tool_call_id == cid && r.outcome == Some(InvocationOutcome::Failed)
+        )));
+    }
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_delta_six_layer_role_precedence_and_bad_md_warn_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let cwd = base.join("repo");
+    let home = base.join("home");
+    let user_dir = home.join("tandrio_home");
+    let sessions_dir = base.join("sessions");
+    std::fs::create_dir_all(cwd.join(".tandrio/agents")).unwrap();
+    std::fs::create_dir_all(cwd.join(".agents/agents")).unwrap();
+    std::fs::create_dir_all(user_dir.join("agents")).unwrap();
+    std::fs::create_dir_all(home.join(".agents/agents")).unwrap();
+
+    // Populate all 6 layers for distinct precedence assertions:
+    // - `layered`: present in TOML, ~/.agents/agents, $TANDRIO_HOME/agents, .agents/agents, .tandrio/agents -> .tandrio/agents wins!
+    // - `layer_agents`: present in TOML, ~/.agents/agents, $TANDRIO_HOME/agents, .agents/agents -> .agents/agents wins!
+    // - `layer_home`: present in ~/.agents/agents & $TANDRIO_HOME/agents -> $TANDRIO_HOME/agents wins!
+    // - `layer_usr_agents`: present only in ~/.agents/agents -> loads from ~/.agents/agents!
+    // - `bad_md`: missing `name` in .tandrio/agents -> warn-and-skip falls back to TOML without blocking!
+    let write_md = |dir: &Path, file: &str, name: &str, desc: &str| {
+        std::fs::write(
+            dir.join(file),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n"),
+        )
+        .unwrap();
+    };
+    write_md(
+        &home.join(".agents/agents"),
+        "layered.md",
+        "layered",
+        "from_user_agents",
+    );
+    write_md(
+        &user_dir.join("agents"),
+        "layered.md",
+        "layered",
+        "from_tandrio_home",
+    );
+    write_md(
+        &cwd.join(".agents/agents"),
+        "layered.md",
+        "layered",
+        "from_proj_agents",
+    );
+    write_md(
+        &cwd.join(".tandrio/agents"),
+        "layered.md",
+        "layered",
+        "from_proj_tandrio",
+    );
+
+    write_md(
+        &home.join(".agents/agents"),
+        "layer_agents.md",
+        "layer_agents",
+        "from_user_agents",
+    );
+    write_md(
+        &user_dir.join("agents"),
+        "layer_agents.md",
+        "layer_agents",
+        "from_tandrio_home",
+    );
+    write_md(
+        &cwd.join(".agents/agents"),
+        "layer_agents.md",
+        "layer_agents",
+        "from_proj_agents",
+    );
+
+    write_md(
+        &home.join(".agents/agents"),
+        "layer_home.md",
+        "layer_home",
+        "from_user_agents",
+    );
+    write_md(
+        &user_dir.join("agents"),
+        "layer_home.md",
+        "layer_home",
+        "from_tandrio_home",
+    );
+
+    write_md(
+        &home.join(".agents/agents"),
+        "layer_usr_agents.md",
+        "layer_usr_agents",
+        "from_user_agents",
+    );
+
+    std::fs::write(
+        cwd.join(".tandrio/agents/bad_md.md"),
+        "---\ndescription: missing name field\n---\nbad\n",
+    )
+    .unwrap();
+
+    let mut roles = RoleCatalog::builtin();
+    roles
+        .register(AgentRole {
+            name: "layered".into(),
+            description: "from_toml".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    roles
+        .register(AgentRole {
+            name: "bad_md".into(),
+            description: "toml_fallback".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let (root_sampler, root_probe) =
+        scripted_handle_with_limits(vec![completed("roles-discovered")], 64_000, 512);
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(ConfigurableResolver::ok())
+    .with_role_catalog(roles)
+    .with_skill_roots(Some(user_dir), Some(home), None);
+
+    let host = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let mut events = host.subscribe().unwrap();
+    let out = prompt_outcome(&host, "p-roles", "list roles").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }));
+
+    let mut notices = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let SessionEvent::Notice { text } = ev {
+            notices.push(text);
+        }
+    }
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("bad_md") && n.contains("skip")),
+        "invalid .md must emit warn-and-skip notice: {notices:?}"
+    );
+    let sys = match root_probe.captured_requests()[0].items.first() {
+        Some(ConversationItem::System(s)) => s.content.clone(),
+        other => panic!("missing root system: {other:?}"),
+    };
+    assert!(sys.contains("from_proj_tandrio"), "{sys}");
+    assert!(sys.contains("from_proj_agents"), "{sys}");
+    assert!(sys.contains("from_tandrio_home"), "{sys}");
+    assert!(sys.contains("from_user_agents"), "{sys}");
+    assert!(sys.contains("toml_fallback"), "{sys}");
+    host.shutdown_tree_with_report().await.unwrap();
 }

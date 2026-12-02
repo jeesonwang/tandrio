@@ -230,6 +230,7 @@ impl NodeActivityLog {
         self.prune_seen_message_ids();
     }
 
+    #[cfg(test)]
     pub fn claim_new(&mut self) -> Vec<ActivityEvent> {
         let claimed = self.peek_unobserved();
         if let Some(last) = claimed.last() {

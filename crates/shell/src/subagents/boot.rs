@@ -569,7 +569,9 @@ mod tests {
         let surface = crate::subagents::config::ForkRequestSurface {
             effective_system_prompt: "SYSTEM".to_string(),
             tool_specs: Vec::new(),
-            inherited_environment_context: Some("<environment_context>env</environment_context>".to_string()),
+            inherited_environment_context: Some(
+                "<environment_context>env</environment_context>".to_string(),
+            ),
             effective_route: record.creation_config.route.clone(),
             effective_thinking_level: record.creation_config.route.thinking_level,
         };
@@ -1344,7 +1346,10 @@ mod tests {
         for id in [id_missing, id_corrupt] {
             let rec = boot.records.iter().find(|r| r.session_id == id).unwrap();
             assert!(!rec.resumable);
-            assert_eq!(rec.reload_failure, Some(ReloadConfigError::MissingForkSurface));
+            assert_eq!(
+                rec.reload_failure,
+                Some(ReloadConfigError::MissingForkSurface)
+            );
             assert_eq!(
                 rec.snapshot.reload_failure.as_deref(),
                 Some("missing_fork_surface")

@@ -7663,9 +7663,10 @@ impl SessionActor {
                                     config.mode,
                                 );
                             }
-                            self.turn_ctx
-                                .effort_auto
-                                .store(config.effort_auto && self.turn_ctx.reasoning, Ordering::Release);
+                            self.turn_ctx.effort_auto.store(
+                                config.effort_auto && self.turn_ctx.reasoning,
+                                Ordering::Release,
+                            );
                             self.turn_ctx
                                 .sampler
                                 .set_auto_compact_threshold_percent(config.compact_threshold);

@@ -2509,10 +2509,7 @@ output = { summary = "string", verdict = ["pass", "fail"], score = "number", ok 
     assert_eq!(role.max_turns, Some(12));
     assert_eq!(role.prompt_mode, Some(agent::PromptMode::Full));
     assert_eq!(role.fork_turns, Some(tools::ForkTurns::None));
-    assert_eq!(
-        role.output.as_ref().map(|o| o.fields.len()),
-        Some(4)
-    );
+    assert_eq!(role.output.as_ref().map(|o| o.fields.len()), Some(4));
 }
 
 #[test]

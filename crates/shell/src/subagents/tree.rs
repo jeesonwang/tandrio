@@ -798,7 +798,7 @@ pub enum TeardownGuardState {
 pub struct TeardownGuard {
     token: Option<TaskTrackerToken>,
     label: &'static str,
-    completed: bool,
+    state: TeardownGuardState,
 }
 
 impl TeardownGuard {
@@ -806,29 +806,26 @@ impl TeardownGuard {
         Self {
             token: Some(token),
             label,
-            completed: false,
+            state: TeardownGuardState::Active,
         }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> TeardownGuardState {
-        if self.completed {
-            TeardownGuardState::Completed
-        } else {
-            TeardownGuardState::Active
-        }
+        self.state
     }
 
     pub fn complete(mut self) -> TeardownGuardState {
-        self.completed = true;
+        self.state = TeardownGuardState::Completed;
         let _ = self.token.take();
-        TeardownGuardState::Completed
+        self.state
     }
 }
 
 impl Drop for TeardownGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            let _state = TeardownGuardState::GuardAbandoned;
+        if self.state == TeardownGuardState::Active {
+            self.state = TeardownGuardState::GuardAbandoned;
             tracing::warn!(
                 guard = self.label,
                 "teardown guard dropped without completion (GuardAbandoned)"

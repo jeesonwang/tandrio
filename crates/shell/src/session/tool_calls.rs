@@ -1318,7 +1318,10 @@ impl BatchRejection {
         state
             .min_rejected_seq
             .is_none_or(|rejected_seq| rejected_seq >= seq)
-            && state.active_prompts.iter().any(|&prompt_seq| prompt_seq < seq)
+            && state
+                .active_prompts
+                .iter()
+                .any(|&prompt_seq| prompt_seq < seq)
     }
 
     fn begin_prompt(&self, seq: usize) -> BatchPromptGuard {
@@ -2436,7 +2439,10 @@ impl Coordinator<'_> {
                                 || matches!(self.slots[k].lock_key, MutationLockKey::Exclusive)
                             {
                                 AheadMutation::Exclusive
-                            } else if matches!(self.slots[k].lock_key, MutationLockKey::WritePath(_)) {
+                            } else if matches!(
+                                self.slots[k].lock_key,
+                                MutationLockKey::WritePath(_)
+                            ) {
                                 AheadMutation::FileWriteOnly
                             } else {
                                 AheadMutation::None
@@ -3142,7 +3148,10 @@ fn enrich_spawn_agent_projection(
         "effective_target_model".into(),
         serde_json::Value::String(bounded_model.text),
     );
-    map.insert("cross_provider".into(), serde_json::Value::Bool(cross_provider));
+    map.insert(
+        "cross_provider".into(),
+        serde_json::Value::Bool(cross_provider),
+    );
     projection.text = serde_json::Value::Object(map).to_string();
     projection
 }
@@ -3310,11 +3319,7 @@ fn classify_call(
                 tools::ToolLookupError::Unavailable { .. }
                 | tools::ToolLookupError::Unknown { .. } => InvocationOutcome::Failed,
             };
-            Box::new(ExecutedCall::terminal(
-                &call.name,
-                outcome,
-                err.to_string(),
-            ))
+            Box::new(ExecutedCall::terminal(&call.name, outcome, err.to_string()))
         })?;
         (call.name.clone(), registered, raw_args, false)
     };
@@ -3561,117 +3566,99 @@ async fn preflight_one(
     .await;
     let summary = preview.summary.clone();
     let mut approved_remote_target: Option<tools::PathIdentity> = None;
-    let (decision, approval_origin) = if let Some(origin) =
-        admission.automatic_origin(ctx, &effective_name)
-    {
-        (PermissionDecision::Allow, origin)
-    } else if automatic_only {
-        return Preflight::Ready(changed_automatic_permission(&effective_name));
-    } else if ctx.permission.auto_approve()
-        && !ctx.permission.bypass()
-        && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
-    {
-        let mut fast_allow = false;
-        let mut unverifiable_reason: Option<String> = None;
-        let mut resolved_target: Option<std::path::PathBuf> = None;
-        let mut fast_path_escalation: Option<tools::FastPathEscalation> = None;
+    let (decision, approval_origin) =
+        if let Some(origin) = admission.automatic_origin(ctx, &effective_name) {
+            (PermissionDecision::Allow, origin)
+        } else if automatic_only {
+            return Preflight::Ready(changed_automatic_permission(&effective_name));
+        } else if ctx.permission.auto_approve()
+            && !ctx.permission.bypass()
+            && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+        {
+            let mut fast_allow = false;
+            let mut unverifiable_reason: Option<String> = None;
+            let mut resolved_target: Option<std::path::PathBuf> = None;
+            let mut fast_path_escalation: Option<tools::FastPathEscalation> = None;
 
-        if registered.origin == ToolOrigin::Builtin && is_edit_tool(registered.tool.id()) {
-            if logical {
-                match evaluate_remote_edit_fast_path_in_preflight(
-                    &tool_ctx,
-                    &effective_name,
-                    registered,
-                    args,
-                    accesses,
-                    create_only,
-                    ctx,
-                    cancel,
-                )
-                .await
-                {
-                    RemoteFastPath::Allow { approved_identity } => {
-                        fast_allow = true;
-                        approved_remote_target = Some(approved_identity);
+            if registered.origin == ToolOrigin::Builtin && is_edit_tool(registered.tool.id()) {
+                if logical {
+                    match evaluate_remote_edit_fast_path_in_preflight(
+                        &tool_ctx,
+                        &effective_name,
+                        registered,
+                        args,
+                        accesses,
+                        create_only,
+                        ctx,
+                        cancel,
+                    )
+                    .await
+                    {
+                        RemoteFastPath::Allow { approved_identity } => {
+                            fast_allow = true;
+                            approved_remote_target = Some(approved_identity);
+                        }
+                        RemoteFastPath::Escalate {
+                            escalation,
+                            resolved_target: target,
+                            approved_identity,
+                        } => {
+                            resolved_target = target;
+                            fast_path_escalation = Some(escalation);
+                            approved_remote_target = Some(approved_identity);
+                        }
+                        RemoteFastPath::Unverifiable { reason } => {
+                            unverifiable_reason = Some(reason);
+                        }
+                        RemoteFastPath::Terminate(preflight) => return *preflight,
                     }
-                    RemoteFastPath::Escalate {
-                        escalation,
-                        resolved_target: target,
-                        approved_identity,
-                    } => {
-                        resolved_target = target;
-                        fast_path_escalation = Some(escalation);
-                        approved_remote_target = Some(approved_identity);
+                } else {
+                    let verified = admission
+                        .approved_target
+                        .as_deref()
+                        .map(tools::VerifiedEditTarget::Local);
+                    match tools::evaluate_workspace_edit_fast_path(
+                        &registered.origin,
+                        registered.tool.id(),
+                        accesses,
+                        verified,
+                        &ctx.cwd,
+                        ctx.repo_root.as_deref(),
+                        ctx.tandrio_home.as_deref(),
+                        &ctx.protected_skill_roots,
+                        ctx.workspace.as_ref(),
+                        false,
+                    ) {
+                        tools::FastPathOutcome::Allow => fast_allow = true,
+                        tools::FastPathOutcome::Escalate(
+                            tools::FastPathEscalation::UnverifiableTarget { reason, .. },
+                        ) => {
+                            unverifiable_reason = Some(sanitize_reason_or_default(
+                                &reason,
+                                "target path could not be verified",
+                            ));
+                        }
+                        tools::FastPathOutcome::Escalate(
+                            ref esc @ (tools::FastPathEscalation::ProtectedPath {
+                                ref resolved, ..
+                            }
+                            | tools::FastPathEscalation::OutsideWorkspace {
+                                ref resolved,
+                                ..
+                            }),
+                        ) => {
+                            resolved_target = Some(resolved.clone());
+                            fast_path_escalation = Some(esc.clone());
+                        }
+                        tools::FastPathOutcome::NotApplicable => {}
                     }
-                    RemoteFastPath::Unverifiable { reason } => {
-                        unverifiable_reason = Some(reason);
-                    }
-                    RemoteFastPath::Terminate(preflight) => return *preflight,
-                }
-            } else {
-                let verified = admission
-                    .approved_target
-                    .as_deref()
-                    .map(tools::VerifiedEditTarget::Local);
-                match tools::evaluate_workspace_edit_fast_path(
-                    &registered.origin,
-                    registered.tool.id(),
-                    accesses,
-                    verified,
-                    &ctx.cwd,
-                    ctx.repo_root.as_deref(),
-                    ctx.tandrio_home.as_deref(),
-                    &ctx.protected_skill_roots,
-                    ctx.workspace.as_ref(),
-                    false,
-                ) {
-                    tools::FastPathOutcome::Allow => fast_allow = true,
-                    tools::FastPathOutcome::Escalate(
-                        tools::FastPathEscalation::UnverifiableTarget { reason, .. },
-                    ) => {
-                        unverifiable_reason = Some(sanitize_reason_or_default(
-                            &reason,
-                            "target path could not be verified",
-                        ));
-                    }
-                    tools::FastPathOutcome::Escalate(
-                        ref esc @ (tools::FastPathEscalation::ProtectedPath { ref resolved, .. }
-                        | tools::FastPathEscalation::OutsideWorkspace {
-                            ref resolved, ..
-                        }),
-                    ) => {
-                        resolved_target = Some(resolved.clone());
-                        fast_path_escalation = Some(esc.clone());
-                    }
-                    tools::FastPathOutcome::NotApplicable => {}
                 }
             }
-        }
 
-        if fast_allow {
-            (PermissionDecision::Allow, ApprovalOrigin::AutoFastPath)
-        } else if let Some(reason) = unverifiable_reason {
-            preview.classifier_reason = Some(reason);
-            (
-                await_preview_permission(
-                    ctx,
-                    cancel,
-                    display_id,
-                    &effective_name,
-                    &preview,
-                    admission.grant.clone(),
-                )
-                .await,
-                ApprovalOrigin::ExplicitOrStatic,
-            )
-        } else {
-            let mut projection = registered.tool.classifier_projection(args);
-            if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent" {
-                projection = enrich_spawn_agent_projection(ctx, args, projection);
-            }
-            if projection.truncated {
-                preview.classifier_reason =
-                    Some("tool arguments truncated; manual review required".to_string());
+            if fast_allow {
+                (PermissionDecision::Allow, ApprovalOrigin::AutoFastPath)
+            } else if let Some(reason) = unverifiable_reason {
+                preview.classifier_reason = Some(reason);
                 (
                     await_preview_permission(
                         ctx,
@@ -3685,73 +3672,123 @@ async fn preflight_one(
                     ApprovalOrigin::ExplicitOrStatic,
                 )
             } else {
-                let verdict = {
-                    let items = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Preflight::Cancelled,
-                        res = ctx.chat.model_context_items() => res,
+                let mut projection = registered.tool.classifier_projection(args);
+                if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent"
+                {
+                    projection = enrich_spawn_agent_projection(ctx, args, projection);
+                }
+                if projection.truncated {
+                    preview.classifier_reason =
+                        Some("tool arguments truncated; manual review required".to_string());
+                    (
+                        await_preview_permission(
+                            ctx,
+                            cancel,
+                            display_id,
+                            &effective_name,
+                            &preview,
+                            admission.grant.clone(),
+                        )
+                        .await,
+                        ApprovalOrigin::ExplicitOrStatic,
+                    )
+                } else {
+                    let verdict = {
+                        let items = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Preflight::Cancelled,
+                            res = ctx.chat.model_context_items() => res,
+                        };
+                        if cancel.is_cancelled() {
+                            return Preflight::Cancelled;
+                        }
+                        match items {
+                            Ok(items) => {
+                                let pending = crate::aux_model::PendingApprovalContext {
+                                    tool_name: &effective_name,
+                                    classifier_input: &projection.text,
+                                    truncated: projection.truncated,
+                                    resolved_target: resolved_target.as_deref(),
+                                    fast_path_escalation: fast_path_escalation.as_ref(),
+                                };
+                                crate::aux_model::classify_approval_for_session(
+                                    &ctx.aux_model,
+                                    &items,
+                                    tools,
+                                    pending,
+                                    Some(&ctx.chat.path()),
+                                    cancel,
+                                )
+                                .await
+                            }
+                            Err(err) => crate::aux_model::ApprovalVerdict::Block {
+                                reason: sanitize_reason_or_default(
+                                    &format!("approval classifier could not read history: {err}"),
+                                    "approval classifier unavailable",
+                                ),
+                                unavailable: true,
+                                stage: crate::aux_model::ClassifierStage::Small,
+                            },
+                        }
                     };
                     if cancel.is_cancelled() {
                         return Preflight::Cancelled;
                     }
-                    match items {
-                        Ok(items) => {
-                            let pending = crate::aux_model::PendingApprovalContext {
-                                tool_name: &effective_name,
-                                classifier_input: &projection.text,
-                                truncated: projection.truncated,
-                                resolved_target: resolved_target.as_deref(),
-                                fast_path_escalation: fast_path_escalation.as_ref(),
-                            };
-                            crate::aux_model::classify_approval_for_session(
-                                &ctx.aux_model,
-                                &items,
-                                tools,
-                                pending,
-                                Some(&ctx.chat.path()),
-                                cancel,
-                            )
-                            .await
-                        }
-                        Err(err) => crate::aux_model::ApprovalVerdict::Block {
-                            reason: sanitize_reason_or_default(
-                                &format!("approval classifier could not read history: {err}"),
-                                "approval classifier unavailable",
-                            ),
-                            unavailable: true,
-                            stage: crate::aux_model::ClassifierStage::Small,
-                        },
-                    }
-                };
-                if cancel.is_cancelled() {
-                    return Preflight::Cancelled;
-                }
-                match verdict {
-                    crate::aux_model::ApprovalVerdict::Allow => {
-                        match check_live_auto_or_explicit_permission(
-                            ctx,
-                            &effective_name,
-                            admission.grant.as_ref(),
-                            &admission.evaluated,
-                        ) {
-                            LiveAutoCheck::StillAllowed => {
-                                (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
-                            }
-                            LiveAutoCheck::ExplicitDenied(reason) => {
-                                return Preflight::Ready(
-                                    ExecutedCall::terminal(
+                    match verdict {
+                        crate::aux_model::ApprovalVerdict::Allow => {
+                            match check_live_auto_or_explicit_permission(
+                                ctx,
+                                &effective_name,
+                                admission.grant.as_ref(),
+                                &admission.evaluated,
+                            ) {
+                                LiveAutoCheck::StillAllowed => {
+                                    (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
+                                }
+                                LiveAutoCheck::ExplicitDenied(reason) => {
+                                    return Preflight::Ready(
+                                        ExecutedCall::terminal(
+                                            &effective_name,
+                                            InvocationOutcome::Denied,
+                                            reason,
+                                        )
+                                        .with_mcp_identity(&registered.origin, args, false),
+                                    );
+                                }
+                                LiveAutoCheck::NeedsHumanPrompt => (
+                                    await_preview_permission(
+                                        ctx,
+                                        cancel,
+                                        display_id,
                                         &effective_name,
-                                        InvocationOutcome::Denied,
-                                        reason,
+                                        &preview,
+                                        admission.grant.clone(),
                                     )
-                                    .with_mcp_identity(
-                                        &registered.origin,
-                                        args,
-                                        false,
-                                    ),
-                                );
+                                    .await,
+                                    ApprovalOrigin::ExplicitOrStatic,
+                                ),
                             }
-                            LiveAutoCheck::NeedsHumanPrompt => (
+                        }
+                        crate::aux_model::ApprovalVerdict::Block { reason, .. } => {
+                            let clean = sanitize_reason_or_default(&reason, "");
+                            if !clean.is_empty() {
+                                preview.classifier_reason = Some(clean);
+                            }
+                            match wait_before_human_prompt(batch_pause, cancel).await {
+                                PromptGate::Cancelled => return Preflight::Cancelled,
+                                PromptGate::Rejected => {
+                                    return Preflight::Ready(
+                                        ExecutedCall::terminal(
+                                            &effective_name,
+                                            InvocationOutcome::Skipped,
+                                            skipped_after_rejection_message(&effective_name),
+                                        )
+                                        .with_mcp_identity(&registered.origin, args, false),
+                                    );
+                                }
+                                PromptGate::Proceed => {}
+                            }
+                            (
                                 await_preview_permission(
                                     ctx,
                                     cancel,
@@ -3762,72 +3799,39 @@ async fn preflight_one(
                                 )
                                 .await,
                                 ApprovalOrigin::ExplicitOrStatic,
-                            ),
-                        }
-                    }
-                    crate::aux_model::ApprovalVerdict::Block { reason, .. } => {
-                        let clean = sanitize_reason_or_default(&reason, "");
-                        if !clean.is_empty() {
-                            preview.classifier_reason = Some(clean);
-                        }
-                        match wait_before_human_prompt(batch_pause, cancel).await {
-                            PromptGate::Cancelled => return Preflight::Cancelled,
-                            PromptGate::Rejected => {
-                                return Preflight::Ready(
-                                    ExecutedCall::terminal(
-                                        &effective_name,
-                                        InvocationOutcome::Skipped,
-                                        skipped_after_rejection_message(&effective_name),
-                                    )
-                                    .with_mcp_identity(&registered.origin, args, false),
-                                );
-                            }
-                            PromptGate::Proceed => {}
-                        }
-                        (
-                            await_preview_permission(
-                                ctx,
-                                cancel,
-                                display_id,
-                                &effective_name,
-                                &preview,
-                                admission.grant.clone(),
                             )
-                            .await,
-                            ApprovalOrigin::ExplicitOrStatic,
-                        )
+                        }
                     }
                 }
             }
-        }
-    } else {
-        match wait_before_human_prompt(batch_pause, cancel).await {
-            PromptGate::Cancelled => return Preflight::Cancelled,
-            PromptGate::Rejected => {
-                return Preflight::Ready(
-                    ExecutedCall::terminal(
-                        &effective_name,
-                        InvocationOutcome::Skipped,
-                        skipped_after_rejection_message(&effective_name),
-                    )
-                    .with_mcp_identity(&registered.origin, args, false),
-                );
+        } else {
+            match wait_before_human_prompt(batch_pause, cancel).await {
+                PromptGate::Cancelled => return Preflight::Cancelled,
+                PromptGate::Rejected => {
+                    return Preflight::Ready(
+                        ExecutedCall::terminal(
+                            &effective_name,
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&effective_name),
+                        )
+                        .with_mcp_identity(&registered.origin, args, false),
+                    );
+                }
+                PromptGate::Proceed => {}
             }
-            PromptGate::Proceed => {}
-        }
-        (
-            await_preview_permission(
-                ctx,
-                cancel,
-                display_id,
-                &effective_name,
-                &preview,
-                admission.grant.clone(),
+            (
+                await_preview_permission(
+                    ctx,
+                    cancel,
+                    display_id,
+                    &effective_name,
+                    &preview,
+                    admission.grant.clone(),
+                )
+                .await,
+                ApprovalOrigin::ExplicitOrStatic,
             )
-            .await,
-            ApprovalOrigin::ExplicitOrStatic,
-        )
-    };
+        };
 
     let CallAdmission {
         effective_name,
@@ -3869,12 +3873,11 @@ async fn preflight_one(
                         None,
                     )
                 };
-            let (recheck_preview, recheck_grant) =
-                if approval_origin.requires_post_lock_recheck() {
-                    (Some(preview), grant)
-                } else {
-                    (None, None)
-                };
+            let (recheck_preview, recheck_grant) = if approval_origin.requires_post_lock_recheck() {
+                (Some(preview), grant)
+            } else {
+                (None, None)
+            };
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
                 approval_origin,
@@ -3949,7 +3952,11 @@ async fn execute_prepared(
     let mut prompt_guard: Option<BatchPromptGuard> = None;
     let lock_guard = loop {
         if cancel.is_cancelled() {
-            return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
+            return ExecuteOutcome::Finished(cancelled_execution(
+                &name,
+                &prepared.origin,
+                &prepared.args,
+            ));
         }
         if batch_rejection.is_rejected_for(call_seq) {
             return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
@@ -3985,7 +3992,11 @@ async fn execute_prepared(
             None => None,
         };
         if cancel.is_cancelled() {
-            return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
+            return ExecuteOutcome::Finished(cancelled_execution(
+                &name,
+                &prepared.origin,
+                &prepared.args,
+            ));
         }
         if batch_rejection.is_rejected_for(call_seq) {
             drop(guard);
@@ -4066,8 +4077,11 @@ async fn execute_prepared(
             evaluate_effective_policy(&check_policy, &name, &prepared.accesses, &ctx.cwd);
         if let Some(reason) = denied {
             return ExecuteOutcome::Finished(
-                ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
-                    .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason).with_mcp_identity(
+                    &prepared.origin,
+                    &prepared.args,
+                    false,
+                ),
             );
         }
         match check_live_post_lock_permission(
@@ -4106,7 +4120,11 @@ async fn execute_prepared(
                             InvocationOutcome::Denied,
                             user_rejected_message(&name),
                         )
-                        .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                        .with_mcp_identity(
+                            &prepared.origin,
+                            &prepared.args,
+                            false,
+                        ),
                     );
                 };
                 let prompt_cancel = cancel.child_token();
@@ -4153,7 +4171,11 @@ async fn execute_prepared(
                                 InvocationOutcome::Denied,
                                 user_rejected_message(&name),
                             )
-                            .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                            .with_mcp_identity(
+                                &prepared.origin,
+                                &prepared.args,
+                                false,
+                            ),
                         );
                     }
                     PermissionDecision::Cancelled => {
@@ -4192,36 +4214,38 @@ async fn execute_prepared(
             ));
         }
     }
-    let (effective_policy, evaluated) = if prepared.automatic_only {
-        // Async preview and lock acquisition can outlive an automatic grant.
-        // Use one fresh classification for authorization and exact read scopes.
-        let admission = match classify_call(
-            &prepared.call,
-            &ctx,
-            &tools,
-            &prepared.reviewed,
-            create_policy,
-        ) {
-            Ok(admission) => admission,
-            Err(result) => return ExecuteOutcome::Finished(*result),
-        };
-        if !admission.automatic(&ctx, &name) {
-            return ExecuteOutcome::Finished(changed_automatic_permission(&name));
-        }
-        (admission.effective_policy, admission.evaluated)
-    } else {
-        let effective_policy = create_policy.unwrap_or_else(|| operation_policy(&ctx, standalone));
-        let (_, denied) =
-            evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
-        if let Some(reason) = denied {
-            return ExecuteOutcome::Finished(
-                ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
-                    .with_mcp_identity(&prepared.origin, &prepared.args, false),
-            );
-        }
+    let (effective_policy, evaluated) =
+        if prepared.automatic_only {
+            // Async preview and lock acquisition can outlive an automatic grant.
+            // Use one fresh classification for authorization and exact read scopes.
+            let admission = match classify_call(
+                &prepared.call,
+                &ctx,
+                &tools,
+                &prepared.reviewed,
+                create_policy,
+            ) {
+                Ok(admission) => admission,
+                Err(result) => return ExecuteOutcome::Finished(*result),
+            };
+            if !admission.automatic(&ctx, &name) {
+                return ExecuteOutcome::Finished(changed_automatic_permission(&name));
+            }
+            (admission.effective_policy, admission.evaluated)
+        } else {
+            let effective_policy =
+                create_policy.unwrap_or_else(|| operation_policy(&ctx, standalone));
+            let (_, denied) =
+                evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
+            if let Some(reason) = denied {
+                return ExecuteOutcome::Finished(
+                    ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+                        .with_mcp_identity(&prepared.origin, &prepared.args, false),
+                );
+            }
 
-        (effective_policy, latest_evaluated)
-    };
+            (effective_policy, latest_evaluated)
+        };
     let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
     let session_home = ctx.extensions.discovery_roots().home;
     let allow_canonicalize = !super::compact::uses_remote_agents_paths(&ctx);
@@ -10607,7 +10631,8 @@ pub(super) mod tests {
                 _summary: &str,
                 _grant: Option<PermissionGrant>,
             ) -> PermissionDecision {
-                self.prompted.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.prompted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 PermissionDecision::Deny
             }
 
@@ -10742,7 +10767,9 @@ pub(super) mod tests {
             matches!(outcome, super::ExecuteOutcome::Rejected(_)),
             "upgraded bash must recheck AUTO and prompt/reject after toggling AUTO off"
         );
-        assert!(permission.prompted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(permission
+            .prompted
+            .load(std::sync::atomic::Ordering::SeqCst));
         assert!(spawns_rx.try_recv().is_err());
     }
 

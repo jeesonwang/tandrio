@@ -365,14 +365,16 @@ pub(crate) async fn scan_agents_and_roles_candidate(
     let new_system = if spec.freeze_inherited_prompt {
         None
     } else {
-        Some(agent::render_system_prompt_with_capabilities_and_agents_and_git(
-            &ctx.cwd,
-            &spec.definition,
-            Local::now().date_naive(),
-            Some(&caps),
-            agents_override,
-            agents_scan.is_git_repo,
-        ))
+        Some(
+            agent::render_system_prompt_with_capabilities_and_agents_and_git(
+                &ctx.cwd,
+                &spec.definition,
+                Local::now().date_naive(),
+                Some(&caps),
+                agents_override,
+                agents_scan.is_git_repo,
+            ),
+        )
     };
     let agents_count = agents_scan.initial_paths.len();
     let roles_count = new_roles.roles().len();

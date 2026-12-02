@@ -12682,7 +12682,11 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
         )
         .await;
     }
-    let _ = h.manager.wait_agent(&h.root_id, Some(20), &cancel).await.unwrap();
+    let _ = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
 
     // 1. Coalesces 2 direct-child TurnResults within window, leaving bodies separate,
     //    and exits as soon as last running direct child finishes (without waiting full 1.5s).
@@ -12703,8 +12707,11 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let wait_root = h.root_id.clone();
     let wait_cancel = cancel.clone();
     let started = tokio::time::Instant::now();
-    let wait_task =
-        tokio::spawn(async move { wait_mgr.wait_agent(&wait_root, Some(5_000), &wait_cancel).await });
+    let wait_task = tokio::spawn(async move {
+        wait_mgr
+            .wait_agent(&wait_root, Some(5_000), &wait_cancel)
+            .await
+    });
     parked.notified().await;
 
     {
@@ -12791,8 +12798,11 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let wait_mgr2 = h.manager.clone();
     let wait_root2 = h.root_id.clone();
     let wait_cancel2 = cancel.clone();
-    let wait_task2 =
-        tokio::spawn(async move { wait_mgr2.wait_agent(&wait_root2, Some(120), &wait_cancel2).await });
+    let wait_task2 = tokio::spawn(async move {
+        wait_mgr2
+            .wait_agent(&wait_root2, Some(120), &wait_cancel2)
+            .await
+    });
     parked2.notified().await;
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -12812,7 +12822,10 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
             );
     }
     let res2 = wait_task2.await.unwrap().unwrap();
-    assert!(!res2.timed_out, "capped coalesce with activity must return timed_out: false");
+    assert!(
+        !res2.timed_out,
+        "capped coalesce with activity must return timed_out: false"
+    );
     assert!(res2.message.contains("/root/c1"));
 
     // 3. Photo-finish during coalescing: /root parent_input wins without advancing cursor!
@@ -12830,8 +12843,11 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let wait_mgr3 = h.manager.clone();
     let wait_root3 = h.root_id.clone();
     let wait_cancel3 = cancel.clone();
-    let wait_task3 =
-        tokio::spawn(async move { wait_mgr3.wait_agent(&wait_root3, Some(5_000), &wait_cancel3).await });
+    let wait_task3 = tokio::spawn(async move {
+        wait_mgr3
+            .wait_agent(&wait_root3, Some(5_000), &wait_cancel3)
+            .await
+    });
     parked3.notified().await;
     {
         let mut state = h.manager.shared.tree.lock().unwrap();
@@ -12855,10 +12871,17 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     let res3 = wait_task3.await.unwrap().unwrap();
     assert!(!res3.timed_out);
     assert!(res3.message.contains("Wait interrupted by new input."));
-    h.root_handle.session_ref().parent_input().set_pending(false);
+    h.root_handle
+        .session_ref()
+        .parent_input()
+        .set_pending(false);
     h.manager.set_wait_hooks(WaitTestHooks::default());
     // Subsequent wait_agent still sees t-photo because cursor was NOT advanced!
-    let res4 = h.manager.wait_agent(&h.root_id, Some(20), &cancel).await.unwrap();
+    let res4 = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
     assert!(!res4.timed_out);
     assert!(res4.message.contains("t-photo"));
     // Terminate running c2 cleanly.
@@ -12888,7 +12911,10 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
         )
         .await
         .unwrap();
-    let child_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
+    let child_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/pinned")
+        .unwrap();
 
     // Hold write lock on old runtime's residency_gate, swap runtime to gen + 1, then release.
     let old_gate = {
@@ -12912,9 +12938,10 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
         let mut state = h.manager.shared.tree.lock().unwrap();
         let next_gen = state.allocate_runtime_gen();
         state.unload_runtime(&child_sid);
-        state
-            .runtimes_by_session
-            .insert(child_sid.clone(), super::super::tree::ResidentRuntime::new(next_gen));
+        state.runtimes_by_session.insert(
+            child_sid.clone(),
+            super::super::tree::ResidentRuntime::new(next_gen),
+        );
     }
     drop(write_guard);
     assert!(
@@ -12925,7 +12952,10 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
     // TeardownGuard abandonment releases its TaskTrackerToken cleanly so fence.wait() does not hang.
     let token = h.manager.shared.fence.admit_start().unwrap();
     let guard = super::super::tree::TeardownGuard::new(token, "test_abandon");
-    assert_eq!(guard.state(), super::super::tree::TeardownGuardState::Active);
+    assert_eq!(
+        guard.state(),
+        super::super::tree::TeardownGuardState::Active
+    );
     drop(guard);
     let _barrier = h.manager.shared.fence.enter_barrier();
     tokio::time::timeout(Duration::from_millis(500), h.manager.shared.fence.wait())

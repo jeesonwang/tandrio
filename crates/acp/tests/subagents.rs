@@ -8030,7 +8030,10 @@ async fn agent_events_extension_gates_tandrio_meta_across_v1_v2_native_and_fallb
                         release: rel.clone(),
                         events: vec![sampler::SamplingEvent::Completed {
                             request_id: String::new(),
-                            response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                            response: protocol::ConversationResponse::assistant(
+                                "ROOT ONLY",
+                                vec![],
+                            ),
                         }],
                     }])
                     .0;
@@ -8042,10 +8045,7 @@ async fn agent_events_extension_gates_tandrio_meta_across_v1_v2_native_and_fallb
                     },
                     sampler::SamplingEvent::Completed {
                         request_id: String::new(),
-                        response: protocol::ConversationResponse::assistant(
-                            "CHILD ONLY",
-                            vec![],
-                        ),
+                        response: protocol::ConversationResponse::assistant("CHILD ONLY", vec![]),
                     },
                 ])])
                 .0
@@ -8055,9 +8055,13 @@ async fn agent_events_extension_gates_tandrio_meta_across_v1_v2_native_and_fallb
             release: release.clone(),
         });
 
-        let mut r =
-            AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), factory.clone(), home)
-                .await;
+        let mut r = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            factory.clone(),
+            home,
+        )
+        .await;
         let mut caps = if native {
             json!({"subagents":{}})
         } else {

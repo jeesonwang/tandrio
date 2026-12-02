@@ -656,10 +656,11 @@ impl ChildSessionFactory {
                     for item in &mut initial_items {
                         if let ConversationItem::User(u) = item {
                             if u.client_message.is_some() && u.user_authored_text.is_none() {
-                                let extracted = crate::aux_model::extract_user_text_source_with_store(
-                                    u,
-                                    Some(&store),
-                                );
+                                let extracted =
+                                    crate::aux_model::extract_user_text_source_with_store(
+                                        u,
+                                        Some(&store),
+                                    );
                                 u.user_authored_text = Some(extracted.unwrap_or_default());
                             }
                         }
@@ -1415,7 +1416,7 @@ mod tests {
                 initial_task: "scan repository".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1648,7 +1649,7 @@ mod tests {
                     initial_task: "too small".to_string(),
                     agent_type: None,
                     fork_turns: ForkTurns::All,
-    fork_surface: None,
+                    fork_surface: None,
                     model: None,
                     reasoning_effort: None,
                     role_catalog: RoleCatalog::builtin(),
@@ -1694,7 +1695,7 @@ mod tests {
                 initial_task: "wait".to_string(),
                 agent_type: None,
                 fork_turns: ForkTurns::None,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1854,7 +1855,7 @@ mod tests {
                 initial_task: "work".to_string(),
                 agent_type: Some("default".to_string()),
                 fork_turns: ForkTurns::None,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1907,7 +1908,7 @@ mod tests {
                 initial_task: "work".to_string(),
                 agent_type: Some("default".to_string()),
                 fork_turns: ForkTurns::None,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -2002,7 +2003,7 @@ mod tests {
                 initial_task: "inspect".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -2047,7 +2048,7 @@ mod tests {
                 initial_task: "inspect".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
-    fork_surface: None,
+                fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),

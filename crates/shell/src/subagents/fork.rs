@@ -335,9 +335,7 @@ pub(crate) fn preview_route_for_token(
                 same_provider.model_id.clone(),
             ));
         }
-        return Err(format!(
-            "ambiguous model '{token}'; specify provider/model"
-        ));
+        return Err(format!("ambiguous model '{token}'; specify provider/model"));
     }
 
     let by_route_name: Vec<&RouteSnapshot> = routes
@@ -354,7 +352,8 @@ pub(crate) fn preview_route_for_token(
     if routes.is_empty()
         && (token == parent_model
             || token == parent_provider
-            || (!parent_provider.is_empty() && token == format!("{parent_provider}/{parent_model}")))
+            || (!parent_provider.is_empty()
+                && token == format!("{parent_provider}/{parent_model}")))
     {
         return Ok((parent_provider.to_string(), parent_model.to_string()));
     }
@@ -436,7 +435,6 @@ pub fn build_child_capabilities(
         available_roles,
         available_models,
         role_output: config.role.output.clone(),
-        ..Default::default()
     }
 }
 
@@ -735,7 +733,9 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
     let mut parts = Vec::new();
     match &config.effective_tool_scope {
         ToolScope::All => {
-            parts.push("ask_user is unavailable; otherwise parent-permitted tools apply".to_string());
+            parts.push(
+                "ask_user is unavailable; otherwise parent-permitted tools apply".to_string(),
+            );
         }
         ToolScope::AllowSet(set) => {
             let list: Vec<&str> = set.iter().map(String::as_str).collect();
@@ -760,9 +760,13 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
             parts.push(format!("required JSON output schema: {schema_json}"));
         }
     }
-    if config.reload_spec.fork_turns == ForkTurns::All && !config.role.instructions.trim().is_empty()
+    if config.reload_spec.fork_turns == ForkTurns::All
+        && !config.role.instructions.trim().is_empty()
     {
-        parts.push(format!("role instructions: {}", config.role.instructions.trim()));
+        parts.push(format!(
+            "role instructions: {}",
+            config.role.instructions.trim()
+        ));
     }
     if parts.is_empty() {
         None

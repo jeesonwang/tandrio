@@ -2593,6 +2593,7 @@ impl AgentTreeManager {
 
     /// Acquires an owned read lock on a resident child's `residency_gate` and re-verifies
     /// `runtime_gen == captured_gen` after awaiting so stale evictions/reloads cannot pin a new runtime.
+    #[cfg(test)]
     async fn pin_residency(
         shared: &Arc<SharedTree>,
         session_id: &str,
@@ -4509,7 +4510,14 @@ impl AgentTreeManager {
 
         // Validate and resolve the saved child configuration before evicting
         // any healthy resident child or reserving a residency slot.
-        let (saved_cfg, session_path, canonical_path, parent_session_id, reload_excluded, target_fork_turns) = {
+        let (
+            saved_cfg,
+            session_path,
+            canonical_path,
+            parent_session_id,
+            reload_excluded,
+            target_fork_turns,
+        ) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let node = ensure_open_non_root_send_eligible(&state, target_sid)?;
             let Some(cfg) = node.creation_config.clone() else {
@@ -4983,7 +4991,9 @@ impl AgentTreeManager {
                         message: format_wait_message(
                             clamped,
                             effective_ms,
-                            format!("Timed out after {effective_ms} ms with no new agent activity."),
+                            format!(
+                                "Timed out after {effective_ms} ms with no new agent activity."
+                            ),
                         ),
                         timed_out: true,
                     });
@@ -5016,7 +5026,8 @@ impl AgentTreeManager {
                         let all_direct_turn_results = !evs.is_empty()
                             && evs.iter().all(|ev| {
                                 ev.kind == AgentMessageKind::TurnResult
-                                    && state.is_direct_child_path(caller_session_id, &ev.sender_path)
+                                    && state
+                                        .is_direct_child_path(caller_session_id, &ev.sender_path)
                             });
                         let has_running = state.has_running_direct_child(caller_session_id);
                         (
@@ -7326,7 +7337,10 @@ fn persist_shutdown_node(
             node.resumable = false;
             node.inbox.clear_pending_followups();
             node.updated_at = utc_now();
-            (node_to_record(node, resident).ok(), node.parent_session_id.clone())
+            (
+                node_to_record(node, resident).ok(),
+                node.parent_session_id.clone(),
+            )
         });
         if let Some((rec_opt, Some(psid))) = &parent_sid {
             let _ = rec_opt;
@@ -7618,9 +7632,11 @@ async fn route_turn_terminal_shared(
         let schema_and_role = {
             let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             state.nodes_by_session.get(session_id).and_then(|node| {
-                node.creation_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.output.as_ref().map(|s| (node.role_name.clone(), s.clone())))
+                node.creation_config.as_ref().and_then(|cfg| {
+                    cfg.output
+                        .as_ref()
+                        .map(|s| (node.role_name.clone(), s.clone()))
+                })
             })
         };
         match schema_and_role {

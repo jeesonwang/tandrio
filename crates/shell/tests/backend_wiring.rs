@@ -3835,7 +3835,7 @@ async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files
         sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(),
             response: protocol::ConversationResponse::assistant(
-                &"remote summary ".repeat(40),
+                "remote summary ".repeat(40),
                 vec![],
             ),
         }]),

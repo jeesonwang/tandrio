@@ -245,7 +245,9 @@ impl SubagentStore {
         if !valid_session_id(session_id) {
             return Err(SubagentError::NotFound);
         }
-        Ok(self.directory.join(format!("{session_id}.fork_surface.json")))
+        Ok(self
+            .directory
+            .join(format!("{session_id}.fork_surface.json")))
     }
 
     /// Write-once `0o600` sidecar persistence for `ForkRequestSurface` (atomic `temp + fsync + rename`, `nofollow`).
@@ -298,8 +300,7 @@ impl SubagentStore {
         self.verify_store_dirs_no_symlinks()?;
         let path = self.fork_surface_path(session_id)?;
         let bytes = read_file_nofollow(&self.directory, &path)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))
+        serde_json::from_slice(&bytes).map_err(|err| SubagentError::Persistence(err.to_string()))
     }
 
     pub fn remove_fork_surface(&self, session_id: &str) -> Result<(), SubagentError> {

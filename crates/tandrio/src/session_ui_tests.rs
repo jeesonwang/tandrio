@@ -12061,7 +12061,8 @@ reasoning = false
 }
 
 #[tokio::test]
-async fn tui_same_model_reasoning_disabled_without_endpoint_change_clears_effort_auto_and_refreshes_footer() {
+async fn tui_same_model_reasoning_disabled_without_endpoint_change_clears_effort_auto_and_refreshes_footer(
+) {
     use clap::Parser;
     let initial_toml = r#"
 provider = "openai"
@@ -12703,7 +12704,10 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     );
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    assert_eq!(timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(),
+        0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12853,7 +12857,9 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
     .await;
 
     // Switch to fixed effort in-session (`high`), then `/resume` into another `effort_auto: true` session.
-    input_tx.send(InputEvent::Line("/effort high".into())).unwrap();
+    input_tx
+        .send(InputEvent::Line("/effort high".into()))
+        .unwrap();
     wait_cond(
         || {
             footers
@@ -12868,7 +12874,9 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
     .await;
 
     let ops_mark = ui_ops.lock().unwrap().len();
-    input_tx.send(InputEvent::ResumeSession(resumed_path)).unwrap();
+    input_tx
+        .send(InputEvent::ResumeSession(resumed_path))
+        .unwrap();
     wait_cond(
         || {
             let ops = ui_ops.lock().unwrap();
@@ -12891,7 +12899,10 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
     .await;
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    assert_eq!(timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

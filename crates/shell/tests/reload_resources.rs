@@ -1775,7 +1775,7 @@ async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_mi
     backend.insert(ws.join("AGENTS.md"), "REMOTE-AGENTS-UNCHANGED\n");
     backend.insert(
         ws.join(".tandrio/agents/init_role.md"),
-        "---\ndescription: Init role\n---\nInit\n",
+        "---\nname: init_role\ndescription: Init role\n---\nInit\n",
     );
     // Intentionally omit `.agents/skills` and `.agents/agents` so they return NotFound.
 
@@ -1804,7 +1804,7 @@ async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_mi
 
     backend.insert(
         ws.join(".tandrio/agents/added_role.md"),
-        "---\ndescription: Added role\n---\nAdded\n",
+        "---\nname: added_role\ndescription: Added role\n---\nAdded\n",
     );
     let report = reload_resources(&handle).await.unwrap();
     assert!(report.contains("roles ("), "unexpected report: {report}");
@@ -1827,7 +1827,7 @@ async fn reload_resources_discovers_parent_roles_after_git_init() {
     fs::create_dir_all(&sub_ws).unwrap();
     write(
         &parent_repo.join(".tandrio/agents/parent_role.md"),
-        "---\ndescription: Parent repo role\n---\nParent role\n",
+        "---\nname: parent_role\ndescription: Parent repo role\n---\nParent role\n",
     );
 
     let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
@@ -1868,7 +1868,7 @@ async fn reload_resources_discovers_parent_roles_and_skills_when_agents_md_disab
     fs::create_dir_all(&sub_ws).unwrap();
     write(
         &parent_repo.join(".tandrio/agents/parent_role_disabled.md"),
-        "---\ndescription: Parent role with agents_md disabled\n---\nParent role\n",
+        "---\nname: parent_role_disabled\ndescription: Parent role with agents_md disabled\n---\nParent role\n",
     );
     write(
         &parent_repo.join(".tandrio/skills/parent-skill-disabled/SKILL.md"),

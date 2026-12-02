@@ -51,10 +51,7 @@ impl RoleOutputSchema {
 }
 
 /// Validate a child agent's final response against a flat key-value [`RoleOutputSchema`].
-pub fn validate_role_output_json(
-    schema: &RoleOutputSchema,
-    raw_text: &str,
-) -> Result<(), String> {
+pub fn validate_role_output_json(schema: &RoleOutputSchema, raw_text: &str) -> Result<(), String> {
     if schema.fields.is_empty() {
         return Err("role output schema declares no fields".to_string());
     }
@@ -316,7 +313,9 @@ impl RoleCatalog {
         }
         let name = role.name.clone();
         self.roles.insert(name.clone(), role);
-        self.sources.entry(name).or_insert_with(|| "registered".to_string());
+        self.sources
+            .entry(name)
+            .or_insert_with(|| "registered".to_string());
         Ok(())
     }
 
@@ -512,7 +511,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(catalog.roles().len(), 4);
-        assert_eq!(catalog.get("security_audit").unwrap().name, "security_audit");
+        assert_eq!(
+            catalog.get("security_audit").unwrap().name,
+            "security_audit"
+        );
     }
 
     #[test]
@@ -618,7 +620,10 @@ mod tests {
             .into_iter()
             .map(|r| r.name.as_str())
             .collect();
-        assert_eq!(ordered, vec!["default", "explorer", "reviewer", "a0_custom"]);
+        assert_eq!(
+            ordered,
+            vec!["default", "explorer", "reviewer", "a0_custom"]
+        );
     }
 
     #[test]

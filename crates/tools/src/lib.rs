@@ -47,14 +47,14 @@ pub use agents_md::{
     MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES, MAX_COMPACTION_AGENTS_MD_PATHS,
     STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
-pub use auto_mode::{
-    evaluate_workspace_edit_fast_path, is_auto_protected_write_path, is_auto_safe_tool,
-    resolve_local_target, FastPathEscalation, FastPathOutcome, VerifiedEditTarget, AUTO_SAFE_TOOLS,
-};
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
     read_regular_bounded_nofollow, relative_to_root, rename_nofollow, unlink_nofollow,
     write_nofollow, write_nofollow_with_mode, BoundedRegularRead, SnapshotOpen,
+};
+pub use auto_mode::{
+    evaluate_workspace_edit_fast_path, is_auto_protected_write_path, is_auto_safe_tool,
+    resolve_local_target, FastPathEscalation, FastPathOutcome, VerifiedEditTarget, AUTO_SAFE_TOOLS,
 };
 pub use backends::{
     command_model_text, ensure_command_sandbox, job_token, BackendAuthorityId, BackendError,

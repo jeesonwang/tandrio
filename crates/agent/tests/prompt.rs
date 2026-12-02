@@ -1130,6 +1130,12 @@ fn structured_output_prompt_and_fork_boundary_restrictions_render() {
         "check diff",
         Some("Allowed tools: read_file; ask_user unavailable; foreground-only Bash."),
     );
-    assert!(restricted_boundary.contains("Execution restrictions:"), "{restricted_boundary}");
-    assert!(restricted_boundary.contains("ask_user unavailable"), "{restricted_boundary}");
+    assert!(
+        restricted_boundary.contains("Execution restrictions:"),
+        "{restricted_boundary}"
+    );
+    assert!(
+        restricted_boundary.contains("ask_user unavailable"),
+        "{restricted_boundary}"
+    );
 }

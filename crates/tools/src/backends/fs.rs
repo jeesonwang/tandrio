@@ -303,11 +303,7 @@ pub trait FileBackend: Send + Sync {
     }
 
     /// Compare commit-time resolved identity with the remote identity approved at preflight.
-    fn matches_approved_identity(
-        &self,
-        resolved: &PathIdentity,
-        approved: &PathIdentity,
-    ) -> bool {
+    fn matches_approved_identity(&self, resolved: &PathIdentity, approved: &PathIdentity) -> bool {
         resolved == approved
     }
 

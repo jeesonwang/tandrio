@@ -163,13 +163,7 @@ pub async fn classify_approval_with_timeouts(
     cancel: &CancellationToken,
 ) -> ApprovalVerdict {
     classify_approval_with_timeouts_and_session(
-        router,
-        items,
-        tools,
-        pending,
-        timeouts,
-        None,
-        cancel,
+        router, items, tools, pending, timeouts, None, cancel,
     )
     .await
 }

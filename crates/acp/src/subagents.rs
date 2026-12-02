@@ -2928,8 +2928,13 @@ mod tests {
             path,
             Arc::new(tools::AtomicPermission::deny_by_default()),
         );
-        let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
+        let projection = SubagentProjection::new(
+            ProtocolFlavor::V1,
+            true,
+            false,
+            gateway.peer(),
+            budget.clone(),
+        );
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(budget)));
         (home, root, projection)
     }
@@ -3770,8 +3775,13 @@ mod tests {
             .unwrap();
         let entry = presentation.associations[0].clone();
         assert_eq!(entry.projection_id, long_wire);
-        let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
+        let projection = SubagentProjection::new(
+            ProtocolFlavor::V1,
+            true,
+            false,
+            gateway.peer(),
+            budget.clone(),
+        );
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
             budget.clone(),
         )));
@@ -3970,8 +3980,13 @@ mod tests {
         .await
         .unwrap();
         let budget = gateway.inner.content.clone();
-        let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
+        let projection = SubagentProjection::new(
+            ProtocolFlavor::V1,
+            true,
+            false,
+            gateway.peer(),
+            budget.clone(),
+        );
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
             budget.clone(),
         )));

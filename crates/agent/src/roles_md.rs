@@ -108,12 +108,13 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         }
     }
 
-    let raw_description = optional_string_aliases(&mapping, &["description"])?.ok_or_else(|| {
-        format!(
-            "{}: role '{name}' is missing required frontmatter field 'description'",
-            path.display()
-        )
-    })?;
+    let raw_description =
+        optional_string_aliases(&mapping, &["description"])?.ok_or_else(|| {
+            format!(
+                "{}: role '{name}' is missing required frontmatter field 'description'",
+                path.display()
+            )
+        })?;
     let description = crate::roles::sanitize_role_description(&raw_description);
     if description.is_empty() {
         return Err(format!(
@@ -990,8 +991,14 @@ mod tests {
                 "fail".to_string()
             ]))
         );
-        assert_eq!(schema.fields.get("notes"), Some(&RoleOutputFieldType::String));
-        assert_eq!(schema.fields.get("score"), Some(&RoleOutputFieldType::Number));
+        assert_eq!(
+            schema.fields.get("notes"),
+            Some(&RoleOutputFieldType::String)
+        );
+        assert_eq!(
+            schema.fields.get("score"),
+            Some(&RoleOutputFieldType::Number)
+        );
         assert_eq!(
             schema.fields.get("verified"),
             Some(&RoleOutputFieldType::Boolean)
@@ -1187,7 +1194,11 @@ mod tests {
 
         // 3. Symlink escaping trust root is rejected.
         let outside = tmp.path().join("outside.md");
-        fs::write(&outside, "---\nname: escaped\ndescription: outside\n---\nescaped").unwrap();
+        fs::write(
+            &outside,
+            "---\nname: escaped\ndescription: outside\n---\nescaped",
+        )
+        .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, dir.join("escaped.md")).unwrap();
 

@@ -608,12 +608,8 @@ fn empty_remote_namespace_and_empty_edit_paths_fail_closed_as_unverifiable() {
 fn auto_fast_path_blocks_case_variant_protected_roots_lowercase_makefiles_and_relative_remote_verified(
 ) {
     let remote_root = PathBuf::from("/remote/ws");
-    let remote_ws = WorkspaceIdentity::new(
-        "acp:ssh".to_string(),
-        remote_root.clone(),
-        vec![],
-    )
-    .expect("workspace");
+    let remote_ws = WorkspaceIdentity::new("acp:ssh".to_string(), remote_root.clone(), vec![])
+        .expect("workspace");
     let extra_skill = remote_root.join("custom_skills");
 
     // Case-variant extra protected root in remote path must escalate (not fast-allow).
@@ -626,7 +622,9 @@ fn auto_fast_path_blocks_case_variant_protected_roots_lowercase_makefiles_and_re
     let ci_outcome = evaluate_workspace_edit_fast_path(
         &ToolOrigin::Builtin,
         "write_file",
-        &[ToolAccess::Edit(remote_root.join("CUSTOM_SKILLS/evil/SKILL.md"))],
+        &[ToolAccess::Edit(
+            remote_root.join("CUSTOM_SKILLS/evil/SKILL.md"),
+        )],
         Some(VerifiedEditTarget::Remote(&remote_ci_skill)),
         &remote_root,
         Some(&remote_root),

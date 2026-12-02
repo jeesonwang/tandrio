@@ -43,10 +43,8 @@ static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>`$(){};|&\\]*:[^\s/@"'<>`$(){};|&\\]*)@"#,
-    )
-    .expect("valid URL userinfo regex")
+    Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>`$(){};|&\\]*:[^\s/@"'<>`$(){};|&\\]*)@"#)
+        .expect("valid URL userinfo regex")
 });
 
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -115,7 +113,11 @@ fn prefix_char_bytes(s: &str, max_chars: usize) -> usize {
         .map_or(s.len(), |(idx, _)| idx)
 }
 
-fn bound_clean_text(cleaned: String, max_chars: usize, force_truncated: bool) -> ClassifierProjection {
+fn bound_clean_text(
+    cleaned: String,
+    max_chars: usize,
+    force_truncated: bool,
+) -> ClassifierProjection {
     let total_chars = cleaned.chars().count();
     if total_chars <= max_chars {
         return ClassifierProjection {
@@ -376,7 +378,9 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
         let full = caps.get(0).expect("full match").as_str();
         if shell_mode {
             let body = pem_inner_body(full);
-            if body.contains(['\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')', '<', '>']) {
+            if body.contains([
+                '\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')', '<', '>',
+            ]) {
                 unsafe_shell_redaction = true;
                 return full.to_string();
             }
@@ -391,7 +395,10 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
                 let after_hdr = &after_begin[hdr_end + "PRIVATE KEY-----".len()..];
                 if let Some(end_rel) = after_hdr.find("-----END ") {
                     let body = &after_hdr[..end_rel];
-                    if body.contains(['\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')', '<', '>']) {
+                    if body.contains([
+                        '\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')',
+                        '<', '>',
+                    ]) {
                         unsafe_shell_redaction = true;
                         break;
                     }
@@ -567,7 +574,10 @@ pub fn mask_sensitive_json_preserving_newlines(value: &Value) -> (Value, bool) {
             let mut had_issue = false;
             for (key, val) in map {
                 let clean_key = redact_sensitive_text(key);
-                if key.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+                if key
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+                {
                     had_issue = true;
                 }
                 let final_key = if out.contains_key(&clean_key) {

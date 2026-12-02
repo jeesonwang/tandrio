@@ -3125,9 +3125,9 @@ fn resolve_small_model(
         return None;
     }
     let Some(provider_raw) = table.get("provider") else {
-        catalog
-            .warnings
-            .push("ignoring invalid [small_model] config: missing required field 'provider'".to_string());
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: missing required field 'provider'".to_string(),
+        );
         return None;
     };
     let Some(provider_val) = provider_raw.as_str() else {
@@ -3137,9 +3137,9 @@ fn resolve_small_model(
         return None;
     };
     let Some(model_raw) = table.get("model") else {
-        catalog
-            .warnings
-            .push("ignoring invalid [small_model] config: missing required field 'model'".to_string());
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: missing required field 'model'".to_string(),
+        );
         return None;
     };
     let Some(model_val) = model_raw.as_str() else {
@@ -3172,11 +3172,7 @@ fn resolve_small_model(
         ));
         return None;
     };
-    let Some(model) = provider
-        .models
-        .iter()
-        .find(|model| model.id == model_id)
-    else {
+    let Some(model) = provider.models.iter().find(|model| model.id == model_id) else {
         let safe_provider = sanitize_small_model_warning_ident(provider_id);
         let safe_model = sanitize_small_model_warning_ident(model_id);
         catalog.warnings.push(format!(
@@ -3346,7 +3342,12 @@ fn parse_subagents_config(
     Ok((max_resident_subagents, wait_bounds, role_catalog))
 }
 
-fn push_unique_enum_variant(variants: &mut Vec<String>, raw: &str, role_key: &str, field: &str) -> Result<(), ConfigError> {
+fn push_unique_enum_variant(
+    variants: &mut Vec<String>,
+    raw: &str,
+    role_key: &str,
+    field: &str,
+) -> Result<(), ConfigError> {
     let variant = raw.trim();
     if variant.is_empty() {
         return Err(ConfigError::BadSubagentConfig(format!(

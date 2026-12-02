@@ -924,8 +924,8 @@ fn effective_thinking_level_for_request(
     if !ctx.reasoning {
         return None;
     }
-    let level = thinking_override
-        .or_else(|| *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner()));
+    let level =
+        thinking_override.or_else(|| *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner()));
     level.filter(|lvl| ctx.thinking_map.contains_key(lvl))
 }
 
@@ -966,10 +966,9 @@ fn capture_fork_request_surface(
         .map(|permit| permit.replay_scope().clone())
         .unwrap_or_else(|| ctx.provider_scope.clone());
     let mut effective_route = match base_route {
-        Some(route) => crate::subagents::PersistedRouteSettings::from_route(
-            &route,
-            effective_thinking_level,
-        ),
+        Some(route) => {
+            crate::subagents::PersistedRouteSettings::from_route(&route, effective_thinking_level)
+        }
         None => crate::subagents::PersistedRouteSettings {
             provider_id: if ctx.route_name.is_empty() {
                 scope.provider_id.clone()
@@ -1475,12 +1474,8 @@ async fn process_conversation_turn_inner(
         }
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
-        let step_surface = capture_fork_request_surface(
-            &ctx,
-            &req,
-            effective_thinking_level,
-            sampling.as_ref(),
-        );
+        let step_surface =
+            capture_fork_request_surface(&ctx, &req, effective_thinking_level, sampling.as_ref());
         let agent_message_ids: Vec<String> = req
             .items
             .iter()
@@ -2016,19 +2011,21 @@ fn budget_turn_outcome(events: &SessionEventSender) -> Option<TurnOutcome> {
     }
 }
 
+pub(crate) type StreamDispatchCtx<'a> = (
+    &'a TurnCtx,
+    &'a TurnExecution,
+    &'a BatchFileReads,
+    &'a mut Option<StreamToolDispatcher>,
+    &'a Arc<crate::subagents::ForkRequestSurface>,
+);
+
 pub(crate) async fn drain_sample(
     sampler: SamplerHandle,
     sampler_events: SharedSamplerEvents,
     events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
-    mut stream_dispatch: Option<(
-        &TurnCtx,
-        &TurnExecution,
-        &BatchFileReads,
-        &mut Option<StreamToolDispatcher>,
-        &Arc<crate::subagents::ForkRequestSurface>,
-    )>,
+    mut stream_dispatch: Option<StreamDispatchCtx<'_>>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
@@ -4861,8 +4858,8 @@ mod tests {
                 system_prompt_spec: None,
                 agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
                 agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
-            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
-            inherited_fork_surface: None,
+                request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+                inherited_fork_surface: None,
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();

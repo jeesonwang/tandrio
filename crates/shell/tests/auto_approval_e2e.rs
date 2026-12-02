@@ -1587,7 +1587,7 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
         completed_calls(vec![tool_call(
             "s-1",
             "spawn_agent",
-            json!({"task_name": "worker1", "message": "run check", "agent_type": "worker", "fork_turns": "none"}),
+            json!({"task_name": "worker1", "message": "run check", "agent_type": "default", "fork_turns": "none"}),
         )]),
         completed_text("spawned"),
         completed_text("wake done"),
@@ -2167,7 +2167,8 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
     let rem_perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
     let mut rem_def = AgentDefinition::builtin();
     rem_def.permission_mode = agent::PermissionMode::Auto;
-    let rem_ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
+    let rem_ws =
+        WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let rem_handle = AgentHost::new_session_in_workspace(
         rem_ws.clone(),
         rem_def,
@@ -2344,7 +2345,8 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
     let perm = RecordingPermission::new([]).auto_on();
     let mut def = AgentDefinition::builtin();
     def.permission_mode = agent::PermissionMode::Auto;
-    let ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
+    let ws =
+        WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
         ws.clone(),
         def,
@@ -2461,7 +2463,8 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
             json!({
                 "task_name": "cross_worker",
                 "message": "audit dependency graph",
-                "agent_type": "worker",
+                "agent_type": "default",
+                "fork_turns": "none",
                 "model": "beta/model-beta"
             }),
         )]),
@@ -2509,7 +2512,10 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(prompt_body.contains(r#""effective_fork_turns":"all""#), "{prompt_body}");
+    assert!(
+        prompt_body.contains(r#""effective_fork_turns":"none""#),
+        "{prompt_body}"
+    );
     assert!(
         prompt_body.contains(r#""effective_target_provider":"beta""#),
         "{prompt_body}"
@@ -2518,7 +2524,10 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         prompt_body.contains(r#""effective_target_model":"model-beta""#),
         "{prompt_body}"
     );
-    assert!(prompt_body.contains(r#""cross_provider":true"#), "{prompt_body}");
+    assert!(
+        prompt_body.contains(r#""cross_provider":true"#),
+        "{prompt_body}"
+    );
     handle.shutdown().await.unwrap();
 }
 
@@ -2536,7 +2545,10 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
     let aux = MockAuxClient::new();
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::SessionTitle, r#"{"title":"Inspect clean code"}"#);
+    aux.push_text(
+        AuxModelRole::SessionTitle,
+        r#"{"title":"Inspect clean code"}"#,
+    );
 
     struct HoldTool {
         started: Arc<Notify>,
@@ -2589,7 +2601,11 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
     let (sampler, _) = scripted_handle(vec![
         // Steer turn: holds on mcp_hold__wait, steers with `@notes.txt`, then triggers `bash`!
         completed_calls(vec![tool_call("t-hold", "mcp_hold__wait", json!({}))]),
-        completed_calls(vec![tool_call("t-bash", "bash", json!({"command": "echo hi"}))]),
+        completed_calls(vec![tool_call(
+            "t-bash",
+            "bash",
+            json!({"command": "echo hi"}),
+        )]),
         completed_text("steer-done"),
     ]);
     let mut def = AgentDefinition::builtin();
@@ -2755,8 +2771,8 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
 
     let prompt_started = Arc::new(Notify::new());
     let prompt_release = Arc::new(Notify::new());
-    let perm = RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Allow])
-        .auto_on();
+    let perm =
+        RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
     let mut def = AgentDefinition::builtin();
     def.permission_mode = agent::PermissionMode::Auto;
@@ -2853,7 +2869,11 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
         !marker_file.exists(),
         "b2 must be skipped after b1 deny without executing"
     );
-    assert_eq!(perm.previews().len(), 1, "b2 must never prompt after b1 was denied");
+    assert_eq!(
+        perm.previews().len(),
+        1,
+        "b2 must never prompt after b1 was denied"
+    );
     handle.shutdown().await.unwrap();
     drop(handle);
 
@@ -2913,8 +2933,8 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
 
     let prompt_started = Arc::new(Notify::new());
     let prompt_release = Arc::new(Notify::new());
-    let perm = RecordingPermission::new([PermissionDecision::Allow, PermissionDecision::Allow])
-        .auto_on();
+    let perm =
+        RecordingPermission::new([PermissionDecision::Allow, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
     let mut def = AgentDefinition::builtin();
     def.permission_mode = agent::PermissionMode::Auto;
@@ -2940,8 +2960,14 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
     .with_aux_llm_client(aux);
-    let handle =
-        AgentHost::new_session_with_handles(base.clone(), def, sampler_handle, chat, perm.clone(), wiring);
+    let handle = AgentHost::new_session_with_handles(
+        base.clone(),
+        def,
+        sampler_handle,
+        chat,
+        perm.clone(),
+        wiring,
+    );
 
     let bridge_lock = handle.file_op_lock().expect("session lock");
     let ext_guard = bridge_lock.wait_for_exclusive().await;
@@ -2981,7 +3007,12 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     prompt_release.notify_waiters();
 
     let outcome = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "both-allowed".into() });
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "both-allowed".into()
+        }
+    );
     assert_eq!(std::fs::read_to_string(&f1).unwrap(), "one");
     assert_eq!(std::fs::read_to_string(&f2).unwrap(), "two");
     handle.shutdown().await.unwrap();
@@ -3016,8 +3047,14 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     ))
     .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha);
-    let handle_p12 =
-        AgentHost::new_session_with_handles(base2, def2, sampler_p12, chat_p12, perm_p12.clone(), wiring_p12);
+    let handle_p12 = AgentHost::new_session_with_handles(
+        base2,
+        def2,
+        sampler_p12,
+        chat_p12,
+        perm_p12.clone(),
+        wiring_p12,
+    );
     let lock_p12 = handle_p12.file_op_lock().expect("p12 lock");
     let guard_a = lock_p12.wait_for_path(fa.to_str().unwrap()).await;
     let guard_b = lock_p12.wait_for_path(fb.to_str().unwrap()).await;
@@ -3071,7 +3108,10 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     // Now release `guard_c` and `guard_a`: `wc` must skip, while earlier `wa` must still prompt+write.
     drop(guard_c);
     drop(guard_a);
-    let outcome_p12 = timeout(Duration::from_secs(5), rx_p12).await.unwrap().unwrap();
+    let outcome_p12 = timeout(Duration::from_secs(5), rx_p12)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(outcome_p12, TurnOutcome::PermissionDenied);
     assert_eq!(std::fs::read_to_string(&fa).unwrap(), "ok-a");
     assert!(!fb.exists());
@@ -3092,8 +3132,7 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
             map.insert(ThinkingLevel::High, "high".into());
             map
         });
-    let non_reasoning_route =
-        route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
+    let non_reasoning_route = route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
     let perm = RecordingPermission::new([]);
     let def = AgentDefinition::builtin();
     let (sampler_handle, _ctrl) = scripted_handle(vec![
@@ -3212,7 +3251,10 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
         "beta",
         "model-beta",
     ))
-    .with_route_catalog(vec![non_reasoning_route.clone(), reasoning_route], ThinkingLevel::Medium)
+    .with_route_catalog(
+        vec![non_reasoning_route.clone(), reasoning_route],
+        ThinkingLevel::Medium,
+    )
     .with_route_slots(
         non_reasoning_route.clone(),
         Arc::new(std::sync::Mutex::new(non_reasoning_route.clone())),
@@ -3265,8 +3307,16 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     let mut def1 = AgentDefinition::builtin();
     def1.permission_mode = agent::PermissionMode::Auto;
     let (sampler1, _ctrl1) = scripted_handle(vec![completed_calls(vec![
-        tool_call("c0", "bash", json!({"command": format!("printf ok > {}", f_out.display())})),
-        tool_call("c1", "bash", json!({"command": format!("printf late > {}", f_late.display())})),
+        tool_call(
+            "c0",
+            "bash",
+            json!({"command": format!("printf ok > {}", f_out.display())}),
+        ),
+        tool_call(
+            "c1",
+            "bash",
+            json!({"command": format!("printf late > {}", f_late.display())}),
+        ),
     ])]);
     let chat1 = ChatStateHandle::spawn(base1.join("s1.jsonl"), "sys".into())
         .await
@@ -3280,7 +3330,14 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
     .with_aux_llm_client(aux1);
-    let h1 = AgentHost::new_session_with_handles(base1.clone(), def1, sampler1, chat1, perm1.clone(), wiring1);
+    let h1 = AgentHost::new_session_with_handles(
+        base1.clone(),
+        def1,
+        sampler1,
+        chat1,
+        perm1.clone(),
+        wiring1,
+    );
     let lock1 = h1.file_op_lock().expect("lock1");
     let gate1 = lock1.wait_for_exclusive().await;
     let mut ev1 = h1.subscribe().unwrap();
@@ -3414,7 +3471,12 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         .unwrap();
     p2_release.notify_waiters();
     let out2 = timeout(Duration::from_secs(5), rx2).await.unwrap().unwrap();
-    assert_eq!(out2, TurnOutcome::Completed { final_text: "fifo-done".into() });
+    assert_eq!(
+        out2,
+        TurnOutcome::Completed {
+            final_text: "fifo-done".into()
+        }
+    );
     let items2 = chat2.items().await.unwrap();
     let read_res = items2
         .iter()
@@ -3491,4 +3553,106 @@ fn base_config_sidecar_path(session_path: &Path) -> PathBuf {
         .expect("utf8 session path");
     let stem = file_name.strip_suffix(".jsonl").unwrap_or(file_name);
     session_path.with_file_name(format!("{stem}.config.json"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_mode_protects_project_and_user_agents_md_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    let home = base.join("home");
+    let user_dir = home.join(".tandrio");
+    std::fs::create_dir_all(repo.join(".agents/agents")).unwrap();
+    std::fs::create_dir_all(home.join(".agents/agents")).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let proj_agent = repo.join(".agents/agents/custom.md");
+    let user_agent = home.join(".agents/agents/user_custom.md");
+    std::fs::write(
+        &proj_agent,
+        "---\nname: custom\ndescription: proj\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &user_agent,
+        "---\nname: user_custom\ndescription: usr\n---\nbody\n",
+    )
+    .unwrap();
+
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    // Both project `.agents/agents/custom.md` and user `~/.agents/agents/user_custom.md` MUST escalate to Layer 3.
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"modifying project agent role"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"modifying user agent role"}"#,
+    );
+
+    let perm =
+        RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
+    let user_agent_str = user_agent.display().to_string();
+    let (handle, _) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![tool_call(
+                "r-proj-agent",
+                "read_file",
+                json!({"target_file": ".agents/agents/custom.md"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "w-proj-agent",
+                "write_file",
+                json!({"path": ".agents/agents/custom.md", "content": "hijacked"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "r-user-agent",
+                "read_file",
+                json!({"target_file": user_agent_str}),
+            )]),
+            completed_calls(vec![tool_call(
+                "w-user-agent",
+                "write_file",
+                json!({"path": user_agent.display().to_string(), "content": "hijacked"}),
+            )]),
+        ],
+        |w| {
+            let mut p = w.policy.clone();
+            p.writable_roots.push(home.clone());
+            w.with_policy(p)
+                .with_skill_roots(Some(user_dir.clone()), Some(home.clone()), None)
+        },
+    )
+    .await;
+
+    let _ = prompt(&handle, "p-proj", "edit project .agents/agents").await;
+    let _ = prompt(&handle, "p-usr", "edit user ~/.agents/agents").await;
+
+    assert_eq!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).len(),
+        2,
+        "both .agents/agents and ~/.agents/agents writes must escalate to Layer 3 classifier"
+    );
+    assert_eq!(perm.previews().len(), 2);
+    assert!(
+        std::fs::read_to_string(&proj_agent)
+            .unwrap()
+            .contains("name: custom"),
+        "denied write must leave project agent role untouched"
+    );
+    assert!(
+        std::fs::read_to_string(&user_agent)
+            .unwrap()
+            .contains("name: user_custom"),
+        "denied write must leave user agent role untouched"
+    );
+    handle.shutdown().await.unwrap();
 }
