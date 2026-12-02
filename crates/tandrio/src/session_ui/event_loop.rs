@@ -42,6 +42,7 @@ use super::TerminalEvents;
 
 fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     rt.sync_status_from_live();
+    rt.status.effort_auto = rt.handle.effort_auto();
     publish_model_footer(view, &rt.status, &rt.catalog);
     view.set_context_window(rt.status.context_window);
 }

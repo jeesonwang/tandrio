@@ -386,7 +386,12 @@ fn offered_effort(map: &BTreeMap<ThinkingLevel, String>) -> String {
 }
 
 fn unknown_effort_message(raw: &str, map: &BTreeMap<ThinkingLevel, String>) -> String {
-    format!("unknown effort: {raw} ({})", offered_effort(map))
+    let offered = offered_effort(map);
+    if offered.is_empty() {
+        format!("unknown effort: {raw} (auto)")
+    } else {
+        format!("unknown effort: {raw} ({offered}, auto)")
+    }
 }
 
 fn effort_levels(map: &BTreeMap<ThinkingLevel, String>) -> Vec<String> {
@@ -699,9 +704,12 @@ pub(crate) async fn apply_model_id(
             let label_changed = status.model != label;
             let was_auto = status.effort_auto;
             let was_thinking = status.thinking;
+            let was_reasoning = status.reasoning;
             if !same {
                 remember_resolved_model(catalog, status, &resolved);
-            } else if endpoint_changed {
+            } else if endpoint_changed
+                || matched.is_some_and(|route| route.reasoning != status.reasoning)
+            {
                 if let Some(route) = matched {
                     status.reasoning = route.reasoning;
                     status.thinking_map = route.thinking_map.clone();
@@ -721,13 +729,14 @@ pub(crate) async fn apply_model_id(
             } else if label_changed {
                 status.model = label;
             }
-            if !same || endpoint_changed {
+            if !same || endpoint_changed || was_reasoning != status.reasoning {
                 refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
             }
             if !same
                 || label_changed
                 || was_auto != status.effort_auto
                 || was_thinking != status.thinking
+                || was_reasoning != status.reasoning
             {
                 publish_model_footer(view, status, catalog);
             }

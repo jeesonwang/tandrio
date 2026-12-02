@@ -451,7 +451,10 @@ impl ConnectionAuth {
         state.captured = None;
         state.holds.clear();
         advance(&mut state);
-        self.catalog.update(|catalog| catalog.overrides.clear());
+        self.catalog.update(|catalog| {
+            catalog.overrides.clear();
+            catalog.models.clear();
+        });
         state.catalog = self.catalog.snapshot();
         Ok(())
     }
@@ -626,6 +629,9 @@ impl ConnectionAuth {
         if snapshot.disabled.contains(provider) {
             return Err(AuthError::ProviderDisabled);
         }
+        if !override_allows_model(&snapshot, provider, model) {
+            return Err(AuthError::AuthRequired);
+        }
         if !state.logged.is_empty() {
             match self.load_credentials(&state, provider, &snapshot) {
                 Ok(credentials) => {
@@ -660,13 +666,27 @@ fn provider_authorized(
     !snapshot.disabled.contains(provider) && state.logged.contains(provider)
 }
 
+fn override_allows_model(
+    snapshot: &ProviderOverlaySnapshot,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if !snapshot.overrides.contains_key(provider) {
+        return true;
+    }
+    snapshot
+        .models
+        .get(provider)
+        .is_some_and(|models| models.iter().any(|id| id == model))
+}
+
 fn scope_authorized(
     state: &ConnectionState,
     snapshot: &ProviderOverlaySnapshot,
     provider: &str,
     model: &str,
 ) -> bool {
-    if snapshot.disabled.contains(provider) {
+    if snapshot.disabled.contains(provider) || !override_allows_model(snapshot, provider, model) {
         return false;
     }
     state.logged.contains(provider)

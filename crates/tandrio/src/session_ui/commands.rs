@@ -605,7 +605,7 @@ impl SessionRuntime {
                 if session_is_empty(&self.handle).await {
                     if self.status.effort_auto {
                         let _ = self.handle.set_effort_auto(false).await;
-                        self.status.effort_auto = false;
+                        self.status.effort_auto = self.handle.effort_auto();
                         publish_model_footer(view, &self.status, &self.catalog);
                     }
                     return None;

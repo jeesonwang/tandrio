@@ -483,25 +483,27 @@ fn parse_native_pinned_relative(verified: &str) -> Option<&str> {
 }
 
 fn path_has_symlink_before_parent_dir(path: &Path) -> bool {
-    if !path
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
+    let comps: Vec<Component<'_>> = path.components().collect();
+    let Some(last_parent_idx) = comps
+        .iter()
+        .rposition(|comp| matches!(comp, Component::ParentDir))
+    else {
         return false;
-    }
+    };
     let mut prefix = PathBuf::new();
-    for comp in path.components() {
+    for comp in &comps[..last_parent_idx] {
         match comp {
             Component::ParentDir => {
-                return false;
+                prefix.pop();
             }
+            Component::CurDir => {}
             other => {
                 prefix.push(other.as_os_str());
-                if std::fs::symlink_metadata(&prefix)
-                    .ok()
-                    .is_some_and(|meta| meta.file_type().is_symlink())
-                {
-                    return true;
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(meta) if meta.file_type().is_symlink() => return true,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return true,
                 }
             }
         }
@@ -556,6 +558,9 @@ fn parent_realpath_plus_leaf(path: &Path) -> Option<PathBuf> {
 
 /// Resolve a local workspace path across symlink hops and dangling leaf symlinks.
 pub fn resolve_local_target(path: &Path) -> Result<PathBuf, String> {
+    if path_has_symlink_before_parent_dir(path) {
+        return Err("symlinked parent directory before '..'".to_string());
+    }
     let mut current = if path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -604,6 +609,9 @@ fn step_dangling_symlink(path: &Path) -> Result<Option<PathBuf>, String> {
                 } else {
                     target
                 };
+                if path_has_symlink_before_parent_dir(&joined) {
+                    return Err("symlink target contains symlink before '..'".to_string());
+                }
                 let mut next = normalize_lexically(&joined);
                 for part in rest.iter().rev() {
                     next.push(part);

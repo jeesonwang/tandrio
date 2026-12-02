@@ -370,12 +370,11 @@ impl AuxModelRouter {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (provider, model) = match &*guard {
-            SmallModelRoute::Unconfigured => return,
+            SmallModelRoute::Unconfigured | SmallModelRoute::UnavailableInConnection { .. } => {
+                return;
+            }
             SmallModelRoute::Available(route) => {
                 (route.route_name.clone(), route.model_id.clone())
-            }
-            SmallModelRoute::UnavailableInConnection { provider, model } => {
-                (provider.clone(), model.clone())
             }
         };
         if let Some(updated) = routes
@@ -610,11 +609,7 @@ pub(crate) fn extract_user_text_source_with_store(
         let blocks = client_store?.load_blocks_sync(&meta.content_ref).ok()?;
         return extract_user_text_from_client_blocks(&blocks);
     }
-    let text = if user.interjection {
-        strip_attached_file_blocks(&user.content)
-    } else {
-        user.content.clone()
-    };
+    let text = strip_attached_file_blocks(&user.content);
     if !text.trim().is_empty() {
         return Some(text);
     }
@@ -624,26 +619,27 @@ pub(crate) fn extract_user_text_source_with_store(
 pub(crate) fn strip_attached_file_blocks(raw: &str) -> String {
     const OPEN_PREFIX: &str = "<attached_file";
     const CLOSE: &str = "</attached_file>";
-    let mut remaining = raw;
+    let lower = raw.to_ascii_lowercase();
+    let mut offset = 0usize;
     let mut out = String::with_capacity(raw.len());
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        let Some(start) = lower.find(OPEN_PREFIX) else {
-            out.push_str(remaining);
+    while offset < raw.len() {
+        let Some(rel_start) = lower[offset..].find(OPEN_PREFIX) else {
+            out.push_str(&raw[offset..]);
             break;
         };
-        let after_prefix = &lower[start + OPEN_PREFIX.len()..];
-        let is_tag_start = after_prefix.starts_with('>') || after_prefix.starts_with(char::is_whitespace);
+        let start = offset + rel_start;
+        let after_prefix_idx = start + OPEN_PREFIX.len();
+        let after_prefix = &lower[after_prefix_idx..];
+        let is_tag_start =
+            after_prefix.starts_with('>') || after_prefix.starts_with(char::is_whitespace);
         if !is_tag_start {
-            out.push_str(&remaining[..start + OPEN_PREFIX.len()]);
-            remaining = &remaining[start + OPEN_PREFIX.len()..];
+            out.push_str(&raw[offset..after_prefix_idx]);
+            offset = after_prefix_idx;
             continue;
         }
-        out.push_str(&remaining[..start]);
-        let after_open = &remaining[start + OPEN_PREFIX.len()..];
-        let after_open_lower = after_open.to_ascii_lowercase();
-        if let Some(end) = after_open_lower.rfind(CLOSE) {
-            remaining = &after_open[end + CLOSE.len()..];
+        out.push_str(&raw[offset..start]);
+        if let Some(rel_end) = lower[after_prefix_idx..].rfind(CLOSE) {
+            offset = after_prefix_idx + rel_end + CLOSE.len();
         } else {
             break;
         }
@@ -777,19 +773,19 @@ pub(crate) fn strip_terminal_escapes(raw: &str) -> String {
 pub(crate) fn strip_system_reminder_blocks(raw: &str) -> String {
     const OPEN: &str = "<system-reminder>";
     const CLOSE: &str = "</system-reminder>";
-    let mut remaining = raw;
+    let lower = raw.to_ascii_lowercase();
+    let mut offset = 0usize;
     let mut out = String::with_capacity(raw.len());
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        let Some(start) = lower.find(OPEN) else {
-            out.push_str(remaining);
+    while offset < raw.len() {
+        let Some(rel_start) = lower[offset..].find(OPEN) else {
+            out.push_str(&raw[offset..]);
             break;
         };
-        out.push_str(&remaining[..start]);
-        let after_open = &remaining[start + OPEN.len()..];
-        let after_open_lower = after_open.to_ascii_lowercase();
-        if let Some(end) = after_open_lower.find(CLOSE) {
-            remaining = &after_open[end + CLOSE.len()..];
+        let start = offset + rel_start;
+        out.push_str(&raw[offset..start]);
+        let after_open_idx = start + OPEN.len();
+        if let Some(rel_end) = lower[after_open_idx..].find(CLOSE) {
+            offset = after_open_idx + rel_end + CLOSE.len();
         } else {
             break;
         }

@@ -380,7 +380,7 @@ fn v1_agent(
             let inner = Arc::clone(&inner);
             async move |request: crate::extensions::SteerRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
                 let inner = Arc::clone(&inner);
-                connection.spawn(async move { match crate::extensions::steer(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+                connection.spawn(async move { match crate::extensions::steer(&inner, request, crate::ProtocolFlavor::V1).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
             }
         }, agent_client_protocol::on_receive_request!())
         .on_receive_request({
@@ -787,7 +787,7 @@ fn v2_agent(
             let inner = Arc::clone(&inner);
             async move |request: crate::extensions::SteerRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
                 let inner = Arc::clone(&inner);
-                connection.spawn(async move { match crate::extensions::steer(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+                connection.spawn(async move { match crate::extensions::steer(&inner, request, crate::ProtocolFlavor::V2).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
             }
         }, agent_client_protocol::on_receive_request!())
         .on_receive_request({

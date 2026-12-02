@@ -813,7 +813,47 @@ impl LocalToolFiles {
                     "write path must not contain '..'",
                 ));
             }
-            std::fs::write(path, bytes)
+            let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "write path must have a parent directory",
+                ));
+            };
+            let Some(leaf) = path.file_name() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "write path must have a file name",
+                ));
+            };
+            let mut missing_tail = Vec::new();
+            let mut cursor = parent.to_path_buf();
+            let anchor_root = loop {
+                if cursor.as_os_str().is_empty() {
+                    break std::fs::canonicalize(&self.cwd)?;
+                }
+                match std::fs::canonicalize(&cursor) {
+                    Ok(canon) => break canon,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = cursor.file_name() else {
+                            return Err(err);
+                        };
+                        missing_tail.push(name.to_os_string());
+                        cursor = cursor.parent().map(Path::to_path_buf).unwrap_or_default();
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let mut target = anchor_root.clone();
+            for part in missing_tail.iter().rev() {
+                target.push(part);
+            }
+            target.push(leaf);
+            if let Some(guard) = &self.write_guard {
+                guard.check(&target).map_err(|msg| {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                })?;
+            }
+            crate::anchored::write_nofollow(&anchor_root, &target, bytes)
         } else {
             crate::anchored::write_nofollow(&self.cwd, path, bytes)
         }
@@ -1256,5 +1296,48 @@ mod tests {
         let denied = permission_denied("path");
         assert!(!denied.ok);
         assert_eq!(denied.outcome, InvocationOutcome::Failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_workspace_overwrite_never_follows_leaf_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let target_secret = outside.join("target.txt");
+        std::fs::write(&target_secret, b"original-secret").unwrap();
+        let leaf_link = outside.join("note.txt");
+        std::os::unix::fs::symlink(&target_secret, &leaf_link).unwrap();
+
+        let session_policy = crate::rules::SessionPolicy {
+            enforce_workspace_boundary: false,
+            ..Default::default()
+        };
+        let guard = WritePathGuard::from_policy(&session_policy, ws.clone());
+
+        let files = LocalToolFiles {
+            cwd: ws,
+            read_guard: None,
+            write_guard: Some(guard),
+            phase: ReadGuardPhase::Preview,
+            lock: FileOpLock::new(),
+        };
+        files
+            .write_bytes(&leaf_link, b"new-content")
+            .expect("atomic nofollow replacement of outside symlink should succeed");
+
+        assert_eq!(
+            std::fs::read(&target_secret).unwrap(),
+            b"original-secret",
+            "leaf symlink target must never be overwritten"
+        );
+        assert!(!std::fs::symlink_metadata(&leaf_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&leaf_link).unwrap(), b"new-content");
     }
 }

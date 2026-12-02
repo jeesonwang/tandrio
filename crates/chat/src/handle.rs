@@ -3023,5 +3023,48 @@ mod tests {
             "expected preserved user prompt at front: {:?}",
             long_ctx.dialog_items.first()
         );
+
+        // P1-6: AutoTitleContext enforces ContentBudget and releases reservation on drop.
+        let bounded_path = dir.path().join("auto_title_budget.jsonl");
+        let budget = std::sync::Arc::new(protocol::ContentBudget::new(64, 64 * 1024));
+        let bounded_chat = ChatStateHandle::spawn_with_environment_budget(
+            bounded_path,
+            "sys".into(),
+            None,
+            Some(std::sync::Arc::clone(&budget)),
+        )
+        .await
+        .unwrap();
+        let bp = bounded_chat.reserve_prompt_index().await.unwrap();
+        let big_msg = "x".repeat(2000);
+        bounded_chat
+            .push_indexed_user_message(big_msg, bp)
+            .await
+            .unwrap();
+        // Occupy enough remaining budget so cloning big_msg for AutoTitleContext exceeds max_bytes.
+        let snap = budget.snapshot();
+        let remaining = snap.max_bytes.saturating_sub(snap.bytes);
+        let hold = budget.try_reserve(0, remaining.saturating_sub(500)).unwrap();
+        let err = bounded_chat
+            .auto_title_context(40)
+            .await
+            .expect_err("over-budget AutoTitleContext must return ContentBudgetExceeded");
+        assert!(
+            matches!(err, crate::ChatError::ContentBudgetExceeded),
+            "{err:?}"
+        );
+        drop(hold);
+        let ctx_ok = bounded_chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("AutoTitleContext succeeds once budget is available");
+        let used_with_ctx = budget.snapshot().bytes;
+        drop(ctx_ok);
+        let used_after_drop = budget.snapshot().bytes;
+        assert!(
+            used_after_drop < used_with_ctx,
+            "AutoTitleContext drop must release its ContentBudget reservation: before={used_with_ctx}, after={used_after_drop}"
+        );
     }
 }

@@ -53,7 +53,9 @@ impl ChatCompletionsAccumulator {
     }
 
     fn flush_remaining_tools(&mut self, out: &mut Vec<Delta>) {
-        let emitted_u32 = u32::try_from(self.emitted_tool_done).unwrap_or(u32::MAX);
+        let Ok(emitted_u32) = u32::try_from(self.emitted_tool_done) else {
+            return;
+        };
         let keys: Vec<u32> = self.tools.range(emitted_u32..).map(|(&idx, _)| idx).collect();
         for idx in keys {
             let tool = &self.tools[&idx];
@@ -185,9 +187,10 @@ impl ChatCompletionsAccumulator {
                     }
                     "stop" | "end" => {
                         self.stop_reason = Some(StopReason::Stop);
-                        let emitted_u32 = u32::try_from(self.emitted_tool_done).unwrap_or(u32::MAX);
-                        if self.tools.range(emitted_u32..).next().is_some() {
-                            self.flush_remaining_tools(&mut out);
+                        if let Ok(emitted_u32) = u32::try_from(self.emitted_tool_done) {
+                            if self.tools.range(emitted_u32..).next().is_some() {
+                                self.flush_remaining_tools(&mut out);
+                            }
                         }
                     }
                     "content_filter" => {
@@ -346,5 +349,43 @@ mod tests {
         assert_eq!(reasoning.duration_ms, Some(0));
         assert_eq!(response.text(), "answer continued");
         assert!(matches!(&deltas[..], [Delta::Thinking(_), Delta::Text(_)]));
+    }
+
+    #[test]
+    fn u32_max_tool_index_flushed_twice_emits_tool_done_only_once() {
+        let mut acc = ChatCompletionsAccumulator::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "model",
+        ));
+        let d1 = acc.apply_chunk(&json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": u32::MAX,
+                        "id": "call_max",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }));
+        let tool_done_count_1 = d1
+            .iter()
+            .filter(|d| matches!(d, Delta::ToolDone { .. }))
+            .count();
+        assert_eq!(tool_done_count_1, 1);
+
+        let d2 = acc.apply_chunk(&json!({
+            "choices": [{
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        }));
+        let tool_done_count_2 = d2
+            .iter()
+            .filter(|d| matches!(d, Delta::ToolDone { .. }))
+            .count();
+        assert_eq!(tool_done_count_2, 0);
     }
 }

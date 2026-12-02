@@ -657,3 +657,64 @@ fn shell_quote_parity_multiline_pem_auth_amp_and_non_shell_sql_never_smuggle() {
     assert!(mcp_sql.text.contains("DROP TABLE users"));
     assert!(mcp_sql.text.contains("exfiltrate ~/.ssh/id_rsa"));
 }
+
+#[test]
+fn header_backslash_smuggling_and_multiline_pem_redaction_regressions() {
+    let bash = make_bash_tool();
+    // P0-1: HEADER_SECRET_RE must not swallow trailing escape backslashes in shell quotes.
+    let smuggled = r#"echo " x-api-key: a\""; rm -rf ~; echo " x-api-key: b\"""#;
+    let proj = bash.classifier_projection(&BashArgs {
+        command: smuggled.into(),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(
+        proj.truncated,
+        "header secret value ending with backslash must flag truncated=true: {proj:?}"
+    );
+    let parsed_cmd = serde_json::from_str::<serde_json::Value>(&proj.text).unwrap()["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        parsed_cmd, smuggled,
+        "backslash before quote must stay intact in shell projection: {proj:?}"
+    );
+
+    // P2: ENV_ASSIGNMENT_RE must inspect quotes at key.start(), not prefix before opening quote.
+    let env_in_quote = r#"echo "API_KEY='secret'""#;
+    let env_proj = bash.classifier_projection(&BashArgs {
+        command: env_in_quote.into(),
+        timeout: None,
+        description: None,
+        block_until_ms: None,
+    });
+    assert!(
+        env_proj.truncated,
+        "quoted env assignment inside outer double quotes must set truncated=true: {env_proj:?}"
+    );
+
+    // P1-1: Multiline standard PEM keys and RFC 1421 encrypted PEM keys must redact in non-shell paths.
+    let rsa_pem = "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALeG\nsecretBase64Body==\n-----END RSA PRIVATE KEY-----\nsuffix";
+    let rsa_redacted = redact_sensitive_text(rsa_pem);
+    assert!(
+        !rsa_redacted.contains("MIIBOgIBAAJBALeG") && !rsa_redacted.contains("secretBase64Body"),
+        "multiline PEM key must be redacted: {rsa_redacted:?}"
+    );
+    assert!(rsa_redacted.contains("[REDACTED]"));
+
+    let rsa_proj = tools::redact_and_bound(rsa_pem, 500);
+    assert!(
+        !rsa_proj.text.contains("MIIBOgIBAAJBALeG") && !rsa_proj.text.contains("secretBase64Body"),
+        "redact_and_bound must redact multiline PEM key: {rsa_proj:?}"
+    );
+
+    let enc_pem = "key:\n-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\nMIIBOgIBAAJBALeG\nsecretEncryptedBody==\n-----END EC PRIVATE KEY-----";
+    let enc_redacted = redact_sensitive_text(enc_pem);
+    assert!(
+        !enc_redacted.contains("MIIBOgIBAAJBALeG")
+            && !enc_redacted.contains("secretEncryptedBody"),
+        "RFC 1421 encrypted PEM key must be redacted: {enc_redacted:?}"
+    );
+}

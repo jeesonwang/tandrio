@@ -136,13 +136,13 @@ pub fn build_title_conversation_excerpt_for_session(
                 else {
                     continue;
                 };
-                let without_reminders = strip_system_reminder_blocks(&raw);
                 let without_attachments = if user.user_authored_text.is_none() {
-                    super::strip_attached_file_blocks(&without_reminders)
+                    super::strip_attached_file_blocks(&raw)
                 } else {
-                    without_reminders
+                    raw
                 };
-                let redacted = redact_sensitive_text(&without_attachments);
+                let without_reminders = strip_system_reminder_blocks(&without_attachments);
+                let redacted = redact_sensitive_text(&without_reminders);
                 let trimmed = redacted.trim();
                 if !trimmed.is_empty() {
                     dialog.push((true, trimmed.to_string()));

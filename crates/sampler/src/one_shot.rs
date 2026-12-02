@@ -349,6 +349,7 @@ async fn run_single_attempt(
     };
 
     let builder = client.post(&url).json(&body);
+    drop(body);
     let builder =
         apply_auth(builder, config.auth_scheme, config.api_key.as_deref()).map_err(|message| {
             OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
@@ -375,6 +376,7 @@ async fn run_single_attempt(
             }
         },
     };
+    drop(_encode_charges);
 
     let status = response.status().as_u16();
     if status != 200 {

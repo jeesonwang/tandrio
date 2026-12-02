@@ -108,11 +108,16 @@ pub async fn queue(
     Ok(AcceptedResponse { accepted: true })
 }
 
-pub async fn steer(inner: &GatewayInner, request: SteerRequest) -> Result<AcceptedResponse, Error> {
+pub async fn steer(
+    inner: &GatewayInner,
+    request: SteerRequest,
+    flavor: crate::ProtocolFlavor,
+) -> Result<AcceptedResponse, Error> {
     if !inner.extensions.lock().expect("extensions").steer {
         return Err(Error::method_not_found());
     }
     let cell = session(inner, &request.session_id)?;
+    crate::auth_wire::prompt_authorized(inner, cell.active_provider().as_deref(), flavor)?;
     let running = cell.handle().running_turn();
     if running.as_ref().is_none_or(|key| {
         key.prompt_id != request.prompt_id || key.generation != request.generation

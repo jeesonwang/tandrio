@@ -1326,4 +1326,257 @@ async fn extension_queue_rejects_unauthenticated_or_logged_out_connection() {
         json!(-32000),
         "unauthenticated queue extension must fail with AUTH_REQUIRED (-32000): {rejected}"
     );
+
+    // Same auth gate applies to `_tandrio/steer`.
+    let rejected_steer = rig
+        .call(
+            "_tandrio/steer",
+            json!({
+                "sessionId": sid,
+                "text": "follow up",
+                "promptId": "p1",
+                "generation": 1
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected_steer["error"]["code"],
+        json!(-32000),
+        "unauthenticated steer extension must fail with AUTH_REQUIRED (-32000): {rejected_steer}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_overlay_clears_stale_models_on_replace_logout_and_enforces_aux_model_discovery() {
+    use acp::{CredentialSource, CredentialState};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_models_server(model_ids: Vec<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = serde_json::json!({
+            "data": model_ids.into_iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>()
+        })
+        .to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    struct MapSource(Mutex<BTreeMap<String, CredentialState>>);
+    impl CredentialSource for MapSource {
+        fn reload(&self, id: &str) -> Result<CredentialState, acp::AuthError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or(acp::AuthError::AuthRequired)
+        }
+    }
+
+    fn mk_cfg(provider: &str, model: &str) -> sampler::SamplerConfig {
+        let mut cfg = sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("secret-key".into()),
+            model: model.into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: vec![],
+            query_params: vec![],
+            context_window: 64000,
+            context_window_overridden: true,
+            max_completion_tokens: 1024,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            generation: 0,
+            provider_scope: protocol::ProviderScope::new(ApiBackend::ChatCompletions, provider, model),
+        };
+        cfg.provider_scope.provider_id = provider.into();
+        cfg
+    }
+
+    let ok_small_url = spawn_models_server(vec!["alt-small"]).await;
+    let wrong_models_url = spawn_models_server(vec!["other-model"]).await;
+    let failing_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}/v1", failing_listener.local_addr().unwrap());
+    drop(failing_listener);
+
+    struct CapturingFactory {
+        inner: Arc<ShellSessionFactory>,
+        last_providers: Arc<Mutex<Option<acp::ProviderOverlaySnapshot>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionFactory for CapturingFactory {
+        async fn prepare(
+            &self,
+            start: &acp::SessionStart,
+            bindings: &acp::SessionBindings,
+        ) -> acp::AcpResult<()> {
+            self.inner.prepare(start, bindings).await
+        }
+        fn storage(&self) -> Option<SessionStorageLayout> {
+            self.inner.storage()
+        }
+        fn input_capabilities(&self) -> acp::InputCapabilities {
+            self.inner.input_capabilities()
+        }
+        async fn create(
+            &self,
+            start: acp::SessionStart,
+            bindings: acp::SessionBindings,
+        ) -> acp::AcpResult<acp::RuntimeSession> {
+            *self.last_providers.lock().unwrap() = Some(start.context.providers.clone());
+            self.inner.create(start, bindings).await
+        }
+        async fn catalog(&self, context: &acp::FactoryContext) -> acp::AcpResult<Vec<RouteSnapshot>> {
+            *self.last_providers.lock().unwrap() = Some(context.providers.clone());
+            self.inner.catalog(context).await
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let storage = SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let inner_factory = Arc::new(
+        ShellSessionFactory::new(storage)
+            .with_route(route_for("main", "main-model", "https://example.invalid/v1"))
+            .with_sampler_factory(|| {
+                let (handle, _rx) = sampler::scripted_handle(Vec::new());
+                handle
+            }),
+    );
+    let last_providers = Arc::new(Mutex::new(None));
+    let factory = Arc::new(CapturingFactory {
+        inner: Arc::clone(&inner_factory),
+        last_providers: Arc::clone(&last_providers),
+    });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory as Arc<dyn SessionFactory>,
+        home,
+    )
+    .await;
+    let mut map = BTreeMap::new();
+    map.insert(
+        "main".into(),
+        CredentialState::new("main", vec![mk_cfg("main", "main-model")]).unwrap(),
+    );
+    map.insert(
+        "alt".into(),
+        CredentialState::new("alt", vec![mk_cfg("alt", "alt-small")]).unwrap(),
+    );
+    let auth = rig
+        .gateway()
+        .install_auth(Arc::new(MapSource(Mutex::new(map))), "main")
+        .unwrap();
+    inner_factory.install_sampling_access(auth.clone());
+    assert!(rig.initialize().await.get("result").is_some());
+    assert!(rig
+        .call(
+            "authenticate",
+            json!({"methodId": acp::CONFIGURED_CREDENTIALS}),
+        )
+        .await
+        .get("result")
+        .is_some());
+
+    // 1. Discover alt-small on url1 -> register_aux_scope and aux_sampling_access allow alt/alt-small.
+    let discovered = auth
+        .install_endpoint("alt", "chat_completions", &ok_small_url, vec![])
+        .await
+        .unwrap();
+    assert_eq!(discovered, vec!["alt-small".to_string()]);
+    auth.register_aux_scope("alt", "alt-small").unwrap();
+    let aux_access = auth.aux_sampling_access();
+    let mut alt_scope = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
+    alt_scope.provider_id = "alt".into();
+    assert!(aux_access.begin_turn(&alt_scope).is_ok());
+
+    // 2. Scenario 1A: replace alt with failing discovery URL -> stale catalog.models["alt"] is cleared,
+    //    existing aux_access is denied, and register_aux_scope rejects alt/alt-small.
+    let empty_models = auth
+        .install_endpoint("alt", "chat_completions", &dead_url, vec![])
+        .await
+        .unwrap();
+    assert!(empty_models.is_empty());
+    let _ = rig.open_session().await;
+    assert!(
+        !last_providers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .models
+            .contains_key("alt"),
+        "ProviderOverlay::replace must clear stale discovered models"
+    );
+    assert!(
+        aux_access.begin_turn(&alt_scope).is_err(),
+        "existing session aux_access must deny unverified override endpoint"
+    );
+    assert!(
+        auth.register_aux_scope("alt", "alt-small").is_err(),
+        "register_aux_scope must deny unverified override endpoint"
+    );
+
+    // 3. Scenario 1B: override endpoint discovering only other-model blocks alt/alt-small too.
+    let other_models = auth
+        .install_endpoint("alt", "chat_completions", &wrong_models_url, vec![])
+        .await
+        .unwrap();
+    assert_eq!(other_models, vec!["other-model".to_string()]);
+    assert!(
+        aux_access.begin_turn(&alt_scope).is_err(),
+        "scope_authorized must deny when override endpoint does not advertise alt-small"
+    );
+    assert!(
+        auth.register_aux_scope("alt", "alt-small").is_err(),
+        "register_aux_scope must deny when override endpoint does not advertise alt-small"
+    );
+
+    // 4. Scenario 1C: logout clears stale catalog.models so re-login restores config alt/alt-small.
+    auth.logout().unwrap();
+    assert!(rig
+        .call(
+            "authenticate",
+            json!({"methodId": acp::CONFIGURED_CREDENTIALS}),
+        )
+        .await
+        .get("result")
+        .is_some());
+    let _ = rig.open_session().await;
+    assert!(
+        last_providers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .models
+            .is_empty(),
+        "logout must clear catalog.models alongside overrides"
+    );
+    auth.register_aux_scope("alt", "alt-small").unwrap();
+    assert!(aux_access.begin_turn(&alt_scope).is_ok());
 }

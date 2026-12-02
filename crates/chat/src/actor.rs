@@ -1255,7 +1255,7 @@ pub(crate) async fn run(
                 max_messages,
                 reply,
             } => {
-                let result = snapshot(&failed, || {
+                let result = snapshot(&failed, || ()).and_then(|()| {
                     collect_auto_title_context(&items, &boundary, history_epoch, max_messages)
                 });
                 let _ = reply.send(result);
@@ -2115,12 +2115,55 @@ async fn push(
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
 }
 
+#[derive(Clone, Copy)]
+enum AutoTitlePick {
+    User {
+        index: usize,
+        include_raw_content: bool,
+    },
+    Assistant {
+        index: usize,
+    },
+}
+
+fn estimate_auto_title_pick_bytes(items: &HistoryItems, pick: AutoTitlePick) -> usize {
+    let base = std::mem::size_of::<ConversationItem>();
+    let heap = match pick {
+        AutoTitlePick::User {
+            index,
+            include_raw_content,
+        } => {
+            let ConversationItem::User(user) = &items[index] else {
+                return base;
+            };
+            let content_len = if include_raw_content {
+                user.content.len()
+            } else {
+                0
+            };
+            let authored_len = user.user_authored_text.as_ref().map_or(0, String::len);
+            let skill_len = user
+                .skill_invocation
+                .as_ref()
+                .map_or(0, |s| s.name.len() + s.original_input.len());
+            content_len + authored_len + skill_len
+        }
+        AutoTitlePick::Assistant { index } => {
+            let ConversationItem::Assistant(assistant) = &items[index] else {
+                return base;
+            };
+            assistant.content.len()
+        }
+    };
+    base.saturating_add(heap)
+}
+
 fn collect_auto_title_context(
     items: &HistoryItems,
     boundary: &crate::model_context::ModelContextBoundary,
     history_epoch: u64,
     max_messages: usize,
-) -> Option<crate::AutoTitleContext> {
+) -> ChatResult<Option<crate::AutoTitleContext>> {
     let mut meta_count = 0usize;
     for item in items.iter() {
         if matches!(item, ConversationItem::SessionMeta(_)) {
@@ -2128,13 +2171,14 @@ fn collect_auto_title_context(
         }
     }
     if meta_count > 0 || max_messages == 0 {
-        return None;
+        return Ok(None);
     }
     let excluded = boundary.applicable_indexes(items, history_epoch);
     let mut skipping = false;
-    let mut last_user: Option<ConversationItem> = None;
-    let mut recent = std::collections::VecDeque::with_capacity(max_messages);
-    for item in items.iter() {
+    let mut last_user: Option<(usize, bool)> = None;
+    let mut recent: std::collections::VecDeque<AutoTitlePick> =
+        std::collections::VecDeque::with_capacity(max_messages.min(items.len()));
+    for (index, item) in items.iter().enumerate() {
         match item {
             ConversationItem::User(user) => {
                 if item.is_environment_context() {
@@ -2143,34 +2187,22 @@ fn collect_auto_title_context(
                 if !user.interjection {
                     skipping = user
                         .prompt_index
-                        .is_some_and(|index| excluded.contains(&index));
+                        .is_some_and(|idx| excluded.contains(&idx));
                 }
                 if skipping {
                     continue;
                 }
-                let content = if user.skill_invocation.is_some()
-                    || user.user_authored_text.is_some()
-                    || user.client_message.is_some()
-                {
-                    String::new()
-                } else {
-                    user.content.clone()
-                };
+                let include_raw_content = user.skill_invocation.is_none()
+                    && user.user_authored_text.is_none()
+                    && user.client_message.is_none();
                 if recent.len() == max_messages {
                     recent.pop_front();
                 }
-                let projected_user = ConversationItem::User(protocol::UserItem {
-                    content,
-                    images: Vec::new(),
-                    prompt_index: user.prompt_index,
-                    skill_invocation: user.skill_invocation.clone(),
-                    created_at: None,
-                    interjection: user.interjection,
-                    client_message: user.client_message.clone(),
-                    user_authored_text: user.user_authored_text.clone(),
+                last_user = Some((index, include_raw_content));
+                recent.push_back(AutoTitlePick::User {
+                    index,
+                    include_raw_content,
                 });
-                last_user = Some(projected_user.clone());
-                recent.push_back(projected_user);
             }
             ConversationItem::Assistant(assistant) => {
                 if skipping || assistant.content.trim().is_empty() {
@@ -2179,34 +2211,100 @@ fn collect_auto_title_context(
                 if recent.len() == max_messages {
                     recent.pop_front();
                 }
-                recent.push_back(ConversationItem::Assistant(protocol::AssistantItem {
+                recent.push_back(AutoTitlePick::Assistant { index });
+            }
+            _ => {}
+        }
+    }
+    if !recent
+        .iter()
+        .any(|pick| matches!(pick, AutoTitlePick::User { .. }))
+    {
+        if let Some((index, include_raw_content)) = last_user {
+            if recent.len() == max_messages {
+                recent.pop_front();
+            }
+            recent.push_front(AutoTitlePick::User {
+                index,
+                include_raw_content,
+            });
+        }
+    }
+    if recent.is_empty() {
+        return Ok(None);
+    }
+    let mut pre_bytes = 0usize;
+    for &pick in &recent {
+        pre_bytes = pre_bytes.saturating_add(estimate_auto_title_pick_bytes(items, pick));
+    }
+    let mut reservation = items
+        .budget()
+        .map(|budget| {
+            budget
+                .try_reserve(0, pre_bytes)
+                .map_err(|_| ChatError::ContentBudgetExceeded)
+        })
+        .transpose()?;
+    let mut dialog_items = Vec::with_capacity(recent.len());
+    let mut exact_bytes = recent
+        .len()
+        .saturating_mul(std::mem::size_of::<ConversationItem>());
+    for pick in recent {
+        let projected = match pick {
+            AutoTitlePick::User {
+                index,
+                include_raw_content,
+            } => {
+                let ConversationItem::User(user) = &items[index] else {
+                    unreachable!("indexed user item");
+                };
+                ConversationItem::User(protocol::UserItem {
+                    content: if include_raw_content {
+                        user.content.clone()
+                    } else {
+                        String::new()
+                    },
+                    images: Vec::new(),
+                    prompt_index: user.prompt_index,
+                    skill_invocation: user.skill_invocation.clone(),
+                    created_at: None,
+                    interjection: user.interjection,
+                    client_message: user.client_message.clone(),
+                    user_authored_text: user.user_authored_text.clone(),
+                })
+            }
+            AutoTitlePick::Assistant { index } => {
+                let ConversationItem::Assistant(assistant) = &items[index] else {
+                    unreachable!("indexed assistant item");
+                };
+                ConversationItem::Assistant(protocol::AssistantItem {
                     content: assistant.content.clone(),
                     tool_calls: Vec::new(),
                     created_at: None,
                     display: None,
                     phase: assistant.phase,
                     responses_tool_ids_paired: None,
-                }));
+                })
             }
-            _ => {}
+        };
+        exact_bytes = exact_bytes.saturating_add(protocol::item_heap_bytes(&projected, true));
+        dialog_items.push(projected);
+    }
+    if let (Some(budget), Some(res)) = (items.budget(), reservation.as_mut()) {
+        if let Some(extra) = exact_bytes.checked_sub(pre_bytes).filter(|&e| e > 0) {
+            let mut extra_res = budget
+                .try_reserve(0, extra)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            res.merge_same_owner(&mut extra_res)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
         }
     }
-    if !recent.is_empty() && !recent.iter().any(|item| matches!(item, ConversationItem::User(_))) {
-        if let Some(user_item) = last_user {
-            if recent.len() == max_messages {
-                recent.pop_front();
-            }
-            recent.push_front(user_item);
-        }
-    }
-    if recent.is_empty() {
-        return None;
-    }
-    Some(crate::AutoTitleContext {
+    Ok(Some(crate::AutoTitleContext {
         history_epoch,
         meta_count,
-        dialog_items: recent.into_iter().collect(),
-    })
+        dialog_items,
+        _budget_reservation: reservation.map(std::sync::Arc::new),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

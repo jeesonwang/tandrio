@@ -291,7 +291,12 @@ async fn classify_approval_with_timeouts_and_session(
             if !is_distinct_from_main {
                 return unavailable_block("approval classifier timed out", ClassifierStage::Small);
             }
-            if router.is_provider_disabled(&stage1_route.route_name) {
+            if router.is_provider_disabled(&stage1_route.route_name)
+                || matches!(
+                    router.small_model(),
+                    super::SmallModelRoute::UnavailableInConnection { .. }
+                )
+            {
                 return unavailable_block(
                     "approval classifier unavailable in this connection",
                     ClassifierStage::Small,
@@ -385,18 +390,18 @@ pub fn build_classifier_transcript_for_session(
                 else {
                     continue;
                 };
-                let without_reminders = strip_system_reminder_blocks(&raw);
                 let without_attachments = if user.user_authored_text.is_none() {
-                    super::strip_attached_file_blocks(&without_reminders)
+                    super::strip_attached_file_blocks(&raw)
                 } else {
-                    without_reminders
+                    raw
                 };
+                let without_reminders = strip_system_reminder_blocks(&without_attachments);
                 let cap = MAX_USER_MESSAGE_CHARS.min(remaining_user_chars);
-                let truncated = without_attachments
+                let truncated = without_reminders
                     .char_indices()
                     .nth(cap)
-                    .map_or(without_attachments.as_str(), |(idx, _)| {
-                        &without_attachments[..idx]
+                    .map_or(without_reminders.as_str(), |(idx, _)| {
+                        &without_reminders[..idx]
                     });
                 let redacted = redact_sensitive_text(truncated);
                 let char_count = redacted.chars().count();

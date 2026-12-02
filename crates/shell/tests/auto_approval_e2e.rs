@@ -3227,3 +3227,268 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
     );
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
+    // 1. P1-7: Coordinator pauses Call 1 preflight while Call 0 prompts after lock acquisition.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let base1 = std::fs::canonicalize(tmp1.path()).unwrap();
+    let f_out = base1.join("p0.txt");
+    let f_late = base1.join("p1.txt");
+    let perm1 = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let p0_started = Arc::new(Notify::new());
+    let p0_release = Arc::new(Notify::new());
+    perm1.set_preview_gate(Arc::clone(&p0_started), Arc::clone(&p0_release));
+
+    let c1_aux_started = Arc::new(Notify::new());
+    let c1_aux_release = Arc::new(Notify::new());
+    let aux1 = MockAuxClient::new();
+    aux1.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux1.push_action(
+        AuxModelRole::ApprovalClassify,
+        AuxAction::HoldThen {
+            started: Arc::clone(&c1_aux_started),
+            release: Arc::clone(&c1_aux_release),
+            result: Ok(r#"{"verdict":"block","reason":"dangerous"}"#.into()),
+        },
+    );
+    let alpha = route_snapshot("alpha", "model-alpha", true, Some(ThinkingLevel::Medium), {
+        let mut map = BTreeMap::new();
+        map.insert(ThinkingLevel::Medium, "medium".into());
+        map.insert(ThinkingLevel::High, "high".into());
+        map
+    });
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut def1 = AgentDefinition::builtin();
+    def1.permission_mode = agent::PermissionMode::Auto;
+    let (sampler1, _ctrl1) = scripted_handle(vec![completed_calls(vec![
+        tool_call("c0", "bash", json!({"command": format!("printf ok > {}", f_out.display())})),
+        tool_call("c1", "bash", json!({"command": format!("printf late > {}", f_late.display())})),
+    ])]);
+    let chat1 = ChatStateHandle::spawn(base1.join("s1.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let wiring1 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha.clone())
+    .with_small_model(SmallModelRoute::Available(small.clone()))
+    .with_aux_llm_client(aux1);
+    let h1 = AgentHost::new_session_with_handles(base1.clone(), def1, sampler1, chat1, perm1.clone(), wiring1);
+    let lock1 = h1.file_op_lock().expect("lock1");
+    let gate1 = lock1.wait_for_exclusive().await;
+    let mut ev1 = h1.subscribe().unwrap();
+    let (tx1, rx1) = oneshot::channel();
+    h1.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p1-7".into(),
+        text: "run both".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+    });
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = ev1.recv().await {
+            if matches!(
+                ev,
+                SessionEvent::ToolPhaseChanged {
+                    ref call_id,
+                    phase: InvocationPhase::WaitingForExecution
+                } if call_id == "c0"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), c1_aux_started.notified())
+        .await
+        .unwrap();
+    perm1.set_auto_approve(false);
+    drop(gate1);
+    timeout(Duration::from_secs(5), p0_started.notified())
+        .await
+        .unwrap();
+    c1_aux_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        perm1.previews().len(),
+        1,
+        "Call 1 preflight must pause without opening a concurrent permission prompt while Call 0 prompts"
+    );
+    p0_release.notify_waiters();
+    let out1 = timeout(Duration::from_secs(5), rx1).await.unwrap().unwrap();
+    assert_eq!(out1, TurnOutcome::PermissionDenied);
+    assert_eq!(perm1.previews().len(), 1);
+    assert!(!f_out.exists());
+    assert!(!f_late.exists());
+    h1.shutdown().await.unwrap();
+
+    // 2. P1-8: When Call 0 is allowed after human prompt while Call 1 (`read_file`) was waiting,
+    //    Call 0 re-acquires FileOpLock BEFORE Call 1 runs, so Call 1 sees Call 0's output.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let base2 = std::fs::canonicalize(tmp2.path()).unwrap();
+    let shared_file = base2.join("fifo.txt");
+    std::fs::write(&shared_file, "stale").unwrap();
+    let perm2 = RecordingPermission::new([PermissionDecision::Allow]).auto_on();
+    let p2_started = Arc::new(Notify::new());
+    let p2_release = Arc::new(Notify::new());
+    perm2.set_preview_gate(Arc::clone(&p2_started), Arc::clone(&p2_release));
+    let aux2 = MockAuxClient::new();
+    aux2.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    let mut def2 = AgentDefinition::builtin();
+    def2.permission_mode = agent::PermissionMode::Auto;
+    let (sampler2, _ctrl2) = scripted_handle(vec![
+        completed_calls(vec![
+            tool_call(
+                "w0",
+                "bash",
+                json!({"command": format!("printf fresh > {}", shared_file.display())}),
+            ),
+            tool_call("r1", "read_file", json!({"target_file": shared_file})),
+        ]),
+        completed_text("fifo-done"),
+    ]);
+    let chat2 = ChatStateHandle::spawn(base2.join("s2.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let wiring2 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha.clone())
+    .with_small_model(SmallModelRoute::Available(small.clone()))
+    .with_aux_llm_client(aux2);
+    let h2 = AgentHost::new_session_with_handles(
+        base2.clone(),
+        def2,
+        sampler2,
+        chat2.clone(),
+        perm2.clone(),
+        wiring2,
+    );
+    let lock2 = h2.file_op_lock().expect("lock2");
+    let gate2 = lock2.wait_for_exclusive().await;
+    let mut ev2 = h2.subscribe().unwrap();
+    let (tx2, rx2) = oneshot::channel();
+    h2.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p1-8".into(),
+        text: "write then read".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx2,
+    });
+    let mut seen_wait = std::collections::BTreeSet::new();
+    timeout(Duration::from_secs(5), async {
+        while seen_wait.len() < 2 {
+            if let Some(SessionEvent::ToolPhaseChanged {
+                call_id,
+                phase: InvocationPhase::WaitingForExecution,
+            }) = ev2.recv().await
+            {
+                seen_wait.insert(call_id);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    perm2.set_auto_approve(false);
+    drop(gate2);
+    timeout(Duration::from_secs(5), p2_started.notified())
+        .await
+        .unwrap();
+    p2_release.notify_waiters();
+    let out2 = timeout(Duration::from_secs(5), rx2).await.unwrap().unwrap();
+    assert_eq!(out2, TurnOutcome::Completed { final_text: "fifo-done".into() });
+    let items2 = chat2.items().await.unwrap();
+    let read_res = items2
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "r1" => Some(r.content.clone()),
+            _ => None,
+        })
+        .next()
+        .expect("r1 tool result");
+    assert!(
+        read_res.contains("fresh") && !read_res.contains("stale"),
+        "FIFO order violated: r1 read stale content instead of fresh: {read_res:?}"
+    );
+    h2.shutdown().await.unwrap();
+
+    // 3. P1-10: apply_set_effort writes sidecar before JSONL route so failure leaves both unchanged.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let base3 = std::fs::canonicalize(tmp3.path()).unwrap();
+    let s3_path = base3.join("s3.jsonl");
+    let perm3 = RecordingPermission::new([]);
+    let def3 = AgentDefinition::builtin();
+    let (sampler3, _ctrl3) = scripted_handle(vec![]);
+    let chat3 = ChatStateHandle::spawn(s3_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let wiring3 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha)
+    .with_persisted_routes(true);
+    let h3 = AgentHost::new_session_with_handles(base3, def3, sampler3, chat3, perm3, wiring3);
+    h3.set_effort_auto(true).await.unwrap();
+    assert!(h3.effort_auto());
+    let snap_before = h3.config_snapshot().await.unwrap();
+    assert_eq!(snap_before.effort, Some(ThinkingLevel::Medium));
+
+    // Corrupt sidecar rename target with a non-empty directory at `.config.json` so save_config_state fails
+    // after append_config_route succeeds; disk JSONL route and memory thinking_level stay aligned.
+    let sidecar_path = base_config_sidecar_path(&s3_path);
+    std::fs::remove_file(&sidecar_path).unwrap();
+    std::fs::create_dir_all(sidecar_path.join("blocker")).unwrap();
+    std::fs::write(sidecar_path.join("blocker/f"), b"x").unwrap();
+
+    let set_res = h3.set_effort(ThinkingLevel::High).await;
+    assert!(set_res.is_err(), "sidecar save failure must fail SetEffort");
+    assert!(
+        h3.effort_auto(),
+        "effort_auto must stay true when sidecar save failed (matching config.json)"
+    );
+    let snap_after = h3.config_snapshot().await.unwrap();
+    assert_eq!(
+        snap_after.effort,
+        Some(ThinkingLevel::High),
+        "memory stored_thinking must stay synchronized with persisted JSONL route"
+    );
+
+    // Clear sidecar blocker and retry idempotently -> succeeds and clears effort_auto.
+    std::fs::remove_dir_all(&sidecar_path).unwrap();
+    h3.set_effort(ThinkingLevel::High).await.unwrap();
+    assert!(!h3.effort_auto());
+    let snap_retried = h3.config_snapshot().await.unwrap();
+    assert_eq!(snap_retried.effort, Some(ThinkingLevel::High));
+    assert!(!snap_retried.effort_auto);
+    h3.shutdown().await.unwrap();
+}
+
+fn base_config_sidecar_path(session_path: &Path) -> PathBuf {
+    let file_name = session_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("utf8 session path");
+    let stem = file_name.strip_suffix(".jsonl").unwrap_or(file_name);
+    session_path.with_file_name(format!("{stem}.config.json"))
+}

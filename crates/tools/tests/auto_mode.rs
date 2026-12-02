@@ -827,4 +827,55 @@ fn local_client_symlinked_protected_roots_pinned_remote_subdirs_and_symlink_pare
         ),
         "symlink/.. must escalate as UnverifiableTarget: {outcome:?}"
     );
+
+    // 4. Multi-segment `..` with symlink AFTER the first `..` (`subdir/../hook_link/../config`)
+    //    must also escalate instead of stopping at the first `..`.
+    let multi_parent_sneaky = ws_root
+        .join("subdir")
+        .join("..")
+        .join("hook_link")
+        .join("..")
+        .join("config");
+    let multi_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(multi_parent_sneaky.clone())],
+        Some(VerifiedEditTarget::Local(&multi_parent_sneaky)),
+        &ws_root,
+        Some(&ws_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            multi_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "subdir/../symlink/../config must escalate as UnverifiableTarget: {multi_outcome:?}"
+    );
+
+    // 5. Dangling symlink whose target contains `symlink/..` must escalate too.
+    let dangling = ws_root.join("dangling_hook_bounce");
+    std::os::unix::fs::symlink(Path::new("hook_link/../new_file"), &dangling).unwrap();
+    let dangling_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(dangling.clone())],
+        Some(VerifiedEditTarget::Local(&dangling)),
+        &ws_root,
+        Some(&ws_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            dangling_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "dangling symlink containing symlink/.. must escalate as UnverifiableTarget: {dangling_outcome:?}"
+    );
 }

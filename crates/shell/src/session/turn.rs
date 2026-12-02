@@ -650,7 +650,7 @@ async fn resolve_turn_thinking_override(
     prompt_text_fallback: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<Option<ThinkingLevel>, TurnOutcome> {
-    if !ctx.reasoning || !ctx.effort_auto.load(Ordering::Relaxed) {
+    if !ctx.reasoning || !ctx.effort_auto.load(Ordering::Acquire) {
         return Ok(None);
     }
     let supported: Vec<ThinkingLevel> = ctx.thinking_map.keys().copied().collect();
@@ -780,7 +780,7 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     } else {
         let ex = crate::aux_model::title::build_title_conversation_excerpt_for_session(
             &title_ctx.dialog_items,
-            Some(&ctx.chat.path()),
+            None,
         );
         drop(title_ctx);
         ex
@@ -1058,7 +1058,7 @@ async fn process_conversation_turn_inner(
     let difficulty_prompt_in_memory = if !input.is_background_wake
         && input.persisted_prompt_index.is_none()
         && ctx.reasoning
-        && ctx.effort_auto.load(Ordering::Relaxed)
+        && ctx.effort_auto.load(Ordering::Acquire)
     {
         crate::aux_model::extract_user_text_parts(
             &input.content,
@@ -1304,7 +1304,7 @@ async fn process_conversation_turn_inner(
         }
         let effective_override = ctx
             .effort_auto
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
             .then_some(turn_thinking_override)
             .flatten();
         if stamp_reasoning(&mut req, &ctx, effective_override).is_err() {

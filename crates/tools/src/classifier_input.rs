@@ -37,7 +37,7 @@ impl McpToolHints {
 
 static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\r\n]*-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\s*(?:Proc-Type:\s*[0-9]+,[A-Z0-9_-]+|DEK-Info:\s*[A-Za-z0-9_-]+,[0-9A-Fa-f]+))*[A-Za-z0-9+/=\s]*-----END [A-Z0-9 ]*PRIVATE KEY-----",
     )
     .expect("valid PEM regex")
 });
@@ -70,7 +70,7 @@ static TOKEN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static HEADER_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:^|(?P<prefix>[^A-Za-z0-9_"-]))(?P<key>x-api-key|x-auth-token|api-key|authorization|proxy-authorization)[ \t]*:[ \t]*(?P<val>[^\s"'`;&|()<>]+)"#,
+        r#"(?i)(?:^|(?P<prefix>[^A-Za-z0-9_"-]))(?P<key>x-api-key|x-auth-token|api-key|authorization|proxy-authorization)[ \t]*:[ \t]*(?P<val>[^\s"'`;&|()<>\\]+)"#,
     )
     .expect("valid header regex")
 });
@@ -413,7 +413,7 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
         }
         if shell_mode
             && (token.contains(['$', ';', '|', '&', '`', '\\', '<', '>', '(', ')'])
-                || text_snapshot[full.end()..].starts_with(['|', '&']))
+                || text_snapshot[full.end()..].starts_with(['|', '&', '\\']))
         {
             unsafe_shell_redaction = true;
             return full.as_str().to_string();
@@ -462,8 +462,9 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
             .unwrap_or(val);
         if inner != REDACTED && is_sensitive_assignment_key(key) {
             if shell_mode {
+                let key_start = caps.name("key").map_or(full.start(), |m| m.start());
                 if contains_shell_metachars_for_redaction(inner)
-                    || (is_quoted && is_inside_shell_quotes(&env_snapshot, full.start()))
+                    || (is_quoted && is_inside_shell_quotes(&env_snapshot, key_start))
                 {
                     unsafe_shell_redaction = true;
                     return full.as_str().to_string();
@@ -480,7 +481,9 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
         let prefix = caps.name("prefix").map_or("", |m| m.as_str());
         format!("{prefix}{REDACTED}")
     });
-    let text = HEADER_SECRET_RE.replace_all(&text, |caps: &Captures| {
+    let header_snapshot = text.into_owned();
+    let text = HEADER_SECRET_RE.replace_all(&header_snapshot, |caps: &Captures| {
+        let full = caps.get(0).expect("full match");
         let prefix = caps.name("prefix").map_or("", |m| m.as_str());
         let key = &caps["key"];
         let val = &caps["val"];
@@ -488,12 +491,15 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
             || val.eq_ignore_ascii_case("bearer")
             || val.eq_ignore_ascii_case("basic")
         {
-            caps.get(0).expect("full match").as_str().to_string()
-        } else if val.contains('$') && (shell_mode || val.starts_with('$')) {
-            if shell_mode {
-                unsafe_shell_redaction = true;
-            }
-            caps.get(0).expect("full match").as_str().to_string()
+            full.as_str().to_string()
+        } else if shell_mode
+            && (contains_shell_metachars_for_redaction(val)
+                || header_snapshot[full.end()..].starts_with(['|', '&', '\\']))
+        {
+            unsafe_shell_redaction = true;
+            full.as_str().to_string()
+        } else if !shell_mode && val.contains('$') && val.starts_with('$') {
+            full.as_str().to_string()
         } else {
             format!("{prefix}{key}: {REDACTED}")
         }

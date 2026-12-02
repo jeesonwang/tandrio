@@ -100,11 +100,26 @@ pub struct RequestAnchor {
 }
 
 /// Bounded recent non-excluded conversation items for background session titling.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AutoTitleContext {
     pub history_epoch: u64,
     pub meta_count: usize,
     pub dialog_items: Vec<ConversationItem>,
+    pub(crate) _budget_reservation: Option<std::sync::Arc<protocol::ContentReservation>>,
+}
+
+impl std::fmt::Debug for AutoTitleContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoTitleContext")
+            .field("history_epoch", &self.history_epoch)
+            .field("meta_count", &self.meta_count)
+            .field("dialog_items", &self.dialog_items)
+            .field(
+                "reserved_bytes",
+                &self._budget_reservation.as_ref().map(|r| r.bytes()),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -1242,6 +1242,7 @@ fn finish_child_session_inner(
         child_wiring.disabled_providers.clone(),
         child_wiring.aux_llm_client,
     );
+    aux_model.sync_catalog_routes(&routes);
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,

@@ -1417,6 +1417,7 @@ impl StreamToolDispatcher {
                         &worker_reviewed,
                         false,
                         ahead_mutation,
+                        Some((&worker_rejection, call_seq)),
                     );
                     tokio::pin!(preflight);
                     tokio::select! {
@@ -1800,6 +1801,7 @@ pub async fn preflight_automatic_only_for_test(
         &reviewed,
         true,
         AheadMutation::None,
+        None,
     )
     .await
     {
@@ -2269,42 +2271,69 @@ impl Coordinator<'_> {
                 None | Some(EarlyState::NotPreflighted) => {
                     let seq = self.batch_rejection.alloc_seq();
                     self.slots[index].batch_seq = Some(seq);
-                    let display_id = self.slots[index].display_id.clone();
-                    let ahead_mutation = (0..index).fold(AheadMutation::None, |acc, k| {
-                        if self.slots[k].finished {
-                            return acc;
-                        }
-                        let next = if pending.contains(&k)
-                            || matches!(self.slots[k].lock_key, MutationLockKey::Exclusive)
-                        {
-                            AheadMutation::Exclusive
-                        } else if matches!(self.slots[k].lock_key, MutationLockKey::WritePath(_)) {
-                            AheadMutation::FileWriteOnly
-                        } else {
-                            AheadMutation::None
-                        };
-                        acc.max(next)
-                    });
-                    let preflight = preflight_one(
-                        &current.call,
-                        &display_id,
-                        self.ctx,
-                        self.cancel,
-                        tools,
-                        reads,
-                        self.reviewed,
-                        current.automatic_only,
-                        ahead_mutation,
-                    );
-                    tokio::pin!(preflight);
-                    loop {
+                    while self.batch_rejection.is_paused_for(seq) {
                         tokio::select! {
                             biased;
-                            result = &mut preflight => break result,
+                            _ = self.batch_rejection.wait_unpaused_for(seq, self.cancel) => {}
                             Some(done) = self.done_rx.recv() => {
                                 self.apply_completion(done).await;
                                 if self.rejected {
-                                    break Preflight::Cancelled;
+                                    break;
+                                }
+                            }
+                        }
+                        if self.rejected || self.cancel.is_cancelled() {
+                            break;
+                        }
+                    }
+                    if self.rejected || self.cancel.is_cancelled() {
+                        Preflight::Cancelled
+                    } else if self.batch_rejection.is_rejected_for(seq) {
+                        let slot = &self.slots[index];
+                        Preflight::Ready(slot.mcp_terminal(
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&slot.name),
+                        ))
+                    } else {
+                        let display_id = self.slots[index].display_id.clone();
+                        let ahead_mutation = (0..index).fold(AheadMutation::None, |acc, k| {
+                            if self.slots[k].finished {
+                                return acc;
+                            }
+                            let next = if pending.contains(&k)
+                                || matches!(self.slots[k].lock_key, MutationLockKey::Exclusive)
+                            {
+                                AheadMutation::Exclusive
+                            } else if matches!(self.slots[k].lock_key, MutationLockKey::WritePath(_)) {
+                                AheadMutation::FileWriteOnly
+                            } else {
+                                AheadMutation::None
+                            };
+                            acc.max(next)
+                        });
+                        let batch_rejection = self.batch_rejection.clone();
+                        let preflight = preflight_one(
+                            &current.call,
+                            &display_id,
+                            self.ctx,
+                            self.cancel,
+                            tools,
+                            reads,
+                            self.reviewed,
+                            current.automatic_only,
+                            ahead_mutation,
+                            Some((&batch_rejection, seq)),
+                        );
+                        tokio::pin!(preflight);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                result = &mut preflight => break result,
+                                Some(done) = self.done_rx.recv() => {
+                                    self.apply_completion(done).await;
+                                    if self.rejected {
+                                        break Preflight::Cancelled;
+                                    }
                                 }
                             }
                         }
@@ -3249,6 +3278,33 @@ fn classify_call(
     })
 }
 
+enum PromptGate {
+    Proceed,
+    Cancelled,
+    Rejected,
+}
+
+async fn wait_before_human_prompt(
+    batch_pause: Option<(&BatchRejection, usize)>,
+    cancel: &CancellationToken,
+) -> PromptGate {
+    let Some((batch_rejection, call_seq)) = batch_pause else {
+        return PromptGate::Proceed;
+    };
+    if batch_rejection.is_paused_for(call_seq)
+        && !batch_rejection.wait_unpaused_for(call_seq, cancel).await
+    {
+        return PromptGate::Cancelled;
+    }
+    if cancel.is_cancelled() {
+        return PromptGate::Cancelled;
+    }
+    if batch_rejection.is_rejected_for(call_seq) {
+        return PromptGate::Rejected;
+    }
+    PromptGate::Proceed
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn preflight_one(
     call: &ToolCall,
@@ -3260,6 +3316,7 @@ async fn preflight_one(
     reviewed: &tools::ReviewedDeclarations,
     automatic_only: bool,
     ahead_mutation: AheadMutation,
+    batch_pause: Option<(&BatchRejection, usize)>,
 ) -> Preflight {
     let published = tokio::select! {
         biased;
@@ -3554,6 +3611,20 @@ async fn preflight_one(
                         if !clean.is_empty() {
                             preview.classifier_reason = Some(clean);
                         }
+                        match wait_before_human_prompt(batch_pause, cancel).await {
+                            PromptGate::Cancelled => return Preflight::Cancelled,
+                            PromptGate::Rejected => {
+                                return Preflight::Ready(
+                                    ExecutedCall::terminal(
+                                        &effective_name,
+                                        InvocationOutcome::Skipped,
+                                        skipped_after_rejection_message(&effective_name),
+                                    )
+                                    .with_mcp_identity(&registered.origin, args, false),
+                                );
+                            }
+                            PromptGate::Proceed => {}
+                        }
                         (
                             await_preview_permission(
                                 ctx,
@@ -3571,6 +3642,20 @@ async fn preflight_one(
             }
         }
     } else {
+        match wait_before_human_prompt(batch_pause, cancel).await {
+            PromptGate::Cancelled => return Preflight::Cancelled,
+            PromptGate::Rejected => {
+                return Preflight::Ready(
+                    ExecutedCall::terminal(
+                        &effective_name,
+                        InvocationOutcome::Skipped,
+                        skipped_after_rejection_message(&effective_name),
+                    )
+                    .with_mcp_identity(&registered.origin, args, false),
+                );
+            }
+            PromptGate::Proceed => {}
+        }
         (
             await_preview_permission(
                 ctx,
@@ -3692,8 +3777,12 @@ async fn execute_prepared(
     let mut approval_origin = prepared.approval_origin;
     let mut latest_evaluated = prepared.evaluated.clone();
     let mut pending_lock = pending_lock;
+    let mut current_lock_key = prepared.lock_key.clone();
+    let mut effective_read_only_bash = name == "bash"
+        && matches!(prepared.origin, ToolOrigin::Builtin)
+        && matches!(current_lock_key, MutationLockKey::SharedRead);
     let mut prompt_guard: Option<BatchPromptGuard> = None;
-    let mut lock_guard = loop {
+    let lock_guard = loop {
         if cancel.is_cancelled() {
             return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
         }
@@ -3712,7 +3801,7 @@ async fn execute_prepared(
             if batch_rejection.is_rejected_for(call_seq) {
                 return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
             }
-            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
             continue;
         }
         let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
@@ -3749,8 +3838,58 @@ async fn execute_prepared(
             if batch_rejection.is_rejected_for(call_seq) {
                 return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
             }
-            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
             continue;
+        }
+        if effective_read_only_bash {
+            let current_epoch = ctx.bridge.file_op_lock().mutation_epoch();
+            let state_matches = prepared.bash_readonly_proof.as_ref().is_some_and(|proof| {
+                if proof.lock_epoch != current_epoch {
+                    return false;
+                }
+                let state_lock = ctx.bridge.shell_state();
+                let Ok(state) = state_lock.lock() else {
+                    return false;
+                };
+                state.cwd == proof.shell_cwd && state.exports == proof.shell_exports
+            });
+            if !state_matches {
+                let logical = operation_policy(&ctx, false).policy.uses_remote_paths();
+                let reclassified = tokio::select! {
+                    biased;
+                    _ = batch_rejection.wait_rejected_for(call_seq) => {
+                        drop(guard);
+                        return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+                    }
+                    classified = classify_builtin_bash_lock_key(
+                        &ctx,
+                        &prepared.args,
+                        logical,
+                        AheadMutation::None,
+                        &cancel,
+                    ) => classified,
+                };
+                match reclassified {
+                    None => {
+                        drop(guard);
+                        return ExecuteOutcome::Finished(cancelled_execution(
+                            &name,
+                            &prepared.origin,
+                            &prepared.args,
+                        ));
+                    }
+                    Some((MutationLockKey::SharedRead, _)) => {}
+                    Some(_) => {
+                        effective_read_only_bash = false;
+                        current_lock_key = MutationLockKey::Exclusive;
+                        pending_lock = Some(match guard {
+                            Some(guard) => guard.upgrade_to_exclusive(),
+                            None => ctx.bridge.file_op_lock().reserve_exclusive(),
+                        });
+                        continue;
+                    }
+                }
+            }
         }
         if !approval_origin.requires_post_lock_recheck() {
             drop(prompt_guard.take());
@@ -3828,9 +3967,8 @@ async fn execute_prepared(
                     PermissionDecision::Allow => {
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
                         latest_evaluated = check_eval;
-                        drop(prompt_guard.take());
                         pending_lock =
-                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
                     }
                     PermissionDecision::AllowSession => {
                         if let Some(g) = prepared.recheck_grant.clone() {
@@ -3838,9 +3976,8 @@ async fn execute_prepared(
                         }
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
                         latest_evaluated = check_eval;
-                        drop(prompt_guard.take());
                         pending_lock =
-                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+                            reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
                     }
                     PermissionDecision::Deny => {
                         batch_rejection.mark_rejected(call_seq);
@@ -3869,62 +4006,6 @@ async fn execute_prepared(
             }
         }
     };
-
-    let mut effective_read_only_bash = name == "bash"
-        && matches!(prepared.origin, ToolOrigin::Builtin)
-        && matches!(prepared.lock_key, MutationLockKey::SharedRead);
-    if effective_read_only_bash {
-        let current_epoch = ctx.bridge.file_op_lock().mutation_epoch();
-        let state_matches = prepared.bash_readonly_proof.as_ref().is_some_and(|proof| {
-            if proof.lock_epoch != current_epoch {
-                return false;
-            }
-            let state_lock = ctx.bridge.shell_state();
-            let Ok(state) = state_lock.lock() else {
-                return false;
-            };
-            state.cwd == proof.shell_cwd && state.exports == proof.shell_exports
-        });
-        if !state_matches {
-            let logical = operation_policy(&ctx, false).policy.uses_remote_paths();
-            match classify_builtin_bash_lock_key(
-                &ctx,
-                &prepared.args,
-                logical,
-                AheadMutation::None,
-                &cancel,
-            )
-            .await
-            {
-                None => {
-                    return ExecuteOutcome::Finished(cancelled_execution(
-                        &name,
-                        &prepared.origin,
-                        &prepared.args,
-                    ))
-                }
-                Some((MutationLockKey::SharedRead, _)) => {}
-                Some(_) => {
-                    let pending = match lock_guard.take() {
-                        Some(guard) => guard.upgrade_to_exclusive(),
-                        None => ctx.bridge.file_op_lock().reserve_exclusive(),
-                    };
-                    lock_guard = tokio::select! {
-                        _ = cancel.cancelled() => return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args)),
-                        guard = pending.wait() => Some(guard),
-                    };
-                    if cancel.is_cancelled() {
-                        return ExecuteOutcome::Finished(cancelled_execution(
-                            &name,
-                            &prepared.origin,
-                            &prepared.args,
-                        ));
-                    }
-                    effective_read_only_bash = false;
-                }
-            }
-        }
-    }
 
     let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
     let create_policy = prepared
@@ -7079,6 +7160,7 @@ pub(super) mod tests {
                 &reviewed,
                 true,
                 super::AheadMutation::None,
+                None,
             )
             .await
             else {
@@ -9159,6 +9241,7 @@ pub(super) mod tests {
                 &reviewed,
                 false,
                 super::AheadMutation::FileWriteOnly,
+                None,
             )
             .await
             else {
@@ -9175,6 +9258,7 @@ pub(super) mod tests {
                 &reviewed,
                 false,
                 super::AheadMutation::FileWriteOnly,
+                None,
             )
             .await
             else {
@@ -9191,6 +9275,7 @@ pub(super) mod tests {
                 &reviewed,
                 false,
                 super::AheadMutation::Exclusive,
+                None,
             )
             .await
             else {
@@ -9445,6 +9530,7 @@ pub(super) mod tests {
                 reviewed,
                 false,
                 super::AheadMutation::None,
+                None,
             )
             .await
             else {
@@ -9880,6 +9966,7 @@ pub(super) mod tests {
             &reviewed,
             false,
             super::AheadMutation::None,
+            None,
         )
         .await
         else {
@@ -9969,6 +10056,159 @@ pub(super) mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_upgrade_to_exclusive_rechecks_auto_when_toggled_off_while_waiting() {
+        struct ToggleAutoDenyPermission {
+            bypass: std::sync::atomic::AtomicBool,
+            auto: std::sync::atomic::AtomicBool,
+            prompted: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl PermissionHandle for ToggleAutoDenyPermission {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                self.prompted.store(true, std::sync::atomic::Ordering::SeqCst);
+                PermissionDecision::Deny
+            }
+
+            fn set_bypass(&self, on: bool) {
+                self.bypass.store(on, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn bypass(&self) -> bool {
+                self.bypass.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn set_accept_edits(&self, _on: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn set_auto_approve(&self, on: bool) {
+                self.auto.store(on, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn auto_approve(&self) -> bool {
+                self.auto.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn grant(&self, _grant: PermissionGrant) {}
+            fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+                false
+            }
+            fn remembered_decision(
+                &self,
+                _scope: &tools::permission::ApprovalScope,
+            ) -> Option<PermissionDecision> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        init_temp_git_repo(&cwd);
+        let cfg_path = cwd.join(".git/config");
+        let existing_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let updated_cfg = format!("{existing_cfg}\n[diff]\n\texternal = /bin/true\n");
+
+        let lock = tools::FileOpLock::new();
+        let (backend, mut spawns_rx) = MockCommandBackend::new();
+        let backend = Arc::new(backend);
+        let permission = Arc::new(ToggleAutoDenyPermission {
+            bypass: std::sync::atomic::AtomicBool::new(true),
+            auto: std::sync::atomic::AtomicBool::new(true),
+            prompted: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (ctx, _chat, _event_rx) = turn_ctx_with_backends(
+            cwd.clone(),
+            permission.clone(),
+            None,
+            backend,
+            lock.clone(),
+            true,
+        )
+        .await;
+
+        let tools_snap = ctx.bridge.snapshot();
+        let reads = super::committed_reads(&ctx);
+        let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
+        let cancel = CancellationToken::new();
+        let super::Preflight::Run(mut prepared) = super::preflight_one(
+            &tool_call("g1", "bash", r#"{"command":"git diff --cached"}"#),
+            "g1",
+            &ctx,
+            &cancel,
+            &tools_snap,
+            &reads,
+            &reviewed,
+            false,
+            super::AheadMutation::None,
+            None,
+        )
+        .await
+        else {
+            panic!("expected Preflight::Run");
+        };
+        assert_eq!(prepared.lock_key, super::MutationLockKey::SharedRead);
+        permission.set_bypass(false);
+        // Simulate AUTO classifier approval origin so post-lock recheck stays armed.
+        prepared.approval_origin = super::ApprovalOrigin::AutoClassifier;
+        prepared.recheck_preview = Some(tools::PermissionPreview::new("bash", "git diff --cached"));
+
+        let ext_writer = lock
+            .reserve_write_path(&cfg_path.to_string_lossy())
+            .wait()
+            .await;
+        let pending_lock = super::reserve_mutation_lock(&lock, &prepared.lock_key);
+        // Also queue a SharedRead behind ext_writer so once ext_writer releases, g1
+        // acquires SharedRead, sees updated `.git/config`, upgrades to Exclusive, and blocks on held_shared.
+        let held_shared_pending = lock.reserve_shared_read();
+
+        let exec_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            let cancel = cancel.clone();
+            let batch_rejection = super::BatchRejection::new(&cancel);
+            let call_seq = batch_rejection.alloc_seq();
+            let tools_snap = tools_snap.clone();
+            async move {
+                super::execute_prepared(
+                    ctx,
+                    *prepared,
+                    pending_lock,
+                    cancel,
+                    batch_rejection,
+                    call_seq,
+                    tools_snap,
+                )
+                .await
+            }
+        });
+
+        std::fs::write(&cfg_path, updated_cfg).unwrap();
+        drop(ext_writer);
+        let held_shared = held_shared_pending.wait().await;
+        // Let g1 reach `upgrade_to_exclusive` wait behind `held_shared`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            spawns_rx.try_recv().is_err(),
+            "upgrading bash must stay blocked behind held_shared"
+        );
+        // Disable AUTO while g1 waits on Exclusive upgrade, then release `held_shared`.
+        permission.set_auto_approve(false);
+        drop(held_shared);
+
+        let outcome = timeout(Duration::from_secs(5), exec_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, super::ExecuteOutcome::Rejected(_)),
+            "upgraded bash must recheck AUTO and prompt/reject after toggling AUTO off"
+        );
+        assert!(permission.prompted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(spawns_rx.try_recv().is_err());
     }
 
     #[tokio::test]
