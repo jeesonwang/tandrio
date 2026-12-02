@@ -2326,7 +2326,7 @@ wait_min_ms = 5000
 wait_default_ms = 15000
 wait_max_ms = 120000
 
-[subagents.roles.reviewer]
+[subagents.roles.code_reviewer]
 description = "Code review specialist"
 instructions = "Inspect diffs without modifying files."
 allowed_tools = ["read_file", "grep"]
@@ -2342,24 +2342,25 @@ can_delegate = false
             max_ms: 120_000,
         }
     );
-    let reviewer = cfg
+    let code_reviewer = cfg
         .role_catalog
-        .get("reviewer")
-        .expect("custom reviewer role");
-    assert_eq!(reviewer.description, "Code review specialist");
+        .get("code_reviewer")
+        .expect("custom code_reviewer role");
+    assert_eq!(code_reviewer.description, "Code review specialist");
     assert_eq!(
-        reviewer.instructions,
+        code_reviewer.instructions,
         "Inspect diffs without modifying files."
     );
     assert_eq!(
-        reviewer.allowed_tools.as_deref(),
+        code_reviewer.allowed_tools.as_deref(),
         Some(["read_file", "grep"].map(str::to_string).as_slice())
     );
-    assert!(!reviewer.can_delegate);
-    assert!(!reviewer.can_background_bash);
+    assert!(!code_reviewer.can_delegate);
+    assert!(!code_reviewer.can_background_bash);
     assert!(cfg.role_catalog.get("default").is_some());
     assert!(cfg.role_catalog.get("explorer").is_some());
-    assert!(cfg.role_catalog.get("worker").is_some());
+    assert!(cfg.role_catalog.get("reviewer").is_some());
+    assert!(cfg.role_catalog.get("worker").is_none());
 
     for invalid_subagents in [
         "wait_min_ms = 0",
@@ -2449,8 +2450,15 @@ description = "Unrestricted tools"
     for invalid_role in [
         "[subagents.roles.\"\"]\ndescription = \"empty\"",
         "[subagents.roles.\" padded \"]\ndescription = \"ws\"",
-        "[subagents.roles.explorer]\ndescription = \"duplicate builtin\"",
+        "[subagents.roles.default]\ndescription = \"duplicate builtin default\"",
+        "[subagents.roles.explorer]\ndescription = \"duplicate builtin explorer\"",
+        "[subagents.roles.reviewer]\ndescription = \"duplicate builtin reviewer\"",
         "[subagents.roles.bad_effort]\ndefault_reasoning_effort = \"x-high\"",
+        "[subagents.roles.bad_fork]\nfork_turns = \"some\"",
+        "[subagents.roles.empty_output]\noutput = {}",
+        "[subagents.roles.bad_output_type]\noutput = { summary = \"object\" }",
+        "[subagents.roles.bad_output_nested]\noutput = { nested = { a = \"string\" } }",
+        "[subagents.roles.bad_output_enum]\noutput = { verdict = [\"only_one\"] }",
         "[subagents.roles.padded_name]\nname = \" padded_name \"\ndescription = \"padded explicit name\"",
     ] {
         let toml = format!("api_key = \"test-key\"\n\n{invalid_role}\n");
@@ -2484,6 +2492,8 @@ disallowed_tools = ["bash", "mcp__fs__unlink"]
 model = "inherit"
 max_turns = 12
 prompt_mode = "full"
+fork_turns = "none"
+output = { summary = "string", verdict = ["pass", "fail"], score = "number", ok = "boolean" }
 "#;
     let ext_cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(extended_toml)).unwrap();
     let role = ext_cfg.role_catalog.get("custom_full").unwrap();
@@ -2498,6 +2508,11 @@ prompt_mode = "full"
     assert_eq!(role.default_model, None);
     assert_eq!(role.max_turns, Some(12));
     assert_eq!(role.prompt_mode, Some(agent::PromptMode::Full));
+    assert_eq!(role.fork_turns, Some(tools::ForkTurns::None));
+    assert_eq!(
+        role.output.as_ref().map(|o| o.fields.len()),
+        Some(4)
+    );
 }
 
 #[test]

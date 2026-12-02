@@ -7999,3 +7999,217 @@ async fn v1_written_root_barrier_progresses_while_later_child_write_is_blocked()
     handle.shutdown_subagents().await.unwrap();
     rig.gateway().lifecycle().close(&root).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_events_extension_gates_tandrio_meta_across_v1_v2_native_and_fallback() {
+    for (flavor, native, negotiate_agent_events) in [
+        (ProtocolFlavor::V1, false, false),
+        (ProtocolFlavor::V1, true, false),
+        (ProtocolFlavor::V2, true, false),
+        (ProtocolFlavor::V1, false, true),
+        (ProtocolFlavor::V1, true, true),
+        (ProtocolFlavor::V2, true, true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let st = started.clone();
+        let rel = release.clone();
+        let count = AtomicUsize::new(0);
+        let factory = Arc::new(Factory {
+            catalogs: Mutex::new(vec![]),
+            inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+                root: home.path().into(),
+            })
+            .with_subagents()
+            .with_route(test_route())
+            .with_sampler_factory(move || {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                        started: st.clone(),
+                        release: rel.clone(),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                        }],
+                    }])
+                    .0;
+                }
+                sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "CHILD ONLY".into(),
+                    },
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant(
+                            "CHILD ONLY",
+                            vec![],
+                        ),
+                    },
+                ])])
+                .0
+            }),
+            handles: Mutex::new(vec![]),
+            started: started.clone(),
+            release: release.clone(),
+        });
+
+        let mut r =
+            AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), factory.clone(), home)
+                .await;
+        let mut caps = if native {
+            json!({"subagents":{}})
+        } else {
+            json!({"session":{"subagents":{}}})
+        };
+        if negotiate_agent_events {
+            caps["_meta"] = json!({"tandrio":{"version":1,"agentEvents":{}}});
+        }
+        r.set_client_capabilities(caps);
+        let init_resp = r.initialize().await;
+        let advertised = match flavor {
+            ProtocolFlavor::V1 => &init_resp["result"]["agentCapabilities"]["_meta"]["tandrio"],
+            ProtocolFlavor::V2 => &init_resp["result"]["_meta"]["tandrio"],
+        };
+        assert_eq!(advertised["version"], 1, "advertised meta: {init_resp}");
+        assert!(
+            advertised["agentEvents"].is_object(),
+            "initialize must advertise agentEvents: {init_resp}"
+        );
+        assert!(advertised["queue"].is_object());
+        assert!(advertised["steer"].is_object());
+        assert!(advertised["taskKill"].is_object());
+
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"root task"}]}),
+            )
+            .await;
+        factory.started.notified().await;
+        let h = factory.handles.lock().unwrap()[0].clone();
+        let control = h.subagent_control().unwrap();
+        let spawned = spawn_v2(
+            &control,
+            "child task".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = control.snapshots().await.unwrap();
+                if rows.iter().any(|s| {
+                    s.session_id == spawned.agent_id && s.status == tools::AgentStatus::Completed
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        factory.release.notify_one();
+        let resp = r.wait_id(&prompt).await;
+        assert!(resp.get("result").is_some(), "prompt failed: {resp}");
+        let expect_native = native || flavor == ProtocolFlavor::V2;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let found = r.trace().frames.iter().any(|v| {
+                    v["method"] == "session/update"
+                        && v.to_string().contains("CHILD ONLY")
+                        && v["params"]["update"]["sessionUpdate"]
+                            .as_str()
+                            .is_some_and(|kind| {
+                                if expect_native {
+                                    kind == "session_message_chunk"
+                                } else {
+                                    kind.starts_with("tool_call")
+                                }
+                            })
+                });
+                if found {
+                    break;
+                }
+                assert!(!r.trace().closed, "EOF before child transcript arrived");
+                let _ = r.collect().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let updates: Vec<_> = r
+            .trace()
+            .frames
+            .iter()
+            .filter(|v| v["method"] == "session/update")
+            .collect();
+        let child_transcript_count = updates
+            .iter()
+            .filter(|v| {
+                v.to_string().contains("CHILD ONLY")
+                    && v["params"]["update"]["sessionUpdate"] != "subagent_update"
+            })
+            .count();
+        assert!(child_transcript_count >= 1);
+
+        let tandrio_metas: Vec<_> = updates
+            .iter()
+            .filter_map(|v| {
+                v["params"]["update"]
+                    .get("_meta")
+                    .and_then(|m| m.get("tandrio"))
+                    .map(|t| (v["params"]["update"].clone(), t.clone()))
+            })
+            .collect();
+
+        if !negotiate_agent_events {
+            assert!(
+                tandrio_metas.is_empty(),
+                "unnegotiated ({flavor:?}, native={native}) must NOT emit _meta.tandrio: {tandrio_metas:?}"
+            );
+        } else {
+            assert!(
+                !tandrio_metas.is_empty(),
+                "negotiated ({flavor:?}, native={native}) must emit _meta.tandrio"
+            );
+            for (update, t) in &tandrio_metas {
+                let kind = update["sessionUpdate"].as_str().unwrap();
+                assert!(
+                    matches!(kind, "subagent_update" | "tool_call" | "tool_call_update"),
+                    "unexpected update kind for _meta.tandrio: {kind}"
+                );
+                assert_eq!(t["version"], 1);
+                assert_eq!(t["agentPath"], spawned.canonical_path);
+                assert_eq!(t["rootSessionId"], root);
+                assert_eq!(t["parentSessionId"], root);
+                assert_eq!(t["sessionId"], spawned.agent_id);
+                if let Some(tc_id) = update["toolCallId"].as_str() {
+                    assert_eq!(t["toolCallId"], tc_id);
+                }
+            }
+            if expect_native {
+                assert!(
+                    tandrio_metas
+                        .iter()
+                        .any(|(u, _)| u["sessionUpdate"] == "subagent_update"),
+                    "native negotiated connection must emit _meta.tandrio on subagent_update"
+                );
+            } else {
+                assert!(
+                    tandrio_metas
+                        .iter()
+                        .any(|(u, _)| matches!(
+                            u["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ) && u["_meta"]["tandrio"]["toolCallId"].is_string()),
+                    "fallback negotiated connection must emit _meta.tandrio with toolCallId on tool_call*"
+                );
+            }
+        }
+        h.shutdown_subagents().await.unwrap();
+        r.gateway().lifecycle().close(&root).await.unwrap();
+    }
+}

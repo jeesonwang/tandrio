@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use agent::{AgentRole, RoleCatalog};
+use agent::{AgentRole, RoleCatalog, RoleOutputFieldType, RoleOutputSchema};
 use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
@@ -535,6 +535,8 @@ struct SubagentRoleFileConfig {
     can_background_bash: Option<bool>,
     max_turns: Option<u32>,
     prompt_mode: Option<String>,
+    fork_turns: Option<String>,
+    output: Option<BTreeMap<String, toml::Value>>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -3303,6 +3305,25 @@ fn parse_subagents_config(
                 .map_err(|err| ConfigError::BadSubagentConfig(format!("role '{key}': {err}")))?,
             None => None,
         };
+        let fork_turns = match role_cfg.fork_turns {
+            Some(raw_ft) => {
+                let trimmed = raw_ft.trim().to_ascii_lowercase();
+                match trimmed.as_str() {
+                    "all" => Some(tools::ForkTurns::All),
+                    "none" => Some(tools::ForkTurns::None),
+                    _ => {
+                        return Err(ConfigError::BadSubagentConfig(format!(
+                            "role '{key}' has invalid fork_turns '{raw_ft}'"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        let output = match role_cfg.output {
+            Some(entries) => Some(parse_toml_role_output_schema(&key, entries)?),
+            None => None,
+        };
         let role = AgentRole {
             name: key,
             description: agent::sanitize_role_description(&role_cfg.description),
@@ -3315,13 +3336,103 @@ fn parse_subagents_config(
             can_background_bash,
             max_turns: role_cfg.max_turns,
             prompt_mode,
-            ..Default::default()
+            fork_turns,
+            output,
         };
         role_catalog
             .register(role)
             .map_err(ConfigError::BadSubagentConfig)?;
     }
     Ok((max_resident_subagents, wait_bounds, role_catalog))
+}
+
+fn push_unique_enum_variant(variants: &mut Vec<String>, raw: &str, role_key: &str, field: &str) -> Result<(), ConfigError> {
+    let variant = raw.trim();
+    if variant.is_empty() {
+        return Err(ConfigError::BadSubagentConfig(format!(
+            "role '{role_key}' output enum field '{field}' has an empty variant"
+        )));
+    }
+    if !variants.iter().any(|existing| existing == variant) {
+        variants.push(variant.to_string());
+    }
+    Ok(())
+}
+
+fn parse_toml_role_output_schema(
+    role_key: &str,
+    entries: BTreeMap<String, toml::Value>,
+) -> Result<RoleOutputSchema, ConfigError> {
+    if entries.is_empty() {
+        return Err(ConfigError::BadSubagentConfig(format!(
+            "role '{role_key}' output schema must declare at least one property"
+        )));
+    }
+    let mut fields = BTreeMap::new();
+    for (raw_name, val) in entries {
+        let field_name = raw_name.trim();
+        if field_name.is_empty()
+            || !field_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ConfigError::BadSubagentConfig(format!(
+                "role '{role_key}' output field '{raw_name}' contains invalid characters"
+            )));
+        }
+        let field_type = match val {
+            toml::Value::String(spec) => {
+                let trimmed = spec.trim();
+                if trimmed.contains('|') {
+                    let mut variants = Vec::new();
+                    for part in trimmed.split('|') {
+                        push_unique_enum_variant(&mut variants, part, role_key, field_name)?;
+                    }
+                    if variants.len() < 2 {
+                        return Err(ConfigError::BadSubagentConfig(format!(
+                            "role '{role_key}' output enum field '{field_name}' must have at least 2 distinct variants"
+                        )));
+                    }
+                    RoleOutputFieldType::Enum(variants)
+                } else {
+                    match trimmed {
+                        "string" => RoleOutputFieldType::String,
+                        "number" => RoleOutputFieldType::Number,
+                        "boolean" => RoleOutputFieldType::Boolean,
+                        _ => {
+                            return Err(ConfigError::BadSubagentConfig(format!(
+                                "role '{role_key}' output field '{field_name}' has unsupported type '{trimmed}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            toml::Value::Array(items) => {
+                let mut variants = Vec::new();
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(ConfigError::BadSubagentConfig(format!(
+                            "role '{role_key}' output enum field '{field_name}' variants must be non-empty strings"
+                        )));
+                    };
+                    push_unique_enum_variant(&mut variants, s, role_key, field_name)?;
+                }
+                if variants.len() < 2 {
+                    return Err(ConfigError::BadSubagentConfig(format!(
+                        "role '{role_key}' output enum field '{field_name}' must have at least 2 distinct variants"
+                    )));
+                }
+                RoleOutputFieldType::Enum(variants)
+            }
+            _ => {
+                return Err(ConfigError::BadSubagentConfig(format!(
+                    "role '{role_key}' output field '{field_name}' must be a primitive type or string enum"
+                )));
+            }
+        };
+        fields.insert(field_name.to_string(), field_type);
+    }
+    Ok(RoleOutputSchema { fields })
 }
 
 fn ephemeral_origins(

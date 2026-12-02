@@ -12,6 +12,7 @@ pub struct NegotiatedExtensions {
     pub queue: bool,
     pub steer: bool,
     pub task_kill: bool,
+    pub agent_events: bool,
 }
 
 pub fn negotiate(capabilities: &Value) -> NegotiatedExtensions {
@@ -27,11 +28,18 @@ pub fn negotiate(capabilities: &Value) -> NegotiatedExtensions {
         queue: extension.get("queue").is_some_and(Value::is_object),
         steer: extension.get("steer").is_some_and(Value::is_object),
         task_kill: extension.get("taskKill").is_some_and(Value::is_object),
+        agent_events: extension.get("agentEvents").is_some_and(Value::is_object),
     }
 }
 
 pub fn advertise_meta(existing_legacy: bool) -> Value {
-    let mut body = json!({"version": 1, "queue": {}, "steer": {}, "taskKill": {}});
+    let mut body = json!({
+        "version": 1,
+        "queue": {},
+        "steer": {},
+        "taskKill": {},
+        "agentEvents": {}
+    });
     if existing_legacy {
         body["legacyModelSelection"] = json!({});
     }

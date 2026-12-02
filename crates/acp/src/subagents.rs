@@ -448,6 +448,7 @@ pub(crate) struct SubagentProjection {
     replay_pending: Mutex<ReplayPending>,
     flavor: ProtocolFlavor,
     native: bool,
+    agent_events: bool,
     peer: ClientPeer,
     budget: Arc<protocol::ContentBudget>,
     children: tokio::sync::Mutex<HashMap<String, Child>>,
@@ -457,6 +458,7 @@ impl SubagentProjection {
     pub(crate) fn new(
         flavor: ProtocolFlavor,
         native: bool,
+        agent_events: bool,
         peer: ClientPeer,
         budget: Arc<protocol::ContentBudget>,
     ) -> Self {
@@ -467,6 +469,7 @@ impl SubagentProjection {
             root: Mutex::new(Weak::new()),
             flavor,
             native,
+            agent_events,
             peer,
             budget,
             children: tokio::sync::Mutex::new(HashMap::new()),
@@ -912,23 +915,56 @@ impl SubagentProjection {
         );
         Ok(())
     }
-    fn send(
-        &self,
-        root: &SessionHandle,
-        session: &str,
-        child: &Child,
-        update: Value,
-    ) -> AcpResult<WriteTicket> {
-        let _encoding = self
-            .budget
-            .try_reserve(
-                1,
-                chat::projection_value_bound(&update, self.budget.snapshot().max_bytes)
-                    .saturating_mul(2),
-            )
-            .map_err(|_| failure())?;
-        // Validate against the selected official schema before persisting or publishing.
-        let update = match self.flavor {
+    fn attach_tandrio_meta(&self, update: &mut Value, child: &Child, root_session_id: &str) {
+        if !self.agent_events {
+            return;
+        }
+        let kind = update["sessionUpdate"].as_str();
+        if !matches!(
+            kind,
+            Some("subagent_update" | "tool_call" | "tool_call_update")
+        ) {
+            return;
+        }
+        let snap = &child.association.snapshot;
+        let root_id = if snap.root_session_id.is_empty() {
+            root_session_id
+        } else {
+            snap.root_session_id.as_str()
+        };
+        let mut tandrio = json!({
+            "version": 1,
+            "agentPath": snap.canonical_path,
+            "rootSessionId": root_id,
+            "parentSessionId": snap.parent_session_id,
+            "sessionId": snap.session_id,
+        });
+        let turn_id = child
+            .turn
+            .as_deref()
+            .or(child.association.active_turn_id.as_deref())
+            .or(snap.last_turn_id.as_deref());
+        if let Some(turn_id) = turn_id {
+            tandrio["turnId"] = json!(turn_id);
+        }
+        if let Some(tool_call_id) = update["toolCallId"].as_str() {
+            tandrio["toolCallId"] = json!(tool_call_id);
+        }
+        let meta = update
+            .as_object_mut()
+            .expect("update is object")
+            .entry("_meta")
+            .or_insert_with(|| json!({}));
+        if !meta.is_object() {
+            *meta = json!({});
+        }
+        meta.as_object_mut()
+            .expect("_meta is object")
+            .insert("tandrio".to_string(), tandrio);
+    }
+
+    fn validate_wire_update(&self, update: Value) -> AcpResult<Value> {
+        match self.flavor {
             ProtocolFlavor::V1 => serde_json::to_value(
                 serde_json::from_value::<v1::SessionUpdate>(update).map_err(|_| failure())?,
             ),
@@ -936,7 +972,40 @@ impl SubagentProjection {
                 serde_json::from_value::<v2::SessionUpdate>(update).map_err(|_| failure())?,
             ),
         }
-        .map_err(|_| failure())?;
+        .map_err(|_| failure())
+    }
+
+    fn send(
+        &self,
+        root: &SessionHandle,
+        session: &str,
+        child: &Child,
+        update: Value,
+    ) -> AcpResult<WriteTicket> {
+        let mut wire_update = update.clone();
+        if self.agent_events {
+            self.attach_tandrio_meta(&mut wire_update, child, &root.session_id());
+        }
+        let reserve_value = if self.agent_events {
+            &wire_update
+        } else {
+            &update
+        };
+        let _encoding = self
+            .budget
+            .try_reserve(
+                1,
+                chat::projection_value_bound(reserve_value, self.budget.snapshot().max_bytes)
+                    .saturating_mul(2),
+            )
+            .map_err(|_| failure())?;
+        // Validate against the selected official schema before persisting or publishing.
+        let update = self.validate_wire_update(update)?;
+        let wire_update = if self.agent_events {
+            self.validate_wire_update(wire_update)?
+        } else {
+            update.clone()
+        };
         let queue = self
             .journal
             .lock()
@@ -951,7 +1020,7 @@ impl SubagentProjection {
         }
         let ticket = self.peer.notify(
             "session/update",
-            json!({"sessionId":session,"update":update}),
+            json!({"sessionId":session,"update":wire_update}),
         )?;
         self.pending.lock().expect("child writes").push(ticket);
         queue.commit(row);
@@ -1981,7 +2050,7 @@ impl SubagentProjection {
         let mut recorded = std::collections::HashSet::new();
         for key in &order {
             let child = children.get_mut(key).expect("tree child");
-            let update = if self.native {
+            let mut update = if self.native {
                 let mut update = json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":child.association.snapshot.task_line,"capabilities":null,"state":{"state":"idle"}});
                 if let Some(description) = descriptions.get(child.wire.as_str()) {
                     update["description"] = (*description).clone();
@@ -1993,6 +2062,7 @@ impl SubagentProjection {
             } else {
                 json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":child.association.snapshot.task_line.clone().unwrap_or_else(||"Subagent".into()),"kind":"other","status":"completed"})
             };
+            self.attach_tandrio_meta(&mut update, child, &root.session_id());
             self.replay_send(json!({"sessionId":if self.native{child.parent_wire.clone()}else{root.session_id()},"update":update})).await?;
             count += 1;
             child.announced = true;
@@ -2047,10 +2117,14 @@ impl SubagentProjection {
                     continue;
                 }
             }
-            if let Some(child) = children
-                .values()
-                .find(|c| c.wire == session || (owner.is_none() && update["toolCallId"] == c.wire))
-            {
+            let matched_child_key = children
+                .iter()
+                .find(|(_, c)| {
+                    c.wire == session || (owner.is_none() && update["toolCallId"] == c.wire)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(ref child_key) = matched_child_key {
+                let child = &children[child_key];
                 recorded.insert(child.wire.clone());
                 if !self.native
                     && kind == "tool_call"
@@ -2076,6 +2150,9 @@ impl SubagentProjection {
                 let text = generic_text.entry(session.to_owned()).or_default();
                 text.push_str(&message_text(&update));
                 update = json!({"sessionUpdate":"tool_call_update","toolCallId":session,"status":"completed","content":[{"type":"content","content":{"type":"text","text":text}}]});
+                if let Some(ref child_key) = matched_child_key {
+                    self.attach_tandrio_meta(&mut update, &children[child_key], &root.session_id());
+                }
                 self.replay_send(json!({"sessionId":root.session_id(),"update":update}))
                     .await?;
                 count += 1;
@@ -2093,7 +2170,14 @@ impl SubagentProjection {
                 } else {
                     vec![update]
                 };
-                for update in updates {
+                for mut update in updates {
+                    if let Some(ref child_key) = matched_child_key {
+                        self.attach_tandrio_meta(
+                            &mut update,
+                            &children[child_key],
+                            &root.session_id(),
+                        );
+                    }
                     self.replay_send(json!({"sessionId":if self.native{session.to_string()}else{root.session_id()},"update":update})).await?;
                     count += 1;
                 }
@@ -2845,7 +2929,7 @@ mod tests {
             Arc::new(tools::AtomicPermission::deny_by_default()),
         );
         let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(budget)));
         (home, root, projection)
     }
@@ -3687,7 +3771,7 @@ mod tests {
         let entry = presentation.associations[0].clone();
         assert_eq!(entry.projection_id, long_wire);
         let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
             budget.clone(),
         )));
@@ -3887,7 +3971,7 @@ mod tests {
         .unwrap();
         let budget = gateway.inner.content.clone();
         let projection =
-            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+            SubagentProjection::new(ProtocolFlavor::V1, true, false, gateway.peer(), budget.clone());
         projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
             budget.clone(),
         )));

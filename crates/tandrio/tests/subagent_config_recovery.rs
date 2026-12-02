@@ -1627,7 +1627,7 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
         .spawn_agent(
             "cross_worker",
             "run on b".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             Some("b/b-model"),
             None,
@@ -1645,7 +1645,7 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
         .spawn_agent(
             "same_worker",
             "run on a-fast".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             Some("a-fast"),
             None,

@@ -549,7 +549,7 @@ fn v2_agent(
                             )),
                         )
                         .auth_methods(crate::auth_wire::v2_auth_methods(&inner, request.capabilities.auth.as_ref().and_then(|auth| auth.terminal.as_ref()).is_some()))
-                        .meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}})).expect("extension capability")),
+                        .meta(serde_json::from_value::<serde_json::Map<String,Value>>(crate::extensions::advertise_meta(false)).expect("extension capability")),
                     )
                 }
             },

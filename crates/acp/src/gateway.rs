@@ -1104,10 +1104,12 @@ impl GatewayInner {
                 .expect("capabilities")
                 .pointer("/subagents")
                 .is_some_and(Value::is_object);
+        let agent_events = self.extensions.lock().expect("extensions").agent_events;
         *permit.subagents.lock().expect("subagents") =
             Some(Arc::new(crate::subagents::SubagentProjection::new(
                 flavor,
                 native,
+                agent_events,
                 self.peer.clone(),
                 self.content.clone(),
             )));
