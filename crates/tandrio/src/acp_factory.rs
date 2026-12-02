@@ -159,7 +159,10 @@ impl TandrioSessionFactory {
             };
         };
         if let Some(auth) = self.connection_auth() {
-            if auth.authorize_provider(&projected.route_name).is_err() {
+            if auth
+                .register_aux_scope(&projected.route_name, &projected.model_id)
+                .is_err()
+            {
                 return SmallModelRoute::UnavailableInConnection {
                     provider: projected.route_name,
                     model: projected.model_id,
@@ -1534,7 +1537,22 @@ model = "alt-small"
         // 2. Enabled alt provider -> projected_small_model authorizes alt credentials via ConnectionAuth
         assert!(!auth.has_grant("alt"));
         let small_route = factory.projected_small_model(&enabled_ctx, &routes, &startup);
-        assert!(auth.has_grant("alt"));
+        assert!(
+            !auth.has_grant("alt"),
+            "aux scope must not promote provider-wide grant"
+        );
+        assert!(
+            sampler::SamplingAccess::begin_turn(
+                auth.as_ref(),
+                &protocol::ProviderScope::new(
+                    protocol::ApiBackend::ChatCompletions,
+                    "alt",
+                    "alt-small",
+                ),
+            )
+            .is_ok(),
+            "registered aux small-model scope must be authorized"
+        );
         let SmallModelRoute::Available(ref snap) = small_route else {
             panic!("expected Available small_model, got {small_route:?}");
         };
@@ -2029,7 +2047,22 @@ model = "qwen3:8b"
         assert!(!auth_post.has_grant("ollama"));
         let post_small =
             factory_post.projected_small_model(&enabled_ctx, &post_routes, &post_startup);
-        assert!(auth_post.has_grant("ollama"));
+        assert!(
+            !auth_post.has_grant("ollama"),
+            "aux scope must not promote provider-wide grant"
+        );
+        assert!(
+            sampler::SamplingAccess::begin_turn(
+                auth_post.as_ref(),
+                &protocol::ProviderScope::new(
+                    protocol::ApiBackend::ChatCompletions,
+                    "ollama",
+                    "qwen3:8b",
+                ),
+            )
+            .is_ok(),
+            "registered ollama aux scope must be authorized"
+        );
         assert!(matches!(
             post_small,
             SmallModelRoute::Available(ref snap) if snap.route_name == "ollama" && snap.model_id == "qwen3:8b"

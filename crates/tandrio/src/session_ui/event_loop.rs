@@ -813,6 +813,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.running_key = None;
                         rt.status.used_tokens = None;
                         rt.status.effort_auto = false;
+                        view.set_permission_mode(
+                            rt.permission.bypass(),
+                            rt.permission.accept_edits(),
+                            rt.permission.auto_approve(),
+                        );
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.agent_control());
                         changes_rx = rt.handle.subscribe_changes();

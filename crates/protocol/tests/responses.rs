@@ -739,4 +739,15 @@ fn responses_encodes_temperature_when_set() {
 
     let set = encode_responses(&sample_req("{}", "").with_temperature(Temperature::ZERO)).unwrap();
     assert_eq!(set["temperature"], serde_json::json!(0.0));
+
+    let mut off_reasoning = sample_req("{}", "").with_temperature(Temperature::ZERO);
+    off_reasoning.reasoning = ReasoningRequest::Effort("none".into());
+    let encoded_off = encode_responses(&off_reasoning).unwrap();
+    assert_eq!(encoded_off["temperature"], serde_json::json!(0.0));
+
+    let mut active_reasoning = sample_req("{}", "").with_temperature(Temperature::ZERO);
+    active_reasoning.reasoning = ReasoningRequest::Effort("low".into());
+    let encoded_active = encode_responses(&active_reasoning).unwrap();
+    assert!(encoded_active.get("temperature").is_none());
+    assert_eq!(encoded_active["reasoning"]["effort"], "low");
 }

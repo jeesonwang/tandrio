@@ -121,6 +121,7 @@ struct RecordingView {
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<()>>>,
     permission_ask: Arc<Mutex<Option<(String, String)>>>,
+    permission_modes: Arc<Mutex<Vec<(bool, bool, bool)>>>,
     queue: Arc<Mutex<PromptQueueView>>,
     users: Arc<Mutex<Vec<String>>>,
     skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
@@ -155,6 +156,7 @@ impl RecordingView {
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
             permission_ask: Arc::new(Mutex::new(None)),
+            permission_modes: Arc::new(Mutex::new(Vec::new())),
             queue: Arc::new(Mutex::new(PromptQueueView::default())),
             users: Arc::new(Mutex::new(Vec::new())),
             skill_echoes: Arc::new(Mutex::new(Vec::new())),
@@ -210,6 +212,10 @@ impl SessionView for RecordingView {
         self.inner.permission_resolved(allowed);
     }
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+        self.permission_modes
+            .lock()
+            .expect("permission_modes")
+            .push((bypass, accept_edits, auto_approve));
         self.inner
             .set_permission_mode(bypass, accept_edits, auto_approve);
     }
@@ -12294,4 +12300,178 @@ high = "high"
         .expect("ui exit timeout")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_reset_commands_clear_auto_mode_and_update_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let storage = cwd.join("sessions");
+    let layout = chat::SessionStorageLayout { root: storage };
+    let mut sampler = test_sampler_config();
+    sampler.model = "gpt-5".into();
+    let cfg_route = shell::RouteSnapshot {
+        route_name: "default".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: sampler.base_url.clone(),
+            api_key: Some("k".into()),
+            api_backend: sampler.api_backend,
+            auth_scheme: sampler.auth_scheme,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: sampler.context_window,
+            max_completion_tokens: sampler.max_completion_tokens,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: true,
+        parallel_tool_calls: None,
+        startup_thinking: Some(protocol::ThinkingLevel::High),
+        thinking_map: std::collections::BTreeMap::from([(
+            protocol::ThinkingLevel::High,
+            "high".to_string(),
+        )]),
+    };
+
+    let prev_ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let (_, prev_path) = chat::create_session(&layout, &prev_ws).unwrap();
+    let prev_chat = ChatStateHandle::spawn(prev_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    prev_chat
+        .push_user_message("prior-msg".into())
+        .await
+        .unwrap();
+    prev_chat.shutdown_history().await.unwrap();
+    std::fs::write(
+        prev_path.with_extension("config.json"),
+        serde_json::json!({
+            "mode": "Auto",
+            "compact_threshold": 85,
+            "effort_auto": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut startup_def = AgentDefinition::builtin();
+    startup_def.permission_mode = agent::PermissionMode::Auto;
+    let (sampler_handle, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    permission.set_auto_approve(true);
+    let live_slot = Arc::new(Mutex::new(cfg_route.clone()));
+    let mut wiring = test_wiring()
+        .with_storage(layout)
+        .with_route_slots(cfg_route.clone(), live_slot)
+        .with_active_route(cfg_route.clone())
+        .with_restore_persisted_permission_mode(false)
+        .with_sampler_override(sampler_handle);
+    wiring.routes = vec![cfg_route];
+    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        cwd.clone(),
+        startup_def.clone(),
+        route_memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live_threshold,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        startup_def.clone(),
+        sampler.clone(),
+        permission.clone(),
+        None,
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let permission_modes = view.permission_modes.clone();
+    let systems = view.systems.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui_ops = view.ui_ops.clone();
+    let perm_check = permission.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            startup_def,
+            sampler,
+            wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    async fn wait_cond<F: FnMut() -> bool>(mut pred: F, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {label}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let replace_done = |ops_mark: usize| {
+        let ops = ui_ops.lock().unwrap();
+        ops.len() > ops_mark && ops.last() == Some(&None)
+    };
+
+    // Send turn so session is non-empty, then downgrade AUTO -> Default
+    input_tx.send(InputEvent::Line("hello".into())).unwrap();
+    wait_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 finished").await;
+    assert!(perm_check.auto_approve());
+    input_tx.send(InputEvent::Line("/auto".into())).unwrap();
+    wait_cond(|| !perm_check.auto_approve(), "downgrade /auto -> default").await;
+    let _ = systems;
+
+    // Non-empty /new must NOT re-enable startup definition.permission_mode = Auto and must refresh view
+    let ops_mark = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    wait_cond(|| replace_done(ops_mark), "/new done").await;
+    assert!(
+        !perm_check.auto_approve(),
+        "non-empty /new must not re-enable AUTO from startup definition"
+    );
+    assert_eq!(
+        permission_modes.lock().unwrap().last().copied(),
+        Some((false, false, false))
+    );
+
+    // /resume onto session whose sidecar had mode=Auto must NOT re-enable AUTO and must refresh view
+    let ops_mark = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::ResumeSession(prev_path)).unwrap();
+    wait_cond(|| replace_done(ops_mark), "/resume done").await;
+    assert!(
+        !perm_check.auto_approve(),
+        "/resume must not re-enable AUTO from persisted sidecar"
+    );
+    assert_eq!(
+        permission_modes.lock().unwrap().last().copied(),
+        Some((false, false, false))
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(), 0);
 }

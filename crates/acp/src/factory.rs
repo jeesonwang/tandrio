@@ -416,13 +416,12 @@ impl SessionFactory for ShellSessionFactory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(access) = access.clone() {
+            wiring = wiring.with_sampling_access(access.clone());
             if self.sampler_factory.is_none() {
-                wiring = wiring
-                    .with_sampling_access(access.clone())
-                    .with_sampler_override(SamplerHandle::spawn_with_access(
-                        scope.clone(),
-                        access.clone(),
-                    ));
+                wiring = wiring.with_sampler_override(SamplerHandle::spawn_with_access(
+                    scope.clone(),
+                    access.clone(),
+                ));
                 let child_access = access.clone();
                 wiring = wiring.with_child_sampler_factory(move |config| {
                     guarded_child_sampler(config, child_access.clone())
@@ -446,9 +445,20 @@ impl SessionFactory for ShellSessionFactory {
             let catalog = bindings.catalog.clone();
             wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         }
+        let small_model = match &self.small_model {
+            shell::SmallModelRoute::Available(route)
+                if start.context.providers.disabled.contains(&route.route_name) =>
+            {
+                shell::SmallModelRoute::UnavailableInConnection {
+                    provider: route.route_name.clone(),
+                    model: route.model_id.clone(),
+                }
+            }
+            other => other.clone(),
+        };
         let disabled = bindings.catalog.clone();
         wiring = wiring
-            .with_small_model(self.small_model.clone())
+            .with_small_model(small_model)
             .with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {

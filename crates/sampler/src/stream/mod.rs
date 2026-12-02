@@ -223,6 +223,13 @@ pub struct SseParser {
 }
 
 impl SseParser {
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.buf
+            .len()
+            .saturating_add(self.event.len())
+            .saturating_add(self.data.len())
+    }
+
     fn reset(&mut self) {
         self.buf.clear();
         self.event.clear();

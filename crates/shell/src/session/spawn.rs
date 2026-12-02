@@ -31,6 +31,7 @@ pub(crate) struct PreparedSession {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
+    restore_persisted_permission_mode: bool,
     pub(crate) handle: SessionHandle,
 }
 
@@ -42,6 +43,10 @@ impl PreparedSession {
     ) {
         self.root_wait_bounds = wait_bounds;
         self.root_max_resident_subagents = max_resident_subagents;
+    }
+
+    pub(crate) fn set_restore_persisted_permission_mode(&mut self, restore: bool) {
+        self.restore_persisted_permission_mode = restore;
     }
 }
 
@@ -141,6 +146,7 @@ pub(crate) fn prepare_session(
         accept_send_hold,
         hub,
         task_event_rx,
+        restore_persisted_permission_mode: true,
         handle,
     }
 }
@@ -164,6 +170,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         accept_send_hold,
         hub,
         task_event_rx,
+        restore_persisted_permission_mode,
         handle,
     } = prepared;
     let actor = SessionActor::new(
@@ -183,7 +190,8 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         task_event_rx,
     )
     .with_subagent_tree_config(root_wait_bounds, root_max_resident_subagents)
-    .with_shutdown_hold_epoch(shutdown_hold_epoch);
+    .with_shutdown_hold_epoch(shutdown_hold_epoch)
+    .with_restore_persisted_permission_mode(restore_persisted_permission_mode);
     tokio::spawn(actor.run());
     handle
 }

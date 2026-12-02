@@ -70,7 +70,7 @@ pub async fn classify_difficulty_with_timeout(
     let options = AuxCallOptions {
         role: AuxModelRole::DifficultyClassify,
         temperature: Some(Temperature::ZERO),
-        thinking_level: Some(ThinkingLevel::Low),
+        thinking_level: Some(ThinkingLevel::Off),
         max_output_tokens: DIFFICULTY_MAX_OUTPUT_TOKENS,
         timeout,
     };

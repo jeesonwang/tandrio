@@ -4,7 +4,10 @@ use std::time::Duration;
 use protocol::{ConversationItem, Temperature, ThinkingLevel};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tools::classifier_input::{mask_sensitive_json, project_tool_call_classifier_input};
+use tools::classifier_input::{
+    mask_sensitive_json_preserving_newlines, project_tool_call_classifier_input,
+    redact_sensitive_text_multiline,
+};
 use tools::{redact_sensitive_text, ClassifierProjection, FastPathEscalation, ToolSnapshot};
 
 use super::{
@@ -210,7 +213,55 @@ async fn classify_approval_with_timeouts_and_session(
             }
         };
 
-    let transcript = build_classifier_transcript_for_session(items, tools, &pending, session_path);
+    let transcript = if let Some(path) = session_path.filter(|_| {
+        items.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::User(u) if u.user_authored_text.is_none() && u.client_message.is_some()
+            )
+        })
+    }) {
+        let items_owned = items.to_vec();
+        let tools_owned = tools.clone();
+        let path_owned = path.to_path_buf();
+        let tool_name = pending.tool_name.to_string();
+        let classifier_input = pending.classifier_input.to_string();
+        let truncated = pending.truncated;
+        let resolved_target = pending.resolved_target.map(Path::to_path_buf);
+        let fast_path_escalation = pending.fast_path_escalation.cloned();
+        let handle = tokio::task::spawn_blocking(move || {
+            let owned_pending = PendingApprovalContext {
+                tool_name: &tool_name,
+                classifier_input: &classifier_input,
+                truncated,
+                resolved_target: resolved_target.as_deref(),
+                fast_path_escalation: fast_path_escalation.as_ref(),
+            };
+            build_classifier_transcript_for_session(
+                &items_owned,
+                &tools_owned,
+                &owned_pending,
+                Some(&path_owned),
+            )
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return unavailable_block("approval classifier cancelled", ClassifierStage::Small);
+            }
+            res = handle => match res {
+                Ok(built) => built,
+                Err(_) => {
+                    return unavailable_block(
+                        "approval classifier transcript preparation failed",
+                        ClassifierStage::Small,
+                    );
+                }
+            }
+        }
+    } else {
+        build_classifier_transcript_for_session(items, tools, &pending, session_path)
+    };
     let stage1_timeout = if is_distinct_from_main {
         timeouts.stage1_distinct
     } else {
@@ -239,6 +290,12 @@ async fn classify_approval_with_timeouts_and_session(
             }
             if !is_distinct_from_main {
                 return unavailable_block("approval classifier timed out", ClassifierStage::Small);
+            }
+            if router.is_provider_disabled(&stage1_route.route_name) {
+                return unavailable_block(
+                    "approval classifier unavailable in this connection",
+                    ClassifierStage::Small,
+                );
             }
 
             let main_route = router.main_route();
@@ -309,9 +366,9 @@ pub fn build_classifier_transcript_for_session(
     session_path: Option<&std::path::Path>,
 ) -> Vec<ConversationItem> {
     let client_store = session_path.and_then(|path| chat::ClientContentStore::open(path).ok());
-    let mut retained: Vec<RetainedTranscriptEntry> = Vec::new();
+    let mut retained: Vec<RetainedTranscriptEntry> = Vec::with_capacity(MAX_TRANSCRIPT_MESSAGES);
 
-    for item in items {
+    'outer: for item in items.iter().rev() {
         match item {
             ConversationItem::User(user) => {
                 if item.is_environment_context() {
@@ -323,14 +380,22 @@ pub fn build_classifier_transcript_for_session(
                     continue;
                 };
                 let without_reminders = strip_system_reminder_blocks(&raw);
-                let redacted = redact_sensitive_text(&without_reminders);
+                let without_attachments = if user.user_authored_text.is_none() {
+                    super::strip_attached_file_blocks(&without_reminders)
+                } else {
+                    without_reminders
+                };
+                let redacted = redact_sensitive_text(&without_attachments);
                 if !redacted.trim().is_empty() {
                     retained.push(RetainedTranscriptEntry::User(redacted));
+                    if retained.len() >= MAX_TRANSCRIPT_MESSAGES {
+                        break 'outer;
+                    }
                 }
             }
             ConversationItem::Assistant(assistant) => {
                 // Assistant prose is stripped completely to prevent self-injection.
-                for tc in &assistant.tool_calls {
+                for tc in assistant.tool_calls.iter().rev() {
                     let clean_name = redact_sensitive_text(&tc.name);
                     let projection = project_historical_tool_call(&tc.name, &tc.arguments, tools);
                     let body = if projection.text.trim().is_empty() {
@@ -344,6 +409,9 @@ pub fn build_classifier_transcript_for_session(
                         tool_name: clean_name,
                         text: bounded,
                     });
+                    if retained.len() >= MAX_TRANSCRIPT_MESSAGES {
+                        break 'outer;
+                    }
                 }
             }
             // Strip System, ToolResult, SystemReminder, Reasoning, BackendToolCall,
@@ -352,10 +420,7 @@ pub fn build_classifier_transcript_for_session(
         }
     }
 
-    let drop_oldest = retained.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES);
-    if drop_oldest > 0 {
-        retained.drain(..drop_oldest);
-    }
+    retained.reverse();
 
     apply_historical_actions_budget(&mut retained);
 
@@ -392,9 +457,11 @@ fn project_historical_tool_call(
 
 fn redact_projection_text(raw: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        return redact_sensitive_text(&mask_sensitive_json(&value).to_string());
+        return mask_sensitive_json_preserving_newlines(&value)
+            .0
+            .to_string();
     }
-    redact_sensitive_text(raw)
+    redact_sensitive_text_multiline(raw).0
 }
 
 fn bound_historical_action(text: &str) -> String {

@@ -116,6 +116,7 @@ pub struct SessionWiring {
     inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
     small_model: crate::aux_model::SmallModelRoute,
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
+    pub restore_persisted_permission_mode: bool,
 }
 
 impl SessionWiring {
@@ -173,7 +174,13 @@ impl SessionWiring {
             inbox_drainer: None,
             small_model: crate::aux_model::SmallModelRoute::Unconfigured,
             aux_llm_client: None,
+            restore_persisted_permission_mode: true,
         }
+    }
+
+    pub fn with_restore_persisted_permission_mode(mut self, restore: bool) -> Self {
+        self.restore_persisted_permission_mode = restore;
+        self
     }
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
@@ -641,6 +648,7 @@ fn build_aux_model_router(
     live_slot: Arc<Mutex<RouteSnapshot>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     content_budget: Option<Arc<protocol::ContentBudget>>,
+    disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     client_override: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
 ) -> Arc<crate::aux_model::AuxModelRouter> {
     let slot_reader = Arc::clone(&live_slot);
@@ -656,16 +664,18 @@ fn build_aux_model_router(
             content_budget.clone(),
         ))
     });
-    Arc::new(
-        crate::aux_model::AuxModelRouter::new(
-            small_model,
-            main_route,
-            sampling_access,
-            content_budget,
-            client,
-        )
-        .with_live_slot(live_slot),
+    let mut router = crate::aux_model::AuxModelRouter::new(
+        small_model,
+        main_route,
+        sampling_access,
+        content_budget,
+        client,
     )
+    .with_live_slot(live_slot);
+    if let Some(disabled) = disabled_providers {
+        router = router.with_disabled_providers(disabled);
+    }
+    Arc::new(router)
 }
 
 fn finish_session(
@@ -836,6 +846,7 @@ fn finish_session(
         aux_live_slot,
         wiring.sampling_access,
         event_tx.budget(),
+        wiring.disabled_providers.clone(),
         wiring.aux_llm_client,
     );
     let turn_ctx = TurnCtx {
@@ -904,6 +915,7 @@ fn finish_session(
         origins,
     );
     prepared.set_subagent_tree_config(root_wait_bounds, root_max_resident);
+    prepared.set_restore_persisted_permission_mode(wiring.restore_persisted_permission_mode);
     prepared
 }
 
@@ -1066,6 +1078,7 @@ pub(crate) struct ChildSessionWiring {
     pub tandrio_home: Option<PathBuf>,
     pub protected_skill_roots: Vec<PathBuf>,
     pub sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    pub disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     pub small_model: crate::aux_model::SmallModelRoute,
     pub aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
 }
@@ -1216,6 +1229,7 @@ fn finish_child_session_inner(
         Arc::new(Mutex::new(config.route.clone())),
         child_wiring.sampling_access,
         delivery.budget().cloned(),
+        child_wiring.disabled_providers.clone(),
         child_wiring.aux_llm_client,
     );
     let turn_ctx = TurnCtx {

@@ -566,3 +566,50 @@ model = "qwen3:8b"
         "fallback main_mock classifier allow must let bash run"
     );
 }
+
+#[test]
+fn headless_wiring_disables_sidecar_auto_restore_and_invalid_small_model_redacts_secrets() {
+    // P1-2: session_wiring_from_app_config disables persisted permission-mode auto-restore
+    let work = tempfile::tempdir().unwrap();
+    let cfg = load_config(
+        &empty_cli(),
+        &EnvSnapshot::default(),
+        Some(
+            r#"
+api_key = "test-key"
+model = "gpt-5"
+"#,
+        ),
+    )
+    .unwrap();
+    let scope = protocol::ProviderScope::new(cfg.api, "default", "gpt-5");
+    let wiring = session_wiring_from_app_config(&cfg, work.path(), scope).unwrap();
+    assert!(
+        !wiring.restore_persisted_permission_mode,
+        "CLI/headless wiring must not silently restore persisted auto permission mode from sidecars"
+    );
+
+    // P2-5: Invalid [small_model] warnings never leak embedded secret values
+    let secret = "sk-super-secret-value-must-not-leak";
+    for toml_raw in [
+        format!(
+            "api_key = \"test-key\"\nmodel = \"gpt-5\"\n[small_model]\nprovider = \"default\"\nmodel = 123\napi_key = \"{secret}\"\n"
+        ),
+        format!(
+            "api_key = \"test-key\"\nmodel = \"gpt-5\"\nsmall_model = \"{secret}\"\n"
+        ),
+        format!(
+            "api_key = \"test-key\"\nmodel = \"gpt-5\"\n[small_model]\nprovider = \"default\"\nmodel = {{ leak = \"{secret}\" }}\n"
+        ),
+    ] {
+        let loaded = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml_raw)).unwrap();
+        assert!(loaded.small_model.is_none());
+        assert!(!loaded.catalog.warnings.is_empty());
+        for w in &loaded.catalog.warnings {
+            assert!(
+                !w.contains(secret),
+                "warning leaked secret value: {w}"
+            );
+        }
+    }
+}

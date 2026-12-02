@@ -246,8 +246,11 @@ pub struct AuxModelRouter {
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
     content_budget: Option<Arc<ContentBudget>>,
+    disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     client: Arc<dyn AuxLlmClient>,
 }
+
+const MIN_REASONING_AUX_OUTPUT_TOKENS: u32 = 512;
 
 impl AuxModelRouter {
     pub fn new(
@@ -263,6 +266,7 @@ impl AuxModelRouter {
             live_slot: None,
             sampling_access,
             content_budget,
+            disabled_providers: None,
             client,
         }
     }
@@ -270,6 +274,25 @@ impl AuxModelRouter {
     pub fn with_live_slot(mut self, slot: Arc<std::sync::Mutex<RouteSnapshot>>) -> Self {
         self.live_slot = Some(slot);
         self
+    }
+
+    pub fn with_disabled_providers(
+        mut self,
+        providers: Arc<crate::session::DisabledProviderReader>,
+    ) -> Self {
+        self.disabled_providers = Some(providers);
+        self
+    }
+
+    pub fn is_provider_disabled(&self, provider: &str) -> bool {
+        let Some(reader) = &self.disabled_providers else {
+            return false;
+        };
+        let mut disabled = false;
+        reader(&mut |set| {
+            disabled = set.contains(provider);
+        });
+        disabled
     }
 
     pub fn sync_live_slot(&self, snapshot: &RouteSnapshot) {
@@ -362,8 +385,23 @@ impl AuxModelRouter {
 
     pub fn resolve_route(&self, _role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
         match &self.small_model {
-            SmallModelRoute::Unconfigured => Ok((self.main_route(), false)),
+            SmallModelRoute::Unconfigured => {
+                let main = self.main_route();
+                if self.is_provider_disabled(&main.route_name) {
+                    return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
+                        "provider {} is disabled in current connection",
+                        main.route_name
+                    )));
+                }
+                Ok((main, false))
+            }
             SmallModelRoute::Available(small) => {
+                if self.is_provider_disabled(&small.route_name) {
+                    return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
+                        "small_model {}/{} is disabled in current connection",
+                        small.route_name, small.model_id
+                    )));
+                }
                 let main = self.main_route();
                 let distinct = !routes_match(small, &main);
                 Ok((small.clone(), distinct))
@@ -400,10 +438,30 @@ impl AuxModelRouter {
         if cancel.is_cancelled() {
             return Err(AuxLlmError::Cancelled);
         }
+        if self.is_provider_disabled(&route.route_name) {
+            return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
+                "provider {} is disabled in current connection",
+                route.route_name
+            )));
+        }
         let scope = provider_scope_for_route(route);
         let mut request = ConversationRequest::new(scope, items, Vec::new());
-        apply_options_to_request(route, &mut request, options);
-        self.client.complete(route, request, options, cancel).await
+        let mut effective_options = options.clone();
+        apply_options_to_request(route, &mut request, &effective_options);
+        let reasoning_active = matches!(&request.reasoning, ReasoningRequest::MessagesAdaptive { .. })
+            || matches!(&request.reasoning, ReasoningRequest::Effort(e) if !e.eq_ignore_ascii_case("none"));
+        if reasoning_active && effective_options.max_output_tokens < MIN_REASONING_AUX_OUTPUT_TOKENS
+        {
+            let raised = if route.endpoint.max_completion_tokens > 0 {
+                MIN_REASONING_AUX_OUTPUT_TOKENS.min(route.endpoint.max_completion_tokens)
+            } else {
+                MIN_REASONING_AUX_OUTPUT_TOKENS
+            };
+            effective_options.max_output_tokens = effective_options.max_output_tokens.max(raised);
+        }
+        self.client
+            .complete(route, request, &effective_options, cancel)
+            .await
     }
 }
 
@@ -524,10 +582,45 @@ pub(crate) fn extract_user_text_source_with_store(
         let blocks = client_store?.load_blocks_sync(&meta.content_ref).ok()?;
         return extract_user_text_from_client_blocks(&blocks);
     }
-    if !user.content.trim().is_empty() {
-        return Some(user.content.clone());
+    let text = if user.interjection {
+        strip_attached_file_blocks(&user.content)
+    } else {
+        user.content.clone()
+    };
+    if !text.trim().is_empty() {
+        return Some(text);
     }
     None
+}
+
+pub(crate) fn strip_attached_file_blocks(raw: &str) -> String {
+    const OPEN_PREFIX: &str = "<attached_file";
+    const CLOSE: &str = "</attached_file>";
+    let mut remaining = raw;
+    let mut out = String::with_capacity(raw.len());
+    loop {
+        let lower = remaining.to_ascii_lowercase();
+        let Some(start) = lower.find(OPEN_PREFIX) else {
+            out.push_str(remaining);
+            break;
+        };
+        let after_prefix = &lower[start + OPEN_PREFIX.len()..];
+        let is_tag_start = after_prefix.starts_with('>') || after_prefix.starts_with(char::is_whitespace);
+        if !is_tag_start {
+            out.push_str(&remaining[..start + OPEN_PREFIX.len()]);
+            remaining = &remaining[start + OPEN_PREFIX.len()..];
+            continue;
+        }
+        out.push_str(&remaining[..start]);
+        let after_open = &remaining[start + OPEN_PREFIX.len()..];
+        let after_open_lower = after_open.to_ascii_lowercase();
+        if let Some(end) = after_open_lower.find(CLOSE) {
+            remaining = &after_open[end + CLOSE.len()..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn extract_skill_user_text(skill: &protocol::SkillInvocationDisplay) -> Option<String> {

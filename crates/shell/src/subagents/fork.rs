@@ -299,7 +299,11 @@ pub(crate) fn preview_route_for_token(
         ));
     }
 
-    if routes.is_empty() && (token == parent_model || token == parent_provider) {
+    if routes.is_empty()
+        && (token == parent_model
+            || token == parent_provider
+            || (!parent_provider.is_empty() && token == format!("{parent_provider}/{parent_model}")))
+    {
         return Ok((parent_provider.to_string(), parent_model.to_string()));
     }
 

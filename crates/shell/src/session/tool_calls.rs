@@ -1148,9 +1148,73 @@ fn is_early_eligible(name: &str, tools: &tools::ToolSnapshot) -> bool {
 type RunningHandles =
     Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Option<FileOpLockReleaser>)>>>;
 
+#[derive(Clone)]
+struct BatchRejection {
+    state: tokio::sync::watch::Sender<(bool, usize)>,
+    cancel: CancellationToken,
+}
+
+struct BatchPromptGuard {
+    state: tokio::sync::watch::Sender<(bool, usize)>,
+}
+
+impl Drop for BatchPromptGuard {
+    fn drop(&mut self) {
+        self.state.send_modify(|s| {
+            s.1 = s.1.saturating_sub(1);
+        });
+    }
+}
+
+impl BatchRejection {
+    fn new(parent_cancel: &CancellationToken) -> Self {
+        let (state, _) = tokio::sync::watch::channel((false, 0usize));
+        Self {
+            state,
+            cancel: parent_cancel.child_token(),
+        }
+    }
+
+    fn mark_rejected(&self) {
+        self.state.send_modify(|s| {
+            s.0 = true;
+        });
+        self.cancel.cancel();
+    }
+
+    fn is_rejected(&self) -> bool {
+        self.state.borrow().0
+    }
+
+    fn is_paused(&self) -> bool {
+        let (rejected, prompts) = *self.state.borrow();
+        !rejected && prompts > 0
+    }
+
+    fn begin_prompt(&self) -> BatchPromptGuard {
+        self.state.send_modify(|s| {
+            s.1 = s.1.saturating_add(1);
+        });
+        BatchPromptGuard {
+            state: self.state.clone(),
+        }
+    }
+
+    async fn wait_unpaused(&self, cancel: &CancellationToken) -> bool {
+        let mut rx = self.state.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            res = rx.wait_for(|(rejected, prompts)| *rejected || *prompts == 0) => res.is_ok(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_prepared_call(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
+    batch_rejection: &BatchRejection,
     tools: &tools::ToolSnapshot,
     done_tx: &mpsc::UnboundedSender<Completion>,
     running_handles: &RunningHandles,
@@ -1165,6 +1229,7 @@ fn spawn_prepared_call(
 
     let ctx_task = ctx.clone();
     let cancel_task = cancel.clone();
+    let rejection_task = batch_rejection.clone();
     let done_tx = done_tx.clone();
     let tools = tools.clone();
     let handle = tokio::spawn(async move {
@@ -1173,11 +1238,19 @@ fn spawn_prepared_call(
             done_tx: done_tx.clone(),
             disarmed: false,
         };
-        let result =
-            match execute_prepared(ctx_task, *prepared, pending_lock, cancel_task, tools).await {
-                ExecuteOutcome::Finished(executed) => TaskOutcome::Finished(Box::new(executed)),
-                ExecuteOutcome::Rejected(executed) => TaskOutcome::Rejected(Box::new(executed)),
-            };
+        let result = match execute_prepared(
+            ctx_task,
+            *prepared,
+            pending_lock,
+            cancel_task,
+            rejection_task,
+            tools,
+        )
+        .await
+        {
+            ExecuteOutcome::Finished(executed) => TaskOutcome::Finished(Box::new(executed)),
+            ExecuteOutcome::Rejected(executed) => TaskOutcome::Rejected(Box::new(executed)),
+        };
         panic_notify.disarmed = true;
         let _ = done_tx.send(Completion { target, result });
     });
@@ -1193,6 +1266,7 @@ pub struct StreamToolDispatcher {
     ctx: TurnCtx,
     parent_cancel: CancellationToken,
     batch_cancel: CancellationToken,
+    batch_rejection: BatchRejection,
     tools: tools::ToolSnapshot,
     hold_remaining: bool,
     pushed_ids: std::collections::HashSet<String>,
@@ -1216,6 +1290,7 @@ impl StreamToolDispatcher {
         reads: BatchFileReads,
     ) -> Self {
         let batch_cancel = cancel.child_token();
+        let batch_rejection = BatchRejection::new(&batch_cancel);
         let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
         let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
         let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
@@ -1226,6 +1301,7 @@ impl StreamToolDispatcher {
         let worker_reads = reads.clone();
         let worker_reviewed = reviewed.clone();
         let worker_cancel = batch_cancel.clone();
+        let worker_rejection = batch_rejection.clone();
         let worker_tools = tools.clone();
         let worker_done_tx = done_tx.clone();
         let worker_prepared = Arc::clone(&prepared_ids);
@@ -1332,6 +1408,7 @@ impl StreamToolDispatcher {
                         let (handle, lock_releaser, _mutating) = spawn_prepared_call(
                             &worker_ctx,
                             &worker_cancel,
+                            &worker_rejection,
                             &worker_tools,
                             &worker_done_tx,
                             &worker_handles,
@@ -1358,6 +1435,7 @@ impl StreamToolDispatcher {
             ctx: ctx.clone(),
             parent_cancel: cancel.clone(),
             batch_cancel,
+            batch_rejection,
             tools: tools.clone(),
             hold_remaining: false,
             pushed_ids: std::collections::HashSet::new(),
@@ -1605,6 +1683,7 @@ impl StreamToolDispatcher {
             done_rx,
             reviewed: &self.reviewed,
             rejected: false,
+            batch_rejection: self.batch_rejection.clone(),
         };
 
         let end = coord
@@ -1781,6 +1860,7 @@ pub(crate) async fn execute_batch_with_reads(
             done_rx,
             reviewed: &reviewed,
             rejected: false,
+            batch_rejection: BatchRejection::new(cancel),
         };
         for (index, call) in calls.iter().enumerate() {
             if !emit_prepared(ctx, call, tools, &reviewed, &coord.slots[index].display_id) {
@@ -1919,6 +1999,7 @@ struct Coordinator<'a> {
     done_rx: mpsc::UnboundedReceiver<Completion>,
     reviewed: &'a tools::ReviewedDeclarations,
     rejected: bool,
+    batch_rejection: BatchRejection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2197,6 +2278,8 @@ impl Coordinator<'_> {
                     return DispatchEnd::Cancelled;
                 }
                 Preflight::Rejected { tool_name } => {
+                    self.rejected = true;
+                    self.batch_rejection.mark_rejected();
                     let denied = self.slots[index]
                         .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
                     self.finish_once(index, denied).await;
@@ -2222,6 +2305,7 @@ impl Coordinator<'_> {
                     let (handle, lock_releaser, mutating) = spawn_prepared_call(
                         self.ctx,
                         self.cancel,
+                        &self.batch_rejection,
                         tools,
                         done_tx,
                         running_handles,
@@ -2367,6 +2451,7 @@ impl Coordinator<'_> {
             TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
             TaskOutcome::Rejected(executed) => {
                 self.rejected = true;
+                self.batch_rejection.mark_rejected();
                 self.finish_once(index, *executed).await;
             }
             TaskOutcome::Panic => {
@@ -3517,25 +3602,62 @@ fn cancelled_execution(name: &str, origin: &ToolOrigin, args: &serde_json::Value
         .with_mcp_identity(origin, args, false)
 }
 
+fn skipped_execution(name: &str, prepared: &PreparedCall) -> ExecutedCall {
+    ExecutedCall::terminal(
+        name,
+        InvocationOutcome::Skipped,
+        skipped_after_rejection_message(name),
+    )
+    .with_mcp_identity(&prepared.origin, &prepared.args, false)
+}
+
 async fn execute_prepared(
     ctx: TurnCtx,
     prepared: PreparedCall,
     pending_lock: Option<PendingFileOpLock>,
     cancel: CancellationToken,
+    batch_rejection: BatchRejection,
     tools: tools::ToolSnapshot,
 ) -> ExecuteOutcome {
     let name = prepared.effective_name.clone();
     let call_id = prepared.display_id.clone();
     let mut approval_origin = prepared.approval_origin;
+    let mut latest_evaluated = prepared.evaluated.clone();
     let mut pending_lock = pending_lock;
+    let mut prompt_guard: Option<BatchPromptGuard> = None;
     let mut lock_guard = loop {
+        if cancel.is_cancelled() {
+            return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
+        }
+        if approval_origin.requires_post_lock_recheck() && batch_rejection.is_rejected() {
+            return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+        }
+        if approval_origin.requires_post_lock_recheck()
+            && batch_rejection.is_paused()
+            && prompt_guard.is_none()
+        {
+            if !batch_rejection.wait_unpaused(&cancel).await {
+                return ExecuteOutcome::Finished(cancelled_execution(
+                    &name,
+                    &prepared.origin,
+                    &prepared.args,
+                ));
+            }
+            if batch_rejection.is_rejected() {
+                return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+            }
+        }
         let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
             call_id: call_id.clone(),
             phase: InvocationPhase::WaitingForExecution,
         });
         let guard = match pending_lock.take() {
             Some(pending) => tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args)),
+                _ = batch_rejection.cancel.cancelled(), if approval_origin.requires_post_lock_recheck() => {
+                    return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+                }
                 guard = pending.wait() => Some(guard),
             },
             None => None,
@@ -3543,7 +3665,29 @@ async fn execute_prepared(
         if cancel.is_cancelled() {
             return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
         }
+        if approval_origin.requires_post_lock_recheck() && batch_rejection.is_rejected() {
+            return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+        }
+        if approval_origin.requires_post_lock_recheck()
+            && batch_rejection.is_paused()
+            && prompt_guard.is_none()
+        {
+            drop(guard);
+            if !batch_rejection.wait_unpaused(&cancel).await {
+                return ExecuteOutcome::Finished(cancelled_execution(
+                    &name,
+                    &prepared.origin,
+                    &prepared.args,
+                ));
+            }
+            if batch_rejection.is_rejected() {
+                return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+            }
+            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            continue;
+        }
         if !approval_origin.requires_post_lock_recheck() {
+            drop(prompt_guard.take());
             break guard;
         }
         let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
@@ -3563,7 +3707,11 @@ async fn execute_prepared(
             &check_eval,
             approval_origin,
         ) {
-            LiveAutoCheck::StillAllowed => break guard,
+            LiveAutoCheck::StillAllowed => {
+                latest_evaluated = check_eval;
+                drop(prompt_guard.take());
+                break guard;
+            }
             LiveAutoCheck::ExplicitDenied(reason) => {
                 return ExecuteOutcome::Finished(
                     ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
@@ -3571,11 +3719,17 @@ async fn execute_prepared(
                 );
             }
             LiveAutoCheck::NeedsHumanPrompt => {
+                if prompt_guard.is_none() {
+                    prompt_guard = Some(batch_rejection.begin_prompt());
+                }
                 drop(guard);
                 if prepared.automatic_only {
+                    drop(prompt_guard.take());
                     return ExecuteOutcome::Finished(changed_automatic_permission(&name));
                 }
                 let Some(ref preview) = prepared.recheck_preview else {
+                    batch_rejection.mark_rejected();
+                    drop(prompt_guard.take());
                     return ExecuteOutcome::Rejected(
                         ExecutedCall::terminal(
                             &name,
@@ -3587,7 +3741,7 @@ async fn execute_prepared(
                 };
                 match await_preview_permission(
                     &ctx,
-                    &cancel,
+                    &batch_rejection.cancel,
                     &call_id,
                     &name,
                     preview,
@@ -3597,6 +3751,7 @@ async fn execute_prepared(
                 {
                     PermissionDecision::Allow => {
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        latest_evaluated = check_eval;
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
                     }
@@ -3605,10 +3760,13 @@ async fn execute_prepared(
                             ctx.permission.grant(g);
                         }
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        latest_evaluated = check_eval;
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
                     }
                     PermissionDecision::Deny => {
+                        batch_rejection.mark_rejected();
+                        drop(prompt_guard.take());
                         return ExecuteOutcome::Rejected(
                             ExecutedCall::terminal(
                                 &name,
@@ -3619,6 +3777,10 @@ async fn execute_prepared(
                         );
                     }
                     PermissionDecision::Cancelled => {
+                        drop(prompt_guard.take());
+                        if batch_rejection.is_rejected() && !cancel.is_cancelled() {
+                            return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
+                        }
                         return ExecuteOutcome::Finished(cancelled_execution(
                             &name,
                             &prepared.origin,
@@ -3734,7 +3896,7 @@ async fn execute_prepared(
             );
         }
 
-        (effective_policy, prepared.evaluated)
+        (effective_policy, latest_evaluated)
     };
     let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
     let started = started_display_for(&prepared.origin, &name, &prepared.args);
@@ -5418,6 +5580,7 @@ pub(super) mod tests {
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
+            batch_rejection: super::BatchRejection::new(&cancel),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -5483,6 +5646,7 @@ pub(super) mod tests {
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
+            batch_rejection: super::BatchRejection::new(&unfit_cancel),
         };
         let started = tokio::time::Instant::now();
         unfit_coord.wait_remaining(&unfit_cancel, false).await;
@@ -5579,6 +5743,7 @@ pub(super) mod tests {
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
+            batch_rejection: super::BatchRejection::new(&cancel),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -5632,6 +5797,7 @@ pub(super) mod tests {
             done_rx,
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
+            batch_rejection: super::BatchRejection::new(&sync_cancel),
         };
         sync_coord.wait_remaining(&sync_cancel, false).await;
         assert!(ctx.events.budget_failed());
@@ -6847,8 +7013,14 @@ pub(super) mod tests {
                 .await;
             let pending =
                 super::reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            let batch_rejection = super::BatchRejection::new(&cancel);
             let job = tokio::spawn(super::execute_prepared(
-                ctx, *prepared, pending, cancel, tools,
+                ctx,
+                *prepared,
+                pending,
+                cancel,
+                batch_rejection,
+                tools,
             ));
             timeout(Duration::from_secs(5), async {
                 while let Some(event) = events.recv().await {
@@ -9645,9 +9817,18 @@ pub(super) mod tests {
         let exec_handle = tokio::spawn({
             let ctx = ctx.clone();
             let cancel = cancel.clone();
+            let batch_rejection = super::BatchRejection::new(&cancel);
             let tools_snap = tools_snap.clone();
             async move {
-                super::execute_prepared(ctx, *prepared, pending_lock, cancel, tools_snap).await
+                super::execute_prepared(
+                    ctx,
+                    *prepared,
+                    pending_lock,
+                    cancel,
+                    batch_rejection,
+                    tools_snap,
+                )
+                .await
             }
         });
 

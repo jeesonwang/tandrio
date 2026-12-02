@@ -491,8 +491,6 @@ struct FileConfig {
     small_model: Option<toml::Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SmallModelFileConfig {
     provider: String,
     model: String,
@@ -3073,14 +3071,51 @@ fn resolve_small_model(
     catalog: &mut ProviderCatalog,
 ) -> Option<shell::RouteSnapshot> {
     let raw = raw?;
-    let parsed = match SmallModelFileConfig::deserialize(raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            catalog
-                .warnings
-                .push(format!("ignoring invalid [small_model] config: {err}"));
-            return None;
-        }
+    let Some(table) = raw.as_table() else {
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: expected a TOML table with string fields 'provider' and 'model'".to_string(),
+        );
+        return None;
+    };
+    let unknown_keys: Vec<&str> = table
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "provider" && *key != "model")
+        .collect();
+    if !unknown_keys.is_empty() {
+        catalog.warnings.push(format!(
+            "ignoring invalid [small_model] config: unknown field(s): {}",
+            unknown_keys.join(", ")
+        ));
+        return None;
+    }
+    let Some(provider_raw) = table.get("provider") else {
+        catalog
+            .warnings
+            .push("ignoring invalid [small_model] config: missing required field 'provider'".to_string());
+        return None;
+    };
+    let Some(provider_val) = provider_raw.as_str() else {
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: field 'provider' must be a string".to_string(),
+        );
+        return None;
+    };
+    let Some(model_raw) = table.get("model") else {
+        catalog
+            .warnings
+            .push("ignoring invalid [small_model] config: missing required field 'model'".to_string());
+        return None;
+    };
+    let Some(model_val) = model_raw.as_str() else {
+        catalog.warnings.push(
+            "ignoring invalid [small_model] config: field 'model' must be a string".to_string(),
+        );
+        return None;
+    };
+    let parsed = SmallModelFileConfig {
+        provider: provider_val.to_string(),
+        model: model_val.to_string(),
     };
     let provider_id = parsed.provider.trim();
     let model_id = parsed.model.trim();

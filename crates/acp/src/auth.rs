@@ -107,6 +107,7 @@ pub trait CredentialSource: Send + Sync {
 struct ConnectionState {
     generation: u64,
     logged: std::collections::BTreeSet<String>,
+    aux_scopes: std::collections::BTreeSet<(String, String)>,
     credentials: BTreeMap<String, CredentialState>,
     discovered: BTreeMap<String, CredentialState>,
     pending: std::collections::BTreeSet<String>,
@@ -616,6 +617,45 @@ impl ConnectionAuth {
         observe_catalog(&mut state, &self.catalog.snapshot());
         Ok(())
     }
+    pub fn register_aux_scope(&self, provider: &str, model: &str) -> Result<(), AuthError> {
+        crate::providers::valid_id(provider)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if snapshot.disabled.contains(provider) {
+            return Err(AuthError::ProviderDisabled);
+        }
+        if !state.logged.is_empty() {
+            match self.load_credentials(&state, provider, &snapshot) {
+                Ok(credentials) => {
+                    remember(&mut state, provider, credentials);
+                }
+                Err(error) => {
+                    revoke(&mut state, provider);
+                    return Err(error);
+                }
+            }
+        }
+        state
+            .aux_scopes
+            .insert((provider.to_string(), model.to_string()));
+        Ok(())
+    }
+}
+fn scope_authorized(
+    state: &ConnectionState,
+    snapshot: &ProviderOverlaySnapshot,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if snapshot.disabled.contains(provider) {
+        return false;
+    }
+    state.logged.contains(provider)
+        || (!state.logged.is_empty()
+            && state
+                .aux_scopes
+                .contains(&(provider.to_string(), model.to_string())))
 }
 impl SamplingAccess for ConnectionAuth {
     fn owner(&self) -> SamplingOwner {
@@ -628,9 +668,7 @@ impl SamplingAccess for ConnectionAuth {
             .map_err(|_| SamplingAccessError::Unavailable)?;
         let snapshot = self.catalog.snapshot();
         observe_catalog(&mut state, &snapshot);
-        if !state.logged.contains(&scope.provider_id)
-            || snapshot.disabled.contains(&scope.provider_id)
-        {
+        if !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model) {
             return Err(SamplingAccessError::AuthRequired);
         }
         let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
@@ -654,8 +692,7 @@ impl SamplingAccess for ConnectionAuth {
         let snapshot = self.catalog.snapshot();
         observe_catalog(&mut state, &snapshot);
         if state.generation != permit.auth_generation()
-            || !state.logged.contains(&scope.provider_id)
-            || snapshot.disabled.contains(&scope.provider_id)
+            || !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model)
         {
             return false;
         }
@@ -775,9 +812,10 @@ fn advance(state: &mut ConnectionState) {
         .expect("authorization generation exhausted");
 }
 fn revoke(state: &mut ConnectionState, provider: &str) {
-    state.logged.remove(provider);
-    state.credentials.remove(provider);
-    advance(state);
+    let removed = state.logged.remove(provider) | state.credentials.remove(provider).is_some();
+    if removed {
+        advance(state);
+    }
 }
 fn observe_catalog(state: &mut ConnectionState, catalog: &ProviderOverlaySnapshot) {
     if !same_catalog(&state.catalog, catalog) {

@@ -496,7 +496,8 @@ pub(crate) fn host_session_factory(
         let default_cwd = cwd.clone();
         let target_cwd = target.cwd.unwrap_or_else(|| default_cwd.clone());
         let resume_path = target.resume_path;
-        let definition = definition.clone();
+        let mut definition = definition.clone();
+    definition.permission_mode = agent::PermissionMode::Default;
         let memory = memory.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();

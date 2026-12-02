@@ -42,7 +42,7 @@ pub use agents_md::{
 };
 pub use auto_mode::{
     evaluate_workspace_edit_fast_path, is_auto_protected_write_path, is_auto_safe_tool,
-    FastPathEscalation, FastPathOutcome, VerifiedEditTarget, AUTO_SAFE_TOOLS,
+    resolve_local_target, FastPathEscalation, FastPathOutcome, VerifiedEditTarget, AUTO_SAFE_TOOLS,
 };
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
@@ -73,7 +73,8 @@ pub use changes::{
 };
 pub use classifier_input::{
     bounded_text, build_mcp_classifier_input, mask_sensitive_json,
-    project_tool_call_classifier_input, redact_and_bound, redact_sensitive_text, McpToolHints,
+    mask_sensitive_json_preserving_newlines, project_tool_call_classifier_input, redact_and_bound,
+    redact_sensitive_text, redact_sensitive_text_multiline, McpToolHints,
 };
 pub use deferred::{
     cap_external_inline_description, deferred_declaration_fingerprint, escape_json_tag_chars,

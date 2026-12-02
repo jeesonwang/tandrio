@@ -2909,4 +2909,91 @@ mod tests {
             .unwrap());
         assert!(chat.auto_title_context(40).await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn rename_reset_blocks_later_turns_and_steer_inside_excluded_turn_stays_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_title_reset_and_steer.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+
+        let p1 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("kept turn".into(), p1)
+            .await
+            .unwrap();
+        let before_reset = chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("title context before reset");
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+        }))
+        .await
+        .unwrap();
+        // `/rename --reset` before any auto-title must consistently suppress future auto-titles.
+        assert!(chat.auto_title_context(40).await.unwrap().is_none());
+        assert!(!chat
+            .push_auto_title_if_unset(
+                "Blocked After Reset".into(),
+                1,
+                before_reset.history_epoch,
+            )
+            .await
+            .unwrap());
+        // Now verify excluded turn with an interjection (`steer`) stays skipped.
+        let excl_path = dir.path().join("auto_title_excluded_steer.jsonl");
+        let excl_chat = ChatStateHandle::spawn(excl_path, "sys".into()).await.unwrap();
+        let k1 = excl_chat.reserve_prompt_index().await.unwrap();
+        excl_chat
+            .push_indexed_user_message("safe turn".into(), k1)
+            .await
+            .unwrap();
+        let k2 = excl_chat.reserve_prompt_index().await.unwrap();
+        excl_chat
+            .push_indexed_user_message("excluded outer".into(), k2)
+            .await
+            .unwrap();
+        excl_chat
+            .push_item(ConversationItem::User(protocol::UserItem {
+                content: "excluded steer interjection".into(),
+                images: vec![],
+                prompt_index: None,
+                skill_invocation: None,
+                created_at: None,
+                interjection: true,
+                client_message: None,
+                user_authored_text: Some("excluded steer interjection".into()),
+            }))
+            .await
+            .unwrap();
+        excl_chat
+            .push_item(ConversationItem::assistant(
+                "excluded assistant reply",
+                vec![],
+            ))
+            .await
+            .unwrap();
+        excl_chat.associate_prompt_id("turn-excl", k2).await.unwrap();
+        excl_chat
+            .exclude_turn_from_model_context("turn-excl")
+            .await
+            .unwrap();
+
+        let ctx = excl_chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("context should keep safe turn");
+        let rendered: Vec<String> = ctx
+            .dialog_items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) => Some(u.content.clone()),
+                ConversationItem::Assistant(a) => Some(a.content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, vec!["safe turn".to_string()]);
+    }
 }

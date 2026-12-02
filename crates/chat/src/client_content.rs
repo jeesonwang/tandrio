@@ -263,6 +263,10 @@ impl ClientContentStore {
     }
 
     fn read_content_bytes(&self, reference: &StoredContentRef) -> ChatResult<Vec<u8>> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return Err(damaged()),
+        }
         let path = self.resolve(reference)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -821,5 +825,25 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(path)
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_blocks_sync_rejects_symlinked_client_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_session = dir.path().join("real_session.jsonl");
+        let real_store = ClientContentStore::open(&real_session).unwrap();
+        let staged = real_store
+            .stage(vec![serde_json::json!({"type": "text", "text": "hello"})])
+            .await
+            .unwrap();
+        let prepared = real_store.publish_ready(staged).await.unwrap();
+
+        let alias_session = dir.path().join("alias.jsonl");
+        let alias_client_dir = dir.path().join("alias.client");
+        std::os::unix::fs::symlink(real_session.with_extension("client"), &alias_client_dir)
+            .unwrap();
+        let alias_store = ClientContentStore::open(&alias_session).unwrap();
+        assert!(alias_store.load_blocks_sync(&prepared.reference).is_err());
     }
 }

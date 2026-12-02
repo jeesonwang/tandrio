@@ -2725,3 +2725,163 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
     );
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_siblings_plus_effort_auto_persists(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let session_path = base.join("batch_reject_and_effort.jsonl");
+    let marker_file = base.join("second_bash_ran.txt");
+
+    let alpha = route_snapshot("alpha", "model-alpha", true, Some(ThinkingLevel::Medium), {
+        let mut map = BTreeMap::new();
+        map.insert(ThinkingLevel::Low, "low".into());
+        map.insert(ThinkingLevel::Medium, "medium".into());
+        map.insert(ThinkingLevel::High, "high".into());
+        map
+    });
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    // Both bash("b1") and bash("b2") are allowed by Layer 3 classifier initially.
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+
+    let prompt_started = Arc::new(Notify::new());
+    let prompt_release = Arc::new(Notify::new());
+    let perm = RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Allow])
+        .auto_on();
+    perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+
+    let cmd2 = format!("touch {}", marker_file.display());
+    let (sampler_handle, _sampler_ctrl) = scripted_handle(vec![
+        completed_calls(vec![
+            tool_call("b1", "bash", json!({"command": "printf first"})),
+            tool_call("b2", "bash", json!({"command": cmd2})),
+        ]),
+        completed_text("batch-done"),
+    ]);
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha.clone())
+    .with_small_model(SmallModelRoute::Available(small.clone()))
+    .with_aux_llm_client(aux.clone());
+    let handle = AgentHost::new_session_with_handles(
+        base.clone(),
+        def.clone(),
+        sampler_handle,
+        chat,
+        perm.clone(),
+        wiring,
+    );
+
+    // 1. P2-6: Toggle `effort_auto = true` and verify persistence across restart.
+    let committed = handle
+        .submit_config(
+            shell::SessionConfigChange::EffortAuto(true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(committed.effort_auto);
+
+    // 2. P1-1: Hold execution lock externally via `file_op_lock()` while submitting a turn
+    // in AUTO mode so both bash("b1") and bash("b2") pass Layer 3 preflight and queue in
+    // WaitingForExecution; switch AUTO -> Default before releasing the lock.
+    let bridge_lock = handle.file_op_lock().expect("session lock");
+    let ext_guard = bridge_lock.wait_for_exclusive().await;
+    let mut ev = handle.subscribe().unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-batch".into(),
+        text: "run both commands".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    let mut waiting_ids = std::collections::BTreeSet::new();
+    timeout(Duration::from_secs(5), async {
+        while waiting_ids.len() < 2 {
+            if let Some(SessionEvent::ToolPhaseChanged {
+                call_id,
+                phase: InvocationPhase::WaitingForExecution,
+            }) = ev.recv().await
+            {
+                waiting_ids.insert(call_id);
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Disable AUTO while both queued bash calls wait for execution lock.
+    perm.set_auto_approve(false);
+    drop(ext_guard);
+
+    // Wait for b1 post-lock prompt; keep it paused while confirming b2 does not jump ahead.
+    timeout(Duration::from_secs(5), prompt_started.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        perm.previews().len(),
+        1,
+        "b2 must not prompt while b1 holds execution lock during human approval"
+    );
+    prompt_release.notify_waiters();
+
+    let outcome = timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+    assert_eq!(outcome, TurnOutcome::PermissionDenied);
+    assert!(
+        !marker_file.exists(),
+        "b2 must be skipped after b1 deny without executing"
+    );
+    assert_eq!(perm.previews().len(), 1, "b2 must never prompt after b1 was denied");
+    handle.shutdown().await.unwrap();
+    drop(handle);
+
+    // 3. Resume session and confirm `effort_auto` was restored from `<session>.config.json`.
+    let perm2 = RecordingPermission::new([]);
+    let (sampler2, _ctrl2) = scripted_handle(vec![]);
+    let chat2 = {
+        let mut attempts = 0usize;
+        loop {
+            match ChatStateHandle::spawn(session_path.clone(), "sys".into()).await {
+                Ok(chat) => break chat,
+                Err(chat::ChatError::WriterActive) if attempts < 50 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("failed to reopen session after shutdown: {err}"),
+            }
+        }
+    };
+    let wiring2 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha);
+    let handle2 = AgentHost::new_session_with_handles(base, def, sampler2, chat2, perm2, wiring2);
+    let snap = handle2.config_snapshot().await.unwrap();
+    assert!(snap.effort_auto, "effort_auto must restore on resume");
+    handle2.shutdown().await.unwrap();
+}

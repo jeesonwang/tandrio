@@ -226,6 +226,7 @@ pub(crate) struct SessionActor {
     max_turns_exhausted: bool,
     task_turn_ids: HashMap<String, Option<String>>,
     active_turn_for_drop: Option<String>,
+    restore_persisted_permission_mode: bool,
 }
 
 impl SessionActor {
@@ -322,9 +323,15 @@ impl SessionActor {
             max_turns_exhausted: false,
             task_turn_ids: HashMap::new(),
             active_turn_for_drop: None,
+            restore_persisted_permission_mode: true,
         };
         actor.prime_initialize();
         actor
+    }
+
+    pub(crate) fn with_restore_persisted_permission_mode(mut self, restore: bool) -> Self {
+        self.restore_persisted_permission_mode = restore;
+        self
     }
 
     pub(crate) fn with_subagent_tree_config(
@@ -5497,6 +5504,7 @@ impl SessionActor {
         let stored = super::config_commit::StoredConfig {
             mode,
             compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+            effort_auto: self.turn_ctx.effort_auto.load(Ordering::Relaxed),
         };
         let mut result = self.save_config_state(stored).await.map(|()| {
             apply_permission_mode(self.turn_ctx.permission.as_ref(), mode);
@@ -5588,6 +5596,7 @@ impl SessionActor {
                     let stored = super::config_commit::StoredConfig {
                         mode,
                         compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                        effort_auto: self.turn_ctx.effort_auto.load(Ordering::Relaxed),
                     };
                     match self.save_config_state(stored).await {
                         Ok(()) => {
@@ -5619,6 +5628,7 @@ impl SessionActor {
                         let stored = super::config_commit::StoredConfig {
                             mode: self.committed_config().mode,
                             compact_threshold: percent,
+                            effort_auto: self.turn_ctx.effort_auto.load(Ordering::Relaxed),
                         };
                         match self.save_config_state(stored).await {
                             Ok(()) => {
@@ -5853,8 +5863,13 @@ impl SessionActor {
         publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
         self.turn_ctx.thinking_map = snapshot.thinking_map;
         self.turn_ctx.reasoning = snapshot.reasoning;
-        if !snapshot.reasoning {
-            self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
+        if !snapshot.reasoning && self.turn_ctx.effort_auto.swap(false, Ordering::Relaxed) {
+            let stored = super::config_commit::StoredConfig {
+                mode: self.committed_config().mode,
+                compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                effort_auto: false,
+            };
+            let _ = self.save_config_state(stored).await;
         }
         self.turn_ctx.accepts_images = accepts_images;
         self.store_thinking(thinking);
@@ -5913,6 +5928,7 @@ impl SessionActor {
             return false;
         }
         if changed {
+            self.sync_aux_live_slot();
             self.publish_live_config();
         }
         self.windows_announced = true;
@@ -5988,6 +6004,15 @@ impl SessionActor {
         let was_auto = self.turn_ctx.effort_auto.load(Ordering::Relaxed);
         if self.stored_thinking() == Some(level) {
             if was_auto {
+                let stored = super::config_commit::StoredConfig {
+                    mode: self.committed_config().mode,
+                    compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                    effort_auto: false,
+                };
+                if let Err(err) = self.save_config_state(stored).await {
+                    let _ = respond_to.send(Err(err));
+                    return;
+                }
                 self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
                 self.publish_effort_live();
             }
@@ -6002,6 +6027,14 @@ impl SessionActor {
         if self.append_config_route(saved).await.is_err() {
             let _ = respond_to.send(Err("route save failed".into()));
             return;
+        }
+        if was_auto {
+            let stored = super::config_commit::StoredConfig {
+                mode: self.committed_config().mode,
+                compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                effort_auto: false,
+            };
+            let _ = self.save_config_state(stored).await;
         }
         self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
         self.store_thinking(Some(level));
@@ -6025,6 +6058,15 @@ impl SessionActor {
         }
         if enabled && !self.turn_ctx.reasoning {
             let _ = respond_to.send(Err("does not support reasoning".into()));
+            return;
+        }
+        let stored = super::config_commit::StoredConfig {
+            mode: self.committed_config().mode,
+            compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+            effort_auto: enabled,
+        };
+        if let Err(err) = self.save_config_state(stored).await {
+            let _ = respond_to.send(Err(err));
             return;
         }
         self.turn_ctx.effort_auto.store(enabled, Ordering::Relaxed);
@@ -7186,7 +7228,15 @@ impl SessionActor {
                 Ok(bytes) => {
                     match serde_json::from_slice::<super::config_commit::StoredConfig>(&bytes) {
                         Ok(config) => {
-                            apply_permission_mode(self.turn_ctx.permission.as_ref(), config.mode);
+                            if self.restore_persisted_permission_mode {
+                                apply_permission_mode(
+                                    self.turn_ctx.permission.as_ref(),
+                                    config.mode,
+                                );
+                            }
+                            self.turn_ctx
+                                .effort_auto
+                                .store(config.effort_auto && self.turn_ctx.reasoning, Ordering::Relaxed);
                             self.turn_ctx
                                 .sampler
                                 .set_auto_compact_threshold_percent(config.compact_threshold);

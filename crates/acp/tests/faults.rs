@@ -84,7 +84,7 @@ async fn review_receipt_failure_does_not_claim_insert() {
     scheduler.release("closed");
     let recovered = reader.await.expect("reader");
     assert_eq!(
-        recovered.matches(body).count(),
+        recovered.lines().filter(|line| line.contains(body)).count(),
         1,
         "recovery must see the committed prompt once: {recovered}"
     );
@@ -98,7 +98,8 @@ async fn review_receipt_failure_does_not_claim_insert() {
     assert_eq!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .matches(body)
+            .lines()
+            .filter(|line| line.contains(body))
             .count(),
         1
     );

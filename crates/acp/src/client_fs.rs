@@ -275,6 +275,22 @@ impl ClientFileBackend {
         !matches!(self.workspace.namespace(), "native" | "local")
     }
 
+    fn resolve_local_verified(&self, logical: &Path) -> Result<String, ClientFileError> {
+        let resolved = tools::resolve_local_target(logical)
+            .map_err(|_| ClientFileError::Denied("client path identity could not be verified"))?;
+        // Preserve the logical workspace root alias (e.g. macOS `/var` vs `/private/var`)
+        // when the physical target stays inside that workspace root, so normal edits pass
+        // `evaluate_remote_fast_path` while symlinks into protected dirs or outside escape.
+        for root in self.workspace.roots() {
+            if let Ok(real_root) = tools::resolve_local_target(root) {
+                if let Ok(rel) = resolved.strip_prefix(&real_root) {
+                    return Ok(root.join(rel).display().to_string());
+                }
+            }
+        }
+        Ok(resolved.display().to_string())
+    }
+
     async fn verify_remote(
         &self,
         path: &PathIdentity,
@@ -452,7 +468,7 @@ impl FileBackend for ClientFileBackend {
             }
             proof.verified
         } else {
-            logical.display().to_string()
+            self.resolve_local_verified(&logical)?
         };
         Ok(PathIdentity {
             authority: self.authority(),
@@ -569,6 +585,17 @@ impl FileBackend for ClientFileBackend {
         // be retargeted while the editor request is outstanding, so replacing
         // the logical key with the physical one would permit a same-path retry.
         // Remote identities must never be derived from this machine's paths.
+        let expected_verified = if self.remote() {
+            None
+        } else {
+            let current = self.resolve_local_verified(&path.logical_path)?;
+            if current != path.verified {
+                return Err(BackendError::conflict(
+                    "client path identity changed before writing",
+                ));
+            }
+            Some(current)
+        };
         let physical_identity = if self.remote() {
             None
         } else {
@@ -669,6 +696,14 @@ impl FileBackend for ClientFileBackend {
             WritePrecondition::AtomicRevision(_) | WritePrecondition::None => {}
         }
         self.verify_remote(path, FileIntent::Write, op).await?;
+        if let Some(expected_verified) = &expected_verified {
+            let current_verified = self.resolve_local_verified(&path.logical_path)?;
+            if &current_verified != expected_verified {
+                return Err(BackendError::conflict(
+                    "client path identity changed before writing",
+                ));
+            }
+        }
         if let Some(expected) = &physical_identity {
             let current = tools::canonicalize_nearest_existing(&path.logical_path)
                 .map_err(|_| BackendError::denied("client path identity could not be verified"))?;

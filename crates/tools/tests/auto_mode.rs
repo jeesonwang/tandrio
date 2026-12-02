@@ -597,3 +597,81 @@ fn empty_remote_namespace_and_empty_edit_paths_fail_closed_as_unverifiable() {
         "empty remote requested path must escalate as UnverifiableTarget, got {empty_requested_remote:?}"
     );
 }
+
+#[test]
+fn auto_fast_path_blocks_case_variant_protected_roots_lowercase_makefiles_and_relative_remote_verified(
+) {
+    let remote_root = PathBuf::from("/remote/ws");
+    let remote_ws = WorkspaceIdentity::new(
+        "acp:ssh".to_string(),
+        remote_root.clone(),
+        vec![],
+    )
+    .expect("workspace");
+    let extra_skill = remote_root.join("custom_skills");
+
+    // Case-variant extra protected root in remote path must escalate (not fast-allow).
+    let remote_ci_skill = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "acp:ssh".to_string(),
+        logical_path: remote_root.join("CUSTOM_SKILLS/evil/SKILL.md"),
+        verified: "proof-ci-skill".to_string(),
+    };
+    let ci_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(remote_root.join("CUSTOM_SKILLS/evil/SKILL.md"))],
+        Some(VerifiedEditTarget::Remote(&remote_ci_skill)),
+        &remote_root,
+        Some(&remote_root),
+        None,
+        &[extra_skill],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(matches!(
+        ci_outcome,
+        FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+            rule: "protected_skill_root",
+            ..
+        })
+    ));
+
+    // Lowercase makefile and taskfile variants must be protected on all platforms.
+    for (file, expected_rule) in [
+        ("makefile", "Makefile"),
+        ("taskfile.yml", "Taskfile.yml"),
+        ("taskfile.yaml", "Taskfile.yaml"),
+    ] {
+        let target = PathBuf::from("/repo").join(file);
+        assert_eq!(
+            is_auto_protected_write_path(&target, None, &[]),
+            Some(expected_rule),
+            "expected protection for {file}"
+        );
+    }
+
+    // Relative `verified` containing traversal must escalate as UnverifiableTarget.
+    let rel_verified = PathIdentity {
+        authority: "acp".to_string(),
+        namespace: "acp:ssh".to_string(),
+        logical_path: remote_root.join("src/lib.rs"),
+        verified: "../../etc/passwd".to_string(),
+    };
+    let rel_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "edit_file",
+        &[ToolAccess::Edit(remote_root.join("src/lib.rs"))],
+        Some(VerifiedEditTarget::Remote(&rel_verified)),
+        &remote_root,
+        Some(&remote_root),
+        None,
+        &[],
+        Some(&remote_ws),
+        true,
+    );
+    assert!(matches!(
+        rel_outcome,
+        FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+    ));
+}

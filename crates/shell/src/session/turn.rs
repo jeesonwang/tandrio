@@ -666,15 +666,34 @@ async fn resolve_turn_thinking_override(
         if cancel.is_cancelled() {
             return Err(TurnOutcome::Cancelled);
         }
-        items.and_then(|snap| {
-            let client_store = chat::ClientContentStore::open(&ctx.chat.path()).ok();
-            snap.iter().rev().find_map(|item| match item {
-                ConversationItem::User(u) if u.prompt_index == Some(idx) => {
-                    crate::aux_model::extract_user_text_source_with_store(u, client_store.as_ref())
+        match items {
+            Some(snap) => {
+                let target_user = snap.iter().rev().find_map(|item| match item {
+                    ConversationItem::User(u) if u.prompt_index == Some(idx) => Some(u.clone()),
+                    _ => None,
+                });
+                match target_user {
+                    Some(u) if u.user_authored_text.is_none() && u.client_message.is_some() => {
+                        let chat_path = ctx.chat.path();
+                        let handle = tokio::task::spawn_blocking(move || {
+                            let client_store = chat::ClientContentStore::open(&chat_path).ok();
+                            crate::aux_model::extract_user_text_source_with_store(
+                                &u,
+                                client_store.as_ref(),
+                            )
+                        });
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(TurnOutcome::Cancelled),
+                            res = handle => res.ok().flatten(),
+                        }
+                    }
+                    Some(u) => crate::aux_model::extract_user_text_source_with_store(&u, None),
+                    None => None,
                 }
-                _ => None,
-            })
-        })
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -738,15 +757,37 @@ async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     let Ok(Some(title_ctx)) = ctx.chat.auto_title_context(40).await else {
         return;
     };
-    let Some(excerpt) = crate::aux_model::title::build_title_conversation_excerpt_for_session(
-        &title_ctx.dialog_items,
-        Some(&ctx.chat.path()),
-    ) else {
-        return;
-    };
     let meta_count = title_ctx.meta_count;
     let history_epoch = title_ctx.history_epoch;
-    drop(title_ctx);
+    let needs_blocking_store = title_ctx.dialog_items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::User(u) if u.user_authored_text.is_none() && u.client_message.is_some()
+        )
+    });
+    let excerpt = if needs_blocking_store {
+        let dialog_items = title_ctx.dialog_items;
+        let chat_path = ctx.chat.path();
+        tokio::task::spawn_blocking(move || {
+            crate::aux_model::title::build_title_conversation_excerpt_for_session(
+                &dialog_items,
+                Some(&chat_path),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        let ex = crate::aux_model::title::build_title_conversation_excerpt_for_session(
+            &title_ctx.dialog_items,
+            Some(&ctx.chat.path()),
+        );
+        drop(title_ctx);
+        ex
+    };
+    let Some(excerpt) = excerpt else {
+        return;
+    };
     let aux = Arc::clone(&ctx.aux_model);
     let chat = ctx.chat.clone();
     let cancel = CancellationToken::new();

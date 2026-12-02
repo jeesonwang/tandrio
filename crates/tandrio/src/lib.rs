@@ -82,7 +82,8 @@ pub fn session_wiring_from_app_config(
     provider_scope: ProviderScope,
 ) -> Result<SessionWiring, ConfigError> {
     let policy = session_policy_from_app_config(cfg, cwd)?;
-    Ok(session_wiring_with_policy(cfg, provider_scope, policy))
+    Ok(session_wiring_with_policy(cfg, provider_scope, policy)
+        .with_restore_persisted_permission_mode(false))
 }
 
 pub(crate) fn session_wiring_with_policy(

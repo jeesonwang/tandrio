@@ -451,6 +451,11 @@ impl MessagesAccumulator {
                     .saturating_add(t.arguments.len())
             })
             .sum();
+        let block_meta_bytes = self
+            .blocks
+            .len()
+            .saturating_mul(std::mem::size_of::<(u32, BlockKind)>())
+            .saturating_add(self.block_order.len().saturating_mul(std::mem::size_of::<u32>()));
         self.content
             .len()
             .saturating_add(self.provider_state_bytes)
@@ -458,6 +463,7 @@ impl MessagesAccumulator {
             .saturating_add(map_bytes(&self.thinking))
             .saturating_add(map_bytes(&self.signatures))
             .saturating_add(map_bytes(&self.redacted))
+            .saturating_add(block_meta_bytes)
             .saturating_add(tools_bytes)
     }
 }

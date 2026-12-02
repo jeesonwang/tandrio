@@ -88,7 +88,7 @@ pub async fn generate_session_title_from_excerpt(
     let options = AuxCallOptions {
         role: AuxModelRole::SessionTitle,
         temperature: Some(temperature),
-        thinking_level: Some(ThinkingLevel::Low),
+        thinking_level: Some(ThinkingLevel::Off),
         max_output_tokens: TITLE_MAX_OUTPUT_TOKENS,
         timeout,
     };
@@ -137,7 +137,12 @@ pub fn build_title_conversation_excerpt_for_session(
                     continue;
                 };
                 let without_reminders = strip_system_reminder_blocks(&raw);
-                let redacted = redact_sensitive_text(&without_reminders);
+                let without_attachments = if user.user_authored_text.is_none() {
+                    super::strip_attached_file_blocks(&without_reminders)
+                } else {
+                    without_reminders
+                };
+                let redacted = redact_sensitive_text(&without_attachments);
                 let trimmed = redacted.trim();
                 if !trimmed.is_empty() {
                     dialog.push((true, trimmed.to_string()));

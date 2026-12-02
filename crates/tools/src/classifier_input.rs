@@ -36,13 +36,17 @@ impl McpToolHints {
 }
 
 static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^-]*-----END [A-Z0-9 ]*PRIVATE KEY-----")
-        .expect("valid PEM regex")
+    Regex::new(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    )
+    .expect("valid PEM regex")
 });
 
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>`]*:[^\s/@"'<>`]*)@"#)
-        .expect("valid URL userinfo regex")
+    Regex::new(
+        r#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>`$(){};|&\\]*:[^\s/@"'<>`$(){};|&\\]*)@"#,
+    )
+    .expect("valid URL userinfo regex")
 });
 
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -141,10 +145,12 @@ pub fn redact_and_bound(raw: &str, max_chars: usize) -> ClassifierProjection {
 /// Redact sensitive content while preserving newlines/tabs for line-sensitive inputs like shell
 /// commands. Any other control character (bare `\r`, `\0`, ANSI escapes) replaces with `' '`
 /// and marks `truncated = true` so manual review is required.
+/// If a shell secret pattern contains substitution/newline syntax that would distort command
+/// semantics if redacted, the raw command text is kept and `truncated = true` is set.
 pub fn redact_and_bound_multiline(raw: &str, max_chars: usize) -> ClassifierProjection {
     let (cleaned, had_control) = strip_control_chars_multiline(raw);
-    let redacted = redact_sensitive_patterns(&cleaned);
-    bound_clean_text(redacted, max_chars, had_control)
+    let (redacted, unsafe_shell_redaction) = redact_sensitive_patterns_checked(&cleaned, true);
+    bound_clean_text(redacted, max_chars, had_control || unsafe_shell_redaction)
 }
 
 fn split_key_tokens(key: &str) -> Vec<String> {
@@ -284,7 +290,30 @@ pub fn redact_sensitive_text(raw: &str) -> String {
     redact_sensitive_patterns(&text)
 }
 
+/// Normalize `\r\n` to `\n`, preserve `\n`/`\t`, replace other control chars with `' '`, and
+/// redact credentials. Returns `(redacted, had_disallowed_control)`.
+pub fn redact_sensitive_text_multiline(raw: &str) -> (String, bool) {
+    let (cleaned, had_disallowed) = strip_control_chars_multiline(raw);
+    let (redacted, _) = redact_sensitive_patterns_checked(&cleaned, false);
+    (redacted, had_disallowed)
+}
+
+fn contains_shell_metachars_for_redaction(value: &str, allow_single_quoted_metachars: bool) -> bool {
+    if value.contains(['\n', '\r']) {
+        return true;
+    }
+    if allow_single_quoted_metachars {
+        return false;
+    }
+    value.contains(['$', '`', '\\'])
+}
+
 fn redact_sensitive_patterns(text: &str) -> String {
+    redact_sensitive_patterns_checked(text, false).0
+}
+
+fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, bool) {
+    let mut unsafe_shell_redaction = false;
     let text = PEM_PRIVATE_KEY_RE.replace_all(text, REDACTED);
     let text = URL_USERINFO_RE.replace_all(&text, format!("$1{REDACTED}@"));
     let text_snapshot = text.into_owned();
@@ -293,6 +322,12 @@ fn redact_sensitive_patterns(text: &str) -> String {
         let scheme = &caps[1];
         let token = &caps[2];
         if token == REDACTED {
+            return full.as_str().to_string();
+        }
+        if token.contains('$') && (shell_mode || token.starts_with('$')) {
+            if shell_mode {
+                unsafe_shell_redaction = true;
+            }
             return full.as_str().to_string();
         }
         if scheme.eq_ignore_ascii_case("bearer") {
@@ -325,12 +360,19 @@ fn redact_sensitive_patterns(text: &str) -> String {
         let prefix = caps.name("prefix").map_or("", |m| m.as_str());
         let key = &caps["key"];
         let val = &caps["val"];
+        let is_single_quoted = val.starts_with('\'') && val.ends_with('\'');
         let inner = val
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or(val);
         if inner != REDACTED && is_sensitive_assignment_key(key) {
+            if contains_shell_metachars_for_redaction(inner, is_single_quoted) {
+                if shell_mode {
+                    unsafe_shell_redaction = true;
+                }
+                return caps.get(0).expect("full match").as_str().to_string();
+            }
             format!("{prefix}{key}={REDACTED}")
         } else {
             caps.get(0).expect("full match").as_str().to_string()
@@ -349,21 +391,33 @@ fn redact_sensitive_patterns(text: &str) -> String {
             || val.eq_ignore_ascii_case("basic")
         {
             caps.get(0).expect("full match").as_str().to_string()
+        } else if val.contains('$') && (shell_mode || val.starts_with('$')) {
+            if shell_mode {
+                unsafe_shell_redaction = true;
+            }
+            caps.get(0).expect("full match").as_str().to_string()
         } else {
             format!("{prefix}{key}: {REDACTED}")
         }
     });
-    INLINE_JSON_SECRET_RE
+    let out = INLINE_JSON_SECRET_RE
         .replace_all(&text, |caps: &Captures| {
             let key = &caps["key"];
             let val = &caps["val"];
             if !val.is_empty() && val != REDACTED && is_sensitive_json_key(key) {
+                if contains_shell_metachars_for_redaction(val, false) {
+                    if shell_mode {
+                        unsafe_shell_redaction = true;
+                    }
+                    return caps.get(0).expect("full match").as_str().to_string();
+                }
                 format!("\"{key}\":\"{REDACTED}\"")
             } else {
                 caps.get(0).expect("full match").as_str().to_string()
             }
         })
-        .into_owned()
+        .into_owned();
+    (out, unsafe_shell_redaction)
 }
 
 fn mask_sensitive_field_value(val: &Value) -> Value {
@@ -376,28 +430,59 @@ fn mask_sensitive_field_value(val: &Value) -> Value {
     }
 }
 
-/// Recursively mask sensitive JSON fields regardless of value prefix and redact retained strings.
-pub fn mask_sensitive_json(value: &Value) -> Value {
+/// Recursively mask sensitive JSON fields and redact retained strings while preserving `\n`/`\t`.
+/// Returns `(masked_value, had_issue)` where `had_issue` is true if any string held disallowed
+/// control chars or object key cleaning caused a key collision / stripped control chars.
+pub fn mask_sensitive_json_preserving_newlines(value: &Value) -> (Value, bool) {
     match value {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Number(n) => Value::Number(n.clone()),
-        Value::String(s) => Value::String(redact_sensitive_text(s)),
-        Value::Array(items) => Value::Array(items.iter().map(mask_sensitive_json).collect()),
+        Value::Null => (Value::Null, false),
+        Value::Bool(b) => (Value::Bool(*b), false),
+        Value::Number(n) => (Value::Number(n.clone()), false),
+        Value::String(s) => {
+            let (redacted, had_disallowed) = redact_sensitive_text_multiline(s);
+            (Value::String(redacted), had_disallowed)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut had_issue = false;
+            for item in items {
+                let (masked, item_issue) = mask_sensitive_json_preserving_newlines(item);
+                had_issue |= item_issue;
+                out.push(masked);
+            }
+            (Value::Array(out), had_issue)
+        }
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
+            let mut had_issue = false;
             for (key, val) in map {
                 let clean_key = redact_sensitive_text(key);
+                if key.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+                    had_issue = true;
+                }
+                let final_key = if out.contains_key(&clean_key) {
+                    had_issue = true;
+                    unique_key(&out, &clean_key)
+                } else {
+                    clean_key
+                };
                 let masked_val = if is_sensitive_json_key(key) {
                     mask_sensitive_field_value(val)
                 } else {
-                    mask_sensitive_json(val)
+                    let (masked, val_issue) = mask_sensitive_json_preserving_newlines(val);
+                    had_issue |= val_issue;
+                    masked
                 };
-                out.insert(clean_key, masked_val);
+                out.insert(final_key, masked_val);
             }
-            Value::Object(out)
+            (Value::Object(out), had_issue)
         }
     }
+}
+
+/// Recursively mask sensitive JSON fields regardless of value prefix and redact retained strings.
+pub fn mask_sensitive_json(value: &Value) -> Value {
+    mask_sensitive_json_preserving_newlines(value).0
 }
 
 struct ProjectionBudget {
@@ -420,7 +505,14 @@ fn json_encoded_char_len(s: &str) -> usize {
 }
 
 fn fit_string(raw: &str, limit: usize, budget: &mut ProjectionBudget) -> String {
-    let cleaned = strip_control_chars(raw);
+    let (cleaned, had_disallowed) = strip_control_chars_multiline(raw);
+    if had_disallowed {
+        budget.truncated = true;
+    }
+    fit_clean_string(cleaned, limit, budget)
+}
+
+fn fit_clean_string(cleaned: String, limit: usize, budget: &mut ProjectionBudget) -> String {
     let encoded_len = json_encoded_char_len(&cleaned);
     if encoded_len.saturating_sub(2) <= limit {
         charge(budget, encoded_len);
@@ -450,7 +542,7 @@ fn string_limit(budget: &ProjectionBudget) -> usize {
 
 fn fit_name(name: &str, budget: &mut ProjectionBudget) -> String {
     let limit = budget.remaining.max(0).min(MAX_NAME_CHARS as isize) as usize;
-    fit_string(name, limit, budget)
+    fit_clean_string(strip_control_chars(name), limit, budget)
 }
 
 fn unique_key(out: &Map<String, Value>, wanted: &str) -> String {
@@ -547,7 +639,10 @@ fn project_mcp_arguments_with_budget(args: &Value, budget: &mut ProjectionBudget
     if !args.is_object() {
         return (Value::Object(Map::new()), !args.is_null());
     }
-    let masked = mask_sensitive_json(args);
+    let (masked, masked_issue) = mask_sensitive_json_preserving_newlines(args);
+    if masked_issue {
+        budget.truncated = true;
+    }
     let projected = project_value(&masked, 0, budget);
     (projected, budget.truncated)
 }

@@ -133,12 +133,9 @@ impl ContentNormalizer {
             content_ref: prepared.content_ref().clone(),
             history_epoch: 0,
         };
-        let mut client_submission =
-            ClientSubmission::new(prepared, meta).with_content_reservation(guard);
-        if user_authored_text != text {
-            client_submission =
-                client_submission.with_user_authored_text(user_authored_text.clone());
-        }
+        let client_submission = ClientSubmission::new(prepared, meta)
+            .with_content_reservation(guard)
+            .with_user_authored_text(user_authored_text.clone());
         Ok(PreparedPrompt {
             text,
             images,

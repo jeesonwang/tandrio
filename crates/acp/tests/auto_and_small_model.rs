@@ -769,3 +769,392 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         "safe remote write must NEVER invoke Layer 3 classifier"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_local_client_fs_symlink_escalates_and_plain_text_sets_user_authored_text_and_effort_auto_persists(
+) {
+    struct CaptureBackendFactory {
+        inner: ShellSessionFactory,
+        backend: Arc<Mutex<Option<Arc<dyn FileBackend>>>>,
+        workspace: Arc<Mutex<Option<protocol::WorkspaceIdentity>>>,
+    }
+
+    #[async_trait]
+    impl SessionFactory for CaptureBackendFactory {
+        async fn prepare(
+            &self,
+            start: &acp::SessionStart,
+            bindings: &acp::SessionBindings,
+        ) -> acp::AcpResult<()> {
+            self.inner.prepare(start, bindings).await
+        }
+
+        async fn create(
+            &self,
+            start: acp::SessionStart,
+            bindings: acp::SessionBindings,
+        ) -> acp::AcpResult<acp::RuntimeSession> {
+            *self.workspace.lock().unwrap() = Some(bindings.workspace.clone());
+            *self.backend.lock().unwrap() = Some(acp::select_file_backend(
+                bindings.fs_caps.clone(),
+                &bindings.workspace,
+                bindings.workspace_mcp.clone(),
+            )?);
+            self.inner.create(start, bindings).await
+        }
+
+        async fn catalog(
+            &self,
+            context: &acp::FactoryContext,
+        ) -> acp::AcpResult<Vec<RouteSnapshot>> {
+            self.inner.catalog(context).await
+        }
+    }
+
+    // 1. P0-3: Local ClientFileBackend resolves symlink target into `verified`
+    let home = tempfile::tempdir().unwrap();
+    let storage = SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let captured: Arc<Mutex<Option<Arc<dyn FileBackend>>>> = Arc::new(Mutex::new(None));
+    let captured_ws: Arc<Mutex<Option<protocol::WorkspaceIdentity>>> = Arc::new(Mutex::new(None));
+    let route = route_for("default", "main", "https://example.invalid/v1");
+    let inner = ShellSessionFactory::new(storage)
+        .with_route(route.clone())
+        .with_sampler_factory(|| {
+            let (handle, _rx) = sampler::scripted_handle(Vec::new());
+            handle
+        });
+    let factory = Arc::new(CaptureBackendFactory {
+        inner,
+        backend: Arc::clone(&captured),
+        workspace: Arc::clone(&captured_ws),
+    });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": true, "writeTextFile": true}}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let outside = tempfile::tempdir().unwrap();
+    let outside_target = outside.path().join("outside.txt");
+    std::fs::write(&outside_target, "secret").unwrap();
+    let link_in_ws = rig.cwd().join("escape_link.txt");
+    std::os::unix::fs::symlink(&outside_target, &link_in_ws).unwrap();
+    std::fs::create_dir_all(rig.cwd().join(".git")).unwrap();
+    std::fs::write(rig.cwd().join(".git/config"), "[core]\n").unwrap();
+    let protected_link = rig.cwd().join("innocent_link.txt");
+    std::os::unix::fs::symlink(rig.cwd().join(".git/config"), &protected_link).unwrap();
+    let safe_file = rig.cwd().join("safe.txt");
+    std::fs::write(&safe_file, "ok").unwrap();
+
+    let created = rig
+        .call("session/new", json!({"cwd": rig.cwd(), "mcpServers": []}))
+        .await;
+    assert!(created["result"]["sessionId"].is_string(), "{created}");
+    let backend = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured local ClientFileBackend");
+    assert_eq!(backend.authority(), "client");
+    let op = BackendOperationContext {
+        owner: protocol::ExecutionOwner {
+            session_id: "session-1".into(),
+            executor_id: None,
+            turn_id: None,
+        },
+        cancel: CancellationToken::new(),
+        phase: tools::ReadGuardPhase::Preview,
+    };
+    let workspace = captured_ws.lock().unwrap().clone();
+    let ws_root = workspace.as_ref().unwrap().roots()[0].clone();
+    let escaped_res = backend.resolve(&link_in_ws, FileIntent::Write, &op).await;
+    if let Ok(ref escaped_id) = escaped_res {
+        let escaped_outcome = tools::evaluate_workspace_edit_fast_path(
+            &tools::ToolOrigin::Builtin,
+            "write_file",
+            &[tools::ToolAccess::Edit(ws_root.join("escape_link.txt"))],
+            Some(tools::VerifiedEditTarget::Remote(escaped_id)),
+            &ws_root,
+            None,
+            None,
+            &[],
+            workspace.as_ref(),
+            true,
+        );
+        assert!(
+            matches!(
+                escaped_outcome,
+                tools::FastPathOutcome::Escalate(tools::FastPathEscalation::OutsideWorkspace { .. })
+            ),
+            "symlink escaping workspace must escalate out of Layer 1 fast-path: {escaped_outcome:?}"
+        );
+    }
+    let protected_identity = backend
+        .resolve(&ws_root.join("innocent_link.txt"), FileIntent::Write, &op)
+        .await
+        .expect("resolve protected symlink inside workspace");
+    let protected_outcome = tools::evaluate_workspace_edit_fast_path(
+        &tools::ToolOrigin::Builtin,
+        "write_file",
+        &[tools::ToolAccess::Edit(ws_root.join("innocent_link.txt"))],
+        Some(tools::VerifiedEditTarget::Remote(&protected_identity)),
+        &ws_root,
+        None,
+        None,
+        &[],
+        workspace.as_ref(),
+        true,
+    );
+    assert!(
+        matches!(
+            protected_outcome,
+            tools::FastPathOutcome::Escalate(tools::FastPathEscalation::ProtectedPath {
+                rule: ".git",
+                ..
+            })
+        ),
+        "symlink to .git/config inside workspace must escalate out of Layer 1 fast-path: {protected_outcome:?}"
+    );
+    let safe_identity = backend
+        .resolve(&ws_root.join("safe.txt"), FileIntent::Write, &op)
+        .await
+        .expect("resolve normal workspace file");
+    let safe_outcome = tools::evaluate_workspace_edit_fast_path(
+        &tools::ToolOrigin::Builtin,
+        "write_file",
+        &[tools::ToolAccess::Edit(ws_root.join("safe.txt"))],
+        Some(tools::VerifiedEditTarget::Remote(&safe_identity)),
+        &ws_root,
+        None,
+        None,
+        &[],
+        workspace.as_ref(),
+        true,
+    );
+    assert!(
+        matches!(safe_outcome, tools::FastPathOutcome::Allow),
+        "normal local client edit must still fast-allow: {safe_outcome:?}"
+    );
+
+    // 2. P1-5: Plain-text ACP prompt (no attachments) sets user_authored_text
+    let norm_dir = tempfile::tempdir().unwrap();
+    let store = ClientContentStore::open(&norm_dir.path().join("norm.jsonl")).unwrap();
+    let normalizer = ContentNormalizer::new(
+        ServerLimits::default(),
+        ContentBudget::new(1000, 1_000_000),
+        None,
+        "msg-plain".into(),
+    );
+    let plain_sub = normalizer
+        .prepare(
+            vec![WireContent::Unknown(
+                json!({"type": "text", "text": "plain acp message"}),
+            )],
+            &InputCapabilities::for_route(Some(&route)),
+            &store,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        plain_sub.user_authored_text.as_deref(),
+        Some("plain acp message"),
+        "plain ACP text prompt must populate user_authored_text"
+    );
+
+    // 3. P2-6: ACP /effort auto persists across session/load
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let set_effort = rig
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": &session_id, "configId": "effort", "value": "auto"}),
+        )
+        .await;
+    assert!(set_effort.get("result").is_some(), "{set_effort}");
+    let reloaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": &session_id, "cwd": rig.cwd(), "mcpServers": []}),
+        )
+        .await;
+    assert!(reloaded.get("result").is_some(), "{reloaded}");
+    let opt = reloaded["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "effort")
+        .unwrap();
+    assert_eq!(opt["currentValue"], "auto", "effort=auto must survive load");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_factory_forwards_access() {
+    use acp::{CatalogAccess, ConnectionAuth, CredentialSource, CredentialState};
+    use sampler::{SamplingAccess, SamplingAccessError};
+    use std::collections::BTreeMap;
+
+    struct MapSource(Mutex<BTreeMap<String, CredentialState>>);
+    impl CredentialSource for MapSource {
+        fn reload(&self, id: &str) -> Result<CredentialState, acp::AuthError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or(acp::AuthError::AuthRequired)
+        }
+    }
+
+    fn mk_cfg(provider: &str, model: &str) -> sampler::SamplerConfig {
+        sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("secret-key".into()),
+            model: model.into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: vec![],
+            query_params: vec![],
+            context_window: 64000,
+            context_window_overridden: true,
+            max_completion_tokens: 1024,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            generation: 0,
+            provider_scope: protocol::ProviderScope::new(ApiBackend::ChatCompletions, provider, model),
+        }
+    }
+
+    // P1-6: register_aux_scope before login, no provider-wide model escalation, survives logout/login
+    let mut map = BTreeMap::new();
+    map.insert(
+        "main".into(),
+        CredentialState::new("main", vec![mk_cfg("main", "main-model")]).unwrap(),
+    );
+    map.insert(
+        "alt".into(),
+        CredentialState::new(
+            "alt",
+            vec![mk_cfg("alt", "alt-small"), mk_cfg("alt", "alt-expensive")],
+        )
+        .unwrap(),
+    );
+    let auth = ConnectionAuth::new(
+        Arc::new(MapSource(Mutex::new(map))),
+        "main",
+        Arc::new(CatalogAccess::default()),
+    )
+    .unwrap();
+    // Register small model BEFORE login (no logged providers yet -> succeeds cleanly)
+    auth.register_aux_scope("alt", "alt-small").unwrap();
+    let alt_small = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
+    let alt_expensive =
+        protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-expensive");
+    assert!(matches!(
+        auth.begin_turn(&alt_small),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
+    let permit_small = auth
+        .begin_turn(&alt_small)
+        .expect("small-model aux scope must authorize once connection is logged in");
+    assert!(auth.is_current(&permit_small));
+    assert!(
+        matches!(
+            auth.begin_turn(&alt_expensive),
+            Err(SamplingAccessError::AuthRequired)
+        ),
+        "aux scope must NOT authorize other models on the small-model provider"
+    );
+    let gen_before = auth.generation();
+    // Failing begin_turn on unlogged provider ("missing") must NOT bump generation!
+    let missing = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "missing", "m");
+    assert!(matches!(
+        auth.begin_turn(&missing),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    assert_eq!(auth.generation(), gen_before);
+    assert!(auth.is_current(&permit_small));
+
+    // Logout + re-login preserves registered aux scope
+    auth.logout().unwrap();
+    assert!(!auth.is_current(&permit_small));
+    auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
+    assert!(auth.begin_turn(&alt_small).is_ok());
+
+    // P1-7: ShellSessionFactory with custom sampler_factory + disabled small model blocks small_model and propagates access/disabled
+    let small_mock = MockClassifierServer::spawn(Vec::<ScriptedHttpReply>::new()).await;
+    let main_route = route_for("main", "main-model", "https://example.invalid/v1");
+    let disabled_small = route_for("alt-disabled", "small-m", &small_mock.url);
+
+    let home = tempfile::tempdir().unwrap();
+    let storage = SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let factory = Arc::new(
+        ShellSessionFactory::new(storage)
+            .with_route(main_route)
+            .with_small_model(SmallModelRoute::Available(disabled_small))
+            .with_permission_mode(agent::PermissionMode::Auto)
+            .with_sampler_factory(move || {
+                let (handle, _rx) = sampler::scripted_handle(Vec::new());
+                handle
+            }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        Arc::clone(&factory) as Arc<dyn SessionFactory>,
+        home,
+    )
+    .await;
+    let mut p17_map = BTreeMap::new();
+    p17_map.insert(
+        "main".into(),
+        CredentialState::new("main", vec![mk_cfg("main", "main-model")]).unwrap(),
+    );
+    let p17_auth = rig
+        .gateway()
+        .install_auth(Arc::new(MapSource(Mutex::new(p17_map))), "main")
+        .unwrap();
+    factory.install_sampling_access(p17_auth.clone());
+    assert!(rig.initialize().await.get("result").is_some());
+    assert!(rig
+        .call(
+            "authenticate",
+            json!({"methodId": acp::CONFIGURED_CREDENTIALS}),
+        )
+        .await
+        .get("result")
+        .is_some());
+    assert!(rig
+        .call("providers/disable", json!({"providerId": "alt-disabled"}))
+        .await
+        .get("result")
+        .is_some());
+    let created = rig
+        .call("session/new", json!({"cwd": rig.cwd(), "mcpServers": []}))
+        .await;
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+    let cell = rig.gateway().lifecycle().session(&sid).unwrap();
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert!(
+        snap.unavailable_providers.contains("alt-disabled"),
+        "ShellSessionFactory must propagate disabled providers even when custom sampler_factory is set"
+    );
+}

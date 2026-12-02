@@ -530,6 +530,33 @@ impl ChildSessionFactory {
             &req.parent_items,
             req.parent_is_mid_turn,
         )?;
+        let needs_parent_client_backfill = initial_items.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::User(u) if u.client_message.is_some() && u.user_authored_text.is_none()
+            )
+        });
+        if needs_parent_client_backfill {
+            let parent_path = req.parent_session_path.clone();
+            initial_items = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = chat::ClientContentStore::open(&parent_path) {
+                    for item in &mut initial_items {
+                        if let ConversationItem::User(u) = item {
+                            if u.client_message.is_some() && u.user_authored_text.is_none() {
+                                let extracted = crate::aux_model::extract_user_text_source_with_store(
+                                    u,
+                                    Some(&store),
+                                );
+                                u.user_authored_text = Some(extracted.unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+                initial_items
+            })
+            .await
+            .map_err(|err| SubagentError::Runtime(format!("fork backfill failed: {err}")))?;
+        }
         let (inherited_reads, fork_identities) = if let Some(reads) = parent_reads {
             reads.inherited(&copied_rows, &mut initial_items, req.parent_is_mid_turn)
         } else {
@@ -889,6 +916,7 @@ impl ChildSessionFactory {
                 tandrio_home: self.tandrio_home.clone(),
                 protected_skill_roots: self.protected_skill_roots.clone(),
                 sampling_access: self.sampling_access.clone(),
+                disabled_providers: self.disabled_providers.clone(),
                 small_model: self.small_model.clone(),
                 aux_llm_client: self.aux_llm_client.clone(),
             },

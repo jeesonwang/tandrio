@@ -82,8 +82,12 @@ pub fn is_auto_protected_write_path(
     ];
 
     for candidate in candidates {
-        if let Some(rule) = match_protected_candidate(candidate, &tandrio_home_roots, &extra_roots)
-        {
+        if let Some(rule) = match_protected_candidate(
+            candidate,
+            &tandrio_home_roots,
+            &extra_roots,
+            cfg!(any(target_os = "macos", windows)),
+        ) {
             return Some(rule);
         }
     }
@@ -299,14 +303,19 @@ fn evaluate_remote_fast_path(
     let extra_roots =
         build_lexical_protected_roots(extra_protected_roots.iter().map(PathBuf::as_path));
 
+    let remote_protected_ignore_case = true;
     for (candidate, resolved) in [
         (requested, &logical_identity),
         (logical_requested.as_path(), &logical_identity),
         (identity.logical_path.as_path(), &logical_identity),
         (logical_identity.as_path(), &logical_identity),
     ] {
-        if let Some(rule) = match_protected_candidate(candidate, &tandrio_home_roots, &extra_roots)
-        {
+        if let Some(rule) = match_protected_candidate(
+            candidate,
+            &tandrio_home_roots,
+            &extra_roots,
+            remote_protected_ignore_case,
+        ) {
             return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
                 requested: requested.to_path_buf(),
                 resolved: resolved.clone(),
@@ -315,8 +324,12 @@ fn evaluate_remote_fast_path(
         }
     }
 
-    if let Some(rule) = match_protected_candidate(verified_path, &tandrio_home_roots, &extra_roots)
-    {
+    if let Some(rule) = match_protected_candidate(
+        verified_path,
+        &tandrio_home_roots,
+        &extra_roots,
+        remote_protected_ignore_case,
+    ) {
         let resolved = if verified_path.is_absolute() {
             normalize_lexically(verified_path)
         } else {
@@ -358,6 +371,16 @@ fn evaluate_remote_fast_path(
                 resolved: normalized_verified,
             });
         }
+    } else if verified_path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+        || identity.verified.contains('/')
+        || identity.verified.contains('\\')
+    {
+        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+            requested: requested.to_path_buf(),
+            reason: "remote verified target must not be a relative path".to_string(),
+        });
     }
 
     FastPathOutcome::Allow
@@ -408,7 +431,8 @@ fn parent_realpath_plus_leaf(path: &Path) -> Option<PathBuf> {
     Some(resolved_parent.join(leaf))
 }
 
-fn resolve_local_target(path: &Path) -> Result<PathBuf, String> {
+/// Resolve a local workspace path across symlink hops and dangling leaf symlinks.
+pub fn resolve_local_target(path: &Path) -> Result<PathBuf, String> {
     let mut current = if path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -480,27 +504,57 @@ fn step_dangling_symlink(path: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn path_starts_with_ci(path: &Path, root: &Path, ignore_case: bool) -> bool {
+    if !ignore_case {
+        return path.starts_with(root);
+    }
+    let mut path_comps = path.components();
+    for root_comp in root.components() {
+        let Some(path_comp) = path_comps.next() else {
+            return false;
+        };
+        let same = match (path_comp, root_comp) {
+            (Component::Normal(a), Component::Normal(b)) => match (a.to_str(), b.to_str()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => a == b,
+            },
+            (a, b) => a == b,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
 fn match_protected_candidate(
     candidate: &Path,
     tandrio_home_roots: &[PathBuf],
     extra_roots: &[PathBuf],
+    ignore_case: bool,
 ) -> Option<&'static str> {
     let normalized = normalize_lexically(candidate);
     for path in [candidate, normalized.as_path()] {
-        if tandrio_home_roots.iter().any(|root| path.starts_with(root)) {
+        if tandrio_home_roots
+            .iter()
+            .any(|root| path_starts_with_ci(path, root, ignore_case))
+        {
             return Some("$TANDRIO_HOME");
         }
-        if extra_roots.iter().any(|root| path.starts_with(root)) {
+        if extra_roots
+            .iter()
+            .any(|root| path_starts_with_ci(path, root, ignore_case))
+        {
             return Some("protected_skill_root");
         }
-        if let Some(rule) = match_path_patterns(path) {
+        if let Some(rule) = match_path_patterns(path, ignore_case) {
             return Some(rule);
         }
     }
     None
 }
 
-fn match_path_patterns(path: &Path) -> Option<&'static str> {
+fn match_path_patterns(path: &Path, ignore_case: bool) -> Option<&'static str> {
     let components: Vec<&str> = path
         .components()
         .filter_map(|comp| match comp {
@@ -510,63 +564,75 @@ fn match_path_patterns(path: &Path) -> Option<&'static str> {
         .collect();
 
     for component in &components {
-        if component_eq(component, ".git") {
+        if component_eq(component, ".git", ignore_case) {
             return Some(".git");
         }
-        if component_eq(component, ".husky") {
+        if component_eq(component, ".husky", ignore_case) {
             return Some(".husky");
         }
-        if component_eq(component, ".tandrio") {
+        if component_eq(component, ".tandrio", ignore_case) {
             return Some(".tandrio");
         }
     }
 
     for pair in components.windows(2) {
-        if component_eq(pair[0], ".github") && component_eq(pair[1], "workflows") {
+        if component_eq(pair[0], ".github", ignore_case)
+            && component_eq(pair[1], "workflows", ignore_case)
+        {
             return Some(".github/workflows");
         }
-        if component_eq(pair[0], ".agents") && component_eq(pair[1], "skills") {
+        if component_eq(pair[0], ".agents", ignore_case)
+            && component_eq(pair[1], "skills", ignore_case)
+        {
             return Some(".agents/skills");
         }
     }
 
     let file_name = path.file_name().and_then(|os| os.to_str())?;
-    if component_eq(file_name, "package.json") {
+    if component_eq(file_name, "package.json", ignore_case) {
         return Some("package.json");
     }
-    if component_eq(file_name, ".npmrc") {
+    if component_eq(file_name, ".npmrc", ignore_case) {
         return Some(".npmrc");
     }
-    if component_eq(file_name, "Makefile") {
+    if component_eq(file_name, "Makefile", ignore_case)
+        || component_eq(file_name, "makefile", ignore_case)
+    {
         return Some("Makefile");
     }
-    if component_eq(file_name, "GNUmakefile") {
+    if component_eq(file_name, "GNUmakefile", ignore_case) {
         return Some("GNUmakefile");
     }
-    if component_eq(file_name, "Justfile") || component_eq(file_name, "justfile") {
+    if component_eq(file_name, "Justfile", ignore_case)
+        || component_eq(file_name, "justfile", ignore_case)
+    {
         return Some("Justfile");
     }
-    if component_eq(file_name, ".justfile") {
+    if component_eq(file_name, ".justfile", ignore_case) {
         return Some(".justfile");
     }
-    if component_eq(file_name, "Taskfile.yml") {
+    if component_eq(file_name, "Taskfile.yml", ignore_case)
+        || component_eq(file_name, "taskfile.yml", ignore_case)
+    {
         return Some("Taskfile.yml");
     }
-    if component_eq(file_name, "Taskfile.yaml") {
+    if component_eq(file_name, "Taskfile.yaml", ignore_case)
+        || component_eq(file_name, "taskfile.yaml", ignore_case)
+    {
         return Some("Taskfile.yaml");
     }
-    if component_eq(file_name, "AGENTS.md") {
+    if component_eq(file_name, "AGENTS.md", ignore_case) {
         return Some("AGENTS.md");
     }
-    if component_eq(file_name, ".mcp.json") {
+    if component_eq(file_name, ".mcp.json", ignore_case) {
         return Some(".mcp.json");
     }
 
     None
 }
 
-fn component_eq(actual: &str, expected: &str) -> bool {
-    if cfg!(any(target_os = "macos", windows)) {
+fn component_eq(actual: &str, expected: &str, ignore_case: bool) -> bool {
+    if ignore_case {
         actual.eq_ignore_ascii_case(expected)
     } else {
         actual == expected

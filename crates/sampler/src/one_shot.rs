@@ -268,7 +268,7 @@ fn resolve_one_shot_output_budget(
 }
 
 const MAX_DIAGNOSTIC_ERROR_BODY_BYTES: usize = 64 * 1024;
-const AUTH_ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
+const ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
 
 #[allow(clippy::too_many_arguments)]
 async fn complete_once_inner_with_deadline(
@@ -388,6 +388,7 @@ async fn run_single_attempt(
     );
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
+    let mut parser_budget: Option<ContentReservation> = None;
     let mut retained_budget: Option<ContentReservation> = None;
     let mut charged_retained_bytes: usize = 0;
 
@@ -414,9 +415,12 @@ async fn run_single_attempt(
                 )));
             }
         };
+        let pending_parser_bytes = parser.buffered_bytes().saturating_add(bytes.len());
+        sync_parser_budget(budget.as_ref(), &mut parser_budget, pending_parser_bytes)?;
         let events = parser
             .push(&bytes)
             .map_err(|err| OneShotSamplingError::Sampling(redactor.error(map_sse_error(err))))?;
+        sync_parser_budget(budget.as_ref(), &mut parser_budget, parser.buffered_bytes())?;
         for ev in events {
             let _held = reserve_sse_copy(budget.as_ref(), ev.raw_data.len())?;
             session
@@ -433,6 +437,7 @@ async fn run_single_attempt(
             }
         }
     }
+    drop(parser_budget.take());
 
     if let Some(ev) = parser
         .finish()
@@ -517,27 +522,15 @@ async fn build_http_error(
     let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
     let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
     let should_retry = header_bool(response.headers(), "x-should-retry");
-    let is_auth_status = matches!(status, 401 | 403);
-    let body = if is_auth_status {
-        let auth_deadline = (tokio::time::Instant::now() + AUTH_ERROR_BODY_GRACE).min(deadline);
-        read_error_body_bounded(
-            response,
-            MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
-            auth_deadline,
-            cancel,
-            false,
-        )
-        .await?
-    } else {
-        read_error_body_bounded(
-            response,
-            MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
-            deadline,
-            cancel,
-            true,
-        )
-        .await?
-    };
+    let body_deadline = (tokio::time::Instant::now() + ERROR_BODY_GRACE).min(deadline);
+    let body = read_error_body_bounded(
+        response,
+        MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
+        body_deadline,
+        cancel,
+        false,
+    )
+    .await?;
     let normalized = normalize_provider_error(&body);
     let error_code = normalized.code;
     let hint_message = match normalized.message.as_deref() {
@@ -545,6 +538,14 @@ async fn build_http_error(
         _ => body.clone(),
     };
     let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
+    let diagnostic =
+        diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+    if matches!(status, 401 | 403) {
+        return Ok(SamplingError::Auth {
+            status,
+            message: diagnostic,
+        });
+    }
     let class = classify_with_retry_hint(
         status,
         &hint_message,
@@ -553,8 +554,6 @@ async fn build_http_error(
         retry_after.as_deref(),
         should_retry,
     );
-    let diagnostic =
-        diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
     let error = to_error(class, status, &diagnostic, error_code, should_retry);
     if context_overflow && !error.is_context_overflow_hint() {
         Ok(SamplingError::ContextOverflow(Box::new(error)))
@@ -598,6 +597,27 @@ fn charge_retained_session(
         }
     }
     *charged_bytes = now_retained_bytes;
+    Ok(())
+}
+
+fn sync_parser_budget(
+    budget: Option<&Arc<ContentBudget>>,
+    held: &mut Option<ContentReservation>,
+    target_bytes: usize,
+) -> Result<(), OneShotSamplingError> {
+    drop(held.take());
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    if target_bytes == 0 {
+        return Ok(());
+    }
+    let res = budget.try_reserve(1, target_bytes).map_err(|err| {
+        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
+            bytes: err.requested_bytes,
+        })
+    })?;
+    *held = Some(res);
     Ok(())
 }
 

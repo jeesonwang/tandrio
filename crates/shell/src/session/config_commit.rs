@@ -55,6 +55,8 @@ pub(crate) struct PendingConfig {
 pub(crate) struct StoredConfig {
     pub mode: PermissionMode,
     pub compact_threshold: u8,
+    #[serde(default)]
+    pub effort_auto: bool,
 }
 pub(crate) fn sidecar(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("config.json")

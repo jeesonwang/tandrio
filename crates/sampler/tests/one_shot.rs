@@ -918,3 +918,189 @@ async fn cumulative_sse_events_exceeding_content_budget_abort_stream() {
     }
     assert_eq!(budget.snapshot().bytes, 0);
 }
+
+#[tokio::test]
+async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_retry_headers() {
+    let client = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+
+    for (status_line, expected_status) in [
+        (
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4096\r\n\r\n{\"error\":",
+            500u16,
+        ),
+        (
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 4096\r\n\r\n{\"error\":",
+            400u16,
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4096\r\n\r\n{\"error\":",
+            429u16,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+            stream.write_all(status_line.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = (&mut hold_rx).await;
+        });
+        let scope = derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "small-model",
+            &format!("http://{addr}"),
+        )
+        .unwrap();
+        let cfg = SamplerConfig {
+            base_url: format!("http://{addr}"),
+            api_key: Some("isolated-secret-key".into()),
+            model: "small-model".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: vec![],
+            query_params: vec![],
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
+            auto_compact_threshold_percent: 80,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: true,
+            include_stream_options: false,
+            accepts_images: false,
+            generation: 1,
+            provider_scope: scope,
+        };
+        let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+        let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(80), &cancel)
+            .await
+            .unwrap_err();
+        let _ = hold_tx.send(());
+        let _ = server.await;
+        assert!(
+            matches!(
+                err,
+                OneShotSamplingError::Sampling(SamplingError::Api { status, .. })
+                if status == expected_status
+            ),
+            "stalled HTTP {expected_status} must return Api error, got {err:?}"
+        );
+    }
+
+    // 401/403 with x-should-retry: true and insufficient_quota must remain Auth.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("x-should-retry", "true")
+                .set_body_json(serde_json::json!({"error": {"message": "insufficient_quota", "code": "insufficient_quota"}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err = complete_once(&client, &cfg, &req, 64, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, OneShotSamplingError::Sampling(SamplingError::Auth { status: 401, .. })),
+        "401 with x-should-retry must stay SamplingError::Auth, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget() {
+    // 1. Unterminated non-SSE line buffer exceeding ContentBudget fails with BudgetExceeded.
+    let server = MockServer::start().await;
+    let oversized_line = "x".repeat(2048);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(oversized_line),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let source = Source::new(cfg.clone());
+    let budget = ContentBudget::new(32, 1024);
+    let sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        source,
+        Some(Arc::clone(&budget)),
+    );
+    let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let payload = RequestBuilder::adopt(req, Some(&budget)).unwrap().freeze();
+    let cancel = CancellationToken::new();
+    let err = sampler
+        .complete_once_with_permit(&permit, payload, 64, Duration::from_secs(5), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
+    ));
+    assert_eq!(budget.snapshot().bytes, 0);
+
+    // 2. Repeated Responses `response.output_item.added` with large IDs charge retained_bytes.
+    let resp_server = MockServer::start().await;
+    let mut sse = String::new();
+    let big_id = "id_".to_string() + &"a".repeat(240);
+    for idx in 0..8 {
+        sse.push_str(&format!(
+            "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{idx},\"item\":{{\"type\":\"reasoning\",\"id\":\"{big_id}_{idx}\"}}}}\n\n"
+        ));
+    }
+    sse.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&resp_server)
+        .await;
+    let resp_cfg = config_for(&resp_server, ApiBackend::Responses, AuthScheme::Bearer);
+    let resp_source = Source::new(resp_cfg.clone());
+    let resp_budget = ContentBudget::new(32, 1024);
+    let resp_sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        resp_source,
+        Some(Arc::clone(&resp_budget)),
+    );
+    let resp_permit = resp_sampler.begin_turn(&resp_cfg.provider_scope).unwrap();
+    let resp_req = request_for(resp_cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let resp_payload = RequestBuilder::adopt(resp_req, Some(&resp_budget))
+        .unwrap()
+        .freeze();
+    let resp_err = resp_sampler
+        .complete_once_with_permit(
+            &resp_permit,
+            resp_payload,
+            64,
+            Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        resp_err,
+        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
+    ));
+    assert_eq!(resp_budget.snapshot().bytes, 0);
+}

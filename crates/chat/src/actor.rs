@@ -2122,16 +2122,12 @@ fn collect_auto_title_context(
     max_messages: usize,
 ) -> Option<crate::AutoTitleContext> {
     let mut meta_count = 0usize;
-    let mut has_blocking_meta = false;
     for item in items.iter() {
-        if let ConversationItem::SessionMeta(meta) = item {
+        if matches!(item, ConversationItem::SessionMeta(_)) {
             meta_count += 1;
-            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                has_blocking_meta = true;
-            }
         }
     }
-    if has_blocking_meta || max_messages == 0 {
+    if meta_count > 0 || max_messages == 0 {
         return None;
     }
     let excluded = boundary.applicable_indexes(items, history_epoch);
@@ -2140,10 +2136,15 @@ fn collect_auto_title_context(
     for item in items.iter() {
         match item {
             ConversationItem::User(user) => {
-                skipping = user
-                    .prompt_index
-                    .is_some_and(|index| excluded.contains(&index));
-                if skipping || item.is_environment_context() {
+                if item.is_environment_context() {
+                    continue;
+                }
+                if !user.interjection {
+                    skipping = user
+                        .prompt_index
+                        .is_some_and(|index| excluded.contains(&index));
+                }
+                if skipping {
                     continue;
                 }
                 let content = if user.skill_invocation.is_some()
@@ -2216,17 +2217,11 @@ async fn push_auto_title_if_unset(
     if title.trim().is_empty() || history_epoch != expected_history_epoch {
         return Ok(false);
     }
-    let mut meta_count = 0usize;
-    let mut has_blocking_meta = false;
-    for item in items.iter() {
-        if let ConversationItem::SessionMeta(meta) = item {
-            meta_count += 1;
-            if meta.manual || meta.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                has_blocking_meta = true;
-            }
-        }
-    }
-    if meta_count != expected_meta_count || has_blocking_meta {
+    let meta_count = items
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .count();
+    if meta_count != expected_meta_count || meta_count > 0 {
         return Ok(false);
     }
     let prepared_item = items.prepare_item(

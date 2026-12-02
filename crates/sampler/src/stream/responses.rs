@@ -875,10 +875,39 @@ impl ResponsesAccumulator {
                     .map(|item| item.raw.byte_len())
                     .sum(),
             );
+        let streamed_items_bytes: usize = self
+            .streamed_items
+            .values()
+            .map(|item| {
+                std::mem::size_of::<StreamedItem>()
+                    .saturating_add(item.message_id.as_ref().map_or(0, String::len))
+                    .saturating_add(
+                        item.text_ranges
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Range<usize>>()),
+                    )
+                    .saturating_add(
+                        item.tool_slots
+                            .len()
+                            .saturating_mul(std::mem::size_of::<usize>()),
+                    )
+            })
+            .sum();
+        let reasoning_identity_bytes: usize = self
+            .reasoning_timings
+            .identities
+            .iter()
+            .map(|id| {
+                std::mem::size_of::<ReasoningIdentity>()
+                    .saturating_add(id.item_id.as_ref().map_or(0, String::len))
+            })
+            .sum();
         self.content
             .len()
             .saturating_add(self.reasoning.len())
             .saturating_add(tools_bytes)
+            .saturating_add(streamed_items_bytes)
+            .saturating_add(reasoning_identity_bytes)
             .saturating_add(self.provider_state_bytes.max(captured_raw_bytes))
     }
 }
