@@ -1537,7 +1537,7 @@ async fn create_if_absent_rejects_contradictory_missing_true_with_revision() {
     let backend = workspace_backend(transport.clone());
     let err = backend
         .write_text(
-            &workspace_identity("note.txt"),
+            &workspace_identity("create-if-absent-contradictory.txt"),
             "new body",
             WritePrecondition::CreateIfAbsent,
             &operation(CancellationToken::new()),
