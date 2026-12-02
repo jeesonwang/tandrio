@@ -165,6 +165,20 @@ impl RoleCatalog {
 pub const MAX_ROLE_MODEL_BYTES: usize = 256;
 pub const MAX_ROLE_DESCRIPTION_BYTES: usize = 512;
 
+pub(crate) fn is_unsafe_prompt_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 pub fn validate_role_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -202,7 +216,10 @@ pub fn validate_role_model(raw: &str) -> Result<Option<String>, String> {
             "role default_model exceeds {MAX_ROLE_MODEL_BYTES} bytes"
         ));
     }
-    if trimmed.chars().any(|ch| ch.is_control() || ch == '`') {
+    if trimmed
+        .chars()
+        .any(|ch| is_unsafe_prompt_control(ch) || ch == '`')
+    {
         return Err(
             "role default_model must be a single line without control characters or backticks"
                 .to_string(),
@@ -213,10 +230,16 @@ pub fn validate_role_model(raw: &str) -> Result<Option<String>, String> {
 
 pub fn sanitize_role_description(raw: &str) -> String {
     let joined = raw
-        .split(['\r', '\n'])
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
         .map(|part| {
             part.chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .map(|ch| {
+                    if is_unsafe_prompt_control(ch) {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
                 .collect::<String>()
         })
         .map(|part| part.trim().to_string())
@@ -265,7 +288,18 @@ impl RoleCatalog {
     }
 
     pub fn roles(&self) -> Vec<&AgentRole> {
-        self.roles.values().collect()
+        let mut out = Vec::with_capacity(self.roles.len());
+        for builtin in Self::BUILTIN_ROLE_NAMES {
+            if let Some(role) = self.roles.get(*builtin) {
+                out.push(role);
+            }
+        }
+        for (name, role) in &self.roles {
+            if !Self::is_builtin_role(name) {
+                out.push(role);
+            }
+        }
+        out
     }
 }
 
@@ -480,5 +514,33 @@ mod tests {
                 prompt_mode: None,
             })
             .is_err());
+
+        assert!(validate_role_model("gpt-5\u{2028}override").is_err());
+        assert!(validate_role_model("gpt-5\u{202E}evil").is_err());
+        let unicode_dirty = sanitize_role_description("hello\u{2028}world\u{202E}!");
+        assert!(!unicode_dirty.contains('\u{2028}'));
+        assert!(!unicode_dirty.contains('\u{202E}'));
+
+        catalog
+            .upsert_custom(AgentRole {
+                name: "a0_custom".into(),
+                description: "Custom early alpha".into(),
+                instructions: String::new(),
+                default_model: None,
+                default_reasoning_effort: None,
+                allowed_tools: None,
+                disallowed_tools: BTreeSet::new(),
+                can_delegate: false,
+                can_background_bash: true,
+                max_turns: None,
+                prompt_mode: None,
+            })
+            .unwrap();
+        let ordered: Vec<&str> = catalog
+            .roles()
+            .into_iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["default", "explorer", "worker", "a0_custom"]);
     }
 }

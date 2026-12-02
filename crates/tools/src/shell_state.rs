@@ -184,8 +184,9 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .ok()
+            .is_some_and(|c_path| unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 })
     }
     #[cfg(not(unix))]
     {
@@ -816,6 +817,12 @@ mod tests {
             abs_dir.into_os_string(),
         ])
         .unwrap();
-        assert_eq!(find_bash_in_path_dirs(&joined), Some(abs_bash));
+        assert_eq!(find_bash_in_path_dirs(&joined), Some(abs_bash.clone()));
+
+        let non_exec = dir.path().join("plain.sh");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+        assert!(is_executable_file(&abs_bash));
     }
 }

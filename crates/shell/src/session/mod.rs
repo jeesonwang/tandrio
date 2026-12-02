@@ -1059,6 +1059,10 @@ impl ExtensionOps {
             .clone()
     }
 
+    pub fn set_discovery_git_root(&self, git_root: Option<PathBuf>) {
+        self.inner.skill_roots.lock().expect("skill_roots").git_root = git_root;
+    }
+
     pub fn configure_skills(
         &self,
         config: SkillsConfig,
@@ -1184,12 +1188,23 @@ impl ExtensionOps {
         &self,
         cancel: &CancellationToken,
     ) -> Result<(u64, Arc<SkillCatalog>), String> {
+        self.scan_skills_strict_with_git_root(None, cancel).await
+    }
+
+    pub async fn scan_skills_strict_with_git_root(
+        &self,
+        git_root_override: Option<Option<PathBuf>>,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, Arc<SkillCatalog>), String> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         let scanned_epoch = self.skills_dirty_epoch();
         let config = self.skills_config();
-        let roots = self.discovery_roots();
+        let mut roots = self.discovery_roots();
+        if let Some(git_root) = git_root_override {
+            roots.git_root = git_root;
+        }
         let catalog = if let Some(source) = self.discovery_source() {
             let bound = CancelDiscovery {
                 inner: source,

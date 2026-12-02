@@ -237,7 +237,7 @@ pub fn is_ignored_with_is_dir(
             Err(_) => return false,
         },
         None => {
-            if path.is_absolute() {
+            if path.is_absolute() || path.has_root() {
                 return false;
             }
             path
@@ -724,6 +724,12 @@ unvisited/AGENTS.md\n\
         let target = root.join("only_dir");
         assert!(!is_ignored_with_is_dir(&gi, &target, Some(&root), false));
         assert!(is_ignored_with_is_dir(&gi, &target, Some(&root), true));
+        assert!(!is_ignored_with_is_dir(
+            &gi,
+            Path::new("/abs/foo"),
+            None,
+            false
+        ));
 
         let mut tracker = AgentsMdTracker::new();
         tracker.seed(Vec::new(), Some(root.clone()), vec![root], Some(gi));

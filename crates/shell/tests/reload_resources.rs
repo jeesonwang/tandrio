@@ -1856,3 +1856,98 @@ async fn reload_resources_discovers_parent_roles_after_git_init() {
     assert!(system_text(&handle).await.contains("parent_role"));
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_resources_discovers_parent_roles_and_skills_when_agents_md_disabled_after_git_init()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let parent_repo = root.join("mono_no_agents");
+    let sub_ws = parent_repo.join("apps/web");
+    fs::create_dir_all(&sub_ws).unwrap();
+    write(
+        &parent_repo.join(".tandrio/agents/parent_role_disabled.md"),
+        "---\ndescription: Parent role with agents_md disabled\n---\nParent role\n",
+    );
+    write(
+        &parent_repo.join(".tandrio/skills/parent-skill-disabled/SKILL.md"),
+        "---\nname: parent-skill-disabled\ndescription: Parent skill with agents_md disabled\n---\nSkill\n",
+    );
+
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let mut def = AgentDefinition::builtin();
+    def.agents_md = false;
+    let handle = AgentHost::new_session(
+        sub_ws,
+        def,
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_skill_roots(
+                Some(root.join("u-skills")),
+                None,
+                Some(root.join("c-skills")),
+            )
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    assert!(!system_text(&handle).await.contains("parent_role_disabled"));
+    assert!(!handle
+        .skills_status()
+        .iter()
+        .any(|s| s.name == "parent-skill-disabled"));
+
+    // Initialize `.git` mid-session: `/reload` must still refresh `git_root` for both roles and skills
+    // even when `agents_md_enabled == false`.
+    fs::create_dir_all(parent_repo.join(".git")).unwrap();
+    let report = reload_resources(&handle).await.unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    assert!(report.contains("skills (1)"), "{report}");
+    assert!(system_text(&handle).await.contains("parent_role_disabled"));
+    assert!(handle
+        .skills_status()
+        .iter()
+        .any(|s| s.name == "parent-skill-disabled"));
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_local_with_none_user_dir_never_falls_back_to_host_user_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws_isolated");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(&ws.join("AGENTS.md"), "WS-AGENTS-ISOLATED\n");
+
+    // Populate a fake `$TANDRIO_HOME/AGENTS.md` or user_dir via explicit root vs `None`.
+    // When `with_skill_roots(None, None, None)` is used, `reload_resources` must only reload `ws/AGENTS.md`
+    // and never inject an ambient host `AGENTS.md`.
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_skill_roots(None, None, None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    write(&ws.join("AGENTS.md"), "WS-AGENTS-ISOLATED-V2\n");
+    let report = reload_resources(&handle).await.unwrap();
+    assert!(
+        report.contains("AGENTS.md (1)"),
+        "expected only workspace AGENTS.md, got: {report}"
+    );
+    assert_eq!(
+        handle.tool_bridge().unwrap().initial_agents_md_paths(),
+        Some(HashSet::from([ws.join("AGENTS.md")]))
+    );
+    let _ = handle.shutdown().await;
+}

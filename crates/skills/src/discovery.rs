@@ -197,10 +197,45 @@ fn source_missing(error: &SkillSourceError) -> bool {
     error.is_not_found()
 }
 
+fn strip_lexical_prefix_str(
+    norm_path: &Path,
+    norm_root: &Path,
+    root_is_empty: bool,
+) -> Option<String> {
+    if root_is_empty {
+        return None;
+    }
+    if norm_root.as_os_str().is_empty() {
+        return (!norm_path.is_absolute()
+            && !matches!(
+                norm_path.components().next(),
+                Some(std::path::Component::ParentDir)
+            ))
+        .then(|| path_to_unix(norm_path));
+    }
+    if norm_path.is_absolute() != norm_root.is_absolute() {
+        return None;
+    }
+    norm_path.strip_prefix(norm_root).ok().map(path_to_unix)
+}
+
 fn lexical_under(root: &Path, path: &Path) -> bool {
-    let root = normalize_lexical(root);
-    let path = normalize_lexical(path);
-    path.starts_with(&root)
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_root = normalize_lexical(root);
+    let norm_path = normalize_lexical(path);
+    if norm_root.as_os_str().is_empty() {
+        return !norm_path.is_absolute()
+            && !matches!(
+                norm_path.components().next(),
+                Some(std::path::Component::ParentDir)
+            );
+    }
+    if norm_root.is_absolute() != norm_path.is_absolute() {
+        return false;
+    }
+    norm_path.starts_with(&norm_root)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -273,16 +308,20 @@ fn ingest_bytes(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.to_path_buf());
+            let norm_path = normalize_lexical(path);
+            let norm_trust = normalize_lexical(trust_root);
             info.model_base_directory =
                 format_skill_model_dir_with_mode(&info.base_directory, roots, true);
-            let relative = path
-                .strip_prefix(trust_root)
-                .map(path_to_unix)
-                .unwrap_or_else(|_| path_to_unix(path));
+            let relative = strip_lexical_prefix_str(
+                &norm_path,
+                &norm_trust,
+                trust_root.as_os_str().is_empty(),
+            )
+            .unwrap_or_else(|| path_to_unix(&norm_path));
             diagnostics.append(&mut parsed_diagnostics);
             candidates.push(Candidate {
                 info,
-                canonical: path.to_path_buf(),
+                canonical: norm_path,
                 relative,
                 priority: root.priority,
             });
@@ -403,7 +442,7 @@ pub fn format_skill_model_dir_with_mode(
         }
     }
     if let Some(home) = &roots.home {
-        if !home.as_os_str().is_empty() {
+        if !home.as_os_str().is_empty() && home.is_absolute() {
             if let Some(rel) = strip_relative_root(&norm, path, home, allow_canonicalize) {
                 return if rel.is_empty() {
                     "$HOME".to_string()
@@ -416,6 +455,67 @@ pub fn format_skill_model_dir_with_mode(
     norm.to_string_lossy().replace('\\', "/")
 }
 
+fn resolve_local_canonical_or_ancestor(raw_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(raw_path) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    let mut missing_depth = 0usize;
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {
+                if cur.as_os_str().is_empty() {
+                    if let Ok(canon) = fs::canonicalize(".") {
+                        cur = canon;
+                    } else {
+                        cur.push(".");
+                    }
+                }
+            }
+            std::path::Component::ParentDir => {
+                if missing_depth > 0 {
+                    cur.pop();
+                    missing_depth -= 1;
+                } else {
+                    if cur.as_os_str().is_empty() {
+                        if let Ok(canon) = fs::canonicalize(".") {
+                            cur = canon;
+                        }
+                    }
+                    cur.push("..");
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else {
+                        missing_depth = 1;
+                    }
+                }
+            }
+            std::path::Component::Normal(part) => {
+                if cur.as_os_str().is_empty() && !raw_path.is_absolute() {
+                    if let Ok(canon) = fs::canonicalize(".") {
+                        cur = canon;
+                    }
+                }
+                if missing_depth == 0 {
+                    let next = cur.join(part);
+                    if let Ok(canon) = fs::canonicalize(&next) {
+                        cur = canon;
+                    } else {
+                        cur = next;
+                        missing_depth = 1;
+                    }
+                } else {
+                    cur.push(part);
+                    missing_depth += 1;
+                }
+            }
+        }
+    }
+    cur
+}
+
 fn strip_relative_root(
     norm_path: &Path,
     raw_path: &Path,
@@ -423,48 +523,31 @@ fn strip_relative_root(
     allow_canonicalize: bool,
 ) -> Option<String> {
     let norm_root = normalize_lexical(root);
-    if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
-        return Some(path_to_unix(rel));
-    }
+    let root_is_empty = root.as_os_str().is_empty();
     if !allow_canonicalize {
-        return None;
+        return strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty);
+    }
+    let has_parent_dir = raw_path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir));
+    if !has_parent_dir {
+        if let Some(rel) = strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty) {
+            return Some(rel);
+        }
     }
     if let Ok(canon_root) = fs::canonicalize(root) {
-        if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
-            return Some(path_to_unix(rel));
+        if !has_parent_dir {
+            if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
+                return Some(path_to_unix(rel));
+            }
         }
-        let canon_or_ancestor = fs::canonicalize(raw_path)
-            .unwrap_or_else(|_| normalize_existing_or_ancestor(norm_path));
+        let canon_or_ancestor = resolve_local_canonical_or_ancestor(raw_path);
         if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
             return Some(path_to_unix(rel));
         }
+        return None;
     }
-    None
-}
-
-fn normalize_existing_or_ancestor(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut rest = Vec::new();
-    let mut cursor = path;
-    while let Some(name) = cursor.file_name() {
-        rest.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) => {
-                if let Ok(canon) = fs::canonicalize(parent) {
-                    let mut out = canon;
-                    for part in rest.iter().rev() {
-                        out.push(part);
-                    }
-                    return out;
-                }
-                cursor = parent;
-            }
-            None => break,
-        }
-    }
-    path.to_path_buf()
+    strip_lexical_prefix_str(norm_path, &norm_root, root_is_empty)
 }
 
 fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
@@ -928,6 +1011,32 @@ mod discovery_path_tests {
         );
         assert_eq!(
             strip_relative_root(&norm_missing, &link_missing, &real, false),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lexical_under_rejects_dot_root_abs_escapes_and_strip_relative_root_rejects_symlink_dotdot() {
+        assert!(!lexical_under(Path::new("."), Path::new("/etc/passwd")));
+        assert!(!lexical_under(
+            Path::new("."),
+            Path::new("../outside/SKILL.md")
+        ));
+        assert!(lexical_under(Path::new("."), Path::new("./sub/SKILL.md")));
+        assert!(!lexical_under(Path::new(""), Path::new("sub/SKILL.md")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let nested = tmp.path().join("outside/nested");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&nested, repo.join("link")).unwrap();
+
+        let escaping = repo.join("link").join("..").join("secret.txt");
+        let norm_escaping = normalize_lexical(&escaping);
+        assert_eq!(
+            strip_relative_root(&norm_escaping, &escaping, &repo, true),
             None
         );
     }

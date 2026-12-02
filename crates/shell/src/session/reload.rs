@@ -15,6 +15,7 @@ pub struct AgentsAndRolesCandidate {
     pub(crate) new_system: String,
     pub(crate) new_roles: RoleCatalog,
     pub(crate) new_seed: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    pub(crate) git_root: Option<PathBuf>,
     pub(crate) agents_rendered: String,
     pub(crate) agents_count: usize,
     pub(crate) roles_count: usize,
@@ -155,17 +156,34 @@ async fn scan_agents_for_reload(
         return Err("cancelled".into());
     }
     if !ctx.agents_md_enabled {
-        let is_git_repo = if spec.remote_workspace {
-            spec.workspace_git_root.is_some()
+        let git_root = if spec.remote_workspace || ctx.discovery_files.is_some() {
+            match (&ctx.discovery_files, &ctx.workspace) {
+                (Some(files), Some(ws)) => {
+                    crate::discovery_backend::try_workspace_git_root(
+                        Arc::clone(files),
+                        ws,
+                        &ctx.cwd,
+                        cancel.clone(),
+                    )
+                    .await?
+                }
+                _ => spec.workspace_git_root.clone(),
+            }
         } else {
-            tools::git_root(&ctx.cwd).is_some()
+            let cwd = ctx.cwd.clone();
+            let join = tokio::task::spawn_blocking(move || tools::git_root(&cwd));
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                res = join => res.map_err(|err| format!("git root scan task failed: {err}"))?,
+            }
         };
         return Ok(Some(AgentsSourceScan {
             rendered: String::new(),
             initial_paths: Vec::new(),
-            git_root: spec.workspace_git_root.clone(),
+            git_root: git_root.clone(),
             chain: Vec::new(),
-            is_git_repo,
+            is_git_repo: git_root.is_some(),
         }));
     }
     let roots = ctx.extensions.discovery_roots();
@@ -204,8 +222,8 @@ async fn scan_agents_for_reload(
     }
 
     let cwd = ctx.cwd.clone();
-    let user_dir = roots.user_dir.clone().or_else(agent::tandrio_user_dir);
-    let home = roots.home.clone().or_else(dirs::home_dir);
+    let user_dir = roots.user_dir.clone();
+    let home = roots.home.clone();
     let join = tokio::task::spawn_blocking(move || {
         agent::try_collect_startup_agents_md_with_roots(&cwd, user_dir.as_deref(), home.as_deref())
     });
@@ -236,9 +254,7 @@ async fn scan_roles_for_reload(
     }
     let mut catalog = RoleCatalog::builtin();
     let mut roots = ctx.extensions.discovery_roots();
-    if ctx.agents_md_enabled {
-        roots.git_root = agents_git_root.map(std::path::Path::to_path_buf);
-    }
+    roots.git_root = agents_git_root.map(std::path::Path::to_path_buf);
     let explicit_source: Option<Arc<dyn DiscoverySource>> =
         ctx.extensions.discovery_source().or_else(|| {
             ctx.discovery_files.as_ref().map(|files| {
@@ -350,6 +366,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
     );
     let agents_count = agents_scan.initial_paths.len();
     let roles_count = new_roles.roles().len();
+    let git_root_for_candidate = agents_scan.git_root.clone();
     let new_seed = ctx.agents_md_enabled.then_some((
         agents_scan.initial_paths,
         agents_scan.git_root,
@@ -359,6 +376,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
         new_system,
         new_roles,
         new_seed,
+        git_root: git_root_for_candidate,
         agents_rendered: agents_scan.rendered,
         agents_count,
         roles_count,
@@ -390,6 +408,8 @@ pub(crate) async fn commit_agents_and_roles(
         }
         changed
     };
+
+    ctx.extensions.set_discovery_git_root(candidate.git_root);
 
     if ctx.agents_md_enabled {
         if let Some((paths, git_root, chain)) = candidate.new_seed {

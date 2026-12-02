@@ -9,10 +9,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
     format_agents_md_discovery_reminder, grant_for_registered_mode_with_home,
-    history_summary_with_home, is_auto_allow, is_edit_tool, mcp_display_from_origin,
+    history_summary_with_home_and_mode, is_auto_allow, is_edit_tool, mcp_display_from_origin,
     mcp_header_summary, mcp_status_label, normalize_path, permission::approval_scope,
     permission_preview_for_checked_target, resolve_session_path, skill_header_summary,
-    skill_status_label, started_display_for_with_home, started_display_with_home,
+    skill_status_label, started_display_for_with_home_and_mode, started_display_with_home_and_mode,
     truncate_head_tail, ApprovedAccessSet, BackendOperationContext, EditOpKind, ExecutionOwner,
     FileIntent, FileOpLockReleaser, FileReadEvidence, FileReadPathMode, FileReadState,
     LoadSkillTool, McpResultPreview, PendingFileOpLock, PermissionDecision, PolicyEvaluation,
@@ -1901,17 +1901,23 @@ fn emit_prepared(
         None => (call.name.clone(), tools.get(&call.name), parsed_raw),
     };
     let session_home = ctx.extensions.discovery_roots().home;
+    let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
     let display = match (registered.as_ref(), parsed.as_ref()) {
-        (Some(registered), Some(args)) => started_display_for_with_home(
+        (Some(registered), Some(args)) => started_display_for_with_home_and_mode(
             &registered.origin,
             &ctx.cwd,
             session_home.as_deref(),
+            allow_canonicalize,
             &prepared_name,
             args,
         ),
-        (_, Some(args)) => {
-            started_display_with_home(&ctx.cwd, session_home.as_deref(), &prepared_name, args)
-        }
+        (_, Some(args)) => started_display_with_home_and_mode(
+            &ctx.cwd,
+            session_home.as_deref(),
+            allow_canonicalize,
+            &prepared_name,
+            args,
+        ),
         _ => None,
     };
     let summary = if let Some(ToolDisplayData::Mcp(mcp)) = &display {
@@ -1920,10 +1926,14 @@ fn emit_prepared(
         skill_header_summary(&skill.name, tools::SKILL_STATUS_LOADING)
     } else {
         match &parsed {
-            Some(args) => {
-                history_summary_with_home(&ctx.cwd, session_home.as_deref(), &prepared_name, args)
-                    .unwrap_or_else(|| prepared_name.clone())
-            }
+            Some(args) => history_summary_with_home_and_mode(
+                &ctx.cwd,
+                session_home.as_deref(),
+                allow_canonicalize,
+                &prepared_name,
+                args,
+            )
+            .unwrap_or_else(|| prepared_name.clone()),
             None => prepared_name.clone(),
         }
     };
@@ -3035,10 +3045,12 @@ async fn execute_prepared(
     };
     let approved = ApprovedAccessSet::for_call(&prepared.call.id, &name, &evaluated.ask_matches);
     let session_home = ctx.extensions.discovery_roots().home;
-    let started = started_display_for_with_home(
+    let allow_canonicalize = !super::compact::uses_remote_agents_paths(&ctx);
+    let started = started_display_for_with_home_and_mode(
         &prepared.origin,
         &ctx.cwd,
         session_home.as_deref(),
+        allow_canonicalize,
         &name,
         &prepared.args,
     );
@@ -3261,7 +3273,7 @@ async fn execute_prepared(
             mark_self_edit_dirty(&ctx, &prepared.accesses);
         }
         if ctx.agents_md_enabled {
-            let is_logical = logical_operation(&ctx, standalone);
+            let is_logical = super::compact::uses_remote_agents_paths(&ctx);
             executed.discovery_targets =
                 discovery_targets(&ctx, &name, &prepared.accesses, is_logical);
         }
@@ -9994,5 +10006,92 @@ pub(super) mod tests {
         pre_cancelled.cancel();
         super::persist_slots(vec![slot], &ctx, &pre_cancelled, false, false).await;
         assert_eq!(backend.read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn local_acp_client_files_override_keeps_local_agents_md_discovery_targets() {
+        struct ClientOverrideBackend;
+        #[async_trait]
+        impl tools::FileBackend for ClientOverrideBackend {
+            fn authority(&self) -> String {
+                "acp-client".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "local".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                Ok(tools::TextSnapshot::Missing)
+            }
+            async fn list_dir(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                Err(tools::BackendError::not_found("missing"))
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().to_path_buf();
+        let sub_file = ws_root.join("pkg/lib.rs");
+        let ws = protocol::WorkspaceIdentity::new("local".into(), ws_root.clone(), vec![]).unwrap();
+        let (mut ctx, _, _) = turn_ctx_with_backends(
+            ws_root.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(Arc::new(ClientOverrideBackend)),
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        ctx.workspace = Some(ws);
+        ctx.discovery_files = None;
+        ctx.agents_md_enabled = true;
+
+        let is_logical = super::super::compact::uses_remote_agents_paths(&ctx);
+        assert!(
+            !is_logical,
+            "local ACP with native discovery must use local mode"
+        );
+        let targets = super::discovery_targets(
+            &ctx,
+            "read_file",
+            &[tools::ToolAccess::Read(Some(sub_file))],
+            is_logical,
+        );
+        assert!(
+            matches!(targets.as_slice(), [super::DiscoveryTarget::Local(p)] if p.ends_with("pkg/lib.rs")),
+            "expected DiscoveryTarget::Local for local ACP FS override"
+        );
     }
 }

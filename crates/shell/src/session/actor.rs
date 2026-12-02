@@ -119,6 +119,7 @@ struct InFlightResourcesReload {
     operation_id: String,
     epoch: u64,
     cancel: CancellationToken,
+    cancelled_keep_queue: bool,
     respond_to: oneshot::Sender<Result<String, String>>,
     deferred_fork_snapshots: Vec<oneshot::Sender<Result<ForkSnapshot, String>>>,
 }
@@ -874,7 +875,7 @@ impl SessionActor {
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
-        self.cancel_resources_reload();
+        self.cancel_resources_reload(false);
     }
 
     async fn handle_insert_local(
@@ -3658,13 +3659,16 @@ impl SessionActor {
                 self.publish_queue_state();
                 self.cancel_extension_op();
                 self.cancel_skills_reload();
-                self.cancel_resources_reload();
+                self.cancel_resources_reload(false);
                 let _ = respond_to.send(self.finish_cancel_episode());
             } else {
+                if self.has_reload_in_flight() {
+                    self.release_selected = None;
+                }
                 self.publish_queue_state();
                 self.cancel_extension_op();
                 self.cancel_skills_reload();
-                self.cancel_resources_reload();
+                self.cancel_resources_reload(true);
                 let _ = respond_to.send(Vec::new());
             }
             return;
@@ -3711,12 +3715,12 @@ impl SessionActor {
         } else {
             self.cancel_extension_op();
             self.cancel_skills_reload();
-            self.cancel_resources_reload();
+            self.cancel_resources_reload(false);
             let _ = respond_to.send(Vec::new());
             return;
         }
         self.cancel_skills_reload();
-        self.cancel_resources_reload();
+        self.cancel_resources_reload(false);
     }
 
     fn cancel_running_preserve_compact(&mut self) {
@@ -3726,7 +3730,7 @@ impl SessionActor {
             self.turn_ctx.bridge.kill_foreground_bash();
         }
         self.cancel_skills_reload();
-        self.cancel_resources_reload();
+        self.cancel_resources_reload(false);
     }
 
     async fn handle_turn_finished(&mut self, prompt_id: String, outcome: TurnOutcome) -> bool {
@@ -4929,7 +4933,7 @@ impl SessionActor {
             if let Some(op) = self.skills_reload.take() {
                 let _ = op.respond_to.send(Err("cancelled".into()));
             }
-            self.cancel_resources_reload();
+            self.cancel_resources_reload(false);
             if let Some(op) = self.resources_reload.take() {
                 let _ = op.respond_to.send(Err("session shut down".into()));
                 for fork_tx in op.deferred_fork_snapshots {
@@ -6250,11 +6254,14 @@ impl SessionActor {
         local_prompt_id: Option<String>,
         respond_to: oneshot::Sender<Result<String, String>>,
     ) {
-        let foreign_local_hold =
-            self.local_hold.is_some() && self.local_hold.as_deref() != local_prompt_id.as_deref();
+        let local_hold_mismatch = match (self.local_hold.as_deref(), local_prompt_id.as_deref()) {
+            (Some(held), Some(req)) => held != req,
+            (None, None) => false,
+            _ => true,
+        };
         if self.running.is_some()
             || self.holding_release.is_some()
-            || foreign_local_hold
+            || local_hold_mismatch
             || self.waiting_user
             || !self.queued.is_empty()
             || self.exclusive_operation_active()
@@ -6264,9 +6271,29 @@ impl SessionActor {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
+        let local_cancel_parent = if local_prompt_id.is_some() {
+            match &self.local_finish {
+                Some(LocalFinish::Pending(local_cancel)) => {
+                    if local_cancel.is_cancelled() {
+                        let _ = respond_to.send(Err("cancelled".into()));
+                        return;
+                    }
+                    Some(local_cancel.clone())
+                }
+                Some(LocalFinish::Published) => {
+                    let _ = respond_to.send(Err("cancelled".into()));
+                    return;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let operation_id = uuid::Uuid::now_v7().to_string();
         let epoch = self.epoch;
-        let cancel = CancellationToken::new();
+        let cancel = local_cancel_parent
+            .map(|tok| tok.child_token())
+            .unwrap_or_else(CancellationToken::new);
         let ctx = self.turn_ctx.clone();
         let cmd_tx = self.cmd_tx.clone();
         let worker_id = operation_id.clone();
@@ -6274,7 +6301,15 @@ impl SessionActor {
         drop(tokio::spawn(async move {
             let agents_roles =
                 super::reload::scan_agents_and_roles_candidate(&ctx, true, &worker_cancel).await;
-            let skills = ctx.extensions.scan_skills_strict(&worker_cancel).await;
+            let skills_git_root = agents_roles
+                .as_ref()
+                .ok()
+                .and_then(|cand| cand.as_ref())
+                .map(|cand| cand.git_root.clone());
+            let skills = ctx
+                .extensions
+                .scan_skills_strict_with_git_root(skills_git_root, &worker_cancel)
+                .await;
             let _ = cmd_tx.send(SessionCommand::ReloadResourcesCompleted {
                 operation_id: worker_id,
                 epoch,
@@ -6286,13 +6321,15 @@ impl SessionActor {
             operation_id,
             epoch,
             cancel,
+            cancelled_keep_queue: false,
             respond_to,
             deferred_fork_snapshots: Vec::new(),
         });
     }
 
-    fn cancel_resources_reload(&mut self) {
+    fn cancel_resources_reload(&mut self, keep_queue: bool) {
         if let Some(op) = self.resources_reload.as_mut() {
+            op.cancelled_keep_queue = keep_queue;
             op.cancel.cancel();
         }
     }
@@ -6321,10 +6358,13 @@ impl SessionActor {
                 self.answer_fork_snapshot(fork_tx).await;
             }
             let _ = self.flush_idle_agent_inbox().await;
+            let start_next = self.release_selected.is_some()
+                || !op.cancelled_keep_queue
+                || self.turn_ctx.resume_queue_after_cancel;
             if self.client_insert_pending {
                 self.drain_pending_client_insert().await;
             } else {
-                self.maybe_start_next().await;
+                self.start_released_queue(start_next).await;
             }
             return;
         }
@@ -6386,7 +6426,7 @@ impl SessionActor {
         if self.client_insert_pending {
             self.drain_pending_client_insert().await;
         } else {
-            self.maybe_start_next().await;
+            self.start_released_queue(true).await;
         }
     }
 
@@ -6615,17 +6655,22 @@ impl SessionActor {
             };
             let rewound_skills =
                 if report.message == "rewound" && !reconciliation_cancel.is_cancelled() {
-                    if let Ok(Some(candidate)) = super::reload::scan_agents_and_roles_candidate(
-                        &ctx,
-                        true,
-                        &reconciliation_cancel,
-                    )
-                    .await
+                    let rewound_git_root = if let Ok(Some(candidate)) =
+                        super::reload::scan_agents_and_roles_candidate(
+                            &ctx,
+                            true,
+                            &reconciliation_cancel,
+                        )
+                        .await
                     {
+                        let git_root = candidate.git_root.clone();
                         let _ = super::reload::commit_agents_and_roles(&ctx, candidate).await;
-                    }
+                        Some(git_root)
+                    } else {
+                        None
+                    };
                     ctx.extensions
-                        .scan_skills_strict(&reconciliation_cancel)
+                        .scan_skills_strict_with_git_root(rewound_git_root, &reconciliation_cancel)
                         .await
                         .ok()
                 } else {
@@ -10625,8 +10670,106 @@ mod tests {
             rx4.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        actor.cancel_resources_reload();
+        actor.cancel_resources_reload(false);
         actor.local_hold = None;
+
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_resources_reload_guards_cancelled_or_stale_local_hold_and_keep_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("reload-cancel-queue.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+
+        // 1. Stale `local_prompt_id` when `local_hold` is already released (`None`) must reject.
+        let (tx_stale, rx_stale) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_stale);
+        assert_eq!(rx_stale.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+
+        // 2. Cancelled `LocalFinish::Pending` must return `cancelled` without admitting reload.
+        let local_cancel = CancellationToken::new();
+        local_cancel.cancel();
+        actor.local_hold = Some("p1".into());
+        actor.local_finish = Some(super::LocalFinish::Pending(local_cancel));
+        let (tx_pre_cancel, rx_pre_cancel) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_pre_cancel);
+        assert_eq!(rx_pre_cancel.await.unwrap().unwrap_err(), "cancelled");
+        assert!(!actor.has_reload_in_flight());
+
+        // 3. Active `local_cancel` child token propagates cancellation to in-flight reload.
+        let active_cancel = CancellationToken::new();
+        actor.local_finish = Some(super::LocalFinish::Pending(active_cancel.clone()));
+        let (tx_child, _rx_child) = oneshot::channel();
+        actor.run_resources_reload(Some("p1".into()), tx_child);
+        assert!(actor.has_reload_in_flight());
+        active_cancel.cancel();
+        assert!(
+            actor
+                .resources_reload
+                .as_ref()
+                .expect("in-flight reload")
+                .cancel
+                .is_cancelled(),
+            "cancelling local_cancel must cancel in-flight resources_reload"
+        );
+        actor.resources_reload = None;
+        actor.local_hold = None;
+        actor.local_finish = None;
+
+        // 4. `cancel_resources_reload(true)` (keep_queue) must not auto-start queued prompt
+        // when `resume_queue_after_cancel == false`.
+        actor.turn_ctx.resume_queue_after_cancel = false;
+        let (r_tx, r_rx) = oneshot::channel();
+        actor.run_resources_reload(None, r_tx);
+        let op_id = actor
+            .resources_reload
+            .as_ref()
+            .expect("in-flight reload")
+            .operation_id
+            .clone();
+        let (q_tx, mut q_rx) = oneshot::channel();
+        actor.queued.push_back(QueuedPrompt {
+            prompt_id: "q1".into(),
+            request: TurnRequest::Prompt {
+                text: "queued".into(),
+                image_spans: Vec::new(),
+            },
+            respond_to: q_tx,
+            inject_target: None,
+            lease_id: None,
+            client_submission: None,
+            accepted_to: None,
+            persisted_prompt_index: None,
+            local_only: false,
+            release_to_turn: false,
+        });
+        let epoch = actor.epoch;
+        actor.cancel_resources_reload(true);
+        actor
+            .apply_resources_reload_completed(
+                op_id,
+                epoch,
+                Err("cancelled".into()),
+                Err("cancelled".into()),
+            )
+            .await;
+        assert_eq!(r_rx.await.unwrap().unwrap_err(), "cancelled");
+        assert!(
+            actor.running.is_none(),
+            "keep_queue cancel must not start queued turn"
+        );
+        assert_eq!(actor.queued.len(), 1);
+        assert!(q_rx.try_recv().is_err());
 
         actor.shutdown_session().await;
     }

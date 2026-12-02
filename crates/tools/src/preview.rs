@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use crate::backends::{BackendErrorKind, TextSnapshot};
 use crate::implementations::edit_file::{cap_hunks, structured_edit, EditFileArgs};
-use crate::paths::{format_session_display_path, resolve_session_path};
+use crate::paths::{
+    format_session_display_path, format_session_display_path_lexical, resolve_session_path,
+};
 use crate::registry::RegisteredTool;
 use crate::tool::ToolContext;
 use crate::{
@@ -47,8 +49,14 @@ async fn permission_preview_checked(
             }),
         ),
         _ => (
-            history_summary_with_home(&ctx.cwd, ctx.home_dir.as_deref(), name, args)
-                .unwrap_or_default(),
+            history_summary_with_home_and_mode(
+                &ctx.cwd,
+                ctx.home_dir.as_deref(),
+                ctx.is_local_native_file_io(),
+                name,
+                args,
+            )
+            .unwrap_or_default(),
             None,
         ),
     };
@@ -111,8 +119,14 @@ pub async fn permission_preview_for_checked_target(
 pub async fn preview_summary(ctx: &ToolContext, name: &str, args: &Value) -> String {
     match name {
         "edit_file" => edit_file_summary(ctx, args).await,
-        _ => history_summary_with_home(&ctx.cwd, ctx.home_dir.as_deref(), name, args)
-            .unwrap_or_default(),
+        _ => history_summary_with_home_and_mode(
+            &ctx.cwd,
+            ctx.home_dir.as_deref(),
+            ctx.is_local_native_file_io(),
+            name,
+            args,
+        )
+        .unwrap_or_default(),
     }
 }
 
@@ -126,12 +140,35 @@ pub fn history_summary_with_home(
     name: &str,
     args: &Value,
 ) -> Option<String> {
-    if let Some(summary) = tool_argument_summary_with_home(cwd, session_home, name, args) {
+    history_summary_with_home_and_mode(cwd, session_home, true, name, args)
+}
+
+pub fn history_summary_with_home_and_mode(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
+    if let Some(summary) =
+        tool_argument_summary_with_home_and_mode(cwd, session_home, allow_canonicalize, name, args)
+    {
         return Some(summary);
     }
     match name {
-        "write_file" => Some(write_file_summary(cwd, session_home, args)),
-        "edit_file" => Some(path_argument_summary(cwd, session_home, args, "file_path")),
+        "write_file" => Some(write_file_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+        )),
+        "edit_file" => Some(path_argument_summary(
+            cwd,
+            session_home,
+            allow_canonicalize,
+            args,
+            "file_path",
+        )),
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
         "todo_write" => Some("todos".to_string()),
@@ -149,20 +186,32 @@ pub fn tool_argument_summary_with_home(
     name: &str,
     args: &Value,
 ) -> Option<String> {
+    tool_argument_summary_with_home_and_mode(cwd, session_home, true, name, args)
+}
+
+pub fn tool_argument_summary_with_home_and_mode(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &Value,
+) -> Option<String> {
     match name {
         "read_file" => Some(path_argument_summary(
             cwd,
             session_home,
+            allow_canonicalize,
             args,
             "target_file",
         )),
         "list_dir" => Some(path_argument_summary(
             cwd,
             session_home,
+            allow_canonicalize,
             args,
             "target_directory",
         )),
-        "grep" => Some(grep_summary(cwd, session_home, args)),
+        "grep" => Some(grep_summary(cwd, session_home, allow_canonicalize, args)),
         "load_skill" => Some(
             args.get("name")
                 .and_then(Value::as_str)
@@ -188,6 +237,7 @@ pub fn tool_argument_summary_with_home(
 fn path_argument_summary(
     cwd: &std::path::Path,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &Value,
     key: &str,
 ) -> String {
@@ -198,7 +248,11 @@ fn path_argument_summary(
                 String::new()
             } else {
                 let resolved = resolve_session_path(cwd, session_home, raw);
-                format_session_display_path(cwd, session_home, &resolved)
+                if allow_canonicalize {
+                    format_session_display_path(cwd, session_home, &resolved)
+                } else {
+                    format_session_display_path_lexical(cwd, session_home, &resolved)
+                }
             }
         })
         .unwrap_or_default()
@@ -207,6 +261,7 @@ fn path_argument_summary(
 fn grep_summary(
     cwd: &std::path::Path,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &Value,
 ) -> String {
     let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
@@ -230,7 +285,11 @@ fn grep_summary(
         .filter(|path| !path.is_empty())
     {
         let resolved = resolve_session_path(cwd, session_home, raw);
-        let path = format_session_display_path(cwd, session_home, &resolved);
+        let path = if allow_canonicalize {
+            format_session_display_path(cwd, session_home, &resolved)
+        } else {
+            format_session_display_path_lexical(cwd, session_home, &resolved)
+        };
         if path != "." {
             if !summary.is_empty() {
                 summary.push_str(" in ");
@@ -259,6 +318,7 @@ fn task_id_summary(args: &Value) -> String {
 fn write_file_summary(
     cwd: &std::path::Path,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &Value,
 ) -> String {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -266,7 +326,11 @@ fn write_file_summary(
         String::new()
     } else {
         let resolved = resolve_session_path(cwd, session_home, raw);
-        format_session_display_path(cwd, session_home, &resolved)
+        if allow_canonicalize {
+            format_session_display_path(cwd, session_home, &resolved)
+        } else {
+            format_session_display_path_lexical(cwd, session_home, &resolved)
+        }
     };
     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
     let n = content.lines().count();
@@ -366,7 +430,7 @@ async fn edit_file_edit(
     let path = approved_target
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| resolve_session_path(&ctx.cwd, ctx.home_dir.as_deref(), &file_path));
-    let display_path = format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &path);
+    let display_path = ctx.format_display_path(&path);
     if ctx
         .read_guard
         .as_ref()
@@ -555,5 +619,96 @@ mod permission_preview_tests {
         .await;
         assert!(preview.summary.contains("failed to read"));
         assert!(preview.display.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_permission_preview_uses_lexical_paths_without_host_symlink_collapse() {
+        struct RemoteMissingBackend;
+
+        #[async_trait::async_trait]
+        impl crate::FileBackend for RemoteMissingBackend {
+            fn authority(&self) -> String {
+                "remote-host".to_string()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: crate::FileIntent,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::PathIdentity> {
+                Ok(crate::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote-host".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn list_dir(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<crate::DirectoryEntry>> {
+                Err(crate::BackendError::not_found("missing"))
+            }
+            async fn read_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::TextSnapshot> {
+                Ok(crate::TextSnapshot::Missing)
+            }
+            async fn write_text(
+                &self,
+                _: &crate::PathIdentity,
+                _: &str,
+                _: crate::WritePrecondition,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<crate::WriteReceipt> {
+                Err(crate::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &crate::PathIdentity,
+                _: &crate::BackendOperationContext,
+            ) -> crate::BackendResult<Vec<u8>> {
+                Err(crate::BackendError::unsupported("bin"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let outside_alias = real.join("a.rs").to_string_lossy().into_owned();
+
+        let remote_ctx = ToolContext::new(link, tokio_util::sync::CancellationToken::new())
+            .with_files(std::sync::Arc::new(RemoteMissingBackend));
+        let edit_preview = permission_preview(
+            &remote_ctx,
+            "e1",
+            "edit_file",
+            &serde_json::json!({"file_path": outside_alias, "old_string": "a", "new_string": "b"}),
+        )
+        .await;
+        assert!(
+            edit_preview.summary.contains("/real/a.rs"),
+            "expected lexical path without host symlink collapse: {}",
+            edit_preview.summary
+        );
+
+        let write_preview = permission_preview(
+            &remote_ctx,
+            "w1",
+            "write_file",
+            &serde_json::json!({"path": outside_alias, "content": "hi"}),
+        )
+        .await;
+        assert!(
+            write_preview.summary.contains("/real/a.rs"),
+            "expected lexical path in write_file preview: {}",
+            write_preview.summary
+        );
     }
 }

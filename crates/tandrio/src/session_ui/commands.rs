@@ -691,15 +691,15 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
+                if self.reload_rx.is_some() {
+                    view.system("reload is already running", SystemKind::Error);
+                    return None;
+                }
                 if self
                     .ensure_fresh_skill_for_dirty(view, &name)
                     .await
                     .is_err()
                 {
-                    return None;
-                }
-                if self.reload_rx.is_some() {
-                    view.system("reload is already running", SystemKind::Error);
                     return None;
                 }
                 try_invoke_skill(
@@ -896,15 +896,15 @@ impl SessionRuntime {
         } = submission;
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
+                if self.reload_rx.is_some() {
+                    view.system("reload is already running", SystemKind::Error);
+                    return None;
+                }
                 if self
                     .ensure_fresh_skill_for_dirty(view, &name)
                     .await
                     .is_err()
                 {
-                    return None;
-                }
-                if self.reload_rx.is_some() {
-                    view.system("reload is already running", SystemKind::Error);
                     return None;
                 }
                 try_invoke_skill(

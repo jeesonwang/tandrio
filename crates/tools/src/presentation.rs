@@ -165,8 +165,20 @@ pub fn started_display_for_with_home(
     name: &str,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
-    mcp_display_from_origin(origin, args, None)
-        .or_else(|| started_display_with_home(cwd, session_home, name, args))
+    started_display_for_with_home_and_mode(origin, cwd, session_home, true, name, args)
+}
+
+pub fn started_display_for_with_home_and_mode(
+    origin: &ToolOrigin,
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<ToolDisplayData> {
+    mcp_display_from_origin(origin, args, None).or_else(|| {
+        started_display_with_home_and_mode(cwd, session_home, allow_canonicalize, name, args)
+    })
 }
 
 pub fn sanitize_restored_display(display: ToolDisplayData) -> ToolDisplayData {
@@ -393,7 +405,7 @@ pub enum ToolDisplayStatus {
 }
 
 pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDisplayData> {
-    started_display_inner(None, None, name, args)
+    started_display_inner(None, None, true, name, args)
 }
 
 pub fn started_display_with_home(
@@ -402,18 +414,33 @@ pub fn started_display_with_home(
     name: &str,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
-    started_display_inner(Some(cwd), session_home, name, args)
+    started_display_with_home_and_mode(cwd, session_home, true, name, args)
+}
+
+pub fn started_display_with_home_and_mode(
+    cwd: &std::path::Path,
+    session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
+    name: &str,
+    args: &serde_json::Value,
+) -> Option<ToolDisplayData> {
+    started_display_inner(Some(cwd), session_home, allow_canonicalize, name, args)
 }
 
 fn format_started_path(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     raw: &str,
 ) -> String {
     match cwd {
         Some(cwd) => {
             let resolved = crate::paths::resolve_session_path(cwd, session_home, raw);
-            crate::paths::format_session_display_path(cwd, session_home, &resolved)
+            if allow_canonicalize {
+                crate::paths::format_session_display_path(cwd, session_home, &resolved)
+            } else {
+                crate::paths::format_session_display_path_lexical(cwd, session_home, &resolved)
+            }
         }
         None => raw.to_string(),
     }
@@ -422,6 +449,7 @@ fn format_started_path(
 fn started_display_inner(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     name: &str,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
@@ -431,11 +459,11 @@ fn started_display_inner(
             task_id: None,
             terminal_id: None,
         })),
-        "read_file" => read_started(cwd, session_home, args),
-        "list_dir" => list_started(cwd, session_home, args),
-        "grep" => search_started(cwd, session_home, args),
-        "write_file" => write_started(cwd, session_home, args),
-        "edit_file" => edit_file_started(cwd, session_home, args),
+        "read_file" => read_started(cwd, session_home, allow_canonicalize, args),
+        "list_dir" => list_started(cwd, session_home, allow_canonicalize, args),
+        "grep" => search_started(cwd, session_home, allow_canonicalize, args),
+        "write_file" => write_started(cwd, session_home, allow_canonicalize, args),
+        "edit_file" => edit_file_started(cwd, session_home, allow_canonicalize, args),
         "get_task_output" | "kill_task" => task_started(name, args),
         "load_skill" => skill_started(args),
         _ => None,
@@ -463,11 +491,12 @@ fn skill_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
 fn read_started(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
     let raw = args.get("target_file")?.as_str()?;
     let path = clamp_display_text(
-        &format_started_path(cwd, session_home, raw),
+        &format_started_path(cwd, session_home, allow_canonicalize, raw),
         MAX_DISPLAY_BYTES,
     );
     let start_line = args
@@ -487,12 +516,13 @@ fn read_started(
 fn list_started(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
     let raw = args.get("target_directory")?.as_str()?;
     Some(ToolDisplayData::List(ListDisplay {
         root: clamp_display_text(
-            &format_started_path(cwd, session_home, raw),
+            &format_started_path(cwd, session_home, allow_canonicalize, raw),
             MAX_DISPLAY_BYTES,
         ),
         rows: Vec::new(),
@@ -504,13 +534,14 @@ fn list_started(
 fn search_started(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
     let pattern = clamp_display_text(args.get("pattern")?.as_str()?, MAX_DISPLAY_BYTES);
     let formatted_path = args
         .get("path")
         .and_then(serde_json::Value::as_str)
-        .map(|raw| format_started_path(cwd, session_home, raw));
+        .map(|raw| format_started_path(cwd, session_home, allow_canonicalize, raw));
     let scope = formatted_path
         .as_deref()
         .or_else(|| args.get("glob").and_then(serde_json::Value::as_str))
@@ -526,11 +557,12 @@ fn search_started(
 fn write_started(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
     let raw = args.get("path")?.as_str()?;
     let path = clamp_display_text(
-        &format_started_path(cwd, session_home, raw),
+        &format_started_path(cwd, session_home, allow_canonicalize, raw),
         MAX_DISPLAY_BYTES,
     );
     let preview = args
@@ -552,12 +584,13 @@ fn write_started(
 fn edit_file_started(
     cwd: Option<&std::path::Path>,
     session_home: Option<&std::path::Path>,
+    allow_canonicalize: bool,
     args: &serde_json::Value,
 ) -> Option<ToolDisplayData> {
     let raw = args.get("file_path")?.as_str()?;
     Some(ToolDisplayData::Edit(EditDisplay {
         path: clamp_display_text(
-            &format_started_path(cwd, session_home, raw),
+            &format_started_path(cwd, session_home, allow_canonicalize, raw),
             MAX_DISPLAY_BYTES,
         ),
         kind: EditKind::Update,
@@ -829,5 +862,35 @@ mod tests {
         assert!(!clean.body_preview.contains('\u{1b}'));
         assert!(clean.body_truncated);
         assert!(clean.body_preview.len() <= MAX_DISPLAY_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn started_display_with_mode_disables_host_symlink_collapse_for_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let target = real.join("a.rs").to_string_lossy().into_owned();
+        let args = serde_json::json!({"file_path": target, "old_string": "x", "new_string": "y"});
+
+        let Some(ToolDisplayData::Edit(remote_edit)) =
+            started_display_with_home_and_mode(&link, None, false, "edit_file", &args)
+        else {
+            panic!("expected edit display");
+        };
+        assert!(
+            remote_edit.path.ends_with("/real/a.rs"),
+            "remote started display must stay lexical: {}",
+            remote_edit.path
+        );
+
+        let Some(ToolDisplayData::Edit(local_edit)) =
+            started_display_with_home_and_mode(&link, None, true, "edit_file", &args)
+        else {
+            panic!("expected local edit display");
+        };
+        assert_eq!(local_edit.path, "a.rs");
     }
 }

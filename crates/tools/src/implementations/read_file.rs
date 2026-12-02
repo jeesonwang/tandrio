@@ -140,13 +140,13 @@ fn text_read_result(
     revision: Option<crate::TextRevision>,
 ) -> ToolRunResult {
     let lines: Vec<_> = text.lines().collect();
-    let total = lines.len() as i64;
+    let total = lines.len();
     let start = match args.offset {
         None | Some(0) | Some(1) => 0usize,
         Some(n) if n > 0 => (n as usize).saturating_sub(1),
         Some(n) => {
             let from_end = n.unsigned_abs() as usize;
-            total.saturating_sub(from_end as i64).max(0) as usize
+            total.saturating_sub(from_end)
         }
     };
     let limit = args.limit.unwrap_or(1000);
@@ -202,7 +202,7 @@ fn text_read_result(
     .with_display(ToolDisplayData::Read(ReadDisplay {
         path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
         start_line,
-        total_lines: total as usize,
+        total_lines: total,
         content,
         truncated,
     }))
@@ -1330,6 +1330,34 @@ mod tests {
         assert!(
             result.prompt_text.contains("/real/pic.png"),
             "expected lexical path without host symlink canonicalization, got: {}",
+            result.prompt_text
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_i64_min_offset_reads_from_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "first\nsecond\n").unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "a.txt".into(),
+                    offset: Some(i64::MIN),
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.summary);
+        assert!(
+            result.prompt_text.contains("1|first"),
+            "{}",
+            result.prompt_text
+        );
+        assert!(
+            result.prompt_text.contains("2|second"),
+            "{}",
             result.prompt_text
         );
     }

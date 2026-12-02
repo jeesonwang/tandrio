@@ -326,7 +326,13 @@ impl FileBackend for McpWorkspaceBackend {
                             }
                         })?;
                     match current.get("missing") {
-                        Some(Value::Bool(true)) => {}
+                        Some(Value::Bool(true)) => {
+                            if !current.get("revision").is_none_or(Value::is_null) {
+                                return Err(BackendError::io(
+                                    "workspace revision response contradicts missing flag",
+                                ));
+                            }
+                        }
                         None | Some(Value::Bool(false)) => {
                             return Err(BackendError::conflict(
                                 "file already exists; read it before overwriting",

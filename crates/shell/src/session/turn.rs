@@ -410,8 +410,13 @@ fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
     }
 }
 
-fn skill_error_outcome(err: SkillError, home_dir: Option<&Path>) -> (InvocationOutcome, String) {
-    let message = tools::scrub_home_dir_text(&err.to_string(), home_dir);
+fn skill_error_outcome_with_mode(
+    err: SkillError,
+    home_dir: Option<&Path>,
+    allow_canonicalize: bool,
+) -> (InvocationOutcome, String) {
+    let message =
+        tools::scrub_home_dir_text_with_mode(&err.to_string(), home_dir, allow_canonicalize);
     let outcome = match err {
         SkillError::InvocationDenied(_) | SkillError::Disabled(_) => InvocationOutcome::Denied,
         SkillError::Cancelled => InvocationOutcome::Cancelled,
@@ -544,7 +549,9 @@ async fn load_user_skill(
         Err(err) => {
             let cancelled = matches!(&err, SkillError::Cancelled);
             let home_dir = ctx.extensions.discovery_roots().home;
-            let (outcome, message) = skill_error_outcome(err, home_dir.as_deref());
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let (outcome, message) =
+                skill_error_outcome_with_mode(err, home_dir.as_deref(), allow_canonicalize);
             emit_skill_update(
                 ctx,
                 prompt_id,
@@ -601,7 +608,9 @@ async fn load_user_skill(
         Ok(Err(err)) => {
             let cancelled = matches!(&err, SkillError::Cancelled);
             let home_dir = ctx.extensions.discovery_roots().home;
-            let (outcome, message) = skill_error_outcome(err, home_dir.as_deref());
+            let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
+            let (outcome, message) =
+                skill_error_outcome_with_mode(err, home_dir.as_deref(), allow_canonicalize);
             emit_skill_update(
                 ctx,
                 prompt_id,
@@ -5142,7 +5151,7 @@ mod tests {
 
         let err =
             super::SkillError::Io("/Users/alice/.agents/skills/review/SKILL.md: denied".into());
-        let (_outcome, msg) = super::skill_error_outcome(err, Some(home));
+        let (_outcome, msg) = super::skill_error_outcome_with_mode(err, Some(home), true);
         assert!(!msg.contains("/Users/alice"), "{msg}");
         assert!(
             msg.contains("$HOME/.agents/skills/review/SKILL.md: denied"),

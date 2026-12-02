@@ -552,18 +552,39 @@ fn split_surface_tools(
 
 pub const MAX_AVAILABLE_ROLES_PROMPT_BYTES: usize = 8 * 1024;
 
-fn sanitize_prompt_inline_token(raw: &str, max_bytes: usize) -> String {
+fn escape_prompt_inline_bounded(raw: &str, max_bytes: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|ch| *ch != '`')
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| {
+            if crate::roles::is_unsafe_prompt_control(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect();
-    let trimmed = cleaned.trim().replace('<', "&lt;").replace('>', "&gt;");
-    if trimmed.len() <= max_bytes {
-        return trimmed;
+    let trimmed = cleaned.trim();
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
+    for ch in trimmed.chars() {
+        let piece_len = match ch {
+            '<' | '>' => 4,
+            _ => ch.len_utf8(),
+        };
+        if out.len().saturating_add(piece_len) > max_bytes {
+            break;
+        }
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
     }
-    let cut = tools::floor_char_boundary(&trimmed, max_bytes);
-    trimmed[..cut].trim_end().to_string()
+    out.trim_end().to_string()
+}
+
+fn sanitize_prompt_inline_token(raw: &str, max_bytes: usize) -> String {
+    escape_prompt_inline_bounded(raw, max_bytes)
 }
 
 fn render_capabilities_section(
@@ -571,11 +592,15 @@ fn render_capabilities_section(
     definition: &AgentDefinition,
     can_delegate: bool,
 ) -> String {
+    let safe_self_path =
+        sanitize_prompt_inline_token(&caps.self_path, crate::roles::MAX_ROLE_MODEL_BYTES);
+    let safe_role_name =
+        sanitize_prompt_inline_token(&caps.role_name, crate::roles::MAX_ROLE_MODEL_BYTES);
     let mut lines = vec![
         "# Agent Capabilities".to_string(),
         String::new(),
-        format!("- Agent path: `{}`", caps.self_path),
-        format!("- Role: `{}`", caps.role_name),
+        format!("- Agent path: `{safe_self_path}`"),
+        format!("- Role: `{safe_role_name}`"),
         format!(
             "- Can delegate subagents: {}",
             if can_delegate { "yes" } else { "no" }
@@ -590,10 +615,10 @@ fn render_capabilities_section(
             const OMITTED_RESERVE: usize = 96;
             let mut roles_bytes = 0usize;
             for (idx, role) in caps.available_roles.iter().enumerate() {
-                let single_line_desc = crate::roles::sanitize_role_description(&role.description)
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('`', "");
+                let single_line_desc = escape_prompt_inline_bounded(
+                    &crate::roles::sanitize_role_description(&role.description),
+                    crate::roles::MAX_ROLE_DESCRIPTION_BYTES,
+                );
                 let safe_name =
                     sanitize_prompt_inline_token(&role.name, crate::roles::MAX_ROLE_MODEL_BYTES);
                 let mut line = format!("  - `{safe_name}`: {single_line_desc}");
@@ -650,9 +675,10 @@ fn render_capabilities_section(
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
+                let safe_model_token =
+                    sanitize_prompt_inline_token(&model.token, crate::roles::MAX_ROLE_MODEL_BYTES);
                 lines.push(format!(
-                    "  - `{}` (reasoning efforts: {efforts})",
-                    model.token
+                    "  - `{safe_model_token}` (reasoning efforts: {efforts})"
                 ));
             }
         }
@@ -1025,6 +1051,53 @@ mod edit_prompt_tests {
             roles_block.len() <= MAX_AVAILABLE_ROLES_PROMPT_BYTES + 128,
             "roles block unexpectedly large: {} bytes",
             roles_block.len()
+        );
+
+        let token = sanitize_prompt_inline_token("<<<\u{2028}\u{202E}x", 6);
+        assert_eq!(token, "&lt;");
+
+        let mut catalog = crate::roles::RoleCatalog::builtin();
+        for i in 0..4 {
+            catalog
+                .upsert_custom(AgentRole {
+                    name: format!("a{i}_angle"),
+                    description: "<".repeat(512),
+                    instructions: String::new(),
+                    allowed_tools: None,
+                    disallowed_tools: BTreeSet::new(),
+                    default_model: None,
+                    default_reasoning_effort: None,
+                    can_delegate: false,
+                    can_background_bash: true,
+                    max_turns: None,
+                    prompt_mode: None,
+                })
+                .unwrap();
+        }
+        let ordered_roles: Vec<AgentRole> = catalog.roles().into_iter().cloned().collect();
+        let angle_caps = AgentCapabilities {
+            self_path: "root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            max_resident_subagents: 2,
+            registered_tools: BTreeSet::new(),
+            deferred_tools: BTreeSet::new(),
+            can_background_bash: false,
+            wait_bounds: WaitBounds::default(),
+            available_roles: ordered_roles,
+            available_models: vec![crate::roles::ModelOptionInfo {
+                token: "gpt`5`\u{202E}<x>".to_string(),
+                reasoning_efforts: Vec::new(),
+            }],
+        };
+        let rendered_angles =
+            render_capabilities_section(&angle_caps, &AgentDefinition::builtin(), true);
+        assert!(rendered_angles.contains("`default`:"), "{rendered_angles}");
+        assert!(rendered_angles.contains("`explorer`:"), "{rendered_angles}");
+        assert!(rendered_angles.contains("`worker`:"), "{rendered_angles}");
+        assert!(
+            rendered_angles.contains("`gpt5 &lt;x&gt;`"),
+            "{rendered_angles}"
         );
     }
 }
