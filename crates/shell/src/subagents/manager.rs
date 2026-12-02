@@ -45,7 +45,7 @@ use super::taint::{
 use super::tree::{
     agent_status_from_turn_outcome, task_line_from, AdmissionMode, CachedOpResult, ExecutionPermit,
     FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint, OpGuard, PathEntry,
-    PathReservationGuard, PendingInitialTurn, ResidencySlotGuard, ResidentRuntime,
+    PathReservationGuard, PendingInitialTurn, ResidencySlotGuard, ResidentRuntime, TeardownGuard,
     TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
 };
 use crate::session::rewind_state::RewindAdmission;
@@ -57,6 +57,7 @@ use crate::session::{
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_NOTICE_BYTES: usize = 8 * 1024;
 const CANCELLED_BODY: &str = "The turn was cancelled.";
+pub const DEFAULT_WAIT_COALESCE_MS: u64 = 1_500;
 
 #[cfg(test)]
 #[path = "manager_tests.rs"]
@@ -73,6 +74,7 @@ pub struct WaitTestHooks {
     /// `notify_one` when `wait` is about to park.
     pub parked: Option<Arc<Notify>>,
     pub on_timeout_before_recheck: Option<SpawnTestGate>,
+    pub coalesce_ms: Option<u64>,
 }
 fn utc_now() -> String {
     chrono::Utc::now()
@@ -504,7 +506,7 @@ struct AcceptedSpawnContext {
 /// down any provisional actor, delete staged disk artifacts, roll back provisional taint, and
 /// release reservations.
 pub struct PendingSpawnGuard {
-    fence_token: Option<TaskTrackerToken>,
+    fence_guard: Option<TeardownGuard>,
     shared: Weak<SharedTree>,
     op_guard: Option<OpGuard>,
     path_guard: Option<PathReservationGuard>,
@@ -535,7 +537,7 @@ impl PendingSpawnGuard {
         staged_slot: Arc<Mutex<Option<StagedChildArtifacts>>>,
     ) -> Self {
         Self {
-            fence_token: Some(fence_token),
+            fence_guard: Some(TeardownGuard::new(fence_token, "pending_spawn_guard")),
             shared: Arc::downgrade(shared),
             op_guard: Some(op_guard),
             path_guard: Some(path_guard),
@@ -597,7 +599,7 @@ impl PendingSpawnGuard {
 
     fn take_parts(&mut self) -> PendingSpawnCleanup {
         PendingSpawnCleanup {
-            fence_token: self.fence_token.take(),
+            fence_guard: self.fence_guard.take(),
             shared: self.shared.upgrade(),
             op_guard: self.op_guard.take(),
             path_guard: self.path_guard.take(),
@@ -626,7 +628,9 @@ impl PendingSpawnGuard {
 
     fn disarm(&mut self) {
         self.disarmed = true;
-        self.fence_token = None;
+        if let Some(guard) = self.fence_guard.take() {
+            guard.complete();
+        }
         self.exec_permit = None;
         self.accepted_ctx = None;
     }
@@ -659,7 +663,7 @@ impl Drop for PendingSpawnGuard {
 }
 
 struct PendingSpawnCleanup {
-    fence_token: Option<TaskTrackerToken>,
+    fence_guard: Option<TeardownGuard>,
     shared: Option<Arc<SharedTree>>,
     op_guard: Option<OpGuard>,
     path_guard: Option<PathReservationGuard>,
@@ -674,7 +678,7 @@ struct PendingSpawnCleanup {
 
 impl PendingSpawnCleanup {
     async fn run(mut self, err: SubagentError) {
-        let _token = self.fence_token.take();
+        let fence_guard = self.fence_guard.take();
         if let Some(ref shared) = self.shared {
             if let Some(ref sid) = self.inserted_node_sid {
                 shared
@@ -727,8 +731,13 @@ impl PendingSpawnCleanup {
                 .or_else(|| artifacts.as_ref().map(|a| a.session_id.clone()));
             if let Some(sid) = sid_to_remove {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.nodes_by_session.remove(&sid);
+                let removed = state.nodes_by_session.remove(&sid);
                 state.runtimes_by_session.remove(&sid);
+                if let Some(parent_sid) = removed.and_then(|node| node.parent_session_id) {
+                    if let Some(parent_node) = state.nodes_by_session.get(&parent_sid) {
+                        parent_node.activity_log.notify_wake();
+                    }
+                }
             }
         } else if let Some(ref artifacts) = artifacts {
             remove_staged_artifacts_sync(&artifacts.session_path, &artifacts.images_dir);
@@ -743,6 +752,9 @@ impl PendingSpawnCleanup {
         drop(self.path_guard.take());
         if let Some(op_guard) = self.op_guard.take() {
             op_guard.rollback(err);
+        }
+        if let Some(guard) = fence_guard {
+            guard.complete();
         }
     }
 }
@@ -2577,6 +2589,31 @@ impl AgentTreeManager {
             .runtimes_by_session
             .get(session_id)
             .and_then(|rt| rt.try_pin_residency())
+    }
+
+    /// Acquires an owned read lock on a resident child's `residency_gate` and re-verifies
+    /// `runtime_gen == captured_gen` after awaiting so stale evictions/reloads cannot pin a new runtime.
+    async fn pin_residency(
+        shared: &Arc<SharedTree>,
+        session_id: &str,
+    ) -> Option<(OwnedRwLockReadGuard<()>, u64)> {
+        let (captured_gen, gate) = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let rt = state.runtimes_by_session.get(session_id)?;
+            if rt.stopping {
+                return None;
+            }
+            (rt.runtime_gen, Arc::clone(&rt.residency_gate))
+        };
+        let pin = gate.read_owned().await;
+        let matches = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .runtimes_by_session
+                .get(session_id)
+                .is_some_and(|rt| rt.runtime_gen == captured_gen && !rt.stopping)
+        };
+        matches.then_some((pin, captured_gen))
     }
 
     #[cfg(test)]
@@ -4807,113 +4844,53 @@ impl AgentTreeManager {
         let parent_input = self.shared.root_ref.parent_input();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_ms);
 
+        enum WaitLoopOutcome {
+            Interrupted,
+            TimedOut,
+            Ready {
+                summary: String,
+                max_seq: u64,
+                activity_woke: bool,
+                hooks: WaitTestHooks,
+            },
+        }
+
+        let interrupted_result = || AgentWaitResult {
+            message: format_wait_message(
+                clamped,
+                effective_ms,
+                "Wait interrupted by new input.".to_string(),
+            ),
+            timed_out: false,
+        };
+
         loop {
-            // Subscribe to notifiers BEFORE checking pending input or NodeActivityLog!
-            let activity_notified = activity_notify.notified();
-            tokio::pin!(activity_notified);
-            activity_notified.as_mut().enable();
+            let outcome = {
+                // Subscribe to notifiers BEFORE checking pending input or NodeActivityLog!
+                let activity_notified = activity_notify.notified();
+                tokio::pin!(activity_notified);
+                activity_notified.as_mut().enable();
 
-            let parent_notified = parent_input.notify().notified();
-            tokio::pin!(parent_notified);
-            if is_root {
-                parent_notified.as_mut().enable();
-            }
-
-            let hooks = self
-                .shared
-                .wait_hooks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let Some(ref gate) = hooks.after_subscribe_before_recheck {
-                park_wait_gate(gate, cancel, &barrier_cancel).await?;
-            }
-
-            if is_root && parent_input.is_pending() {
-                return Ok(AgentWaitResult {
-                    message: format_wait_message(
-                        clamped,
-                        effective_ms,
-                        "Wait interrupted by new input.".to_string(),
-                    ),
-                    timed_out: false,
-                });
-            }
-
-            let claimed = claim_wait_activity(
-                &self.shared,
-                caller_session_id,
-                hooks.before_claim.as_ref(),
-                cancel,
-                &barrier_cancel,
-            )
-            .await?;
-            if !claimed.is_empty() {
-                let summary = format_activity_summary(&claimed);
-                return Ok(AgentWaitResult {
-                    message: format_wait_message(clamped, effective_ms, summary),
-                    timed_out: false,
-                });
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(AgentWaitResult {
-                    message: format_wait_message(
-                        clamped,
-                        effective_ms,
-                        format!("Timed out after {effective_ms} ms with no new agent activity."),
-                    ),
-                    timed_out: true,
-                });
-            }
-
-            if let Some(ref gate) = hooks.after_recheck_before_park {
-                park_wait_gate(gate, cancel, &barrier_cancel).await?;
-            }
-            if let Some(ref parked) = hooks.parked {
-                parked.notify_one();
-            }
-
-            let timeout_fut = async {
-                match hooks.timeout_fire {
-                    Some(ref fire) => fire.notified().await,
-                    None => tokio::time::sleep_until(deadline).await,
+                let parent_notified = parent_input.notify().notified();
+                tokio::pin!(parent_notified);
+                if is_root {
+                    parent_notified.as_mut().enable();
                 }
-            };
 
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
-                _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                _ = &mut parent_notified, if is_root => {
-                    if parent_input.is_pending() {
-                        return Ok(AgentWaitResult {
-                            message: format_wait_message(
-                                clamped,
-                                effective_ms,
-                                "Wait interrupted by new input.".to_string(),
-                            ),
-                            timed_out: false,
-                        });
-                    }
+                let hooks = self
+                    .shared
+                    .wait_hooks
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(ref gate) = hooks.after_subscribe_before_recheck {
+                    park_wait_gate(gate, cancel, &barrier_cancel).await?;
                 }
-                _ = &mut activity_notified => {}
-                _ = timeout_fut => {
-                    if let Some(ref gate) = hooks.on_timeout_before_recheck {
-                        park_wait_gate(gate, cancel, &barrier_cancel).await?;
-                    }
-                    if is_root && parent_input.is_pending() {
-                        return Ok(AgentWaitResult {
-                            message: format_wait_message(
-                                clamped,
-                                effective_ms,
-                                "Wait interrupted by new input.".to_string(),
-                            ),
-                            timed_out: false,
-                        });
-                    }
-                    let claimed = claim_wait_activity(
+
+                if is_root && parent_input.is_pending() {
+                    WaitLoopOutcome::Interrupted
+                } else {
+                    let peeked = peek_wait_activity(
                         &self.shared,
                         caller_session_id,
                         hooks.before_claim.as_ref(),
@@ -4921,13 +4898,87 @@ impl AgentTreeManager {
                         &barrier_cancel,
                     )
                     .await?;
-                    if !claimed.is_empty() {
-                        let summary = format_activity_summary(&claimed);
-                        return Ok(AgentWaitResult {
-                            message: format_wait_message(clamped, effective_ms, summary),
-                            timed_out: false,
-                        });
+                    if is_root && parent_input.is_pending() {
+                        WaitLoopOutcome::Interrupted
+                    } else if !peeked.is_empty() {
+                        WaitLoopOutcome::Ready {
+                            summary: format_activity_summary(&peeked),
+                            max_seq: peeked.last().map_or(0, |ev| ev.activity_seq),
+                            activity_woke: false,
+                            hooks,
+                        }
+                    } else if tokio::time::Instant::now() >= deadline {
+                        WaitLoopOutcome::TimedOut
+                    } else {
+                        if let Some(ref gate) = hooks.after_recheck_before_park {
+                            park_wait_gate(gate, cancel, &barrier_cancel).await?;
+                        }
+                        if let Some(ref parked) = hooks.parked {
+                            parked.notify_one();
+                        }
+
+                        let timeout_fut = async {
+                            match hooks.timeout_fire {
+                                Some(ref fire) => fire.notified().await,
+                                None => tokio::time::sleep_until(deadline).await,
+                            }
+                        };
+
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                            _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                            _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                            _ = &mut parent_notified, if is_root => {
+                                if parent_input.is_pending() {
+                                    WaitLoopOutcome::Interrupted
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ = &mut activity_notified => WaitLoopOutcome::Ready {
+                                summary: String::new(),
+                                max_seq: 0,
+                                activity_woke: true,
+                                hooks,
+                            },
+                            _ = timeout_fut => {
+                                if let Some(ref gate) = hooks.on_timeout_before_recheck {
+                                    park_wait_gate(gate, cancel, &barrier_cancel).await?;
+                                }
+                                if is_root && parent_input.is_pending() {
+                                    WaitLoopOutcome::Interrupted
+                                } else {
+                                    let peeked = peek_wait_activity(
+                                        &self.shared,
+                                        caller_session_id,
+                                        hooks.before_claim.as_ref(),
+                                        cancel,
+                                        &barrier_cancel,
+                                    )
+                                    .await?;
+                                    if is_root && parent_input.is_pending() {
+                                        WaitLoopOutcome::Interrupted
+                                    } else if !peeked.is_empty() {
+                                        WaitLoopOutcome::Ready {
+                                            summary: format_activity_summary(&peeked),
+                                            max_seq: peeked.last().map_or(0, |ev| ev.activity_seq),
+                                            activity_woke: false,
+                                            hooks,
+                                        }
+                                    } else {
+                                        WaitLoopOutcome::TimedOut
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+            };
+
+            match outcome {
+                WaitLoopOutcome::Interrupted => return Ok(interrupted_result()),
+                WaitLoopOutcome::TimedOut => {
                     return Ok(AgentWaitResult {
                         message: format_wait_message(
                             clamped,
@@ -4936,6 +4987,150 @@ impl AgentTreeManager {
                         ),
                         timed_out: true,
                     });
+                }
+                WaitLoopOutcome::Ready {
+                    summary,
+                    max_seq,
+                    activity_woke: false,
+                    ..
+                } => {
+                    // `activity_notified` and `parent_notified` are already dropped above.
+                    commit_wait_activity_up_to(&self.shared, caller_session_id, max_seq);
+                    return Ok(AgentWaitResult {
+                        message: format_wait_message(clamped, effective_ms, summary),
+                        timed_out: false,
+                    });
+                }
+                WaitLoopOutcome::Ready {
+                    activity_woke: true,
+                    hooks,
+                    ..
+                } => {
+                    let (should_coalesce, coalesce_ms) = {
+                        let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                        let node = state
+                            .nodes_by_session
+                            .get(caller_session_id)
+                            .ok_or(SubagentError::NotFound)?;
+                        let evs = node.activity_log.peek_unobserved();
+                        let all_direct_turn_results = !evs.is_empty()
+                            && evs.iter().all(|ev| {
+                                ev.kind == AgentMessageKind::TurnResult
+                                    && state.is_direct_child_path(caller_session_id, &ev.sender_path)
+                            });
+                        let has_running = state.has_running_direct_child(caller_session_id);
+                        (
+                            all_direct_turn_results
+                                && !(is_root && parent_input.is_pending())
+                                && has_running
+                                && tokio::time::Instant::now() < deadline,
+                            hooks.coalesce_ms.unwrap_or(DEFAULT_WAIT_COALESCE_MS),
+                        )
+                    };
+
+                    if should_coalesce {
+                        let coalesce_deadline = (tokio::time::Instant::now()
+                            + Duration::from_millis(coalesce_ms))
+                        .min(deadline);
+                        loop {
+                            let c_act = activity_notify.notified();
+                            tokio::pin!(c_act);
+                            c_act.as_mut().enable();
+
+                            let c_parent = parent_input.notify().notified();
+                            tokio::pin!(c_parent);
+                            if is_root {
+                                c_parent.as_mut().enable();
+                            }
+
+                            if is_root && parent_input.is_pending() {
+                                return Ok(interrupted_result());
+                            }
+
+                            let exit_coalesce = {
+                                let state =
+                                    self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                                let node = state
+                                    .nodes_by_session
+                                    .get(caller_session_id)
+                                    .ok_or(SubagentError::NotFound)?;
+                                let evs = node.activity_log.peek_unobserved();
+                                let non_direct_turn = evs.iter().any(|ev| {
+                                    ev.kind != AgentMessageKind::TurnResult
+                                        || !state.is_direct_child_path(
+                                            caller_session_id,
+                                            &ev.sender_path,
+                                        )
+                                });
+                                non_direct_turn
+                                    || !state.has_running_direct_child(caller_session_id)
+                                    || tokio::time::Instant::now() >= coalesce_deadline
+                            };
+                            if exit_coalesce {
+                                break;
+                            }
+
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                                _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                                _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                                _ = &mut c_parent, if is_root => {
+                                    if parent_input.is_pending() {
+                                        return Ok(interrupted_result());
+                                    }
+                                }
+                                _ = &mut c_act => {}
+                                _ = tokio::time::sleep_until(coalesce_deadline) => {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Photo-finish: check parent input, peek, construct summary, drop listeners, commit cursor.
+                    if is_root && parent_input.is_pending() {
+                        return Ok(interrupted_result());
+                    }
+                    let final_delivery = {
+                        let c_act = activity_notify.notified();
+                        tokio::pin!(c_act);
+                        c_act.as_mut().enable();
+                        let c_parent = parent_input.notify().notified();
+                        tokio::pin!(c_parent);
+                        if is_root {
+                            c_parent.as_mut().enable();
+                        }
+                        let peeked = peek_wait_activity(
+                            &self.shared,
+                            caller_session_id,
+                            hooks.before_claim.as_ref(),
+                            cancel,
+                            &barrier_cancel,
+                        )
+                        .await?;
+                        if is_root && parent_input.is_pending() {
+                            Err(interrupted_result())
+                        } else if peeked.is_empty() {
+                            Ok(None)
+                        } else {
+                            let summary = format_activity_summary(&peeked);
+                            let max_seq = peeked.last().map_or(0, |ev| ev.activity_seq);
+                            Ok(Some((summary, max_seq)))
+                        }
+                    };
+                    match final_delivery {
+                        Err(interrupted) => return Ok(interrupted),
+                        Ok(Some((summary, max_seq))) => {
+                            // `c_act` and `c_parent` are dropped before cursor advances!
+                            commit_wait_activity_up_to(&self.shared, caller_session_id, max_seq);
+                            return Ok(AgentWaitResult {
+                                message: format_wait_message(clamped, effective_ms, summary),
+                                timed_out: false,
+                            });
+                        }
+                        Ok(None) => continue,
+                    }
                 }
             }
         }
@@ -7126,13 +7321,20 @@ fn persist_shutdown_node(
                 state.unload_runtime(sid);
             }
         }
-        state.nodes_by_session.get_mut(sid).and_then(|node| {
+        let parent_sid = state.nodes_by_session.get_mut(sid).map(|node| {
             node.status = AgentStatus::Shutdown;
             node.resumable = false;
             node.inbox.clear_pending_followups();
             node.updated_at = utc_now();
-            node_to_record(node, resident).ok()
-        })
+            (node_to_record(node, resident).ok(), node.parent_session_id.clone())
+        });
+        if let Some((rec_opt, Some(psid))) = &parent_sid {
+            let _ = rec_opt;
+            if let Some(parent_node) = state.nodes_by_session.get(psid) {
+                parent_node.activity_log.notify_wake();
+            }
+        }
+        parent_sid.and_then(|(rec_opt, _)| rec_opt)
     };
     if let Some(rec) = rec {
         if let Err(err) = shared.store.write_record(&rec) {
@@ -7298,10 +7500,10 @@ async fn try_evict_one_resident(
         let (tx, rx) = oneshot::channel();
         let shared_task = Arc::clone(shared);
         let victim_sid_task = victim_sid.clone();
-        // Detached task holds fence_token + reload_guard + write_guard so caller cancellation
+        let fence_guard = TeardownGuard::new(fence_token, "eviction_cleanup");
+        // Detached task holds fence_guard + reload_guard + write_guard so caller cancellation
         // never leaves a half-stopped victim or allows replacement before shutdown confirms!
         tokio::spawn(async move {
-            let _token = fence_token;
             let _reload_guard = reload_guard;
             let _write_guard = write_guard;
 
@@ -7384,6 +7586,7 @@ async fn try_evict_one_resident(
                     let _ = tx.send(Err(SubagentError::Runtime(msg)));
                 }
             }
+            fence_guard.complete();
         });
 
         return tokio::select! {
@@ -7819,7 +8022,9 @@ async fn commit_accepted_spawn_parts(
             route_turn_terminal_shared(&shared_term, &sid, gen, &tid, st, body, false).await;
         });
     }
-    parts.fence_token = None;
+    if let Some(fence_guard) = parts.fence_guard.take() {
+        fence_guard.complete();
+    }
 
     Ok(result)
 }
@@ -8644,7 +8849,13 @@ fn purge_dead_child_runtime(shared: &Arc<SharedTree>, session_id: &str, expected
                             node.session_path.is_some() && !node.uninitialized_tombstone;
                     }
                     node.updated_at = utc_now();
-                    (true, node_to_record(node, false).ok(), true)
+                    let out = (true, node_to_record(node, false).ok(), true);
+                    if let Some(parent_sid) = node.parent_session_id.clone() {
+                        if let Some(parent_node) = state.nodes_by_session.get(&parent_sid) {
+                            parent_node.activity_log.notify_wake();
+                        }
+                    }
+                    out
                 } else {
                     (true, None, false)
                 }
@@ -8717,7 +8928,7 @@ fn mark_reload_failed(shared: &Arc<SharedTree>, session_id: &str, reload_err: Re
     emit_subagent_updated(shared, session_id);
 }
 
-async fn claim_wait_activity(
+async fn peek_wait_activity(
     shared: &Arc<SharedTree>,
     caller_session_id: &str,
     before_claim: Option<&SpawnTestGate>,
@@ -8737,11 +8948,18 @@ async fn claim_wait_activity(
     if let Some(gate) = before_claim {
         park_wait_gate(gate, cancel, barrier_cancel).await?;
     }
-    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(node) = state.nodes_by_session.get_mut(caller_session_id) else {
+    let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(node) = state.nodes_by_session.get(caller_session_id) else {
         return Err(SubagentError::NotFound);
     };
-    Ok(node.activity_log.claim_new())
+    Ok(node.activity_log.peek_unobserved())
+}
+
+fn commit_wait_activity_up_to(shared: &Arc<SharedTree>, caller_session_id: &str, max_seq: u64) {
+    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(node) = state.nodes_by_session.get_mut(caller_session_id) {
+        node.activity_log.commit_observed_up_to(max_seq);
+    }
 }
 
 fn commit_send_snapshot_and_emit(

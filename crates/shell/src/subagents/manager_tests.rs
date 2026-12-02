@@ -148,6 +148,20 @@ fn completed_text_response(text: &str) -> ScriptedResponse {
     }])
 }
 
+fn catalog_with_custom_worker() -> RoleCatalog {
+    let mut catalog = RoleCatalog::builtin();
+    catalog
+        .register(agent::AgentRole {
+            name: "worker".to_string(),
+            description: "Custom delegating test worker.".to_string(),
+            can_delegate: true,
+            can_background_bash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    catalog
+}
+
 impl TreeHarness {
     async fn new(
         max_resident: usize,
@@ -4796,7 +4810,7 @@ async fn build_three_level_tree_fixture(
             ("worker", vec![a_scripts, b_scripts]),
             ("default", vec![leaf1_scripts, leaf2_scripts]),
         ],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     let out_a = prompt_outcome(&f.root_handle, "boot-a", "spawn a").await;
@@ -5439,11 +5453,12 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
             ),
         ],
         |w, _| {
-            w.with_wait_bounds(WaitBounds {
-                min_ms: 50,
-                default_ms: 100,
-                max_ms: 5_000,
-            })
+            w.with_role_catalog(catalog_with_custom_worker())
+                .with_wait_bounds(WaitBounds {
+                    min_ms: 50,
+                    default_ms: 100,
+                    max_ms: 5_000,
+                })
         },
     )
     .await;
@@ -5644,7 +5659,8 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
             serde_json::json!({
                 "task_name": "gc",
                 "message": "exercise grandchild tools",
-                "agent_type": "default"
+                "agent_type": "default",
+                "fork_turns": "none"
             }),
         )]),
         completed_text_response("restricted-child-done"),
@@ -5684,7 +5700,8 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
                 serde_json::json!({
                     "task_name": "worker",
                     "message": "run restricted checks",
-                    "agent_type": "fg_delegator"
+                    "agent_type": "fg_delegator",
+                    "fork_turns": "none"
                 }),
             )]),
             completed_text_response("root-spawned-worker"),
@@ -5947,7 +5964,7 @@ async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_in
                 ],
             ),
         ],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
 
@@ -6242,6 +6259,7 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
         .with_file_op_lock(FileOpLock::new())
         .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
         .with_max_resident_subagents(3)
+        .with_role_catalog(catalog_with_custom_worker())
         .with_wait_bounds(custom_bounds)
         .with_task_log_limits(Some(256), Some(512))
         .with_child_sampler_factory(move |cfg| {
@@ -6455,7 +6473,7 @@ async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstop
                 vec![completed_text_response("after-clean-ok")],
             ],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
 
@@ -6750,7 +6768,7 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
             completed_text_response("spawned"),
         ],
         vec![("default", vec![vec![completed_text_response("c-ok")]])],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     assert_eq!(
@@ -6847,7 +6865,7 @@ async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission(
             "default",
             vec![vec![completed_text_response("child-after")]],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
 
@@ -6940,7 +6958,7 @@ async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_su
             completed_text_response("after-ok"),
         ],
         vec![("default", vec![vec![completed_text_response("child-ok")]])],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
 
@@ -8481,7 +8499,7 @@ async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_
             "default",
             vec![vec![completed_text_response("worker-result-1")]],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     let root_sid = f.root_handle.session_id();
@@ -8660,7 +8678,7 @@ async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime
                 vec![completed_text_response("dead-actor-reloaded-ok")],
             ],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     let root_sid = f.root_handle.session_id();
@@ -8827,7 +8845,7 @@ async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_r
                 vec![completed_text_response("w2-after-rewind-err")],
             ],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     let root_sid = f.root_handle.session_id();
@@ -9073,7 +9091,7 @@ async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stal
                 completed_text_response("worker-t2-after-barrier"),
             ]],
         )],
-        |w, _| w,
+        |w, _| w.with_role_catalog(catalog_with_custom_worker()),
     )
     .await;
     let root_sid = f.root_handle.session_id();
@@ -9384,7 +9402,7 @@ async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_ini
         4,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("lead-ok")])],
+        vec![("default", vec![completed_text_response("lead-ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9395,7 +9413,7 @@ async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_ini
             &h.root_id,
             "lead",
             "lead turn".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9463,7 +9481,7 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
         WaitBounds::default(),
         vec![],
         vec![(
-            "worker",
+            "default",
             vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
                 request_id: String::new(),
                 error: sampler::SamplingError::Transport {
@@ -9486,7 +9504,7 @@ async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
             &r_id,
             "early_err",
             "fail fast".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9549,7 +9567,7 @@ async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idemp
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("worker-ok")])],
+        vec![("default", vec![completed_text_response("worker-ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9567,7 +9585,7 @@ async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idemp
                 &r_id,
                 "accepted_drop",
                 "work".into(),
-                Some("worker"),
+                Some("default"),
                 Some(ForkTurns::None),
                 None,
                 None,
@@ -9589,7 +9607,7 @@ async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idemp
             let has_probe = {
                 let probes = h.child_probes.lock().unwrap();
                 probes
-                    .get("worker")
+                    .get("default")
                     .is_some_and(|v| !v.is_empty() && !v[0].captured_requests().is_empty())
             };
             if has_probe {
@@ -9612,7 +9630,7 @@ async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idemp
             &h.root_id,
             "accepted_drop",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9644,7 +9662,7 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![ScriptedResponse::HangUntilCancel])],
+        vec![("default", vec![ScriptedResponse::HangUntilCancel])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9655,7 +9673,7 @@ async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
             &h.root_id,
             "worker",
             "hang".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9760,7 +9778,7 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
         WaitBounds::default(),
         vec![],
         vec![(
-            "worker",
+            "default",
             vec![vec![
                 ScriptedResponse::Events(vec![
                     SamplingEvent::TextDelta {
@@ -9799,7 +9817,7 @@ async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
             &h.root_id,
             "worker",
             "turn 1".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9876,7 +9894,7 @@ async fn undelivered_result_reason_persists_across_boot_load() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("done")])],
+        vec![("default", vec![completed_text_response("done")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9887,7 +9905,7 @@ async fn undelivered_result_reason_persists_across_boot_load() {
             &h.root_id,
             "worker",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9923,7 +9941,7 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("early-ok")])],
+        vec![("default", vec![completed_text_response("early-ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -9938,7 +9956,7 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
             &root_id,
             "early",
             "finish fast".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -9985,7 +10003,7 @@ async fn uncommitted_pending_init_caller_cannot_spawn_grandchild() {
         4,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("ok")])],
+        vec![("default", vec![completed_text_response("ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -10001,7 +10019,7 @@ async fn uncommitted_pending_init_caller_cannot_spawn_grandchild() {
             &root_id,
             "parent",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10068,7 +10086,7 @@ async fn send_note_inner_does_not_leak_in_flight_delivery_count_when_live_handle
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("done")])],
+        vec![("default", vec![completed_text_response("done")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -10078,7 +10096,7 @@ async fn send_note_inner_does_not_leak_in_flight_delivery_count_when_live_handle
             &h.root_id,
             "w",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10326,7 +10344,7 @@ async fn concurrent_non_permanent_shutdown_descendants_do_not_deadlock() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("ok")])],
+        vec![("default", vec![completed_text_response("ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -10336,7 +10354,7 @@ async fn concurrent_non_permanent_shutdown_descendants_do_not_deadlock() {
             &h.root_id,
             "w1",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10378,8 +10396,8 @@ async fn offline_task_query_serializes_with_reload_lock() {
         WaitBounds::default(),
         vec![],
         vec![
-            ("worker", vec![completed_text_response("w1")]),
-            ("worker", vec![completed_text_response("w2")]),
+            ("default", vec![completed_text_response("w1")]),
+            ("default", vec![completed_text_response("w2")]),
         ],
     )
     .await;
@@ -10390,7 +10408,7 @@ async fn offline_task_query_serializes_with_reload_lock() {
             &h.root_id,
             "w1",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10409,7 +10427,7 @@ async fn offline_task_query_serializes_with_reload_lock() {
             &h.root_id,
             "w2",
             "work2".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10449,7 +10467,7 @@ async fn purge_dead_child_runtime_ignores_stale_gen_and_stopping_runtime() {
         WaitBounds::default(),
         vec![],
         vec![(
-            "worker",
+            "default",
             vec![
                 completed_text_response("ok"),
                 completed_text_response("ok2"),
@@ -10464,7 +10482,7 @@ async fn purge_dead_child_runtime_ignores_stale_gen_and_stopping_runtime() {
             &h.root_id,
             "w",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10521,7 +10539,7 @@ async fn rollback_unstarted_turn_ignores_stale_generation_and_preserves_running_
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("ok")])],
+        vec![("default", vec![completed_text_response("ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -10531,7 +10549,7 @@ async fn rollback_unstarted_turn_ignores_stale_generation_and_preserves_running_
             &h.root_id,
             "w",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10595,7 +10613,7 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
         2,
         WaitBounds::default(),
         vec![],
-        vec![("worker", vec![completed_text_response("ok")])],
+        vec![("default", vec![completed_text_response("ok")])],
     )
     .await;
     h.begin_root_checkpoint(1);
@@ -10605,7 +10623,7 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
             &h.root_id,
             "w",
             "work".into(),
-            Some("worker"),
+            Some("default"),
             Some(ForkTurns::None),
             None,
             None,
@@ -10629,7 +10647,7 @@ async fn uncommitted_and_shutdown_callers_rejected_in_send_and_interrupt() {
                 &root_spawn,
                 "pending",
                 "work".into(),
-                Some("worker"),
+                Some("default"),
                 Some(ForkTurns::None),
                 None,
                 None,
@@ -11699,7 +11717,8 @@ async fn non_delegating_unlisted_role_hides_coordination_tools_on_spawn_and_resu
             serde_json::json!({
                 "task_name": "leaf",
                 "message": "init",
-                "agent_type": "unlisted_non_delegate"
+                "agent_type": "unlisted_non_delegate",
+                "fork_turns": "none"
             }),
         )]),
         completed_text_response("ok"),
@@ -11856,7 +11875,8 @@ async fn non_delegating_allowlist_role_listing_spawn_agent_strips_it_on_spawn_an
             serde_json::json!({
                 "task_name": "leaf",
                 "message": "init",
-                "agent_type": "explicit_spawn_denied"
+                "agent_type": "explicit_spawn_denied",
+                "fork_turns": "none"
             }),
         )]),
         completed_text_response("ok"),
@@ -12007,13 +12027,13 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         calls_response(vec![make_tool_call(
             "sp-a",
             "spawn_agent",
-            serde_json::json!({"task_name": "a", "message": "init a"}),
+            serde_json::json!({"task_name": "a", "message": "init a", "fork_turns": "none"}),
         )]),
         completed_text_response("spawned-a"),
         calls_response(vec![make_tool_call(
             "sp-b",
             "spawn_agent",
-            serde_json::json!({"task_name": "b", "message": "init b"}),
+            serde_json::json!({"task_name": "b", "message": "init b", "fork_turns": "none"}),
         )]),
         completed_text_response("spawned-b"),
         calls_response(vec![make_tool_call(
@@ -12148,7 +12168,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         calls_response(vec![make_tool_call(
             "sp-c",
             "spawn_agent",
-            serde_json::json!({"task_name": "child", "message": "init"}),
+            serde_json::json!({"task_name": "child", "message": "init", "fork_turns": "none"}),
         )]),
         completed_text_response("spawned-interactive"),
     ]);
@@ -12389,10 +12409,12 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
     std::fs::write(
         roles_dir.join("grand_tester.md"),
         "---\n\
+        name: grand_tester\n\
         description: Full-prompt delegating tester\n\
         tools: [read_file, mcp__ext__ping, spawn_agent, wait_agent]\n\
         disallowed_tools: [bash]\n\
         model: inherit\n\
+        fork_turns: none\n\
         can_delegate: true\n\
         max_turns: 3\n\
         prompt_mode: full\n\
@@ -12401,7 +12423,7 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
         Custom markdown role prompt.\n",
     )
     .unwrap();
-    // Built-in override in .md must be rejected cleanly with a session notice.
+    // Invalid .md omitting required `name` must warn-and-skip without blocking startup.
     std::fs::write(
         roles_dir.join("explorer.md"),
         "---\ndescription: Attempted override\n---\nBad override",
@@ -12618,4 +12640,295 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
     assert!(mgr2.resolve_target(&h2.session_id(), "/root/lead").is_ok());
     h2.shutdown().await.unwrap();
     h2.shutdown_history().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_agent_coalescing_photo_finish_and_early_exits() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds {
+            min_ms: 20,
+            default_ms: 2_000,
+            max_ms: 10_000,
+        },
+        vec![],
+        vec![],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    for (name, call_id) in [("c1", "sc1"), ("c2", "sc2")] {
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                name,
+                format!("task-{name}"),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("t1"),
+                call_id,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
+    }
+    let _ = h.manager.wait_agent(&h.root_id, Some(20), &cancel).await.unwrap();
+
+    // 1. Coalesces 2 direct-child TurnResults within window, leaving bodies separate,
+    //    and exits as soon as last running direct child finishes (without waiting full 1.5s).
+    let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
+    let c2_sid = h.manager.resolve_target(&h.root_id, "/root/c2").unwrap();
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Running;
+    }
+    let parked = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    let wait_mgr = h.manager.clone();
+    let wait_root = h.root_id.clone();
+    let wait_cancel = cancel.clone();
+    let started = tokio::time::Instant::now();
+    let wait_task =
+        tokio::spawn(async move { wait_mgr.wait_agent(&wait_root, Some(5_000), &wait_cancel).await });
+    parked.notified().await;
+
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
+        let root_node = state.nodes_by_session.get_mut(&h.root_id).unwrap();
+        let draft1 = protocol::AgentMessageDraft {
+            message_id: "turn-c1".into(),
+            sender_session_id: c1_sid.clone(),
+            sender_path: "/root/c1".into(),
+            recipient_session_id: h.root_id.clone(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("t-c1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "FIRST_BODY_SECRET".into(),
+            truncated: false,
+        };
+        let seq1 = root_node.inbox.enqueue(draft1, DeliveryTiming::Note);
+        root_node.activity_log.push(
+            Some(seq1),
+            Some("turn-c1".into()),
+            "/root/c1",
+            AgentMessageKind::TurnResult,
+            Some("t-c1".into()),
+            "turn t-c1 (completed)",
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Completed;
+        let root_node = state.nodes_by_session.get_mut(&h.root_id).unwrap();
+        let draft2 = protocol::AgentMessageDraft {
+            message_id: "turn-c2".into(),
+            sender_session_id: c2_sid.clone(),
+            sender_path: "/root/c2".into(),
+            recipient_session_id: h.root_id.clone(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("t-c2".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "SECOND_BODY_SECRET".into(),
+            truncated: false,
+        };
+        let seq2 = root_node.inbox.enqueue(draft2, DeliveryTiming::Note);
+        root_node.activity_log.push(
+            Some(seq2),
+            Some("turn-c2".into()),
+            "/root/c2",
+            AgentMessageKind::TurnResult,
+            Some("t-c2".into()),
+            "turn t-c2 (completed)",
+        );
+    }
+    let res = wait_task.await.unwrap().unwrap();
+    assert!(!res.timed_out);
+    assert!(started.elapsed() < Duration::from_millis(1_000));
+    assert!(res.message.contains("/root/c1"));
+    assert!(res.message.contains("/root/c2"));
+    assert!(!res.message.contains("FIRST_BODY_SECRET"));
+    assert!(!res.message.contains("SECOND_BODY_SECRET"));
+    // Inbox keeps both TurnResult bodies intact and separate.
+    {
+        let state = h.manager.shared.tree.lock().unwrap();
+        let pending = state.nodes_by_session[&h.root_id].inbox.pending_envelopes();
+        let bodies: Vec<&str> = pending.iter().map(|e| e.draft.body.as_str()).collect();
+        assert!(bodies.contains(&"FIRST_BODY_SECRET"));
+        assert!(bodies.contains(&"SECOND_BODY_SECRET"));
+    }
+
+    // 2. Remaining timeout_ms caps coalescing and still returns timed_out: false.
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Running;
+    }
+    let parked2 = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked2)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    let wait_mgr2 = h.manager.clone();
+    let wait_root2 = h.root_id.clone();
+    let wait_cancel2 = cancel.clone();
+    let wait_task2 =
+        tokio::spawn(async move { wait_mgr2.wait_agent(&wait_root2, Some(120), &wait_cancel2).await });
+    parked2.notified().await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                None,
+                "/root/c1",
+                AgentMessageKind::TurnResult,
+                Some("t-cap".into()),
+                "turn t-cap (completed)",
+            );
+    }
+    let res2 = wait_task2.await.unwrap().unwrap();
+    assert!(!res2.timed_out, "capped coalesce with activity must return timed_out: false");
+    assert!(res2.message.contains("/root/c1"));
+
+    // 3. Photo-finish during coalescing: /root parent_input wins without advancing cursor!
+    let parked3 = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked3)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Running;
+    }
+    let wait_mgr3 = h.manager.clone();
+    let wait_root3 = h.root_id.clone();
+    let wait_cancel3 = cancel.clone();
+    let wait_task3 =
+        tokio::spawn(async move { wait_mgr3.wait_agent(&wait_root3, Some(5_000), &wait_cancel3).await });
+    parked3.notified().await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                None,
+                "/root/c1",
+                AgentMessageKind::TurnResult,
+                Some("t-photo".into()),
+                "turn t-photo (completed)",
+            );
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    h.root_handle.session_ref().parent_input().set_pending(true);
+    let res3 = wait_task3.await.unwrap().unwrap();
+    assert!(!res3.timed_out);
+    assert!(res3.message.contains("Wait interrupted by new input."));
+    h.root_handle.session_ref().parent_input().set_pending(false);
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+    // Subsequent wait_agent still sees t-photo because cursor was NOT advanced!
+    let res4 = h.manager.wait_agent(&h.root_id, Some(20), &cancel).await.unwrap();
+    assert!(!res4.timed_out);
+    assert!(res4.message.contains("t-photo"));
+    // Terminate running c2 cleanly.
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Completed;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "pinned",
+            "hi".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t1"),
+            "sc-pin",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let child_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
+
+    // Hold write lock on old runtime's residency_gate, swap runtime to gen + 1, then release.
+    let old_gate = {
+        let state = h.manager.shared.tree.lock().unwrap();
+        Arc::clone(&state.runtimes_by_session[&child_sid].residency_gate)
+    };
+    let write_guard = old_gate.clone().try_write_owned().unwrap();
+    let shared_for_pin = Arc::clone(&h.manager.shared);
+    let child_sid_for_pin = child_sid.clone();
+    let pin_task = tokio::spawn(async move {
+        super::AgentTreeManager::pin_residency(&shared_for_pin, &child_sid_for_pin).await
+    });
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while Arc::strong_count(&old_gate) < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pin_residency must capture old runtime gate before swap");
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        let next_gen = state.allocate_runtime_gen();
+        state.unload_runtime(&child_sid);
+        state
+            .runtimes_by_session
+            .insert(child_sid.clone(), super::super::tree::ResidentRuntime::new(next_gen));
+    }
+    drop(write_guard);
+    assert!(
+        pin_task.await.unwrap().is_none(),
+        "stale pin_residency awaiting old gate must reject mismatched runtime_gen"
+    );
+
+    // TeardownGuard abandonment releases its TaskTrackerToken cleanly so fence.wait() does not hang.
+    let token = h.manager.shared.fence.admit_start().unwrap();
+    let guard = super::super::tree::TeardownGuard::new(token, "test_abandon");
+    assert_eq!(guard.state(), super::super::tree::TeardownGuardState::Active);
+    drop(guard);
+    let _barrier = h.manager.shared.fence.enter_barrier();
+    tokio::time::timeout(Duration::from_millis(500), h.manager.shared.fence.wait())
+        .await
+        .expect("abandoned TeardownGuard must release its TaskTrackerToken");
 }

@@ -5087,6 +5087,7 @@ impl SessionActor {
         if clean {
             self.shutdown_finished = true;
             self.hub.root_shutdown_clean.store(true, Ordering::Release);
+            self.mailbox.close();
         } else {
             self.exit_after_transition = false;
         }

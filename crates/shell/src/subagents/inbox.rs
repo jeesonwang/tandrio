@@ -213,19 +213,33 @@ impl NodeActivityLog {
         activity_seq
     }
 
-    pub fn claim_new(&mut self) -> Vec<ActivityEvent> {
-        let claimed: Vec<ActivityEvent> = self
-            .events
+    pub fn peek_unobserved(&self) -> Vec<ActivityEvent> {
+        self.events
             .iter()
             .filter(|ev| ev.activity_seq > self.cursor)
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    pub fn commit_observed_up_to(&mut self, max_seq: u64) {
+        if max_seq <= self.cursor {
+            return;
+        }
+        self.cursor = max_seq;
+        self.events.retain(|ev| ev.activity_seq > self.cursor);
+        self.prune_seen_message_ids();
+    }
+
+    pub fn claim_new(&mut self) -> Vec<ActivityEvent> {
+        let claimed = self.peek_unobserved();
         if let Some(last) = claimed.last() {
-            self.cursor = last.activity_seq;
-            self.events.retain(|ev| ev.activity_seq > self.cursor);
-            self.prune_seen_message_ids();
+            self.commit_observed_up_to(last.activity_seq);
         }
         claimed
+    }
+
+    pub fn notify_wake(&self) {
+        self.notify.notify_waiters();
     }
 
     /// Resolves `delivered_message_ids` via recorded `message_id -> inbox_seq` (strictly

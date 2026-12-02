@@ -1618,9 +1618,6 @@ impl AgentHost {
             agents.as_ref().and_then(|(_, root)| root.as_deref()),
         )
         .await;
-        for role in &explicit_config_roles {
-            let _ = wiring.role_catalog.upsert_custom(role.clone());
-        }
         let built = build_agent_and_bridge(
             cwd.clone(),
             definition,

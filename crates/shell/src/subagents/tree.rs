@@ -783,6 +783,61 @@ impl Drop for FenceBarrierGuard {
     }
 }
 
+/// Terminal disposition recorded for an RAII teardown guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownGuardState {
+    Active,
+    Completed,
+    GuardAbandoned,
+}
+
+/// RAII guard for detached teardown tasks holding a [`TaskTrackerToken`].
+/// Dropping before [`Self::complete`] logs `GuardAbandoned` while releasing the token
+/// so shutdown fences cannot hang on cancelled or panicked tasks.
+#[derive(Debug)]
+pub struct TeardownGuard {
+    token: Option<TaskTrackerToken>,
+    label: &'static str,
+    completed: bool,
+}
+
+impl TeardownGuard {
+    pub fn new(token: TaskTrackerToken, label: &'static str) -> Self {
+        Self {
+            token: Some(token),
+            label,
+            completed: false,
+        }
+    }
+
+    pub fn state(&self) -> TeardownGuardState {
+        if self.completed {
+            TeardownGuardState::Completed
+        } else {
+            TeardownGuardState::Active
+        }
+    }
+
+    pub fn complete(mut self) -> TeardownGuardState {
+        self.completed = true;
+        let _ = self.token.take();
+        TeardownGuardState::Completed
+    }
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _state = TeardownGuardState::GuardAbandoned;
+            tracing::warn!(
+                guard = self.label,
+                "teardown guard dropped without completion (GuardAbandoned)"
+            );
+            let _ = self.token.take();
+        }
+    }
+}
+
 /// Check-mint-recheck admission fence around background and admission tasks.
 #[derive(Debug, Default)]
 pub struct TreeAdmissionFence {
@@ -1253,6 +1308,28 @@ impl TreeState {
             .into_iter()
             .next()
             .map(|candidate| candidate.session_id)
+    }
+
+    /// Returns true if `caller_session_id` has any committed direct child currently in `Running` status.
+    pub fn has_running_direct_child(&self, caller_session_id: &str) -> bool {
+        self.nodes_by_session.values().any(|node| {
+            !node.is_root()
+                && node.parent_session_id.as_deref() == Some(caller_session_id)
+                && node.status == AgentStatus::Running
+                && matches!(
+                    self.path_to_session.get(&node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == &node.session_id
+                )
+        })
+    }
+
+    /// Returns true if `canonical_path` resolves to a direct child of `caller_session_id`.
+    pub fn is_direct_child_path(&self, caller_session_id: &str, canonical_path: &str) -> bool {
+        self.nodes_by_session.values().any(|node| {
+            !node.is_root()
+                && node.canonical_path == canonical_path
+                && node.parent_session_id.as_deref() == Some(caller_session_id)
+        })
     }
 
     /// Lists currently resident agents (excluding uncommitted placeholders) without touching LRU.
