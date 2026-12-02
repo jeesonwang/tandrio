@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use tools::{AgentPath, AgentStatus, SubagentError};
+use tools::{AgentPath, AgentStatus, ForkTurns, SubagentError};
 
-use super::config::ChildConfigResolver;
+use super::config::{ChildConfigResolver, ChildSessionConfig, ReloadConfigError};
 use super::store::{valid_session_id, AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 
 pub struct SubagentBoot {
@@ -85,7 +85,7 @@ impl SubagentBoot {
         });
 
         for record in &mut records {
-            normalize_recovered(record, resolver).await;
+            normalize_recovered(&store, record, resolver).await;
             if !record.history_only {
                 store.write_record(record)?;
             }
@@ -315,7 +315,38 @@ fn validate_tree_graph(
     Ok(())
 }
 
-async fn normalize_recovered(record: &mut AgentRecord, resolver: &dyn ChildConfigResolver) {
+/// Resolves persisted config and, for `fork_turns = "all"`, validates and attaches the
+/// write-once `<session_id>.fork_surface.json` sidecar (mapping missing/corrupt/mismatched
+/// sidecars to [`ReloadConfigError::MissingForkSurface`]).
+pub(crate) async fn resolve_record_with_fork_surface(
+    store: &SubagentStore,
+    record: &AgentRecord,
+    resolver: &dyn ChildConfigResolver,
+) -> Result<ChildSessionConfig, ReloadConfigError> {
+    let mut cfg = resolver.resolve(&record.creation_config).await?;
+    if record.fork_turns == ForkTurns::All {
+        let expected_path = store
+            .fork_surface_path(&record.session_id)
+            .map_err(|_| ReloadConfigError::MissingForkSurface)?;
+        if let Some(ref persisted_path) = record.creation_config.fork_surface_path {
+            if persisted_path != &expected_path {
+                return Err(ReloadConfigError::MissingForkSurface);
+            }
+        }
+        let surface = store
+            .read_fork_surface(&record.session_id)
+            .map_err(|_| ReloadConfigError::MissingForkSurface)?;
+        cfg.thinking_level = surface.effective_thinking_level;
+        cfg.fork_surface = Some(surface);
+    }
+    Ok(cfg)
+}
+
+async fn normalize_recovered(
+    store: &SubagentStore,
+    record: &mut AgentRecord,
+    resolver: &dyn ChildConfigResolver,
+) {
     let original_status = record.status;
     let original_resumable = record.resumable;
     let original_failure = record.reload_failure;
@@ -357,7 +388,7 @@ async fn normalize_recovered(record: &mut AgentRecord, resolver: &dyn ChildConfi
         record.reload_failure = None;
         record.snapshot.reload_failure = None;
     } else if record.snapshot.session_path.is_some() {
-        let check = match resolver.resolve(&record.creation_config).await {
+        let check = match resolve_record_with_fork_surface(store, record, resolver).await {
             Ok(cfg) => resolver.preflight_runtime(&cfg),
             Err(err) => Err(err),
         };
@@ -527,9 +558,24 @@ mod tests {
             can_delegate: true,
             can_background_bash: true,
             fork_turns: ForkTurns::All,
+            output: None,
+            fork_surface_path: None,
             wait_bounds: WaitBounds::default(),
             max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         }
+    }
+
+    fn write_test_fork_surface(store: &SubagentStore, record: &AgentRecord) {
+        let surface = crate::subagents::config::ForkRequestSurface {
+            effective_system_prompt: "SYSTEM".to_string(),
+            tool_specs: Vec::new(),
+            inherited_environment_context: Some("<environment_context>env</environment_context>".to_string()),
+            effective_route: record.creation_config.route.clone(),
+            effective_thinking_level: record.creation_config.route.thinking_level,
+        };
+        store
+            .write_fork_surface(&record.session_id, &surface)
+            .unwrap();
     }
 
     fn child_session_config_from_saved(saved: &PersistedChildConfig) -> ChildSessionConfig {
@@ -550,6 +596,7 @@ mod tests {
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
             initial_items: None,
+            fork_surface: None,
             reload_spec: saved.clone(),
         }
     }
@@ -973,6 +1020,7 @@ mod tests {
             &rec_shutdown,
             &rec_grandchild,
         ] {
+            write_test_fork_surface(&store, rec);
             store.write_record(rec).unwrap();
         }
 
@@ -1120,6 +1168,7 @@ mod tests {
             "preflight-broken",
         );
 
+        write_test_fork_surface(&store, &rec_preflight);
         store.write_record(&rec_pending).unwrap();
         store.write_record(&rec_preflight).unwrap();
 
@@ -1213,6 +1262,8 @@ mod tests {
             "preflight-broken",
         );
 
+        write_test_fork_surface(&store, &rec_intr_ok);
+        write_test_fork_surface(&store, &rec_intr_bad);
         store.write_record(&rec_intr_ok).unwrap();
         store.write_record(&rec_intr_bad).unwrap();
 
@@ -1244,5 +1295,60 @@ mod tests {
             Some(ReloadConfigError::CredentialMissing),
             "legitimate Interrupted record failing preflight must report reload_failure"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_missing_or_corrupt_fork_surface_maps_to_missing_fork_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+
+        let id_missing = "0193a2b4-1234-7000-8000-000000000501";
+        let id_corrupt = "0193a2b4-1234-7000-8000-000000000502";
+
+        let tx_missing = store.directory().join(format!("{id_missing}.jsonl"));
+        let tx_corrupt = store.directory().join(format!("{id_corrupt}.jsonl"));
+        std::fs::write(&tx_missing, b"{}\n").unwrap();
+        std::fs::write(&tx_corrupt, b"{}\n").unwrap();
+
+        let rec_missing = make_record(
+            "root-1",
+            id_missing,
+            "root-1",
+            "/root/missing",
+            "missing",
+            AgentStatus::Completed,
+            true,
+            Some(tx_missing),
+            dir.path(),
+            "ok-model",
+        );
+        let rec_corrupt = make_record(
+            "root-1",
+            id_corrupt,
+            "root-1",
+            "/root/corrupt",
+            "corrupt",
+            AgentStatus::Completed,
+            true,
+            Some(tx_corrupt),
+            dir.path(),
+            "ok-model",
+        );
+        store.write_record(&rec_missing).unwrap();
+        store.write_record(&rec_corrupt).unwrap();
+        let corrupt_path = store.fork_surface_path(id_corrupt).unwrap();
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+
+        let boot = SubagentBoot::load(root_path, &NoopResolver).await.unwrap();
+        for id in [id_missing, id_corrupt] {
+            let rec = boot.records.iter().find(|r| r.session_id == id).unwrap();
+            assert!(!rec.resumable);
+            assert_eq!(rec.reload_failure, Some(ReloadConfigError::MissingForkSurface));
+            assert_eq!(
+                rec.snapshot.reload_failure.as_deref(),
+                Some("missing_fork_surface")
+            );
+        }
     }
 }

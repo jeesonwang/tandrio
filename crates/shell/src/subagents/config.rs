@@ -69,6 +69,7 @@ pub enum ReloadConfigError {
     ConfigChanged,
     CredentialMissing,
     EphemeralConfig,
+    MissingForkSurface,
 }
 
 impl ReloadConfigError {
@@ -78,8 +79,20 @@ impl ReloadConfigError {
             Self::ConfigChanged => "config_changed",
             Self::CredentialMissing => "credential_missing",
             Self::EphemeralConfig => "ephemeral_config",
+            Self::MissingForkSurface => "missing_fork_surface",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForkRequestSurface {
+    pub effective_system_prompt: String,
+    pub tool_specs: Vec<protocol::ToolSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_environment_context: Option<String>,
+    pub effective_route: PersistedRouteSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_thinking_level: Option<ThinkingLevel>,
 }
 
 impl std::fmt::Display for ReloadConfigError {
@@ -243,6 +256,10 @@ pub struct PersistedChildConfig {
     pub can_delegate: bool,
     pub can_background_bash: bool,
     pub fork_turns: ForkTurns,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<agent::RoleOutputSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_surface_path: Option<PathBuf>,
     pub wait_bounds: WaitBounds,
     pub max_resident_subagents: usize,
 }
@@ -264,11 +281,12 @@ impl PersistedChildConfig {
             disallowed_tools,
             default_model: Some(self.route.model_id.clone()),
             default_reasoning_effort: self.route.thinking_level,
+            fork_turns: Some(self.fork_turns),
+            output: self.output.clone(),
             can_delegate: self.can_delegate,
             can_background_bash: self.can_background_bash,
             max_turns: Some(self.max_turns),
             prompt_mode: parse_prompt_mode(&self.definition.prompt_mode).ok(),
-            ..Default::default()
         }
     }
 }
@@ -292,6 +310,7 @@ pub struct ChildSessionConfig {
     pub effective_tool_scope: ToolScope,
     pub can_background_bash: bool,
     pub initial_items: Option<Vec<ConversationItem>>,
+    pub fork_surface: Option<ForkRequestSurface>,
     pub reload_spec: PersistedChildConfig,
 }
 

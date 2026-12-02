@@ -67,6 +67,10 @@ pub fn child_control_for(
 
 #[async_trait]
 impl AgentControl for AgentControlView {
+    fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
+        self.manager.role_default_fork_turns(agent_type)
+    }
+
     async fn spawn_agent(
         &self,
         task_name: &str,
@@ -85,7 +89,7 @@ impl AgentControl for AgentControlView {
                 task_name,
                 message,
                 agent_type,
-                fork_turns.unwrap_or(ForkTurns::All),
+                fork_turns,
                 model,
                 reasoning_effort,
                 caller_turn_id,

@@ -1798,6 +1798,8 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,
+        output: None,
+        fork_surface_path: None,
         wait_bounds: tools::WaitBounds::default(),
         max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     }
@@ -1911,6 +1913,7 @@ impl ChildConfigResolver for SpecResolver {
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
             initial_items: None,
+            fork_surface: None,
             reload_spec: saved.clone(),
         })
     }

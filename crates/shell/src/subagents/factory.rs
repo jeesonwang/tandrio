@@ -11,12 +11,16 @@ use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy
 
 use super::fork::{
     build_child_config_for_spawn_with_source, build_child_initial_items_with_rows,
-    copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
-    preview_child_agent_surface_with, resolve_child_route_and_effort_with_source, resolve_role,
-    tighten_session_policy, ChildBridgeOverrides,
+    build_fork_restrictions_summary, copy_inherited_images_nofollow_with_roots,
+    items_have_path_images, preflight_child_request, preview_child_agent_surface_with,
+    resolve_child_route_and_effort_with_source, resolve_role, tighten_session_policy,
+    ChildBridgeOverrides,
 };
 use super::permission::ChildPermissionHandle;
-use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy, SubagentOrigins};
+use super::{
+    CallerTaintSession, ChildSessionConfig, ForkRequestSurface, PersistedSessionPolicy,
+    SubagentOrigins,
+};
 use crate::host::{
     build_child_bridge_overrides, finish_child_session, load_child_chat, prepare_child_discovery,
     ChildSessionWiring,
@@ -117,6 +121,10 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
             let _ = std::fs::remove_dir_all(images_dir);
         }
     }
+    if let Some(stem) = session_path.file_stem().and_then(|s| s.to_str()) {
+        let fork_surface = session_path.with_file_name(format!("{stem}.fork_surface.json"));
+        let _ = std::fs::remove_file(fork_surface);
+    }
     for path in chat::session_artifact_paths(session_path) {
         let _ = std::fs::remove_file(path);
     }
@@ -136,6 +144,7 @@ pub struct SpawnRequest {
     pub initial_task: String,
     pub agent_type: Option<String>,
     pub fork_turns: ForkTurns,
+    pub fork_surface: Option<ForkRequestSurface>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub role_catalog: RoleCatalog,
@@ -529,6 +538,7 @@ impl ChildSessionFactory {
             thinking_level,
             req.live_root_policy.as_ref(),
             route_from_catalog,
+            req.fork_surface.clone(),
         );
         self.enforce_host_constraints(&mut config);
         prepare_child_discovery(&mut config, self.inherited.as_ref())
@@ -545,13 +555,82 @@ impl ChildSessionFactory {
                 HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
                 other => SubagentError::Runtime(other.to_string()),
             })?;
-        let (child_system_prompt, child_env_context, tool_defs) = preview_child_agent_surface_with(
-            &config,
-            &req.agent_path,
-            &req.role_catalog,
-            req.child_control_slot.clone(),
-            overrides.clone(),
-        );
+        let (child_system_prompt, child_env_context, tool_defs) =
+            if let Some(ref surface) = config.fork_surface {
+                let env = surface
+                    .inherited_environment_context
+                    .clone()
+                    .or_else(|| {
+                        req.parent_items.iter().find_map(|item| match item {
+                            ConversationItem::User(u) if item.is_environment_context() => {
+                                Some(u.content.clone())
+                            }
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        preview_child_agent_surface_with(
+                            &config,
+                            &req.agent_path,
+                            &req.role_catalog,
+                            req.child_control_slot.clone(),
+                            overrides.clone(),
+                        )
+                        .1
+                    });
+                (
+                    surface.effective_system_prompt.clone(),
+                    env,
+                    surface.tool_specs.clone(),
+                )
+            } else {
+                let (preview_sys, preview_env, preview_tools) = preview_child_agent_surface_with(
+                    &config,
+                    &req.agent_path,
+                    &req.role_catalog,
+                    req.child_control_slot.clone(),
+                    overrides.clone(),
+                );
+                if req.fork_turns == ForkTurns::All {
+                    let parent_sys = req
+                        .parent_items
+                        .first()
+                        .and_then(|item| match item {
+                            ConversationItem::System(s) => Some(s.content.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(preview_sys);
+                    let parent_env = req
+                        .parent_items
+                        .iter()
+                        .find_map(|item| match item {
+                            ConversationItem::User(u) if item.is_environment_context() => {
+                                Some(u.content.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(preview_env);
+                    let synthesized = ForkRequestSurface {
+                        effective_system_prompt: parent_sys.clone(),
+                        tool_specs: preview_tools.clone(),
+                        inherited_environment_context: Some(parent_env.clone()),
+                        effective_route: config.reload_spec.route.clone(),
+                        effective_thinking_level: config.thinking_level,
+                    };
+                    config.fork_surface = Some(synthesized);
+                    (parent_sys, parent_env, preview_tools)
+                } else {
+                    (preview_sys, preview_env, preview_tools)
+                }
+            };
+        if req.fork_turns == ForkTurns::All {
+            if let Some(ref surface) = config.fork_surface {
+                let store = super::store::SubagentStore::open_directory(self.sessions_dir.clone())?;
+                let surface_path = store.write_fork_surface(&child_session_id, surface)?;
+                config.reload_spec.fork_surface_path = Some(surface_path);
+            }
+        }
+        let restrictions = build_fork_restrictions_summary(&config);
         let (mut initial_items, copied_rows) = build_child_initial_items_with_rows(
             child_system_prompt,
             child_env_context,
@@ -562,6 +641,7 @@ impl ChildSessionFactory {
             req.fork_turns,
             &req.parent_items,
             req.parent_is_mid_turn,
+            restrictions.as_deref(),
         )?;
         let needs_parent_client_backfill = initial_items.iter().any(|item| {
             matches!(
@@ -1224,6 +1304,8 @@ mod tests {
             can_delegate: true,
             can_background_bash: true,
             fork_turns: ForkTurns::All,
+            output: None,
+            fork_surface_path: None,
             wait_bounds: WaitBounds::default(),
             max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         };
@@ -1243,6 +1325,7 @@ mod tests {
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
             initial_items: None,
+            fork_surface: None,
             reload_spec,
         }
     }
@@ -1332,6 +1415,7 @@ mod tests {
                 initial_task: "scan repository".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1432,17 +1516,21 @@ mod tests {
         let requests = probe.captured_requests();
         assert_eq!(requests.len(), 1);
         let items = &requests[0].items;
-        // System prompt embeds real role / agent_path.
+        // `fork_turns = "all"` keeps parent's verbatim System prompt at [0] for prompt cache
+        // and places role, agent_path, and restrictions inside `<fork_context>` at the boundary.
         match &items[0] {
             ConversationItem::System(sys) => {
-                assert!(sys.content.contains("/root/explore"));
-                assert!(sys.content.contains("explorer"));
+                assert_eq!(sys.content, "PARENT-SYS");
             }
             other => panic!("expected System at [0], got {other:?}"),
         }
         assert!(items.iter().any(|item| matches!(
             item,
-            ConversationItem::SystemReminder(r) if r.content.contains(&spawned.artifacts.session_id)
+            ConversationItem::SystemReminder(r)
+                if r.content.starts_with("<fork_context")
+                    && r.content.contains(&spawned.artifacts.session_id)
+                    && r.content.contains("/root/explore")
+                    && r.content.contains("explorer")
         )));
         assert!(items.iter().any(|item| matches!(
             item,
@@ -1560,6 +1648,7 @@ mod tests {
                     initial_task: "too small".to_string(),
                     agent_type: None,
                     fork_turns: ForkTurns::All,
+    fork_surface: None,
                     model: None,
                     reasoning_effort: None,
                     role_catalog: RoleCatalog::builtin(),
@@ -1605,6 +1694,7 @@ mod tests {
                 initial_task: "wait".to_string(),
                 agent_type: None,
                 fork_turns: ForkTurns::None,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1762,8 +1852,9 @@ mod tests {
                 root_session_id: "root-1".to_string(),
                 agent_path: "/root/w_none".to_string(),
                 initial_task: "work".to_string(),
-                agent_type: Some("worker".to_string()),
+                agent_type: Some("default".to_string()),
                 fork_turns: ForkTurns::None,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1814,8 +1905,9 @@ mod tests {
                 root_session_id: "root-1".to_string(),
                 agent_path: "/root/w_some".to_string(),
                 initial_task: "work".to_string(),
-                agent_type: Some("worker".to_string()),
+                agent_type: Some("default".to_string()),
                 fork_turns: ForkTurns::None,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1910,6 +2002,7 @@ mod tests {
                 initial_task: "inspect".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -1954,6 +2047,7 @@ mod tests {
                 initial_task: "inspect".to_string(),
                 agent_type: Some("explorer".to_string()),
                 fork_turns: ForkTurns::All,
+    fork_surface: None,
                 model: None,
                 reasoning_effort: None,
                 role_catalog: RoleCatalog::builtin(),
@@ -2126,6 +2220,7 @@ mod tests {
                         initial_task: "update".into(),
                         agent_type: None,
                         fork_turns,
+                        fork_surface: None,
                         model: None,
                         reasoning_effort: None,
                         role_catalog: RoleCatalog::builtin(),

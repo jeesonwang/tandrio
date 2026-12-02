@@ -1796,11 +1796,11 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
     let mut mid_turn_fork_items = vec![
         sys.clone(),
         env.clone(),
-        child_boundary,
         inherited_user.clone(),
         inherited_parent_followup,
         unclosed_asst,
         fork_abort,
+        child_boundary,
     ];
     assert_eq!(
         last_turn_anchor_index(&mid_turn_fork_items),
@@ -1853,10 +1853,10 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
     let mut idle_gc_items = vec![
         sys.clone(),
         env.clone(),
-        gc_boundary,
         inherited_user,
         child_followup,
         ConversationItem::assistant("done", Vec::new()),
+        gc_boundary,
     ];
     assert_eq!(
         last_turn_anchor_index(&idle_gc_items),
@@ -2095,10 +2095,10 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
         sys.clone(),
         env.clone(),
         meta.clone(),
-        gc_fork_boundary.clone(),
         inherited_child_fork_boundary.clone(),
         inherited_child_followup,
         ConversationItem::assistant("child done", Vec::new()),
+        gc_fork_boundary.clone(),
         gc_followup_1.clone(),
         gc_asst,
         gc_tool,

@@ -47,6 +47,7 @@ pub struct ForkSnapshot {
     pub session_path: PathBuf,
     pub child_config: ChildSessionConfig,
     pub origins: SubagentOrigins,
+    pub(crate) request_surfaces: Option<Arc<std::sync::Mutex<super::ForkSurfaceSlot>>>,
 }
 
 pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {

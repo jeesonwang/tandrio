@@ -3055,15 +3055,28 @@ fn enrich_spawn_agent_projection(
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&projection.text) else {
         return projection;
     };
+    let agent_type = args
+        .get("agent_type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let raw_fork = args
         .get("fork_turns")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let (effective_fork_turns, fork_none) = match raw_fork {
-        None | Some("all") => ("all", false),
+        Some("all") => ("all", false),
         Some("none") => ("none", true),
         Some(other) => (other, false),
+        None => match ctx
+            .bridge
+            .agent_control()
+            .and_then(|control| control.role_default_fork_turns(agent_type))
+        {
+            Some(tools::ForkTurns::None) => ("none", true),
+            Some(tools::ForkTurns::All) | None => ("all", false),
+        },
     };
     let parent_provider = if !ctx.route_name.is_empty() {
         ctx.route_name.as_str()
@@ -3071,11 +3084,6 @@ fn enrich_spawn_agent_projection(
         ctx.provider_scope.provider_id.as_str()
     };
     let parent_model = ctx.provider_scope.model.as_str();
-    let agent_type = args
-        .get("agent_type")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let explicit_model = args
         .get("model")
         .and_then(serde_json::Value::as_str)
@@ -3296,11 +3304,16 @@ fn classify_call(
             true,
         )
     } else {
-        let registered = tools.get(&call.name).ok_or_else(|| {
+        let registered = tools.resolve_allowed(&call.name).map_err(|err| {
+            let outcome = match err {
+                tools::ToolLookupError::Disallowed { .. } => InvocationOutcome::Denied,
+                tools::ToolLookupError::Unavailable { .. }
+                | tools::ToolLookupError::Unknown { .. } => InvocationOutcome::Failed,
+            };
             Box::new(ExecutedCall::terminal(
                 &call.name,
-                InvocationOutcome::Failed,
-                format!("unknown tool: {}", call.name),
+                outcome,
+                err.to_string(),
             ))
         })?;
         (call.name.clone(), registered, raw_args, false)
@@ -6751,6 +6764,8 @@ pub(super) mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         (ctx, chat, rx)
     }

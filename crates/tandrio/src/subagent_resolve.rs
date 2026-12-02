@@ -250,6 +250,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             effective_tool_scope,
             can_background_bash: saved.can_background_bash,
             initial_items: None,
+            fork_surface: None,
             reload_spec,
         })
     }

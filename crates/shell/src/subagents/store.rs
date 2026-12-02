@@ -80,6 +80,15 @@ impl SubagentStore {
         })
     }
 
+    pub fn open_directory(directory: PathBuf) -> Result<Self, SubagentError> {
+        chat::ensure_private_session_dir(&directory)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        Ok(Self {
+            directory,
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     pub fn directory(&self) -> &Path {
         &self.directory
     }
@@ -216,9 +225,96 @@ impl SubagentStore {
 
     pub fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
         let path = self.meta_path(agent_id)?;
+        let surface_path = self.fork_surface_path(agent_id)?;
         let lock = self.session_lock(agent_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.verify_store_dirs_no_symlinks_if_present()?;
+        if let Err(err) = std::fs::remove_file(surface_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(SubagentError::Persistence(err.to_string()));
+            }
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        }
+    }
+
+    pub fn fork_surface_path(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
+        if !valid_session_id(session_id) {
+            return Err(SubagentError::NotFound);
+        }
+        Ok(self.directory.join(format!("{session_id}.fork_surface.json")))
+    }
+
+    /// Write-once `0o600` sidecar persistence for `ForkRequestSurface` (atomic `temp + fsync + rename`, `nofollow`).
+    pub fn write_fork_surface(
+        &self,
+        session_id: &str,
+        surface: &super::config::ForkRequestSurface,
+    ) -> Result<PathBuf, SubagentError> {
+        if !valid_session_id(session_id) {
+            return Err(SubagentError::Persistence(format!(
+                "invalid subagent session_id '{session_id}'"
+            )));
+        }
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.verify_store_dirs_no_symlinks()?;
+        let path = self.fork_surface_path(session_id)?;
+        let bytes = serde_json::to_vec(surface)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SubagentError::Persistence(format!(
+                    "fork surface path is a symlink or not a regular file: {}",
+                    path.display()
+                )));
+            }
+            let existing = read_file_nofollow(&self.directory, &path)?;
+            if existing == bytes {
+                return Ok(path);
+            }
+            return Err(SubagentError::Persistence(format!(
+                "fork surface sidecar already exists (write-once): {}",
+                path.display()
+            )));
+        }
+        write_private_atomic(&path, &bytes)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        Ok(path)
+    }
+
+    pub fn read_fork_surface(
+        &self,
+        session_id: &str,
+    ) -> Result<super::config::ForkRequestSurface, SubagentError> {
+        if !valid_session_id(session_id) {
+            return Err(SubagentError::NotFound);
+        }
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.verify_store_dirs_no_symlinks()?;
+        let path = self.fork_surface_path(session_id)?;
+        let bytes = read_file_nofollow(&self.directory, &path)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))
+    }
+
+    pub fn remove_fork_surface(&self, session_id: &str) -> Result<(), SubagentError> {
+        let path = self.fork_surface_path(session_id)?;
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.verify_store_dirs_no_symlinks_if_present()?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(SubagentError::Persistence(format!(
+                    "fork surface path is a symlink: {}",
+                    path.display()
+                )));
+            }
+        }
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -691,6 +787,8 @@ mod tests {
             can_delegate: true,
             can_background_bash: true,
             fork_turns: ForkTurns::All,
+            output: None,
+            fork_surface_path: None,
             wait_bounds: WaitBounds::default(),
             max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         };

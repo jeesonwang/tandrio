@@ -192,7 +192,18 @@ pub async fn compact_chat(
             kind: CompactFailKind::Transient,
         });
     }
-    let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
+    let effective_extension_context = if ctx.inherited_fork_surface.is_some() {
+        ""
+    } else {
+        extension_context
+    };
+    let tool_defs: Vec<protocol::ToolSpec> = ctx
+        .inherited_fork_surface
+        .as_ref()
+        .map(|surface| surface.tool_specs.clone())
+        .unwrap_or_else(|| tools.definitions());
+    let before_tokens =
+        estimated_context_tokens(ctx, &tool_defs, effective_extension_context).await?;
     let super::events::DisplayAllocation {
         id,
         source,
@@ -235,8 +246,8 @@ pub async fn compact_chat(
             before_tokens,
         },
         CompactionTools {
-            tools,
-            extension_context,
+            tool_defs: &tool_defs,
+            extension_context: effective_extension_context,
         },
         images_omitted_emitted,
         permit,
@@ -455,13 +466,13 @@ fn deliver_compaction_reserved(
 
 async fn estimated_context_tokens(
     ctx: &TurnCtx,
-    tools: &tools::ToolSnapshot,
+    tool_defs: &[protocol::ToolSpec],
     extension_context: &str,
 ) -> Result<u64, ChatError> {
     let chat_request = ctx
         .chat
         .build_request_with_extension_context_budget(
-            tools.definitions(),
+            tool_defs.to_vec(),
             ctx.provider_scope.clone(),
             extension_context.to_string(),
             ctx.events.budget(),
@@ -486,7 +497,7 @@ async fn estimated_context_tokens(
 
 fn estimate_candidate_request_tokens(
     items: &[ConversationItem],
-    tools: &tools::ToolSnapshot,
+    tool_defs: &[protocol::ToolSpec],
     extension_context: &str,
     provider_scope: &ProviderScope,
     accepts_images: bool,
@@ -495,7 +506,7 @@ fn estimate_candidate_request_tokens(
     chat::attach_extension_context(&mut items, extension_context);
     let filtered = protocol::filter_images_for_model(&items, accepts_images);
     let request =
-        ConversationRequest::new(provider_scope.clone(), filtered.items, tools.definitions());
+        ConversationRequest::new(provider_scope.clone(), filtered.items, tool_defs.to_vec());
     estimate_request_token_budget(&request).input_tokens()
 }
 
@@ -840,7 +851,7 @@ struct CompactHistory {
 }
 
 struct CompactionTools<'a> {
-    tools: &'a tools::ToolSnapshot,
+    tool_defs: &'a [protocol::ToolSpec],
     extension_context: &'a str,
 }
 
@@ -854,7 +865,7 @@ async fn compact_full_replace(
     permit: Option<&SamplingPermit>,
 ) -> Result<CompactOutcome, ChatError> {
     let CompactionTools {
-        tools,
+        tool_defs,
         extension_context,
     } = inputs;
     let CompactHistory {
@@ -869,7 +880,7 @@ async fn compact_full_replace(
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
-    let tool_defs = tools.definitions();
+    let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let mut retained_notices: BTreeSet<u64> = last_turn_anchor_index(&items)
         .map(|index| chat::select_working_tail(&items[index + 1..], WORKING_TAIL_TOKEN_BUDGET))
@@ -1135,7 +1146,7 @@ async fn compact_full_replace(
         let mut fitted = new_items;
         let assembled_request_tokens = estimate_candidate_request_tokens(
             &fitted,
-            tools,
+            &tool_defs,
             extension_context,
             &ctx.provider_scope,
             ctx.accepts_images,
@@ -1150,7 +1161,7 @@ async fn compact_full_replace(
         }
         if estimate_candidate_request_tokens(
             &fitted,
-            tools,
+            &tool_defs,
             extension_context,
             &ctx.provider_scope,
             ctx.accepts_images,
@@ -1161,7 +1172,7 @@ async fn compact_full_replace(
                     fitted,
                     plan,
                     context_window,
-                    tools,
+                    &tool_defs,
                     extension_context,
                     &ctx.provider_scope,
                     ctx.accepts_images,
@@ -1170,7 +1181,7 @@ async fn compact_full_replace(
         }
         if estimate_candidate_request_tokens(
             &fitted,
-            tools,
+            &tool_defs,
             extension_context,
             &ctx.provider_scope,
             ctx.accepts_images,
@@ -1200,7 +1211,7 @@ async fn compact_full_replace(
         return Ok(CompactOutcome::Cancelled);
     }
     ctx.chat.capture_rewind_history(&items).await?;
-    let tools_for_budget = tools.clone();
+    let tools_for_budget = tool_defs.clone();
     let extension_for_budget = extension_context.to_string();
     let scope = ctx.provider_scope.clone();
     let accepts_images = ctx.accepts_images;
@@ -1208,7 +1219,7 @@ async fn compact_full_replace(
     // overflow handling while refusing concurrent additions beyond that budget.
     let candidate_tokens = estimate_candidate_request_tokens(
         &fitted,
-        tools,
+        &tool_defs,
         extension_context,
         &ctx.provider_scope,
         ctx.accepts_images,
@@ -1260,7 +1271,7 @@ async fn compact_full_replace(
     }
     let request_tokens = estimate_candidate_request_tokens(
         &committed,
-        tools,
+        &tool_defs,
         extension_context,
         &ctx.provider_scope,
         ctx.accepts_images,
@@ -1276,7 +1287,7 @@ async fn compact_full_replace(
             remote,
         ));
     ctx.emit_usage().await;
-    let after_tokens = estimated_context_tokens(ctx, tools, extension_context)
+    let after_tokens = estimated_context_tokens(ctx, &tool_defs, extension_context)
         .await
         .unwrap_or(request_tokens);
     Ok(CompactOutcome::Compacted {
@@ -1754,7 +1765,7 @@ fn fit_agents_md_compaction_reminder(
     mut fitted: Vec<ConversationItem>,
     plan: &CompactionAgentPlan,
     context_window: u64,
-    tools: &tools::ToolSnapshot,
+    tool_defs: &[protocol::ToolSpec],
     extension_context: &str,
     scope: &ProviderScope,
     accepts_images: bool,
@@ -1772,7 +1783,7 @@ fn fit_agents_md_compaction_reminder(
     if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
         r.content = manifest_only;
     }
-    if estimate_candidate_request_tokens(&fitted, tools, extension_context, scope, accepts_images)
+    if estimate_candidate_request_tokens(&fitted, tool_defs, extension_context, scope, accepts_images)
         <= context_window
     {
         return fitted;
@@ -1790,7 +1801,7 @@ fn fit_agents_md_compaction_reminder(
         }
         if estimate_candidate_request_tokens(
             &fitted,
-            tools,
+            tool_defs,
             extension_context,
             scope,
             accepts_images,
@@ -5083,6 +5094,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let roots = skills::DiscoveryRoots {
             cwd: PathBuf::from("/remote/repo"),

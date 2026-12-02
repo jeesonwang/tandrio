@@ -3448,6 +3448,7 @@ mod tests {
             initial_task: "child".into(),
             agent_type: None,
             fork_turns: tools::ForkTurns::None,
+            fork_surface: None,
             model: None,
             reasoning_effort: None,
             role_catalog: agent::RoleCatalog::builtin(),

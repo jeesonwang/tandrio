@@ -615,6 +615,7 @@ impl ChildConfigResolver for ConfigurableResolver {
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
             initial_items: None,
+            fork_surface: None,
             reload_spec: saved.clone(),
         })
     }

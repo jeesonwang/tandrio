@@ -512,6 +512,7 @@ fn build_agent_and_bridge(
         &ToolScope::All,
         &BTreeSet::new(),
         &wiring.tools_config,
+        None,
     );
     let backends = wiring.backends.as_ref();
     let mut bridge = if let Some(backends) = backends {
@@ -701,6 +702,10 @@ fn collect_protected_skill_roots(roots: &DiscoveryRoots, config: &SkillsConfig) 
     };
     if let Some(home) = &roots.home {
         push_unique(home.join(".agents").join("skills"));
+        push_unique(home.join(".agents").join("agents"));
+    }
+    if let Some(user_dir) = &roots.user_dir {
+        push_unique(user_dir.join("agents"));
     }
     let base = roots
         .config_dir
@@ -943,6 +948,7 @@ fn finish_session(
         workspace_git_root: built.workspace_git_root,
         explicit_config_roles,
         last_agents_rendered: Arc::new(std::sync::Mutex::new(built.initial_agents_text)),
+        freeze_inherited_prompt: false,
     }));
     let turn_ctx = TurnCtx {
         sampler,
@@ -1004,6 +1010,8 @@ fn finish_session(
         system_prompt_spec,
         agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+        request_surfaces: TurnCtx::idle_request_surfaces(),
+        inherited_fork_surface: None,
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(
@@ -1150,10 +1158,17 @@ pub(crate) async fn load_child_chat(
     }
     let initial_items = config.initial_items.take();
     let chat = if reload {
+        let (system_prompt, env_override) = match &config.fork_surface {
+            Some(surface) => (surface.effective_system_prompt.clone(), None),
+            None => (
+                agent.system_prompt.clone(),
+                Some(agent.environment_context.clone()),
+            ),
+        };
         ChatStateHandle::load_with_environment_budget(
             session_path,
-            agent.system_prompt.clone(),
-            Some(agent.environment_context.clone()),
+            system_prompt,
+            env_override,
             inherited.as_ref().and_then(|value| value.budget.clone()),
         )
         .await?
@@ -1410,6 +1425,8 @@ fn finish_child_session_inner(
         system_prompt_spec: None,
         agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+        request_surfaces: TurnCtx::idle_request_surfaces(),
+        inherited_fork_surface: config.fork_surface.clone().map(Arc::new),
     };
     let mut prepared = session::prepare_session(
         agent,

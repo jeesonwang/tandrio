@@ -15,9 +15,9 @@ mod tree;
 pub use boot::SubagentBoot;
 pub use config::{
     default_child_role, definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef,
-    ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
-    SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    ConfigSourceRef, CredentialRef, ForkRequestSurface, PersistedAgentDefinition,
+    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin,
+    ReloadConfigError, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 pub use control_slot::AgentControlSlot;
 pub use control_view::{child_control_for, root_control, AgentControlView};

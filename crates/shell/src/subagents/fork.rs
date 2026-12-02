@@ -12,8 +12,8 @@ use tools::{FileOpLock, ForkTurns, SessionPolicy, SubagentError, ToolBridge, Too
 
 use super::config::{
     default_child_role, definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef,
-    CredentialRef, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    SubagentOrigins,
+    CredentialRef, ForkRequestSurface, PersistedChildConfig, PersistedRouteSettings,
+    PersistedSessionPolicy, SubagentOrigins,
 };
 use crate::session::RouteSnapshot;
 
@@ -81,6 +81,7 @@ pub(crate) fn complete_allowset_deferred_bridge(
     parent_scope: &ToolScope,
     disallowed_tools: &BTreeSet<String>,
     tools_config: &tools::ToolsConfig,
+    inherited_declared_names: Option<&BTreeSet<String>>,
 ) -> ToolScope {
     let ToolScope::AllowSet(mut set) = scope else {
         return scope;
@@ -92,10 +93,14 @@ pub(crate) fn complete_allowset_deferred_bridge(
     {
         return ToolScope::AllowSet(set);
     }
-    if set
-        .iter()
-        .any(|name| tools_config.may_defer_tool_name(name))
-    {
+    let needs_deferred_bridge = set.iter().any(|name| match inherited_declared_names {
+        Some(declared) => {
+            !declared.contains(name.as_str())
+                && !matches!(name.as_str(), "tool_search" | "tool_call")
+        }
+        None => tools_config.may_defer_tool_name(name),
+    });
+    if needs_deferred_bridge {
         set.insert("tool_search".to_string());
         set.insert("tool_call".to_string());
     }
@@ -141,12 +146,21 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>, bool), SubagentError> {
+    if fork_turns == ForkTurns::All && explicit_model.is_some() {
+        return Err(SubagentError::InvalidArguments(
+            "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
+                .into(),
+        ));
+    }
+    let normalized_explicit_model = explicit_model
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
     let explicit_is_inherit =
-        explicit_model.is_some_and(|token| token.trim().eq_ignore_ascii_case("inherit"));
+        normalized_explicit_model.is_some_and(|token| token.eq_ignore_ascii_case("inherit"));
     let effective_explicit_model = if explicit_is_inherit {
         None
     } else {
-        explicit_model
+        normalized_explicit_model
     };
     let effective_role_model = agent::normalize_role_model(role.default_model.as_deref());
     let (selected_route, from_catalog) = if explicit_is_inherit {
@@ -446,6 +460,7 @@ pub(crate) fn build_child_config_for_spawn(
         thinking_level,
         live_root_policy,
         false,
+        None,
     )
 }
 
@@ -459,6 +474,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     thinking_level: Option<ThinkingLevel>,
     live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
     route_from_catalog: bool,
+    fork_surface: Option<ForkRequestSurface>,
 ) -> ChildSessionConfig {
     let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role)
         .without_tool("ask_user");
@@ -468,16 +484,20 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         tighten_scope_for_background_bash(base_scope, can_background_bash),
         parent_config.reload_spec.max_resident_subagents,
     );
+    let inherited_declared: Option<BTreeSet<String>> = fork_surface
+        .as_ref()
+        .map(|surface| surface.tool_specs.iter().map(|t| t.name.clone()).collect());
     let effective_tool_scope = complete_allowset_deferred_bridge(
         narrowed_scope,
         &parent_config.effective_tool_scope,
         &role.disallowed_tools,
         &parent_config.reload_spec.tools_config,
+        inherited_declared.as_ref(),
     );
     let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
 
     let mut child_definition = parent_config.definition.clone();
-    if role.prompt_mode == Some(agent::PromptMode::Full) {
+    if fork_turns == ForkTurns::None && role.prompt_mode == Some(agent::PromptMode::Full) {
         child_definition.prompt_mode = agent::PromptMode::Full;
         child_definition.custom_system_prompt = Some(role.instructions.clone());
     } else {
@@ -493,12 +513,23 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         None => parent_config.policy.clone(),
     };
 
+    let (effective_thinking, persisted_route) = match fork_surface.as_ref() {
+        Some(surface) => (
+            surface.effective_thinking_level,
+            surface.effective_route.clone(),
+        ),
+        None => (
+            thinking_level,
+            PersistedRouteSettings::from_route(&route, thinking_level),
+        ),
+    };
+
     let mut reload_spec: PersistedChildConfig = parent_config.reload_spec.clone();
     reload_spec.version = super::store::AGENT_RECORD_VERSION;
     reload_spec.definition =
         super::config::PersistedAgentDefinition::from_definition(&child_definition);
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
-    reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
+    reload_spec.route = persisted_route;
     if let Some(origin) = (route_from_catalog || route.route_name != parent_config.route.route_name)
         .then(|| parent_origins.providers.get(&route.route_name))
         .flatten()
@@ -528,13 +559,15 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     reload_spec.can_delegate = can_delegate;
     reload_spec.can_background_bash = can_background_bash;
     reload_spec.fork_turns = fork_turns;
+    reload_spec.output = role.output.clone();
+    reload_spec.fork_surface_path = None;
 
     ChildSessionConfig {
         cwd: parent_config.cwd.clone(),
         definition: child_definition,
         route,
         routes: parent_config.routes.clone(),
-        thinking_level,
+        thinking_level: effective_thinking,
         policy,
         mcp_servers: parent_config.mcp_servers.clone(),
         skills: parent_config.skills.clone(),
@@ -545,6 +578,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         effective_tool_scope,
         can_background_bash,
         initial_items: None,
+        fork_surface,
         reload_spec,
     }
 }
@@ -613,6 +647,14 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
     .with_can_background_bash(effective_can_bg)
     .with_tool_scope(effective_scope.clone())
     .with_tools_config(config.reload_spec.tools_config.clone());
+    if let Some(ref surface) = config.fork_surface {
+        let declared = surface
+            .tool_specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        bridge.set_inherited_declared_names(Some(declared));
+    }
     if let Some(interaction) = interaction {
         bridge.set_interaction(interaction);
     }
@@ -688,6 +730,47 @@ pub(crate) fn preview_child_agent_surface(
     preview_child_agent_surface_with(config, agent_path, role_catalog, child_control_slot, None)
 }
 
+/// Builds the child's immutable execution restrictions & role guidance summary for `<fork_context>`.
+pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    match &config.effective_tool_scope {
+        ToolScope::All => {
+            parts.push("ask_user is unavailable; otherwise parent-permitted tools apply".to_string());
+        }
+        ToolScope::AllowSet(set) => {
+            let list: Vec<&str> = set.iter().map(String::as_str).collect();
+            parts.push(format!(
+                "allowed tools restricted to [{}]; ask_user and all other tools are disallowed",
+                list.join(", ")
+            ));
+        }
+        ToolScope::Exclude(set) => {
+            let list: Vec<&str> = set.iter().map(String::as_str).collect();
+            parts.push(format!("disallowed tools: [{}]", list.join(", ")));
+        }
+    }
+    if !config.reload_spec.can_delegate {
+        parts.push("subagent delegation disabled (can_delegate=false)".to_string());
+    }
+    if !config.can_background_bash {
+        parts.push("background bash disabled".to_string());
+    }
+    if let Some(ref output) = config.role.output {
+        if let Ok(schema_json) = serde_json::to_string(output) {
+            parts.push(format!("required JSON output schema: {schema_json}"));
+        }
+    }
+    if config.reload_spec.fork_turns == ForkTurns::All && !config.role.instructions.trim().is_empty()
+    {
+        parts.push(format!("role instructions: {}", config.role.instructions.trim()));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_child_initial_items(
@@ -711,6 +794,7 @@ pub fn build_child_initial_items(
         fork_turns,
         parent_items,
         parent_is_mid_turn,
+        None,
     )
     .map(|(items, _)| items)
 }
@@ -728,6 +812,7 @@ pub(crate) fn build_child_initial_items_with_rows(
     fork_turns: ForkTurns,
     parent_items: &[ConversationItem],
     parent_is_mid_turn: bool,
+    execution_restrictions: Option<&str>,
 ) -> Result<ForkedHistoryItems, SubagentError> {
     let mut items = vec![
         ConversationItem::system(child_system_prompt),
@@ -738,10 +823,6 @@ pub(crate) fn build_child_initial_items_with_rows(
     if fork_turns == ForkTurns::None {
         return Ok((items, copied));
     }
-
-    let boundary =
-        agent::render_fork_boundary_message(agent_path, child_session_id, role_name, initial_task);
-    items.push(ConversationItem::system_reminder(boundary));
 
     for (parent_row, item) in parent_items.iter().enumerate() {
         match item {
@@ -764,6 +845,15 @@ pub(crate) fn build_child_initial_items_with_rows(
             reason: "fork_boundary".to_string(),
         }));
     }
+
+    let boundary = agent::render_fork_boundary_message_with_restrictions(
+        agent_path,
+        child_session_id,
+        role_name,
+        initial_task,
+        execution_restrictions,
+    );
+    items.push(ConversationItem::system_reminder(boundary));
 
     Ok((items, copied))
 }
@@ -1023,7 +1113,20 @@ pub fn preflight_child_request(
             "child initial items missing required system/environment envelope".into(),
         ));
     }
-    let mut skeleton_items = initial_items[..min_envelope_len].to_vec();
+    let mut skeleton_items = vec![initial_items[0].clone(), initial_items[1].clone()];
+    if fork_turns == ForkTurns::All {
+        let Some(boundary) = initial_items.iter().rev().find(|item| {
+            matches!(
+                item,
+                ConversationItem::SystemReminder(rem) if rem.content.starts_with("<fork_context")
+            )
+        }) else {
+            return Err(SubagentError::InvalidArguments(
+                "child initial items missing required fork_context boundary".into(),
+            ));
+        };
+        skeleton_items.push(boundary.clone());
+    }
     skeleton_items.push(followup_placeholder);
     let filtered_skeleton =
         protocol::filter_images_for_model(&skeleton_items, route.endpoint.accepts_images);
@@ -1356,7 +1459,7 @@ mod tests {
             "<environment_context>\nchild-env\n</environment_context>".to_string(),
             "/root/build",
             child_id,
-            "worker",
+            "default",
             "investigate failure",
             ForkTurns::All,
             &parent_items,
@@ -1371,20 +1474,6 @@ mod tests {
             initial_items[1],
             ConversationItem::user("<environment_context>\nchild-env\n</environment_context>")
         );
-        match &initial_items[2] {
-            ConversationItem::SystemReminder(rem) => {
-                assert!(rem.content.starts_with("<fork_context"));
-                assert!(rem.content.contains(
-                    "Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session."
-                ));
-                assert!(rem.content.contains(child_id));
-                assert!(rem.content.contains("/root/build"));
-                assert!(rem.content.contains("worker"));
-                assert!(rem.content.contains("investigate failure"));
-            }
-            other => panic!("expected SystemReminder at [2], got {other:?}"),
-        }
-
         // Stripped items: parent System, parent env User, SessionMeta, Route.
         assert!(!initial_items.iter().any(
             |item| matches!(item, ConversationItem::System(s) if s.content == "PARENT-SYSTEM")
@@ -1416,18 +1505,31 @@ mod tests {
         assert_eq!(copied_pb.parent(), Some(child_img_dir.as_path()));
         assert_eq!(std::fs::read(&copied_pb).unwrap(), tiny_png);
 
-        // Trailing item is TurnAborted("fork_boundary") immediately after Assistant([c_read, c_spawn]).
+        // Trailing items: TurnAborted("fork_boundary") after Assistant([c_read, c_spawn]), followed by <fork_context> SystemReminder at the end.
         let len = initial_items.len();
         assert!(matches!(
-            &initial_items[len - 2],
+            &initial_items[len - 3],
             ConversationItem::Assistant(a) if a.tool_calls.len() == 2
         ));
         assert_eq!(
-            initial_items[len - 1],
+            initial_items[len - 2],
             ConversationItem::TurnAborted(TurnAbortedItem {
                 reason: "fork_boundary".to_string(),
             })
         );
+        match &initial_items[len - 1] {
+            ConversationItem::SystemReminder(rem) => {
+                assert!(rem.content.starts_with("<fork_context"));
+                assert!(rem.content.contains(
+                    "Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session."
+                ));
+                assert!(rem.content.contains(child_id));
+                assert!(rem.content.contains("/root/build"));
+                assert!(rem.content.contains("default"));
+                assert!(rem.content.contains("investigate failure"));
+            }
+            other => panic!("expected SystemReminder at [len - 1], got {other:?}"),
+        }
         // No initial Followup baked in.
         assert!(!initial_items.iter().any(|item| matches!(
             item,
@@ -1505,8 +1607,8 @@ mod tests {
 
         // Grandchild intersection keeps ancestor restriction even when grandchild role can_delegate=true.
         let catalog = RoleCatalog::builtin();
-        let worker = catalog.get("worker").unwrap();
-        let grandchild_scope = resolve_child_tool_scope(&leaf_scope, worker);
+        let default_role = catalog.get("default").unwrap();
+        let grandchild_scope = resolve_child_tool_scope(&leaf_scope, default_role);
         for coord_tool in AGENT_COORDINATION_TOOLS {
             assert!(
                 !grandchild_scope.allows(coord_tool),
@@ -1514,7 +1616,12 @@ mod tests {
             );
         }
         assert!(grandchild_scope.allows("read_file"));
-        assert!(!grandchild_scope.allows("mcp__server__tool"));
+        assert!(grandchild_scope.allows("mcp__server__tool"));
+
+        let reviewer_role = catalog.get("reviewer").unwrap();
+        let reviewer_scope = resolve_child_tool_scope(&leaf_scope, reviewer_role);
+        assert!(reviewer_scope.allows("read_file"));
+        assert!(!reviewer_scope.allows("mcp__server__tool"));
 
         // Unknown agent_type -> Err(InvalidArguments).
         assert!(matches!(
@@ -1575,7 +1682,7 @@ mod tests {
             ..Default::default()
         };
 
-        // ForkTurns::All ignores role defaults: uses explicit > parent.
+        // ForkTurns::All inherits parent route & thinking level; explicit model (including "inherit" or blank) is rejected.
         let (r_all, e_all) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
@@ -1589,6 +1696,23 @@ mod tests {
         .unwrap();
         assert_eq!(r_all.model_id, "gpt-5");
         assert_eq!(e_all, Some(ThinkingLevel::High));
+        for rejected in ["fast-plain", "inherit", "", "   "] {
+            let err = resolve_child_route_and_effort(
+                &parent_route,
+                Some(ThinkingLevel::High),
+                &routes,
+                &role_with_defaults,
+                ForkTurns::All,
+                Some(rejected),
+                None,
+                ThinkingLevel::Medium,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SubagentError::InvalidArguments(_)),
+                "expected InvalidArguments for fork_turns=All with model={rejected:?}"
+            );
+        }
 
         // ForkTurns::None uses explicit > role.default > parent.
         let (r_none, e_none) = resolve_child_route_and_effort(
@@ -1605,13 +1729,13 @@ mod tests {
         assert_eq!(r_none.model_id, "mini-reason");
         assert_eq!(e_none, Some(ThinkingLevel::Low));
 
-        // Overriding model to a non-reasoning route while omitting reasoning_effort resolves to None (does NOT fail on parent's High).
+        // Overriding model under ForkTurns::None to a non-reasoning route while omitting reasoning_effort resolves to None.
         let (r_non_reason, e_non_reason) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
             &role_with_defaults,
-            ForkTurns::All,
+            ForkTurns::None,
             Some("fast-plain"),
             None,
             ThinkingLevel::Medium,
@@ -1620,13 +1744,13 @@ mod tests {
         assert_eq!(r_non_reason.model_id, "fast-plain");
         assert_eq!(e_non_reason, None);
 
-        // Overriding model to a different-effort route while omitting reasoning_effort resolves cleanly via target default / clamp.
+        // Overriding model under ForkTurns::None to a different-effort route while omitting reasoning_effort resolves cleanly via target default / clamp.
         let (r_diff, e_diff) = resolve_child_route_and_effort(
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
-            worker,
-            ForkTurns::All,
+            default_role,
+            ForkTurns::None,
             Some("mini-reason"),
             None,
             ThinkingLevel::Medium,
@@ -1643,8 +1767,8 @@ mod tests {
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
-            worker,
-            ForkTurns::All,
+            default_role,
+            ForkTurns::None,
             Some("fast-plain"),
             Some("high"),
             ThinkingLevel::Medium,
@@ -1656,8 +1780,8 @@ mod tests {
             &parent_route,
             Some(ThinkingLevel::High),
             &routes,
-            worker,
-            ForkTurns::All,
+            default_role,
+            ForkTurns::None,
             Some("mini-reason"),
             Some("high"),
             ThinkingLevel::Medium,
@@ -1894,6 +2018,7 @@ mod tests {
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
             initial_items: None,
+            fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
@@ -1922,6 +2047,8 @@ mod tests {
                 can_delegate: true,
                 can_background_bash: true,
                 fork_turns: ForkTurns::None,
+                output: None,
+                fork_surface_path: None,
                 wait_bounds: tools::WaitBounds::default(),
                 max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
             },
@@ -1943,6 +2070,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             );
             assert_eq!(cfg.max_turns, expected, "cap={cap:?}");
             assert_eq!(cfg.reload_spec.max_turns, expected, "cap={cap:?}");
@@ -1962,6 +2090,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
         assert_eq!(cfg.max_turns, 1);
     }
@@ -1970,7 +2099,7 @@ mod tests {
     fn preview_and_live_builder_match_identically_for_none_and_some_control_slot() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = RoleCatalog::builtin();
-        let worker = catalog.get("worker").unwrap().clone();
+        let default_role = catalog.get("default").unwrap().clone();
         let explorer = catalog.get("explorer").unwrap().clone();
         let route = test_route(
             "openai",
@@ -1998,6 +2127,7 @@ mod tests {
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
             initial_items: None,
+            fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
@@ -2026,6 +2156,8 @@ mod tests {
                 can_delegate: true,
                 can_background_bash: true,
                 fork_turns: ForkTurns::All,
+                output: None,
+                fork_surface_path: None,
                 wait_bounds: tools::WaitBounds::default(),
                 max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
             },
@@ -2034,7 +2166,7 @@ mod tests {
         let worker_cfg = build_child_config_for_spawn(
             &parent_cfg,
             &SubagentOrigins::default(),
-            worker,
+            default_role,
             ForkTurns::None,
             route.clone(),
             None,
@@ -2101,8 +2233,8 @@ mod tests {
         assert!(!exp_sys.contains("- Available models:"), "{exp_sys}");
         assert!(!exp_sys.contains("# Multi-Agent Coordination"), "{exp_sys}");
 
-        // 4. worker with can_delegate = false omits spawn_agent and role/model catalogs.
-        let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
+        // 4. default with can_delegate = false omits spawn_agent and role/model catalogs.
+        let mut non_delegating_worker = catalog.get("default").unwrap().clone();
         non_delegating_worker.can_delegate = false;
         let nd_worker_cfg = build_child_config_for_spawn(
             &parent_cfg,
@@ -2465,6 +2597,7 @@ mod tests {
             effective_tool_scope: ToolScope::All,
             can_background_bash: true,
             initial_items: None,
+            fork_surface: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
@@ -2498,6 +2631,8 @@ mod tests {
                 can_delegate: true,
                 can_background_bash: true,
                 fork_turns: ForkTurns::All,
+                output: None,
+                fork_surface_path: None,
                 wait_bounds: tools::WaitBounds::default(),
                 max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
             },
@@ -2520,7 +2655,7 @@ mod tests {
             },
         );
 
-        let role = RoleCatalog::builtin().get("worker").unwrap().clone();
+        let role = RoleCatalog::builtin().get("default").unwrap().clone();
         let (picked_route, picked_effort, from_catalog) =
             resolve_child_route_and_effort_with_source(
                 &parent_cfg.route,
@@ -2543,6 +2678,7 @@ mod tests {
             picked_effort,
             None,
             from_catalog,
+            None,
         );
         assert_eq!(child_cfg.reload_spec.provider.revision, "rev-v2");
 
@@ -2568,6 +2704,7 @@ mod tests {
             inherited_effort,
             None,
             inherited_from_catalog,
+            None,
         );
         assert_eq!(inherited_cfg.reload_spec.provider.revision, "rev-v1");
     }
@@ -2594,7 +2731,7 @@ mod tests {
             64_000,
             false,
         );
-        let mut role = RoleCatalog::builtin().get("worker").unwrap().clone();
+        let mut role = RoleCatalog::builtin().get("default").unwrap().clone();
         role.default_model = Some("inherit".into());
 
         let (route, effort, from_catalog) = resolve_child_route_and_effort_with_source(

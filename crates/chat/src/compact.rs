@@ -79,15 +79,15 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
 }
 
 pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
-    let first_fork_boundary = items.iter().find_map(|item| match item {
+    let own_fork_boundary = items.iter().rev().find_map(|item| match item {
         ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context") => {
             Some(r.content.as_str())
         }
         _ => None,
     });
-    let has_fork_boundary = first_fork_boundary.is_some();
+    let has_fork_boundary = own_fork_boundary.is_some();
     let fork_session_id =
-        first_fork_boundary.and_then(|content| extract_fork_context_attr(content, "session_id"));
+        own_fork_boundary.and_then(|content| extract_fork_context_attr(content, "session_id"));
 
     let search_start = items
         .iter()
@@ -159,6 +159,7 @@ pub fn assemble_compacted_history_with(
     out.push(items[0].clone());
     if let Some(boundary) = items
         .iter()
+        .rev()
         .find(|item| is_fork_boundary_reminder(item))
         .cloned()
     {
@@ -1168,6 +1169,7 @@ pub fn overlay_live_envelope(
     }
     if let Some(boundary) = live
         .iter()
+        .rev()
         .find(|item| is_fork_boundary_reminder(item))
         .cloned()
     {

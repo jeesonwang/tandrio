@@ -12,7 +12,7 @@ use crate::discovery_backend::try_read_agents_markdown;
 
 #[derive(Debug, Clone)]
 pub struct AgentsAndRolesCandidate {
-    pub(crate) new_system: String,
+    pub(crate) new_system: Option<String>,
     pub(crate) new_roles: RoleCatalog,
     pub(crate) new_seed: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     pub(crate) git_root: Option<PathBuf>,
@@ -253,6 +253,11 @@ async fn scan_roles_for_reload(
         return Err("cancelled".into());
     }
     let mut catalog = RoleCatalog::builtin();
+    for role in &spec.explicit_config_roles {
+        catalog
+            .upsert_custom(role.clone())
+            .map_err(|err| format!("invalid agent role '{}': {err}", role.name))?;
+    }
     let mut roots = ctx.extensions.discovery_roots();
     roots.git_root = agents_git_root.map(std::path::Path::to_path_buf);
     let explicit_source: Option<Arc<dyn DiscoverySource>> =
@@ -292,20 +297,24 @@ async fn scan_roles_for_reload(
             }
         }
     } else {
-        let mut local_catalog = RoleCatalog::builtin();
+        let toml_roles = spec.explicit_config_roles.clone();
         let scan_roots = roots.clone();
         let join = tokio::task::spawn_blocking(move || {
-            let out = agent::discover_custom_roles_local(&scan_roots, &mut local_catalog);
-            (local_catalog, out)
+            agent::discover_roles_with_precedence(&toml_roles, &scan_roots)
         });
         let (local_catalog, out) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
-            res = join => res.map_err(|err| format!("role scan task failed: {err}"))?,
+            res = join => res.map_err(|err| format!("role scan task failed: {err}"))??,
         };
         catalog = local_catalog;
         out
     };
+    for notice in &outcome.user_notices {
+        let _ = ctx.events.send(SessionEvent::Notice {
+            text: notice.clone(),
+        });
+    }
     if outcome.had_io_error {
         let msg = if outcome.diagnostics.is_empty() {
             "incomplete role discovery I/O error".to_string()
@@ -313,9 +322,6 @@ async fn scan_roles_for_reload(
             outcome.diagnostics.join("; ")
         };
         return Err(msg);
-    }
-    for role in &spec.explicit_config_roles {
-        let _ = catalog.upsert_custom(role.clone());
     }
     Ok(catalog)
 }
@@ -356,14 +362,18 @@ pub(crate) async fn scan_agents_and_roles_candidate(
     } else {
         None
     };
-    let new_system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
-        &ctx.cwd,
-        &spec.definition,
-        Local::now().date_naive(),
-        Some(&caps),
-        agents_override,
-        agents_scan.is_git_repo,
-    );
+    let new_system = if spec.freeze_inherited_prompt {
+        None
+    } else {
+        Some(agent::render_system_prompt_with_capabilities_and_agents_and_git(
+            &ctx.cwd,
+            &spec.definition,
+            Local::now().date_naive(),
+            Some(&caps),
+            agents_override,
+            agents_scan.is_git_repo,
+        ))
+    };
     let agents_count = agents_scan.initial_paths.len();
     let roles_count = new_roles.roles().len();
     let git_root_for_candidate = agents_scan.git_root.clone();
@@ -392,11 +402,14 @@ pub(crate) async fn commit_agents_and_roles(
         .bridge
         .initial_agents_md_paths()
         .is_some_and(|paths| !paths.is_empty());
-    let system_changed = ctx
-        .chat
-        .update_system_prompt(candidate.new_system)
-        .await
-        .map_err(|err| format!("failed to persist updated system prompt: {err}"))?;
+    let system_changed = if let Some(new_system) = candidate.new_system {
+        ctx.chat
+            .update_system_prompt(new_system)
+            .await
+            .map_err(|err| format!("failed to persist updated system prompt: {err}"))?
+    } else {
+        false
+    };
 
     let roles_changed = {
         let mut guard = ctx.role_catalog.write().unwrap_or_else(|p| p.into_inner());

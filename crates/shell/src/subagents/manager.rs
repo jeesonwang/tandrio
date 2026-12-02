@@ -2832,6 +2832,18 @@ impl AgentTreeManager {
         }
     }
 
+    pub fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
+        let catalog = self
+            .shared
+            .role_catalog
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let role_name = agent_type.unwrap_or("default");
+        catalog
+            .get(role_name)
+            .map(|role| role.fork_turns.unwrap_or(ForkTurns::All))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent(
         &self,
@@ -2839,7 +2851,7 @@ impl AgentTreeManager {
         task_name: &str,
         message: String,
         agent_type: Option<&str>,
-        fork_turns: ForkTurns,
+        fork_turns: Option<ForkTurns>,
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         caller_turn_id: Option<&str>,
@@ -2854,6 +2866,28 @@ impl AgentTreeManager {
             return Err(SubagentError::Cancelled);
         }
 
+        let role_catalog_snapshot = self
+            .shared
+            .role_catalog
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let role = fork::resolve_role(&role_catalog_snapshot, agent_type)?;
+        let effective_fork_turns = fork_turns.or(role.fork_turns).unwrap_or(ForkTurns::All);
+        let normalized_model = match (effective_fork_turns, model) {
+            (ForkTurns::All, Some(_)) => {
+                return Err(SubagentError::InvalidArguments(
+                    "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
+                        .into(),
+                ));
+            }
+            (ForkTurns::None, Some(raw)) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            (_, None) => None,
+        };
+
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
         let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
         let op_fp = OpFingerprint::spawn(
@@ -2861,8 +2895,8 @@ impl AgentTreeManager {
             task_name,
             &message,
             agent_type,
-            fork_turns,
-            model,
+            effective_fork_turns,
+            normalized_model,
             reasoning_effort,
         );
         let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
@@ -2888,20 +2922,6 @@ impl AgentTreeManager {
                 };
             }
             OpAdmission::Owner(guard) => guard,
-        };
-
-        let role_catalog_snapshot = self
-            .shared
-            .role_catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let role = match fork::resolve_role(&role_catalog_snapshot, agent_type) {
-            Ok(role) => role,
-            Err(err) => {
-                op_guard.rollback(err.clone());
-                return Err(err);
-            }
         };
 
         let caller_res: Result<
@@ -2994,8 +3014,8 @@ impl AgentTreeManager {
             fork_snap.child_config.thinking_level,
             &fork_snap.child_config.routes,
             &role,
-            fork_turns,
-            model,
+            effective_fork_turns,
+            normalized_model,
             reasoning_effort,
             self.shared.default_thinking_level,
         ) {
@@ -3119,6 +3139,17 @@ impl AgentTreeManager {
                 .map(|slot| Arc::clone(slot) as Arc<dyn AgentControl>)
         });
 
+        let captured_fork_surface = if effective_fork_turns == ForkTurns::All {
+            fork_snap.request_surfaces.as_ref().and_then(|slot| {
+                slot.lock()
+                    .ok()
+                    .and_then(|guard| guard.get(caller_turn_id, caller_call_id))
+                    .map(|surface| (*surface).clone())
+            })
+        } else {
+            None
+        };
+
         let req = SpawnRequest {
             parent_config: fork_snap.child_config,
             parent_origins: fork_snap.origins,
@@ -3131,8 +3162,9 @@ impl AgentTreeManager {
             agent_path: canonical_path.clone(),
             initial_task: message.clone(),
             agent_type: agent_type.map(ToString::to_string),
-            fork_turns,
-            model: model.map(ToString::to_string),
+            fork_turns: effective_fork_turns,
+            fork_surface: captured_fork_surface,
+            model: normalized_model.map(ToString::to_string),
             reasoning_effort: reasoning_effort.map(ToString::to_string),
             role_catalog: role_catalog_snapshot,
             default_thinking_level: self.shared.default_thinking_level,
@@ -3211,7 +3243,7 @@ impl AgentTreeManager {
             canonical_path.clone(),
             task_name.to_string(),
             spawned.config.role.name.clone(),
-            fork_turns,
+            effective_fork_turns,
         );
         node.creation_config = Some(spawned.config.reload_spec.clone());
         node.session_path = Some(spawned.artifacts.session_path.display().to_string());
@@ -4440,7 +4472,7 @@ impl AgentTreeManager {
 
         // Validate and resolve the saved child configuration before evicting
         // any healthy resident child or reserving a residency slot.
-        let (saved_cfg, session_path, canonical_path, parent_session_id, reload_excluded) = {
+        let (saved_cfg, session_path, canonical_path, parent_session_id, reload_excluded, target_fork_turns) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let node = ensure_open_non_root_send_eligible(&state, target_sid)?;
             let Some(cfg) = node.creation_config.clone() else {
@@ -4468,6 +4500,7 @@ impl AgentTreeManager {
                 node.canonical_path.clone(),
                 parent_sid,
                 excluded,
+                node.fork_turns,
             )
         };
 
@@ -4479,13 +4512,43 @@ impl AgentTreeManager {
             res = self.shared.config_resolver.resolve(&saved_cfg) => res,
         };
         let config = match resolved {
-            Ok(cfg) => match self.shared.config_resolver.preflight_runtime(&cfg) {
-                Ok(()) => cfg,
-                Err(reload_err) => {
-                    mark_reload_failed(&self.shared, target_sid, reload_err);
-                    return Err(SubagentError::NotResumable(reload_err.as_str().to_string()));
+            Ok(mut cfg) => {
+                let sidecar_res = if target_fork_turns == ForkTurns::All {
+                    let expected_path = self
+                        .shared
+                        .store
+                        .fork_surface_path(target_sid)
+                        .map_err(|_| ReloadConfigError::MissingForkSurface);
+                    match expected_path.and_then(|expected| {
+                        if let Some(ref persisted_path) = saved_cfg.fork_surface_path {
+                            if persisted_path != &expected {
+                                return Err(ReloadConfigError::MissingForkSurface);
+                            }
+                        }
+                        self.shared
+                            .store
+                            .read_fork_surface(target_sid)
+                            .map_err(|_| ReloadConfigError::MissingForkSurface)
+                    }) {
+                        Ok(surface) => {
+                            cfg.thinking_level = surface.effective_thinking_level;
+                            cfg.fork_surface = Some(surface);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(())
+                };
+                match sidecar_res.and_then(|()| self.shared.config_resolver.preflight_runtime(&cfg))
+                {
+                    Ok(()) => cfg,
+                    Err(reload_err) => {
+                        mark_reload_failed(&self.shared, target_sid, reload_err);
+                        return Err(SubagentError::NotResumable(reload_err.as_str().to_string()));
+                    }
                 }
-            },
+            }
             Err(reload_err) => {
                 mark_reload_failed(&self.shared, target_sid, reload_err);
                 return Err(SubagentError::NotResumable(reload_err.as_str().to_string()));
@@ -7348,7 +7411,34 @@ async fn route_turn_terminal_shared(
 ) {
     park_optional_gate(&shared.terminal_route_gate).await;
     let raw_text = message.unwrap_or_default();
-    let (bounded_body, capped) = cap_notice(&raw_text);
+    let output_check = if status == AgentTurnStatus::Completed {
+        let schema_and_role = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.nodes_by_session.get(session_id).and_then(|node| {
+                node.creation_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.output.as_ref().map(|s| (node.role_name.clone(), s.clone())))
+            })
+        };
+        match schema_and_role {
+            Some((role_name, schema)) => agent::validate_role_output_json(&schema, &raw_text)
+                .err()
+                .map(|err_msg| (role_name, err_msg)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (status, effective_raw_text) = match output_check {
+        Some((role_name, err_msg)) => (
+            AgentTurnStatus::Errored,
+            format!(
+                "Structured output validation failed for role '{role_name}': {err_msg}\nRaw output:\n{raw_text}"
+            ),
+        ),
+        None => (status, raw_text),
+    };
+    let (bounded_body, capped) = cap_notice(&effective_raw_text);
     let final_truncated = truncated || capped;
 
     let (sender_record, parent_session_id, parent_pin, parent_gen, parent_idle_flush) = {

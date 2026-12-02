@@ -537,6 +537,8 @@ async fn make_turn_ctx(
         system_prompt_spec: None,
         agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+        request_surfaces: TurnCtx::idle_request_surfaces(),
+        inherited_fork_surface: None,
     };
     (ctx, chat, rx)
 }
@@ -1055,6 +1057,7 @@ impl ChildConfigResolver for TestChildResolver {
             effective_tool_scope: saved.effective_tool_scope.clone(),
             can_background_bash: saved.can_background_bash,
             initial_items: None,
+            fork_surface: None,
             reload_spec: saved.clone(),
         })
     }

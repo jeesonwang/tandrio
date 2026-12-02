@@ -766,6 +766,7 @@ fn child_spawn_req(config: ChildSessionConfig) -> SpawnRequest {
         initial_task: String::new(),
         agent_type: None,
         fork_turns: ForkTurns::None,
+        fork_surface: None,
         model: None,
         reasoning_effort: None,
         role_catalog: agent::RoleCatalog::builtin(),
@@ -858,6 +859,8 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: ForkTurns::None,
+        output: None,
+        fork_surface_path: None,
         wait_bounds: WaitBounds::default(),
         max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
@@ -877,6 +880,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         effective_tool_scope: ToolScope::All,
         can_background_bash: true,
         initial_items: None,
+        fork_surface: None,
         reload_spec,
     }
 }

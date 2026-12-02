@@ -155,7 +155,11 @@ async fn persist_sample_response(
     } else {
         None
     };
-    let extension = ctx.extensions.extension_context(&ctx.bridge);
+    let extension = if ctx.inherited_fork_surface.is_some() {
+        String::new()
+    } else {
+        ctx.extensions.extension_context(&ctx.bridge)
+    };
     let committed = ctx
         .chat
         .commit_sample_with_batch_policy(
@@ -891,6 +895,116 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+impl TurnExecution {
+    fn request_tools(&self, ctx: &TurnCtx) -> Vec<protocol::ToolSpec> {
+        ctx.inherited_fork_surface
+            .as_ref()
+            .map(|surface| surface.tool_specs.clone())
+            .unwrap_or_else(|| self.tools.definitions())
+    }
+}
+
+fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
+    let change_turn_id = ctx
+        .change_turn
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    ctx.current_turn_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| (!change_turn_id.is_empty()).then_some(change_turn_id))
+}
+
+fn effective_thinking_level_for_request(
+    ctx: &TurnCtx,
+    thinking_override: Option<ThinkingLevel>,
+) -> Option<ThinkingLevel> {
+    if !ctx.reasoning {
+        return None;
+    }
+    let level = thinking_override
+        .or_else(|| *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner()));
+    level.filter(|lvl| ctx.thinking_map.contains_key(lvl))
+}
+
+fn capture_fork_request_surface(
+    ctx: &TurnCtx,
+    req: &protocol::RequestBuilder,
+    effective_thinking_level: Option<ThinkingLevel>,
+    sampling: Option<&SamplingPermit>,
+) -> Arc<crate::subagents::ForkRequestSurface> {
+    let effective_system_prompt = req
+        .items
+        .first()
+        .and_then(|item| match item {
+            ConversationItem::System(s) => Some(s.content.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let inherited_environment_context = req.items.iter().find_map(|item| match item {
+        ConversationItem::User(u) if u.content.starts_with("<environment_context>") => {
+            Some(u.content.clone())
+        }
+        _ => None,
+    });
+    let base_route = ctx
+        .live_route
+        .as_ref()
+        .map(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        .or_else(|| {
+            ctx.routes
+                .iter()
+                .find(|route| {
+                    (ctx.route_name.is_empty() || route.route_name == ctx.route_name)
+                        && route.model_id == ctx.provider_scope.model
+                })
+                .cloned()
+        });
+    let scope = sampling
+        .map(|permit| permit.replay_scope().clone())
+        .unwrap_or_else(|| ctx.provider_scope.clone());
+    let mut effective_route = match base_route {
+        Some(route) => crate::subagents::PersistedRouteSettings::from_route(
+            &route,
+            effective_thinking_level,
+        ),
+        None => crate::subagents::PersistedRouteSettings {
+            provider_id: if ctx.route_name.is_empty() {
+                scope.provider_id.clone()
+            } else {
+                ctx.route_name.clone()
+            },
+            model_id: scope.model.clone(),
+            api_backend: scope.backend,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            base_url: String::new(),
+            context_window: ctx.sampler.context_window(),
+            max_completion_tokens: ctx.sampler.max_completion_tokens(),
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
+            parallel_tool_calls: ctx.sampler.parallel_tool_calls(),
+            accepts_images: ctx.accepts_images,
+            reasoning: ctx.reasoning,
+            thinking_level: effective_thinking_level,
+            thinking_map: ctx.thinking_map.clone(),
+            model_discovery: false,
+            include_stream_options: false,
+        },
+    };
+    effective_route.model_id = scope.model;
+    effective_route.api_backend = scope.backend;
+    effective_route.thinking_level = effective_thinking_level;
+    Arc::new(crate::subagents::ForkRequestSurface {
+        effective_system_prompt,
+        tool_specs: req.tools.clone(),
+        inherited_environment_context,
+        effective_route,
+        effective_thinking_level,
+    })
+}
+
 pub(crate) struct TurnStart {
     pub request: TurnRequest,
     pub persisted_prompt_index: Option<u64>,
@@ -1201,7 +1315,7 @@ async fn process_conversation_turn_inner(
             }
         }
 
-        let tools = exec.tools.definitions();
+        let tools = exec.request_tools(&ctx);
         let chat_request = match ctx
             .chat
             .build_request_with_extension_context_budget(
@@ -1359,6 +1473,14 @@ async fn process_conversation_turn_inner(
                 return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
             }
         }
+        let effective_thinking_level =
+            effective_thinking_level_for_request(&ctx, effective_override);
+        let step_surface = capture_fork_request_surface(
+            &ctx,
+            &req,
+            effective_thinking_level,
+            sampling.as_ref(),
+        );
         let agent_message_ids: Vec<String> = req
             .items
             .iter()
@@ -1385,8 +1507,13 @@ async fn process_conversation_turn_inner(
         }
         let reads = BatchFileReads::new(&ctx, reads);
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
-        let stream_dispatch =
-            (!ctx.events.is_reliable()).then_some((&ctx, &exec, &reads, &mut stream_dispatcher));
+        let stream_dispatch = (!ctx.events.is_reliable()).then_some((
+            &ctx,
+            &exec,
+            &reads,
+            &mut stream_dispatcher,
+            &step_surface,
+        ));
         let (mut response, opened_text) = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -1623,7 +1750,7 @@ async fn process_conversation_turn_inner(
                 let chat_request = match ctx
                     .chat
                     .build_request_with_extension_context_budget(
-                        exec.tools.definitions(),
+                        exec.request_tools(&ctx),
                         ctx.provider_scope.clone(),
                         exec.extension_context.clone(),
                         ctx.events.budget(),
@@ -1771,6 +1898,21 @@ async fn process_conversation_turn_inner(
             None
         };
 
+        let bind_turn_id = active_turn_id(&ctx);
+        if tool_calls.iter().any(|call| call.name == "spawn_agent") {
+            if let Ok(mut slot) = ctx.request_surfaces.lock() {
+                for call in &tool_calls {
+                    if call.name == "spawn_agent" {
+                        slot.record(
+                            bind_turn_id.clone(),
+                            call.id.clone(),
+                            Arc::clone(&step_surface),
+                        );
+                    }
+                }
+            }
+        }
+
         let batch = if committed_batch.is_some() && ctx.events.is_reliable() {
             if let Some(d) = stream_dispatcher.take() {
                 early_prepared_ids.extend(d.abort_discard().await);
@@ -1885,6 +2027,7 @@ pub(crate) async fn drain_sample(
         &TurnExecution,
         &BatchFileReads,
         &mut Option<StreamToolDispatcher>,
+        &Arc<crate::subagents::ForkRequestSurface>,
     )>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
@@ -1911,7 +2054,7 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
-                if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
+                if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
                     }
@@ -1987,7 +2130,18 @@ pub(crate) async fn drain_sample(
                     }
                     match &event {
                         SamplingEvent::ToolCallReady { call, .. } => {
-                            if let Some((ctx, exec, reads, ref mut dispatcher)) = stream_dispatch {
+                            if let Some((ctx, exec, reads, ref mut dispatcher, step_surface)) =
+                                stream_dispatch
+                            {
+                                if call.name == "spawn_agent" {
+                                    if let Ok(mut slot) = ctx.request_surfaces.lock() {
+                                        slot.record(
+                                            active_turn_id(ctx),
+                                            call.id.clone(),
+                                            Arc::clone(step_surface),
+                                        );
+                                    }
+                                }
                                 let d = dispatcher.get_or_insert_with(|| {
                                     StreamToolDispatcher::with_reads(ctx, cancel, &exec.tools, reads.clone())
                                 });
@@ -1995,7 +2149,7 @@ pub(crate) async fn drain_sample(
                             }
                         }
                         SamplingEvent::Retrying { .. } => {
-                            if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
+                            if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
                                 if let Some(d) = dispatcher.take() {
                                     d.abort_discard().await;
                                 }
@@ -2013,7 +2167,7 @@ pub(crate) async fn drain_sample(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     sampler.release_lagged(skipped);
-                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -2021,7 +2175,7 @@ pub(crate) async fn drain_sample(
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    if let Some((_, _, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -2519,9 +2673,14 @@ pub(crate) fn spawn_turn_supervisor(
             return TurnOutcome::Cancelled;
         }
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        let extension_context = if ctx.inherited_fork_surface.is_some() {
+            String::new()
+        } else {
+            snapshot.extension_context
+        };
         let exec = TurnExecution {
             tools: snapshot.tools,
-            extension_context: snapshot.extension_context,
+            extension_context,
         };
         let sampling = match admitted_sampling
             .map(Ok)
@@ -3816,6 +3975,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -4043,6 +4204,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent2 =
             agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
@@ -4205,6 +4368,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent3 =
             agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
@@ -4349,6 +4514,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4694,6 +4861,8 @@ mod tests {
                 system_prompt_spec: None,
                 agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
                 agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -4888,6 +5057,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -5162,6 +5333,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -5310,6 +5483,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())

@@ -77,6 +77,8 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,
+        output: None,
+        fork_surface_path: None,
         wait_bounds: tools::WaitBounds::default(),
         max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };

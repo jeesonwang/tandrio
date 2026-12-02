@@ -495,6 +495,53 @@ pub struct TurnCtx {
     pub agents_md_dirty: Arc<AtomicBool>,
     /// Monotonic epoch incremented on each startup-chain `AGENTS.md` edit.
     pub agents_md_dirty_epoch: Arc<AtomicU64>,
+    /// Bounded per-call snapshot of the exact wire request surface for `fork_turns = "all"` spawns.
+    pub request_surfaces: Arc<Mutex<ForkSurfaceSlot>>,
+    /// Frozen inherited wire request surface when this session was spawned with `fork_turns = "all"`.
+    pub inherited_fork_surface: Option<Arc<crate::subagents::ForkRequestSurface>>,
+}
+
+const MAX_FORK_SURFACE_ENTRIES: usize = 128;
+
+/// Bounded per-call cache of exact wire surfaces captured right before sampling.
+#[derive(Debug, Default)]
+pub struct ForkSurfaceSlot {
+    order: std::collections::VecDeque<(Option<String>, String)>,
+    entries: std::collections::HashMap<
+        (Option<String>, String),
+        Arc<crate::subagents::ForkRequestSurface>,
+    >,
+}
+
+impl ForkSurfaceSlot {
+    pub fn record(
+        &mut self,
+        turn_id: Option<String>,
+        call_id: impl Into<String>,
+        surface: Arc<crate::subagents::ForkRequestSurface>,
+    ) {
+        let key = (turn_id, call_id.into());
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, surface);
+        while self.entries.len() > MAX_FORK_SURFACE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    pub fn get(
+        &self,
+        turn_id: Option<&str>,
+        call_id: &str,
+    ) -> Option<Arc<crate::subagents::ForkRequestSurface>> {
+        let key = (turn_id.map(str::to_string), call_id.to_string());
+        self.entries.get(&key).cloned()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +552,8 @@ pub struct SystemPromptRebuildSpec {
     pub workspace_git_root: Option<PathBuf>,
     pub explicit_config_roles: Vec<agent::AgentRole>,
     pub last_agents_rendered: Arc<std::sync::Mutex<Option<String>>>,
+    /// When true (`fork_turns = "all"`), `/reload` refreshes roles only and keeps the inherited system prompt verbatim.
+    pub freeze_inherited_prompt: bool,
 }
 
 pub struct RunningTurn {
@@ -585,6 +634,10 @@ impl TurnCtx {
         Arc::new(AtomicU64::new(0))
     }
 
+    pub fn idle_request_surfaces() -> Arc<Mutex<ForkSurfaceSlot>> {
+        Arc::new(Mutex::new(ForkSurfaceSlot::default()))
+    }
+
     pub fn effective_policy(&self) -> SessionPolicy {
         match &self.live_root_policy {
             Some(live) => self
@@ -606,7 +659,11 @@ impl TurnCtx {
         let Ok((items, ledger)) = self.chat.model_context_usage_snapshot().await else {
             return;
         };
-        let context = self.extensions.extension_context(&self.bridge);
+        let context = if self.inherited_fork_surface.is_some() {
+            String::new()
+        } else {
+            self.extensions.extension_context(&self.bridge)
+        };
         let estimate = chat::estimate_items_tokens_with_extension_context(&items, &context);
         let used = ledger.effective_input_tokens(estimate);
         // The window is the sampler the session is executing on. Sending it

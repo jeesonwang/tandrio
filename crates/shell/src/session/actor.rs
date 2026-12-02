@@ -4184,6 +4184,7 @@ impl SessionActor {
                     session_path,
                     child_config,
                     origins,
+                    request_surfaces: Some(Arc::clone(&self.turn_ctx.request_surfaces)),
                 }));
             }
             Err(err) => {
@@ -4642,6 +4643,7 @@ impl SessionActor {
             effective_tool_scope,
             can_background_bash,
             initial_items: None,
+            fork_surface: self.turn_ctx.inherited_fork_surface.as_deref().cloned(),
             reload_spec,
         })
     }
@@ -4692,6 +4694,8 @@ impl SessionActor {
             can_delegate: role.can_delegate && effective_tool_scope.allows("spawn_agent"),
             can_background_bash,
             fork_turns: tools::ForkTurns::None,
+            output: role.output.clone(),
+            fork_surface_path: None,
             wait_bounds: self.root_wait_bounds,
             max_resident_subagents: self.root_max_resident_subagents,
         };
@@ -5897,10 +5901,13 @@ impl SessionActor {
                     return;
                 }
             };
-            let context = self
-                .turn_ctx
-                .extensions
-                .extension_context(&self.turn_ctx.bridge);
+            let context = if self.turn_ctx.inherited_fork_surface.is_some() {
+                String::new()
+            } else {
+                self.turn_ctx
+                    .extensions
+                    .extension_context(&self.turn_ctx.bridge)
+            };
             let usage = staged.ledger.effective_input_tokens(
                 chat::estimate_items_tokens_with_extension_context(&staged.context, &context),
             );
@@ -7233,13 +7240,18 @@ impl SessionActor {
             }
         };
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        let extension_context = if ctx.inherited_fork_surface.is_some() {
+            ""
+        } else {
+            &snapshot.extension_context
+        };
         let images_omitted_emitted = AtomicBool::new(false);
         let work = compact_chat(
             &ctx,
             &cancel,
             focus.as_deref(),
             &snapshot.tools,
-            &snapshot.extension_context,
+            extension_context,
             &images_omitted_emitted,
             sampling.as_ref(),
         );
@@ -9816,6 +9828,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -10082,6 +10096,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -10224,6 +10240,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent =
             agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
@@ -10420,6 +10438,8 @@ mod tests {
             system_prompt_spec: None,
             agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
         };
         let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
             .tools(bridge)

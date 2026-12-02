@@ -47,6 +47,12 @@ impl AgentControlSlot {
 
 #[async_trait]
 impl AgentControl for AgentControlSlot {
+    fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
+        self.bound()
+            .ok()
+            .and_then(|control| control.role_default_fork_turns(agent_type))
+    }
+
     async fn spawn_agent(
         &self,
         task_name: &str,
