@@ -139,7 +139,7 @@ impl TandrioSessionFactory {
 
     fn projected_small_model(
         &self,
-        _context: &FactoryContext,
+        context: &FactoryContext,
         projected_routes: &[RouteSnapshot],
         startup: &RouteSnapshot,
     ) -> SmallModelRoute {
@@ -158,6 +158,18 @@ impl TandrioSessionFactory {
                 model: configured.model_id.clone(),
             };
         };
+        if context.providers.overrides.contains_key(&projected.route_name)
+            && context
+                .providers
+                .models
+                .get(&projected.route_name)
+                .is_none_or(|models| models.is_empty())
+        {
+            return SmallModelRoute::UnavailableInConnection {
+                provider: projected.route_name,
+                model: projected.model_id,
+            };
+        }
         if let Some(auth) = self.connection_auth() {
             if auth
                 .register_aux_scope(&projected.route_name, &projected.model_id)
@@ -394,6 +406,9 @@ impl SessionFactory for TandrioSessionFactory {
                 access.clone(),
             ))
             .with_subagents(true);
+        if let Some(auth) = self.connection_auth() {
+            wiring = wiring.with_aux_sampling_access(auth.aux_sampling_access());
+        }
         if let Some(interaction) = bindings.tools_interaction.clone() {
             wiring = wiring.with_interaction(interaction);
         }
@@ -1542,8 +1557,23 @@ model = "alt-small"
             "aux scope must not promote provider-wide grant"
         );
         assert!(
+            matches!(
+                sampler::SamplingAccess::begin_turn(
+                    auth.as_ref(),
+                    &protocol::ProviderScope::new(
+                        protocol::ApiBackend::ChatCompletions,
+                        "alt",
+                        "alt-small",
+                    ),
+                ),
+                Err(sampler::SamplingAccessError::AuthRequired)
+            ),
+            "strict ConnectionAuth must reject unlogged aux scope"
+        );
+        let aux_access = auth.aux_sampling_access();
+        assert!(
             sampler::SamplingAccess::begin_turn(
-                auth.as_ref(),
+                aux_access.as_ref(),
                 &protocol::ProviderScope::new(
                     protocol::ApiBackend::ChatCompletions,
                     "alt",
@@ -1551,7 +1581,7 @@ model = "alt-small"
                 ),
             )
             .is_ok(),
-            "registered aux small-model scope must be authorized"
+            "registered aux small-model scope must be authorized on aux_sampling_access"
         );
         let SmallModelRoute::Available(ref snap) = small_route else {
             panic!("expected Available small_model, got {small_route:?}");
@@ -1572,6 +1602,7 @@ model = "alt-small"
         let wiring = policy
             .with_small_model(small_route)
             .with_sampling_access(auth.clone())
+            .with_aux_sampling_access(aux_access)
             .with_sampler_override(SamplerHandle::spawn_with_access(
                 scope.clone(),
                 auth.clone(),
@@ -2052,8 +2083,23 @@ model = "qwen3:8b"
             "aux scope must not promote provider-wide grant"
         );
         assert!(
+            matches!(
+                sampler::SamplingAccess::begin_turn(
+                    auth_post.as_ref(),
+                    &protocol::ProviderScope::new(
+                        protocol::ApiBackend::ChatCompletions,
+                        "ollama",
+                        "qwen3:8b",
+                    ),
+                ),
+                Err(sampler::SamplingAccessError::AuthRequired)
+            ),
+            "strict ConnectionAuth must reject unlogged ollama aux scope"
+        );
+        let post_aux_access = auth_post.aux_sampling_access();
+        assert!(
             sampler::SamplingAccess::begin_turn(
-                auth_post.as_ref(),
+                post_aux_access.as_ref(),
                 &protocol::ProviderScope::new(
                     protocol::ApiBackend::ChatCompletions,
                     "ollama",
@@ -2061,7 +2107,7 @@ model = "qwen3:8b"
                 ),
             )
             .is_ok(),
-            "registered ollama aux scope must be authorized"
+            "registered ollama aux scope must be authorized on aux_sampling_access"
         );
         assert!(matches!(
             post_small,
@@ -2080,6 +2126,7 @@ model = "qwen3:8b"
         let wiring_post = policy_post
             .with_small_model(post_small)
             .with_sampling_access(auth_post.clone())
+            .with_aux_sampling_access(post_aux_access)
             .with_sampler_override(SamplerHandle::spawn_with_access(
                 scope_post.clone(),
                 auth_post.clone(),
@@ -2189,5 +2236,75 @@ model = "qwen3:8b"
         assert!(main_mock_post.primary_request_count() > main_post_primary_before);
 
         let _ = handle_post.shutdown().await;
+    }
+
+    #[test]
+    fn projected_small_model_rejects_overridden_provider_without_discovered_models() {
+        let cfg = crate::load_config(
+            &crate::Cli::try_parse_from(["tandrio"]).unwrap(),
+            &crate::EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "https://main.example/v1"
+auth_scheme = "bearer"
+api_key = "k-main"
+[[providers.models]]
+id = "main-m"
+
+[[providers]]
+id = "alt"
+api = "chat_completions"
+base_url = "https://alt.example/v1"
+auth_scheme = "bearer"
+api_key = "k-alt"
+[[providers.models]]
+id = "alt-small"
+
+[small_model]
+provider = "alt"
+model = "alt-small"
+"#,
+            ),
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let factory = TandrioSessionFactory::new(
+            cfg,
+            acp::SessionStorageLayout {
+                root: tmp.path().to_path_buf(),
+            },
+            native_profile(),
+            PermissionMode::Auto,
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
+        );
+        let mut providers = acp::ProviderOverlaySnapshot::default();
+        providers.overrides.insert(
+            "alt".into(),
+            acp::ProviderEndpointOverride {
+                api_type: "chat_completions".into(),
+                base_url: "https://alt.new.example/v1".into(),
+                headers: acp::SecretHeaders::from_pairs(Vec::new()),
+            },
+        );
+        let context = acp::FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers,
+            auth_generation: 1,
+        };
+        let routes = factory.projected_routes(&context);
+        let startup = factory.startup_route(&context, &routes);
+        let small = factory.projected_small_model(&context, &routes, &startup);
+        assert!(
+            matches!(small, SmallModelRoute::UnavailableInConnection { ref provider, ref model } if provider == "alt" && model == "alt-small"),
+            "overridden small_model provider without discovered models must be UnavailableInConnection: {small:?}"
+        );
     }
 }

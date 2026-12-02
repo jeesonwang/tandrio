@@ -2995,5 +2995,33 @@ mod tests {
             })
             .collect();
         assert_eq!(rendered, vec!["safe turn".to_string()]);
+
+        // P2-3: Long single turn with >=40 assistant messages still preserves the User prompt.
+        let long_path = dir.path().join("long_turn_title.jsonl");
+        let long_chat = ChatStateHandle::spawn(long_path, "sys".into()).await.unwrap();
+        let lp = long_chat.reserve_prompt_index().await.unwrap();
+        long_chat
+            .push_indexed_user_message("refactor auth module".into(), lp)
+            .await
+            .unwrap();
+        for idx in 0..45 {
+            long_chat
+                .push_item(ConversationItem::assistant(
+                    format!("step {idx} progress note"),
+                    vec![],
+                ))
+                .await
+                .unwrap();
+        }
+        let long_ctx = long_chat
+            .auto_title_context(40)
+            .await
+            .unwrap()
+            .expect("long turn must preserve user prompt");
+        assert!(
+            matches!(long_ctx.dialog_items.first(), Some(ConversationItem::User(u)) if u.content == "refactor auth module"),
+            "expected preserved user prompt at front: {:?}",
+            long_ctx.dialog_items.first()
+        );
     }
 }

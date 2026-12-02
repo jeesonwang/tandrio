@@ -855,14 +855,19 @@ impl ResponsesAccumulator {
     pub(crate) fn retained_bytes(&self) -> usize {
         let tools_bytes: usize = self
             .tools
-            .iter()
-            .map(|t| {
-                t.id.len()
-                    .saturating_add(t.name.len())
-                    .saturating_add(t.arguments.len())
-                    .saturating_add(t.provider_item_id.as_ref().map_or(0, String::len))
-            })
-            .sum();
+            .len()
+            .saturating_mul(std::mem::size_of::<AccumTool>())
+            .saturating_add(
+                self.tools
+                    .iter()
+                    .map(|t| {
+                        t.id.len()
+                            .saturating_add(t.name.len())
+                            .saturating_add(t.arguments.len())
+                            .saturating_add(t.provider_item_id.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>(),
+            );
         let captured_raw_bytes: usize = self
             .output_items
             .as_ref()

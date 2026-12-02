@@ -265,6 +265,7 @@ pub struct ChildSessionFactory {
     inherited: Option<crate::SessionInheritance>,
     delivery: FactoryDelivery,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    aux_sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     task_log_limit_bytes: Option<u64>,
     session_log_limit_bytes: Option<u64>,
@@ -286,6 +287,7 @@ impl ChildSessionFactory {
             inherited: None,
             delivery: FactoryDelivery::Native,
             sampling_access: None,
+            aux_sampling_access: None,
             disabled_providers: None,
             task_log_limit_bytes: None,
             session_log_limit_bytes: None,
@@ -323,6 +325,11 @@ impl ChildSessionFactory {
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
         self.sampling_access = Some(access);
+        self
+    }
+
+    pub fn with_aux_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
+        self.aux_sampling_access = Some(access);
         self
     }
 
@@ -916,6 +923,7 @@ impl ChildSessionFactory {
                 tandrio_home: self.tandrio_home.clone(),
                 protected_skill_roots: self.protected_skill_roots.clone(),
                 sampling_access: self.sampling_access.clone(),
+                aux_sampling_access: self.aux_sampling_access.clone(),
                 disabled_providers: self.disabled_providers.clone(),
                 small_model: self.small_model.clone(),
                 aux_llm_client: self.aux_llm_client.clone(),

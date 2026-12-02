@@ -999,6 +999,22 @@ fn set_permission_preview_closes_copy_overlay() {
 }
 
 #[test]
+fn set_permission_preview_sanitizes_classifier_reason() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let mut preview = tools::PermissionPreview::new("bash", "Allow Bash?");
+    preview.classifier_reason = Some("blocked \x1b[31msecret\x1b[0m\u{2028}line".into());
+    v.set_permission_preview("bash", &preview);
+    let reason = v
+        .permission
+        .as_ref()
+        .and_then(|card| card.classifier_reason.as_deref())
+        .expect("classifier_reason stored on permission card");
+    assert!(!reason.contains('\x1b'));
+    assert!(!reason.contains('\u{2028}'));
+    assert!(reason.contains("blocked"));
+}
+
+#[test]
 fn set_permission_preview_closes_status_overlay() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {

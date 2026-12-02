@@ -2132,6 +2132,7 @@ fn collect_auto_title_context(
     }
     let excluded = boundary.applicable_indexes(items, history_epoch);
     let mut skipping = false;
+    let mut last_user: Option<ConversationItem> = None;
     let mut recent = std::collections::VecDeque::with_capacity(max_messages);
     for item in items.iter() {
         match item {
@@ -2158,7 +2159,7 @@ fn collect_auto_title_context(
                 if recent.len() == max_messages {
                     recent.pop_front();
                 }
-                recent.push_back(ConversationItem::User(protocol::UserItem {
+                let projected_user = ConversationItem::User(protocol::UserItem {
                     content,
                     images: Vec::new(),
                     prompt_index: user.prompt_index,
@@ -2167,7 +2168,9 @@ fn collect_auto_title_context(
                     interjection: user.interjection,
                     client_message: user.client_message.clone(),
                     user_authored_text: user.user_authored_text.clone(),
-                }));
+                });
+                last_user = Some(projected_user.clone());
+                recent.push_back(projected_user);
             }
             ConversationItem::Assistant(assistant) => {
                 if skipping || assistant.content.trim().is_empty() {
@@ -2186,6 +2189,14 @@ fn collect_auto_title_context(
                 }));
             }
             _ => {}
+        }
+    }
+    if !recent.is_empty() && !recent.iter().any(|item| matches!(item, ConversationItem::User(_))) {
+        if let Some(user_item) = last_user {
+            if recent.len() == max_messages {
+                recent.pop_front();
+            }
+            recent.push_front(user_item);
         }
     }
     if recent.is_empty() {

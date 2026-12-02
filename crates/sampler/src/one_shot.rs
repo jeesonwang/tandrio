@@ -420,9 +420,13 @@ async fn run_single_attempt(
         let events = parser
             .push(&bytes)
             .map_err(|err| OneShotSamplingError::Sampling(redactor.error(map_sse_error(err))))?;
+        let batch_bytes: usize = events
+            .iter()
+            .map(|ev| ev.event.len().saturating_add(ev.raw_data.len()))
+            .sum();
+        let _batch_held = reserve_sse_copy(budget.as_ref(), batch_bytes)?;
         sync_parser_budget(budget.as_ref(), &mut parser_budget, parser.buffered_bytes())?;
         for ev in events {
-            let _held = reserve_sse_copy(budget.as_ref(), ev.raw_data.len())?;
             session
                 .apply(&ev)
                 .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
@@ -437,13 +441,16 @@ async fn run_single_attempt(
             }
         }
     }
-    drop(parser_budget.take());
 
     if let Some(ev) = parser
         .finish()
         .map_err(|err| OneShotSamplingError::Sampling(redactor.error(map_sse_error(err))))?
     {
-        let _held = reserve_sse_copy(budget.as_ref(), ev.raw_data.len())?;
+        let _held = reserve_sse_copy(
+            budget.as_ref(),
+            ev.event.len().saturating_add(ev.raw_data.len()),
+        )?;
+        drop(parser_budget.take());
         session
             .apply(&ev)
             .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
@@ -453,6 +460,8 @@ async fn run_single_attempt(
             &mut charged_retained_bytes,
             session.retained_bytes(),
         )?;
+    } else {
+        drop(parser_budget.take());
     }
 
     if session.is_finished() {

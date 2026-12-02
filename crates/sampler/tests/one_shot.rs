@@ -1104,3 +1104,89 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
     ));
     assert_eq!(resp_budget.snapshot().bytes, 0);
 }
+
+#[tokio::test]
+async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
+    // 1. P1-9: Sparse `tool_calls[].index = 50_000_000` allocates only 1 entry and stays budgeted.
+    let sparse_server = MockServer::start().await;
+    let sparse_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":50000000,\"id\":\"call_sparse\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sparse_sse),
+        )
+        .expect(1)
+        .mount(&sparse_server)
+        .await;
+    let cfg = config_for(&sparse_server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let budget = ContentBudget::new(64, 64 * 1024);
+    let sampler =
+        OneShotSampler::guarded(shared_sampling_client(), Source::new(cfg.clone()), Some(Arc::clone(&budget)));
+    let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
+    let payload = RequestBuilder::adopt(
+        request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO),
+        Some(&budget),
+    )
+    .unwrap()
+    .freeze();
+    let resp = sampler
+        .complete_once_with_permit(&permit, payload, 64, Duration::from_secs(5), &CancellationToken::new())
+        .await
+        .expect("sparse tool index must not OOM");
+    assert_eq!(resp.tool_calls().len(), 1);
+    assert_eq!(resp.tool_calls()[0].id, "call_sparse");
+
+    // 2. P1-9 + P2-4: Huge SSE event name + repeated Messages `content_block_start` stays within budget.
+    let msg_server = MockServer::start().await;
+    let huge_event = "e".repeat(900);
+    let msg_sse = format!(
+        "event: {huge_event}\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(msg_sse),
+        )
+        .expect(1)
+        .mount(&msg_server)
+        .await;
+    let msg_cfg = config_for(&msg_server, ApiBackend::Messages, AuthScheme::Bearer);
+    let tiny_budget = ContentBudget::new(32, 950);
+    let msg_sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        Source::new(msg_cfg.clone()),
+        Some(Arc::clone(&tiny_budget)),
+    );
+    let msg_permit = msg_sampler.begin_turn(&msg_cfg.provider_scope).unwrap();
+    let msg_payload = RequestBuilder::adopt(
+        request_for(msg_cfg.provider_scope.clone(), "hi", Temperature::ZERO),
+        Some(&tiny_budget),
+    )
+    .unwrap()
+    .freeze();
+    let msg_err = msg_sampler
+        .complete_once_with_permit(
+            &msg_permit,
+            msg_payload,
+            64,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            msg_err,
+            OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
+        ),
+        "event name + retained bytes must be rejected by tiny ContentBudget: {msg_err:?}"
+    );
+    assert_eq!(tiny_budget.snapshot().bytes, 0);
+}

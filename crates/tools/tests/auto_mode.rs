@@ -675,3 +675,156 @@ fn auto_fast_path_blocks_case_variant_protected_roots_lowercase_makefiles_and_re
         FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn local_client_symlinked_protected_roots_pinned_remote_subdirs_and_symlink_parent_dir_work_correctly(
+) {
+    // 1. P0-2: local native namespace (`workspace.namespace == "native"`) with symlinked skill root
+    //    escalates `ProtectedPath` even when fast-path goes through `remote = true` (`ClientFileBackend`).
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = std::fs::canonicalize(dir.path()).unwrap();
+    let real_skills = ws_root.join("real_skills");
+    let link_skills = ws_root.join("skills_link");
+    std::fs::create_dir_all(&real_skills).unwrap();
+    std::os::unix::fs::symlink(&real_skills, &link_skills).unwrap();
+    let real_home = ws_root.join("real_home");
+    let link_home = ws_root.join("home_link");
+    std::fs::create_dir_all(&real_home).unwrap();
+    std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+
+    let native_ws = WorkspaceIdentity::new("native".into(), ws_root.clone(), vec![]).unwrap();
+    let skill_target = real_skills.join("evil/SKILL.md");
+    let skill_id = PathIdentity {
+        authority: "client".into(),
+        namespace: "native".into(),
+        logical_path: skill_target.clone(),
+        verified: skill_target.display().to_string(),
+    };
+    let skill_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(skill_target)],
+        Some(VerifiedEditTarget::Remote(&skill_id)),
+        &ws_root,
+        Some(&ws_root),
+        Some(&link_home),
+        &[link_skills],
+        Some(&native_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            skill_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                rule: "protected_skill_root",
+                ..
+            })
+        ),
+        "symlinked skill root must still protect real_skills under native ClientFileBackend: {skill_outcome:?}"
+    );
+
+    let home_target = real_home.join("config.toml");
+    let home_id = PathIdentity {
+        authority: "client".into(),
+        namespace: "native".into(),
+        logical_path: home_target.clone(),
+        verified: home_target.display().to_string(),
+    };
+    let home_outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(home_target)],
+        Some(VerifiedEditTarget::Remote(&home_id)),
+        &ws_root,
+        Some(&ws_root),
+        Some(&link_home),
+        &[],
+        Some(&native_ws),
+        true,
+    );
+    assert!(
+        matches!(
+            home_outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                rule: "$TANDRIO_HOME",
+                ..
+            })
+        ),
+        "symlinked $TANDRIO_HOME must still protect real_home under native ClientFileBackend: {home_outcome:?}"
+    );
+
+    // 2. P1-3: pinned remote ACP workspace tokens `native:<dev>:<ino>:<rel>` allow safe subdirs,
+    //    escalate protected subdirs, and reject mismatched/traversal rel paths.
+    let remote_root = PathBuf::from("/remote/ws");
+    let remote_ws = WorkspaceIdentity::new("acp:ssh".into(), remote_root.clone(), vec![]).unwrap();
+    let safe_pinned = PathIdentity {
+        authority: "mcp".into(),
+        namespace: "acp:ssh".into(),
+        logical_path: remote_root.join("src/main.rs"),
+        verified: "native:100:200:src/main.rs".into(),
+    };
+    assert_eq!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "edit_file",
+            &[ToolAccess::Edit(remote_root.join("src/main.rs"))],
+            Some(VerifiedEditTarget::Remote(&safe_pinned)),
+            &remote_root,
+            Some(&remote_root),
+            None,
+            &[],
+            Some(&remote_ws),
+            true,
+        ),
+        FastPathOutcome::Allow
+    );
+    let git_pinned = PathIdentity {
+        authority: "mcp".into(),
+        namespace: "acp:ssh".into(),
+        logical_path: remote_root.join(".git/config"),
+        verified: "native:100:200:.git/config".into(),
+    };
+    assert!(matches!(
+        evaluate_workspace_edit_fast_path(
+            &ToolOrigin::Builtin,
+            "edit_file",
+            &[ToolAccess::Edit(remote_root.join(".git/config"))],
+            Some(VerifiedEditTarget::Remote(&git_pinned)),
+            &remote_root,
+            Some(&remote_root),
+            None,
+            &[],
+            Some(&remote_ws),
+            true,
+        ),
+        FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath { rule: ".git", .. })
+    ));
+
+    // 3. P2-1: `symlink/../config` escalates out of local fast path instead of lexical folding.
+    let sub_cwd = ws_root.join("subdir");
+    std::fs::create_dir_all(ws_root.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(&sub_cwd).unwrap();
+    let sym = ws_root.join("hook_link");
+    std::os::unix::fs::symlink(ws_root.join(".git/hooks"), &sym).unwrap();
+    let sneaky = sym.join("../config");
+    let outcome = evaluate_workspace_edit_fast_path(
+        &ToolOrigin::Builtin,
+        "write_file",
+        &[ToolAccess::Edit(sneaky.clone())],
+        Some(VerifiedEditTarget::Local(&sneaky)),
+        &sub_cwd,
+        Some(&ws_root),
+        None,
+        &[],
+        None,
+        false,
+    );
+    assert!(
+        matches!(
+            outcome,
+            FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget { .. })
+        ),
+        "symlink/.. must escalate as UnverifiableTarget: {outcome:?}"
+    );
+}

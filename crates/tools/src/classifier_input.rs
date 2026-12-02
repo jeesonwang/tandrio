@@ -37,7 +37,7 @@ impl McpToolHints {
 
 static PEM_PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\r\n]*-----END [A-Z0-9 ]*PRIVATE KEY-----",
     )
     .expect("valid PEM regex")
 });
@@ -50,7 +50,7 @@ static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(bearer|basic)[ \t]+([^\s"';,()\[\]{}<>`\\]+)"#)
+    Regex::new(r#"(?i)\b(bearer|basic)[ \t]+([^\s"';,()\[\]{}<>`\\|&]+)"#)
         .expect("valid auth scheme regex")
 });
 
@@ -298,14 +298,72 @@ pub fn redact_sensitive_text_multiline(raw: &str) -> (String, bool) {
     (redacted, had_disallowed)
 }
 
-fn contains_shell_metachars_for_redaction(value: &str, allow_single_quoted_metachars: bool) -> bool {
-    if value.contains(['\n', '\r']) {
+fn is_inside_shell_quotes(text: &str, byte_offset: usize) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in text[..byte_offset].chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            _ => {}
+        }
+    }
+    in_single || in_double
+}
+
+fn contains_shell_metachars_for_redaction(value: &str) -> bool {
+    value.contains([
+        '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '$', '`', '\\', '\'', '"', ' ', '\t',
+    ])
+}
+
+fn looks_like_multiline_prose_or_sql(value: &str) -> bool {
+    if value.contains(['\n', '\r', ';']) {
         return true;
     }
-    if allow_single_quoted_metachars {
-        return false;
+    if value.contains([' ', '\t']) {
+        let mut parts = value.split_whitespace();
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let Some(_second) = parts.next() else {
+            return true;
+        };
+        return !(parts.next().is_none()
+            && (first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic")));
     }
-    value.contains(['$', '`', '\\'])
+    false
+}
+
+fn pem_inner_body(matched: &str) -> &str {
+    let after_begin = matched
+        .split_once("PRIVATE KEY-----")
+        .map(|(_, rest)| rest)
+        .unwrap_or(matched);
+    after_begin
+        .rsplit_once("-----END ")
+        .map(|(body, _)| body)
+        .unwrap_or(after_begin)
 }
 
 fn redact_sensitive_patterns(text: &str) -> String {
@@ -314,7 +372,36 @@ fn redact_sensitive_patterns(text: &str) -> String {
 
 fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, bool) {
     let mut unsafe_shell_redaction = false;
-    let text = PEM_PRIVATE_KEY_RE.replace_all(text, REDACTED);
+    let text = PEM_PRIVATE_KEY_RE.replace_all(text, |caps: &Captures| {
+        let full = caps.get(0).expect("full match").as_str();
+        if shell_mode {
+            let body = pem_inner_body(full);
+            if body.contains(['\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')', '<', '>']) {
+                unsafe_shell_redaction = true;
+                return full.to_string();
+            }
+        }
+        REDACTED.to_string()
+    });
+    if shell_mode && text.contains("PRIVATE KEY-----") {
+        let mut rest = text.as_ref();
+        while let Some(begin_rel) = rest.find("-----BEGIN ") {
+            let after_begin = &rest[begin_rel..];
+            if let Some(hdr_end) = after_begin.find("PRIVATE KEY-----") {
+                let after_hdr = &after_begin[hdr_end + "PRIVATE KEY-----".len()..];
+                if let Some(end_rel) = after_hdr.find("-----END ") {
+                    let body = &after_hdr[..end_rel];
+                    if body.contains(['\n', '\r', ' ', '\t', ';', '|', '&', '$', '`', '\\', '\'', '"', '(', ')', '<', '>']) {
+                        unsafe_shell_redaction = true;
+                        break;
+                    }
+                    rest = &after_hdr[end_rel + "-----END ".len()..];
+                    continue;
+                }
+            }
+            break;
+        }
+    }
     let text = URL_USERINFO_RE.replace_all(&text, format!("$1{REDACTED}@"));
     let text_snapshot = text.into_owned();
     let text = AUTH_SCHEME_RE.replace_all(&text_snapshot, |caps: &Captures| {
@@ -324,10 +411,14 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
         if token == REDACTED {
             return full.as_str().to_string();
         }
-        if token.contains('$') && (shell_mode || token.starts_with('$')) {
-            if shell_mode {
-                unsafe_shell_redaction = true;
-            }
+        if shell_mode
+            && (token.contains(['$', ';', '|', '&', '`', '\\', '<', '>', '(', ')'])
+                || text_snapshot[full.end()..].starts_with(['|', '&']))
+        {
+            unsafe_shell_redaction = true;
+            return full.as_str().to_string();
+        }
+        if token.contains('$') && token.starts_with('$') {
             return full.as_str().to_string();
         }
         if scheme.eq_ignore_ascii_case("bearer") {
@@ -356,26 +447,33 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
         }
         full.as_str().to_string()
     });
-    let text = ENV_ASSIGNMENT_RE.replace_all(&text, |caps: &Captures| {
+    let env_snapshot = text.into_owned();
+    let text = ENV_ASSIGNMENT_RE.replace_all(&env_snapshot, |caps: &Captures| {
+        let full = caps.get(0).expect("full match");
         let prefix = caps.name("prefix").map_or("", |m| m.as_str());
         let key = &caps["key"];
         let val = &caps["val"];
-        let is_single_quoted = val.starts_with('\'') && val.ends_with('\'');
+        let is_quoted = (val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\''));
         let inner = val
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or(val);
         if inner != REDACTED && is_sensitive_assignment_key(key) {
-            if contains_shell_metachars_for_redaction(inner, is_single_quoted) {
-                if shell_mode {
+            if shell_mode {
+                if contains_shell_metachars_for_redaction(inner)
+                    || (is_quoted && is_inside_shell_quotes(&env_snapshot, full.start()))
+                {
                     unsafe_shell_redaction = true;
+                    return full.as_str().to_string();
                 }
-                return caps.get(0).expect("full match").as_str().to_string();
+            } else if looks_like_multiline_prose_or_sql(inner) {
+                return full.as_str().to_string();
             }
             format!("{prefix}{key}={REDACTED}")
         } else {
-            caps.get(0).expect("full match").as_str().to_string()
+            full.as_str().to_string()
         }
     });
     let text = TOKEN_PREFIX_RE.replace_all(&text, |caps: &Captures| {
@@ -400,20 +498,26 @@ fn redact_sensitive_patterns_checked(text: &str, shell_mode: bool) -> (String, b
             format!("{prefix}{key}: {REDACTED}")
         }
     });
+    let json_snapshot = text.into_owned();
     let out = INLINE_JSON_SECRET_RE
-        .replace_all(&text, |caps: &Captures| {
+        .replace_all(&json_snapshot, |caps: &Captures| {
+            let full = caps.get(0).expect("full match");
             let key = &caps["key"];
             let val = &caps["val"];
             if !val.is_empty() && val != REDACTED && is_sensitive_json_key(key) {
-                if contains_shell_metachars_for_redaction(val, false) {
-                    if shell_mode {
+                if shell_mode {
+                    if contains_shell_metachars_for_redaction(val)
+                        || is_inside_shell_quotes(&json_snapshot, full.start())
+                    {
                         unsafe_shell_redaction = true;
+                        return full.as_str().to_string();
                     }
-                    return caps.get(0).expect("full match").as_str().to_string();
+                } else if looks_like_multiline_prose_or_sql(val) {
+                    return full.as_str().to_string();
                 }
                 format!("\"{key}\":\"{REDACTED}\"")
             } else {
-                caps.get(0).expect("full match").as_str().to_string()
+                full.as_str().to_string()
             }
         })
         .into_owned();

@@ -102,6 +102,7 @@ pub(crate) fn prepare_session(
     .with_inject_pause(inject_pause)
     .with_rewind_test_hold(rewind_test_hold)
     .with_live_route(live_route)
+    .with_effort_auto(Arc::clone(&turn_ctx.effort_auto))
     .with_shutdown_test_hold(Arc::clone(&shutdown_test_hold))
     .with_shutdown_hold_epoch(Arc::clone(&shutdown_hold_epoch))
     .with_event_sender(events)

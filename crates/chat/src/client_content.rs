@@ -268,15 +268,27 @@ impl ClientContentStore {
             _ => return Err(damaged()),
         }
         let path = self.resolve(reference)?;
+        reject_symlinked_or_non_dir_parents(&self.dir, &reference.relative_path)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+            _ => return Err(damaged()),
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options.open(&path).map_err(|_| damaged())?;
-        if file.metadata().map_err(|_| damaged())?.len() != reference.bytes {
+        let meta = file.metadata().map_err(|_| damaged())?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != reference.bytes {
             return Err(damaged());
         }
         let mut bytes = Vec::new();
@@ -429,6 +441,28 @@ fn resolve_inside(dir: &Path, relative: &str) -> ChatResult<PathBuf> {
         }
     }
     Ok(dir.join(relative_path))
+}
+
+fn reject_symlinked_or_non_dir_parents(dir: &Path, relative: &str) -> ChatResult<()> {
+    let components: Vec<_> = Path::new(relative)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect();
+    if components.is_empty() {
+        return Err(damaged());
+    }
+    let mut current = dir.to_path_buf();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        let Component::Normal(part) = component else {
+            return Err(damaged());
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return Err(damaged()),
+        }
+    }
+    Ok(())
 }
 
 fn write_staged_file(
@@ -840,10 +874,50 @@ mod tests {
         let prepared = real_store.publish_ready(staged).await.unwrap();
 
         let alias_session = dir.path().join("alias.jsonl");
-        let alias_client_dir = dir.path().join("alias.client");
-        std::os::unix::fs::symlink(real_session.with_extension("client"), &alias_client_dir)
-            .unwrap();
+        let alias_client_dir = client_dir_for(&alias_session);
+        std::os::unix::fs::symlink(client_dir_for(&real_session), &alias_client_dir).unwrap();
         let alias_store = ClientContentStore::open(&alias_session).unwrap();
         assert!(alias_store.load_blocks_sync(&prepared.reference).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_blocks_sync_rejects_intermediate_symlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let bytes = br#"{"version":1,"blocks":[{"type":"text","text":"outside"}]}"#;
+        let outside_file = external.path().join("outside.json");
+        std::fs::write(&outside_file, bytes).unwrap();
+
+        let session = dir.path().join("session.jsonl");
+        let store = ClientContentStore::open(&session).unwrap();
+        let client_dir = client_dir_for(&session);
+        std::fs::create_dir_all(&client_dir).unwrap();
+        std::os::unix::fs::symlink(external.path(), client_dir.join("sub")).unwrap();
+
+        let sub_ref = StoredContentRef {
+            relative_path: "sub/outside.json".into(),
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+        };
+        assert!(
+            store.load_blocks_sync(&sub_ref).is_err(),
+            "intermediate symlinked directory inside client dir must be rejected"
+        );
+
+        let fifo_path = client_dir.join("pipe.json");
+        let fifo_cstr =
+            std::ffi::CString::new(fifo_path.as_os_str().to_string_lossy().as_bytes()).unwrap();
+        let mkfifo_rc = unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) };
+        assert_eq!(mkfifo_rc, 0, "mkfifo must succeed");
+        let fifo_ref = StoredContentRef {
+            relative_path: "pipe.json".into(),
+            sha256: sha256_hex(b""),
+            bytes: 0,
+        };
+        assert!(
+            store.load_blocks_sync(&fifo_ref).is_err(),
+            "non-regular FIFO must fail without blocking"
+        );
     }
 }

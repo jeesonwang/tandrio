@@ -478,6 +478,7 @@ impl ConnectionAuth {
             state.holds.insert(id.to_string(), vec![hold]);
         }
         state.pending.insert(id.to_string());
+        state.aux_scopes.retain(|(provider, _)| provider != id);
         state.discovered.remove(id);
         observe_catalog(&mut state, &self.catalog.snapshot());
         Ok(())
@@ -631,7 +632,11 @@ impl ConnectionAuth {
                     remember(&mut state, provider, credentials);
                 }
                 Err(error) => {
-                    revoke(&mut state, provider);
+                    if state.logged.contains(provider) || state.credentials.contains_key(provider) {
+                        revoke(&mut state, provider);
+                    } else {
+                        state.aux_scopes.retain(|(p, _)| p != provider);
+                    }
                     return Err(error);
                 }
             }
@@ -641,7 +646,20 @@ impl ConnectionAuth {
             .insert((provider.to_string(), model.to_string()));
         Ok(())
     }
+
+    pub fn aux_sampling_access(self: &Arc<Self>) -> Arc<dyn SamplingAccess> {
+        Arc::new(AuxSamplingAccess(Arc::clone(self)))
+    }
 }
+
+fn provider_authorized(
+    state: &ConnectionState,
+    snapshot: &ProviderOverlaySnapshot,
+    provider: &str,
+) -> bool {
+    !snapshot.disabled.contains(provider) && state.logged.contains(provider)
+}
+
 fn scope_authorized(
     state: &ConnectionState,
     snapshot: &ProviderOverlaySnapshot,
@@ -657,6 +675,7 @@ fn scope_authorized(
                 .aux_scopes
                 .contains(&(provider.to_string(), model.to_string())))
 }
+
 impl SamplingAccess for ConnectionAuth {
     fn owner(&self) -> SamplingOwner {
         self.authority.owner()
@@ -668,7 +687,7 @@ impl SamplingAccess for ConnectionAuth {
             .map_err(|_| SamplingAccessError::Unavailable)?;
         let snapshot = self.catalog.snapshot();
         observe_catalog(&mut state, &snapshot);
-        if !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model) {
+        if !provider_authorized(&state, &snapshot, &scope.provider_id) {
             return Err(SamplingAccessError::AuthRequired);
         }
         let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
@@ -692,7 +711,7 @@ impl SamplingAccess for ConnectionAuth {
         let snapshot = self.catalog.snapshot();
         observe_catalog(&mut state, &snapshot);
         if state.generation != permit.auth_generation()
-            || !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model)
+            || !provider_authorized(&state, &snapshot, &scope.provider_id)
         {
             return false;
         }
@@ -710,6 +729,77 @@ impl SamplingAccess for ConnectionAuth {
         valid_scope
             && state.generation == permit.auth_generation()
             && same_catalog(&snapshot, &self.catalog.snapshot())
+    }
+}
+
+struct AuxSamplingAccess(Arc<ConnectionAuth>);
+
+impl SamplingAccess for AuxSamplingAccess {
+    fn owner(&self) -> SamplingOwner {
+        self.0.authority.owner()
+    }
+
+    fn begin_turn(&self, scope: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| SamplingAccessError::Unavailable)?;
+        let snapshot = self.0.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model) {
+            return Err(SamplingAccessError::AuthRequired);
+        }
+        let credentials = match self.0.load_credentials(&state, &scope.provider_id, &snapshot) {
+            Ok(value) => value,
+            Err(_) => {
+                if state.logged.contains(&scope.provider_id)
+                    || state.credentials.contains_key(&scope.provider_id)
+                {
+                    revoke(&mut state, &scope.provider_id);
+                } else {
+                    state.aux_scopes.retain(|(p, _)| p != &scope.provider_id);
+                }
+                return Err(SamplingAccessError::AuthRequired);
+            }
+        };
+        let config = credentials
+            .sampler_config(scope)
+            .map_err(|_| SamplingAccessError::ScopeMismatch)?;
+        remember(&mut state, &scope.provider_id, credentials);
+        self.0.authority.issue_for_endpoint(state.generation, config)
+    }
+
+    fn is_current(&self, permit: &SamplingPermit) -> bool {
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
+        let scope = permit.scope();
+        let snapshot = self.0.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if state.generation != permit.auth_generation()
+            || !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model)
+        {
+            return false;
+        }
+        let credentials = match self.0.load_credentials(&state, &scope.provider_id, &snapshot) {
+            Ok(value) => value,
+            Err(_) => {
+                if state.logged.contains(&scope.provider_id)
+                    || state.credentials.contains_key(&scope.provider_id)
+                {
+                    revoke(&mut state, &scope.provider_id);
+                } else {
+                    state.aux_scopes.retain(|(p, _)| p != &scope.provider_id);
+                }
+                return false;
+            }
+        };
+        let valid_scope = credentials.sampler_config(scope).is_ok();
+        remember(&mut state, &scope.provider_id, credentials);
+        valid_scope
+            && state.generation == permit.auth_generation()
+            && same_catalog(&snapshot, &self.0.catalog.snapshot())
     }
 }
 fn published_discovery(
@@ -812,6 +902,7 @@ fn advance(state: &mut ConnectionState) {
         .expect("authorization generation exhausted");
 }
 fn revoke(state: &mut ConnectionState, provider: &str) {
+    state.aux_scopes.retain(|(p, _)| p != provider);
     let removed = state.logged.remove(provider) | state.credentials.remove(provider).is_some();
     if removed {
         advance(state);
@@ -835,7 +926,7 @@ fn same_catalog(a: &ProviderOverlaySnapshot, b: &ProviderOverlaySnapshot) -> boo
         })
 }
 fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState) {
-    let changed = state.credentials.get(id).is_none_or(|old| {
+    let existing_changed = matches!(state.credentials.get(id), Some(old) if
         old.models.len() != credentials.models.len()
             || old.models.iter().any(|(model, a)| {
                 credentials
@@ -843,9 +934,11 @@ fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState)
                     .get(model)
                     .is_none_or(|b| !same_config(a, b))
             })
-    });
-    if changed {
+    );
+    if existing_changed {
         advance(state);
+    }
+    if existing_changed || !state.credentials.contains_key(id) {
         state.credentials.insert(id.into(), credentials);
     }
 }

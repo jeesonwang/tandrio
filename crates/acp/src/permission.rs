@@ -448,12 +448,25 @@ fn v1_params(
     call_id: &str,
     proved: bool,
 ) -> Option<Value> {
-    let (kind, locations, content) = crate::events::v1_display_parts(
+    let (kind, locations, mut content) = crate::events::v1_display_parts(
         cwd,
         name,
         preview.display.as_ref(),
         crate::events::DisplayStage::Preview,
     );
+    let reason = preview
+        .classifier_reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if !reason.is_empty() {
+        content.insert(
+            0,
+            v1::ToolCallContent::from(v1::ContentBlock::Text(v1::TextContent::new(format!(
+                "Auto check: {reason}"
+            )))),
+        );
+    }
     let fields = v1::ToolCallUpdateFields::new()
         .title(subject_title(preview))
         .kind(kind)
@@ -489,7 +502,16 @@ fn v2_params(
     proved: bool,
 ) -> Option<Value> {
     let title = format!("Permission for {wording}");
-    let description = format!("Choose for this scope only: {wording}");
+    let reason = preview
+        .classifier_reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let description = if reason.is_empty() {
+        format!("Choose for this scope only: {wording}")
+    } else {
+        format!("Auto check: {reason}\nChoose for this scope only: {wording}")
+    };
     let (kind, locations, content) = crate::events::v2_display_parts(
         cwd,
         call_id,
@@ -583,5 +605,42 @@ mod tests {
         assert!(perm.auto_approve());
         perm.set_auto_approve(false);
         assert!(!perm.auto_approve());
+    }
+
+    #[test]
+    fn v1_and_v2_params_include_classifier_reason_when_present() {
+        let mut preview = PermissionPreview::new("bash", "Allow Bash?");
+        preview.classifier_reason = Some("modifies protected config".into());
+        let v1_json = v1_params(
+            std::path::Path::new("/tmp"),
+            "bash",
+            "s-1",
+            "this command",
+            &preview,
+            "call-1",
+            false,
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            v1_json.contains("Auto check: modifies protected config"),
+            "v1 permission params must include classifier_reason: {v1_json}"
+        );
+
+        let v2_val = v2_params(
+            std::path::Path::new("/tmp"),
+            "bash",
+            "s-1",
+            "this command",
+            &preview,
+            "call-1",
+            false,
+        )
+        .unwrap();
+        let desc = v2_val["description"].as_str().unwrap_or_default();
+        assert!(
+            desc.contains("Auto check: modifies protected config"),
+            "v2 permission description must include classifier_reason: {v2_val}"
+        );
     }
 }

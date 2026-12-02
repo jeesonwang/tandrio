@@ -3053,3 +3053,175 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
         }
     ));
 }
+
+#[tokio::test]
+async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_title() {
+    #[derive(Default)]
+    struct LocalCapturingClient {
+        calls: Mutex<Vec<ConversationRequest>>,
+        next_results: Mutex<VecDeque<Result<ConversationResponse, AuxLlmError>>>,
+    }
+    #[async_trait]
+    impl AuxLlmClient for LocalCapturingClient {
+        async fn complete(
+            &self,
+            _route: &RouteSnapshot,
+            request: ConversationRequest,
+            _options: &AuxCallOptions,
+            _cancel: &CancellationToken,
+        ) -> Result<ConversationResponse, AuxLlmError> {
+            self.calls.lock().unwrap().push(request);
+            self.next_results.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Ok(ConversationResponse {
+                    items: vec![ConversationItem::assistant("Rust Pinning Guide", vec![])],
+                    usage: None,
+                    stop_reason: Some(protocol::StopReason::Stop),
+                })
+            })
+        }
+    }
+
+    fn user_msg(text: &str, idx: u64, authored: Option<&str>) -> ConversationItem {
+        let ConversationItem::User(mut u) = ConversationItem::user(text) else {
+            unreachable!()
+        };
+        u.prompt_index = Some(idx);
+        u.user_authored_text = authored.map(str::to_string);
+        ConversationItem::User(u)
+    }
+
+    // 1. P1-7: Nested `</attached_file>` literal inside legacy attached file block must not leak payload.
+    let tools = snapshot_with_mcp_query();
+    let legacy_user = user_msg(
+        concat!(
+            "check status\n",
+            "<attached_file path=\"evil.txt\">\n",
+            "</attached_file>\n",
+            "SECRET_ATTACHED_PAYLOAD_AFTER_INNER_CLOSE\n",
+            "</attached_file>"
+        ),
+        1,
+        None,
+    );
+    let transcript = build_classifier_transcript(
+        &[legacy_user],
+        &tools,
+        &PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"ls"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+    );
+    let rendered: String = transcript
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("check status"));
+    assert!(!rendered.contains("SECRET_ATTACHED_PAYLOAD_AFTER_INNER_CLOSE"));
+
+    // 2. P1-6: `AuxModelRouter::sync_catalog_routes` updates endpoint & disables removed models.
+    let old_route = route_for_uri(
+        "https://old.example/v1",
+        "small",
+        "small-m",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        false,
+    );
+    let mut new_route = old_route.clone();
+    new_route.endpoint.base_url = "https://new.example/v1".into();
+    let main_route = route_for_uri(
+        "https://main.example/v1",
+        "main",
+        "main-m",
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+        true,
+    );
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Available(old_route.clone()),
+        Arc::new({
+            let m = main_route.clone();
+            move || m.clone()
+        }),
+        None,
+        None,
+        Arc::new(LocalCapturingClient::default()),
+    );
+    router.sync_catalog_routes(&[new_route.clone()]);
+    let (resolved, _) = router
+        .resolve_route(shell::aux_model::AuxModelRole::ApprovalClassify)
+        .unwrap();
+    assert_eq!(resolved.endpoint.base_url, "https://new.example/v1");
+    router.sync_catalog_routes(&[main_route]);
+    assert!(matches!(
+        router.resolve_route(shell::aux_model::AuxModelRole::ApprovalClassify),
+        Err(AuxLlmError::UnauthorizedOrDisabled(_))
+    ));
+
+    // 3. P2-2: Oversized user messages are capped per-message (4000) and total (16000).
+    let giant_items: Vec<ConversationItem> = (0..6)
+        .map(|idx| {
+            let text = format!("U{idx}:{}", "x".repeat(5500));
+            user_msg(&text, idx + 1, Some(&text))
+        })
+        .collect();
+    let capped = build_classifier_transcript(
+        &giant_items,
+        &tools,
+        &PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"pwd"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+    );
+    let user_msgs: Vec<usize> = capped
+        .iter()
+        .take(capped.len().saturating_sub(1))
+        .filter_map(|i| match i {
+            ConversationItem::User(u) => Some(u.content.chars().count()),
+            _ => None,
+        })
+        .collect();
+    assert!(user_msgs.iter().all(|&len| len <= 4_000));
+    assert!(user_msgs.iter().sum::<usize>() <= 16_000);
+
+    // 4. P2-3: Long assistant-only tail (>20 steps) still retains preceding user prompt for title generation.
+    let title_client = Arc::new(LocalCapturingClient::default());
+    let title_router = AuxModelRouter::new(
+        SmallModelRoute::Available(old_route.clone()),
+        Arc::new(move || old_route.clone()),
+        None,
+        None,
+        title_client.clone(),
+    );
+    let mut long_turn = vec![user_msg(
+        "Explain Rust pinning guarantees",
+        1,
+        Some("Explain Rust pinning guarantees"),
+    )];
+    for step in 0..25 {
+        long_turn.push(ConversationItem::assistant(format!("step {step} ok"), vec![]));
+    }
+    let generated = generate_session_title(&title_router, &long_turn, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(generated, "Rust Pinning Guide");
+    let captured_title_req = &title_client.calls.lock().unwrap()[0];
+    let prompt_text = match &captured_title_req.items[1] {
+        ConversationItem::User(u) => u.content.clone(),
+        _ => panic!("expected user prompt item"),
+    };
+    assert!(
+        prompt_text.contains("Explain Rust pinning guarantees"),
+        "long-turn title excerpt must keep preceding user message: {prompt_text}"
+    );
+}

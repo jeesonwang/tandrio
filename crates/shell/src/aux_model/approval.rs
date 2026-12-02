@@ -365,13 +365,19 @@ pub fn build_classifier_transcript_for_session(
     pending: &PendingApprovalContext<'_>,
     session_path: Option<&std::path::Path>,
 ) -> Vec<ConversationItem> {
+    const MAX_USER_MESSAGE_CHARS: usize = 4_000;
+    const MAX_TOTAL_USER_CHARS: usize = 16_000;
     let client_store = session_path.and_then(|path| chat::ClientContentStore::open(path).ok());
     let mut retained: Vec<RetainedTranscriptEntry> = Vec::with_capacity(MAX_TRANSCRIPT_MESSAGES);
+    let mut remaining_user_chars = MAX_TOTAL_USER_CHARS;
 
     'outer: for item in items.iter().rev() {
         match item {
             ConversationItem::User(user) => {
                 if item.is_environment_context() {
+                    continue;
+                }
+                if remaining_user_chars == 0 {
                     continue;
                 }
                 let Some(raw) =
@@ -385,8 +391,17 @@ pub fn build_classifier_transcript_for_session(
                 } else {
                     without_reminders
                 };
-                let redacted = redact_sensitive_text(&without_attachments);
+                let cap = MAX_USER_MESSAGE_CHARS.min(remaining_user_chars);
+                let truncated = without_attachments
+                    .char_indices()
+                    .nth(cap)
+                    .map_or(without_attachments.as_str(), |(idx, _)| {
+                        &without_attachments[..idx]
+                    });
+                let redacted = redact_sensitive_text(truncated);
+                let char_count = redacted.chars().count();
                 if !redacted.trim().is_empty() {
+                    remaining_user_chars = remaining_user_chars.saturating_sub(char_count);
                     retained.push(RetainedTranscriptEntry::User(redacted));
                     if retained.len() >= MAX_TRANSCRIPT_MESSAGES {
                         break 'outer;

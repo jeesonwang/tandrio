@@ -1054,29 +1054,55 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
         )
         .unwrap(),
     );
-    let auth = ConnectionAuth::new(
-        Arc::new(MapSource(Mutex::new(map))),
-        "main",
-        Arc::new(CatalogAccess::default()),
-    )
-    .unwrap();
+    let auth = Arc::new(
+        ConnectionAuth::new(
+            Arc::new(MapSource(Mutex::new(map.clone()))),
+            "main",
+            Arc::new(CatalogAccess::default()),
+        )
+        .unwrap(),
+    );
     // Register small model BEFORE login (no logged providers yet -> succeeds cleanly)
     auth.register_aux_scope("alt", "alt-small").unwrap();
+    let aux_access = auth.aux_sampling_access();
     let alt_small = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
     let alt_expensive =
         protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-expensive");
+    let main_scope = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "main", "main-model");
     assert!(matches!(
         auth.begin_turn(&alt_small),
         Err(SamplingAccessError::AuthRequired)
     ));
+    assert!(matches!(
+        aux_access.begin_turn(&alt_small),
+        Err(SamplingAccessError::AuthRequired)
+    ));
     auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
-    let permit_small = auth
-        .begin_turn(&alt_small)
-        .expect("small-model aux scope must authorize once connection is logged in");
-    assert!(auth.is_current(&permit_small));
+    // P2-5: Initial main permit remains current even when aux provider credentials are cached later.
+    let main_permit = auth
+        .begin_turn(&main_scope)
+        .expect("logged main provider must issue main permit");
+    let gen_before_aux_cache = auth.generation();
     assert!(
         matches!(
-            auth.begin_turn(&alt_expensive),
+            auth.begin_turn(&alt_small),
+            Err(SamplingAccessError::AuthRequired)
+        ),
+        "strict ConnectionAuth must NOT allow aux_scopes to bypass login for main or child samplers"
+    );
+    let permit_small = aux_access
+        .begin_turn(&alt_small)
+        .expect("aux_sampling_access must authorize registered small-model scope");
+    assert_eq!(
+        auth.generation(),
+        gen_before_aux_cache,
+        "first-time aux credential caching must NOT invalidate active main permit generation"
+    );
+    assert!(auth.is_current(&main_permit));
+    assert!(aux_access.is_current(&permit_small));
+    assert!(
+        matches!(
+            aux_access.begin_turn(&alt_expensive),
             Err(SamplingAccessError::AuthRequired)
         ),
         "aux scope must NOT authorize other models on the small-model provider"
@@ -1085,17 +1111,51 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
     // Failing begin_turn on unlogged provider ("missing") must NOT bump generation!
     let missing = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "missing", "m");
     assert!(matches!(
-        auth.begin_turn(&missing),
+        aux_access.begin_turn(&missing),
         Err(SamplingAccessError::AuthRequired)
     ));
     assert_eq!(auth.generation(), gen_before);
-    assert!(auth.is_current(&permit_small));
+    assert!(aux_access.is_current(&permit_small));
 
-    // Logout + re-login preserves registered aux scope
+    // P1-5: replace_provider clears prior aux_scopes; unbacked runtime override fails register_aux_scope.
+    auth.replace_provider("alt", "chat_completions", "https://alt.new/v1", vec![])
+        .unwrap();
+    assert!(
+        matches!(
+            aux_access.begin_turn(&alt_small),
+            Err(SamplingAccessError::AuthRequired)
+        ),
+        "replaced provider must clear prior aux_scope"
+    );
+    auth.replace_provider(
+        "runtime-alt",
+        "chat_completions",
+        "https://runtime.new/v1",
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            auth.register_aux_scope("runtime-alt", "small-m"),
+            Err(acp::AuthError::AuthRequired)
+        ),
+        "register_aux_scope must reject runtime-replaced provider without credentials"
+    );
+    // Re-registering aux scope after clearing pending/re-login or on another logged state works.
+    let mut alt_clean_map = map.clone();
+    alt_clean_map.insert(
+        "alt2".into(),
+        CredentialState::new("alt2", vec![mk_cfg("alt2", "alt2-small")]).unwrap(),
+    );
+
+    // Logout + re-login preserves registered aux scope when not replaced.
+    auth.register_aux_scope("missing_never", "m").err();
+    let _ = alt_clean_map;
     auth.logout().unwrap();
-    assert!(!auth.is_current(&permit_small));
+    assert!(!aux_access.is_current(&permit_small));
     auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
-    assert!(auth.begin_turn(&alt_small).is_ok());
+    auth.register_aux_scope("alt", "alt-small").unwrap();
+    assert!(aux_access.begin_turn(&alt_small).is_ok());
 
     // P1-7: ShellSessionFactory with custom sampler_factory + disabled small model blocks small_model and propagates access/disabled
     let small_mock = MockClassifierServer::spawn(Vec::<ScriptedHttpReply>::new()).await;
@@ -1147,14 +1207,123 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
         .await
         .get("result")
         .is_some());
-    let created = rig
-        .call("session/new", json!({"cwd": rig.cwd(), "mcpServers": []}))
-        .await;
-    let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+    let sid = rig.open_session().await;
     let cell = rig.gateway().lifecycle().session(&sid).unwrap();
     let snap = cell.handle().config_snapshot().await.unwrap();
     assert!(
         snap.unavailable_providers.contains("alt-disabled"),
         "ShellSessionFactory must propagate disabled providers even when custom sampler_factory is set"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_queue_rejects_unauthenticated_or_logged_out_connection() {
+    use acp::{CredentialSource, CredentialState};
+    use std::collections::BTreeMap;
+
+    struct LocalMapSource(Mutex<BTreeMap<String, CredentialState>>);
+    impl CredentialSource for LocalMapSource {
+        fn reload(&self, id: &str) -> Result<CredentialState, acp::AuthError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or(acp::AuthError::AuthRequired)
+        }
+    }
+
+    let mut cfg = sampler::SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: Some("secret-key".into()),
+        model: "main-model".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        headers: vec![],
+        query_params: vec![],
+        context_window: 64000,
+        context_window_overridden: true,
+        max_completion_tokens: 1024,
+        max_completion_tokens_overridden: true,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: false,
+        accepts_images: false,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
+        generation: 0,
+        provider_scope: protocol::ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "main",
+            "main-model",
+        ),
+    };
+    cfg.provider_scope.provider_id = "main".into();
+    let home = tempfile::tempdir().unwrap();
+    let storage = SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let factory = Arc::new(
+        ShellSessionFactory::new(storage)
+            .with_route(route_for(
+                "main",
+                "main-model",
+                "https://example.invalid/v1",
+            ))
+            .with_sampler_factory(|| {
+                let (handle, _rx) = sampler::scripted_handle(Vec::new());
+                handle
+            }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        Arc::clone(&factory) as Arc<dyn SessionFactory>,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(
+        json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+    );
+    let mut map = BTreeMap::new();
+    map.insert("main".into(), CredentialState::new("main", vec![cfg]).unwrap());
+    let auth = rig
+        .gateway()
+        .install_auth(Arc::new(LocalMapSource(Mutex::new(map))), "main")
+        .unwrap();
+    factory.install_sampling_access(auth.clone());
+
+    assert!(rig.initialize().await.get("result").is_some());
+    assert!(rig
+        .call(
+            "authenticate",
+            json!({"methodId": acp::CONFIGURED_CREDENTIALS}),
+        )
+        .await
+        .get("result")
+        .is_some());
+    let sid = rig.open_session().await;
+
+    // Verify `_tandrio/queue` passes auth when logged in (reaches `"queue text is empty"` validation),
+    // and fails with AUTH_REQUIRED (-32000) before payload validation once logged out.
+    let ok_queued = rig
+        .call("_tandrio/queue", json!({"sessionId": sid, "text": "   "}))
+        .await;
+    assert_eq!(
+        ok_queued["error"]["code"],
+        json!(-32602),
+        "authenticated blank queue should pass auth check and fail param validation: {ok_queued}"
+    );
+
+    auth.logout().unwrap();
+    let rejected = rig
+        .call("_tandrio/queue", json!({"sessionId": sid, "text": "   "}))
+        .await;
+    assert_eq!(
+        rejected["error"]["code"],
+        json!(-32000),
+        "unauthenticated queue extension must fail with AUTH_REQUIRED (-32000): {rejected}"
     );
 }

@@ -689,6 +689,7 @@ pub struct SessionHandle {
     inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    effort_auto: Arc<AtomicBool>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     shutdown_hold_epoch: Arc<AtomicU64>,
     events: Option<super::WeakSessionEventSender>,
@@ -929,6 +930,7 @@ impl SessionHandle {
             inject_pause: Arc::new(Mutex::new(None)),
             rewind_test_hold: Arc::new(Mutex::new(None)),
             live_route: None,
+            effort_auto: Arc::new(AtomicBool::new(false)),
             shutdown_test_hold: Arc::new(Mutex::new(None)),
             shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
             events: None,
@@ -1219,6 +1221,15 @@ impl SessionHandle {
     pub(crate) fn with_live_route(mut self, live_route: Option<Arc<Mutex<RouteSnapshot>>>) -> Self {
         self.live_route = live_route;
         self
+    }
+
+    pub(crate) fn with_effort_auto(mut self, effort_auto: Arc<AtomicBool>) -> Self {
+        self.effort_auto = effort_auto;
+        self
+    }
+
+    pub fn effort_auto(&self) -> bool {
+        self.effort_auto.load(Ordering::Acquire)
     }
 
     pub(crate) fn with_shutdown_test_hold(

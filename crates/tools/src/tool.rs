@@ -804,6 +804,15 @@ impl LocalToolFiles {
             .as_ref()
             .is_some_and(|guard| !guard.enforces_boundary())
         {
+            if path
+                .components()
+                .any(|comp| matches!(comp, std::path::Component::ParentDir))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "write path must not contain '..'",
+                ));
+            }
             std::fs::write(path, bytes)
         } else {
             crate::anchored::write_nofollow(&self.cwd, path, bytes)

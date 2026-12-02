@@ -542,6 +542,7 @@ struct Slot {
     applied: bool,
     selected_call_matches: bool,
     bridged: bool,
+    batch_seq: Option<usize>,
     id: String,
     display_id: String,
     binding: Option<chat::ToolResultBinding>,
@@ -605,6 +606,7 @@ impl Slot {
             applied: false,
             selected_call_matches: true,
             bridged,
+            batch_seq: None,
             id: call.id.clone(),
             display_id,
             binding,
@@ -1115,9 +1117,11 @@ enum EarlyState {
         lock_key: MutationLockKey,
         handle: JoinHandle<()>,
         lock_releaser: Option<FileOpLockReleaser>,
+        seq: usize,
     },
     Rejected {
         tool_name: String,
+        seq: usize,
     },
     Cancelled,
     NotPreflighted,
@@ -1148,65 +1152,102 @@ fn is_early_eligible(name: &str, tools: &tools::ToolSnapshot) -> bool {
 type RunningHandles =
     Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Option<FileOpLockReleaser>)>>>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BatchRejectionState {
+    min_rejected_seq: Option<usize>,
+    active_prompts: std::collections::BTreeSet<usize>,
+}
+
 #[derive(Clone)]
 struct BatchRejection {
-    state: tokio::sync::watch::Sender<(bool, usize)>,
-    cancel: CancellationToken,
+    state: tokio::sync::watch::Sender<BatchRejectionState>,
+    next_seq: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct BatchPromptGuard {
-    state: tokio::sync::watch::Sender<(bool, usize)>,
+    state: tokio::sync::watch::Sender<BatchRejectionState>,
+    seq: usize,
 }
 
 impl Drop for BatchPromptGuard {
     fn drop(&mut self) {
+        let seq = self.seq;
         self.state.send_modify(|s| {
-            s.1 = s.1.saturating_sub(1);
+            s.active_prompts.remove(&seq);
         });
     }
 }
 
 impl BatchRejection {
-    fn new(parent_cancel: &CancellationToken) -> Self {
-        let (state, _) = tokio::sync::watch::channel((false, 0usize));
+    fn new(_parent_cancel: &CancellationToken) -> Self {
+        let (state, _) = tokio::sync::watch::channel(BatchRejectionState::default());
         Self {
             state,
-            cancel: parent_cancel.child_token(),
+            next_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
-    fn mark_rejected(&self) {
+    fn alloc_seq(&self) -> usize {
+        self.next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn mark_rejected(&self, seq: usize) {
         self.state.send_modify(|s| {
-            s.0 = true;
+            s.min_rejected_seq = Some(s.min_rejected_seq.map_or(seq, |prev| prev.min(seq)));
         });
-        self.cancel.cancel();
     }
 
-    fn is_rejected(&self) -> bool {
-        self.state.borrow().0
+    fn is_rejected_for(&self, seq: usize) -> bool {
+        self.state
+            .borrow()
+            .min_rejected_seq
+            .is_some_and(|rejected_seq| rejected_seq < seq)
     }
 
-    fn is_paused(&self) -> bool {
-        let (rejected, prompts) = *self.state.borrow();
-        !rejected && prompts > 0
+    fn is_paused_for(&self, seq: usize) -> bool {
+        let state = self.state.borrow();
+        state
+            .min_rejected_seq
+            .is_none_or(|rejected_seq| rejected_seq >= seq)
+            && state.active_prompts.iter().any(|&prompt_seq| prompt_seq < seq)
     }
 
-    fn begin_prompt(&self) -> BatchPromptGuard {
+    fn begin_prompt(&self, seq: usize) -> BatchPromptGuard {
         self.state.send_modify(|s| {
-            s.1 = s.1.saturating_add(1);
+            s.active_prompts.insert(seq);
         });
         BatchPromptGuard {
             state: self.state.clone(),
+            seq,
         }
     }
 
-    async fn wait_unpaused(&self, cancel: &CancellationToken) -> bool {
+    async fn wait_unpaused_for(&self, seq: usize, cancel: &CancellationToken) -> bool {
         let mut rx = self.state.subscribe();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => false,
-            res = rx.wait_for(|(rejected, prompts)| *rejected || *prompts == 0) => res.is_ok(),
+            res = rx.wait_for(|state| {
+                state
+                    .min_rejected_seq
+                    .is_some_and(|rejected_seq| rejected_seq < seq)
+                    || !state.active_prompts.iter().any(|&prompt_seq| prompt_seq < seq)
+            }) => res.is_ok(),
         }
+    }
+
+    async fn wait_rejected_for(&self, seq: usize) -> bool {
+        let mut rx = self.state.subscribe();
+        let res = rx
+            .wait_for(|state| {
+                state
+                    .min_rejected_seq
+                    .is_some_and(|rejected_seq| rejected_seq < seq)
+            })
+            .await
+            .is_ok();
+        res
     }
 }
 
@@ -1215,6 +1256,7 @@ fn spawn_prepared_call(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     batch_rejection: &BatchRejection,
+    call_seq: usize,
     tools: &tools::ToolSnapshot,
     done_tx: &mpsc::UnboundedSender<Completion>,
     running_handles: &RunningHandles,
@@ -1244,6 +1286,7 @@ fn spawn_prepared_call(
             pending_lock,
             cancel_task,
             rejection_task,
+            call_seq,
             tools,
         )
         .await
@@ -1362,6 +1405,7 @@ impl StreamToolDispatcher {
                     };
                     acc.max(next)
                 });
+                let call_seq = worker_rejection.alloc_seq();
                 let outcome = {
                     let preflight = preflight_one(
                         &call,
@@ -1398,9 +1442,13 @@ impl StreamToolDispatcher {
                     }
                     Preflight::Rejected { tool_name } => {
                         halted = true;
+                        worker_rejection.mark_rejected(call_seq);
                         dispatched.push(EarlyDispatched {
                             call,
-                            state: EarlyState::Rejected { tool_name },
+                            state: EarlyState::Rejected {
+                                tool_name,
+                                seq: call_seq,
+                            },
                         });
                     }
                     Preflight::Run(prepared) => {
@@ -1409,6 +1457,7 @@ impl StreamToolDispatcher {
                             &worker_ctx,
                             &worker_cancel,
                             &worker_rejection,
+                            call_seq,
                             &worker_tools,
                             &worker_done_tx,
                             &worker_handles,
@@ -1421,6 +1470,7 @@ impl StreamToolDispatcher {
                                 lock_key,
                                 handle,
                                 lock_releaser,
+                                seq: call_seq,
                             },
                         });
                     }
@@ -2202,16 +2252,23 @@ impl Coordinator<'_> {
                     lock_key,
                     handle,
                     lock_releaser,
+                    seq,
                 }) => {
                     let slot = &mut self.slots[index];
+                    slot.batch_seq = Some(seq);
                     slot.lock_key = lock_key;
                     slot.lock_releaser = lock_releaser;
                     slot.handle = Some(handle);
                     continue;
                 }
-                Some(EarlyState::Rejected { tool_name }) => Preflight::Rejected { tool_name },
+                Some(EarlyState::Rejected { tool_name, seq }) => {
+                    self.slots[index].batch_seq = Some(seq);
+                    Preflight::Rejected { tool_name }
+                }
                 Some(EarlyState::Cancelled) => Preflight::Cancelled,
                 None | Some(EarlyState::NotPreflighted) => {
+                    let seq = self.batch_rejection.alloc_seq();
+                    self.slots[index].batch_seq = Some(seq);
                     let display_id = self.slots[index].display_id.clone();
                     let ahead_mutation = (0..index).fold(AheadMutation::None, |acc, k| {
                         if self.slots[k].finished {
@@ -2279,7 +2336,11 @@ impl Coordinator<'_> {
                 }
                 Preflight::Rejected { tool_name } => {
                     self.rejected = true;
-                    self.batch_rejection.mark_rejected();
+                    let seq = self.slots[index]
+                        .batch_seq
+                        .unwrap_or_else(|| self.batch_rejection.alloc_seq());
+                    self.slots[index].batch_seq = Some(seq);
+                    self.batch_rejection.mark_rejected(seq);
                     let denied = self.slots[index]
                         .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
                     self.finish_once(index, denied).await;
@@ -2296,7 +2357,11 @@ impl Coordinator<'_> {
                 Preflight::Run(prepared) => {
                     let ordered_todo = prepared.effective_name == "todo_write";
                     let ask_user = prepared.effective_name == "ask_user";
+                    let call_seq = self.slots[index]
+                        .batch_seq
+                        .unwrap_or_else(|| self.batch_rejection.alloc_seq());
                     let slot = &mut self.slots[index];
+                    slot.batch_seq = Some(call_seq);
                     slot.bridged = prepared.bridged_via_tool_call;
                     slot.name = prepared.effective_name.clone();
                     slot.origin = Some(prepared.origin.clone());
@@ -2306,6 +2371,7 @@ impl Coordinator<'_> {
                         self.ctx,
                         self.cancel,
                         &self.batch_rejection,
+                        call_seq,
                         tools,
                         done_tx,
                         running_handles,
@@ -2451,7 +2517,8 @@ impl Coordinator<'_> {
             TaskOutcome::Finished(executed) => self.finish_once(index, *executed).await,
             TaskOutcome::Rejected(executed) => {
                 self.rejected = true;
-                self.batch_rejection.mark_rejected();
+                let seq = self.slots[index].batch_seq.unwrap_or(index);
+                self.batch_rejection.mark_rejected(seq);
                 self.finish_once(index, *executed).await;
             }
             TaskOutcome::Panic => {
@@ -3617,6 +3684,7 @@ async fn execute_prepared(
     pending_lock: Option<PendingFileOpLock>,
     cancel: CancellationToken,
     batch_rejection: BatchRejection,
+    call_seq: usize,
     tools: tools::ToolSnapshot,
 ) -> ExecuteOutcome {
     let name = prepared.effective_name.clone();
@@ -3629,23 +3697,23 @@ async fn execute_prepared(
         if cancel.is_cancelled() {
             return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
         }
-        if approval_origin.requires_post_lock_recheck() && batch_rejection.is_rejected() {
+        if batch_rejection.is_rejected_for(call_seq) {
             return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
         }
-        if approval_origin.requires_post_lock_recheck()
-            && batch_rejection.is_paused()
-            && prompt_guard.is_none()
-        {
-            if !batch_rejection.wait_unpaused(&cancel).await {
+        if batch_rejection.is_paused_for(call_seq) && prompt_guard.is_none() {
+            drop(pending_lock.take());
+            if !batch_rejection.wait_unpaused_for(call_seq, &cancel).await {
                 return ExecuteOutcome::Finished(cancelled_execution(
                     &name,
                     &prepared.origin,
                     &prepared.args,
                 ));
             }
-            if batch_rejection.is_rejected() {
+            if batch_rejection.is_rejected_for(call_seq) {
                 return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
             }
+            pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
+            continue;
         }
         let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
             call_id: call_id.clone(),
@@ -3655,7 +3723,7 @@ async fn execute_prepared(
             Some(pending) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args)),
-                _ = batch_rejection.cancel.cancelled(), if approval_origin.requires_post_lock_recheck() => {
+                _ = batch_rejection.wait_rejected_for(call_seq) => {
                     return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
                 }
                 guard = pending.wait() => Some(guard),
@@ -3665,22 +3733,20 @@ async fn execute_prepared(
         if cancel.is_cancelled() {
             return ExecuteOutcome::Finished(cancelled_execution(&name, &prepared.origin, &prepared.args));
         }
-        if approval_origin.requires_post_lock_recheck() && batch_rejection.is_rejected() {
+        if batch_rejection.is_rejected_for(call_seq) {
+            drop(guard);
             return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
         }
-        if approval_origin.requires_post_lock_recheck()
-            && batch_rejection.is_paused()
-            && prompt_guard.is_none()
-        {
+        if batch_rejection.is_paused_for(call_seq) && prompt_guard.is_none() {
             drop(guard);
-            if !batch_rejection.wait_unpaused(&cancel).await {
+            if !batch_rejection.wait_unpaused_for(call_seq, &cancel).await {
                 return ExecuteOutcome::Finished(cancelled_execution(
                     &name,
                     &prepared.origin,
                     &prepared.args,
                 ));
             }
-            if batch_rejection.is_rejected() {
+            if batch_rejection.is_rejected_for(call_seq) {
                 return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
             }
             pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
@@ -3720,7 +3786,7 @@ async fn execute_prepared(
             }
             LiveAutoCheck::NeedsHumanPrompt => {
                 if prompt_guard.is_none() {
-                    prompt_guard = Some(batch_rejection.begin_prompt());
+                    prompt_guard = Some(batch_rejection.begin_prompt(call_seq));
                 }
                 drop(guard);
                 if prepared.automatic_only {
@@ -3728,7 +3794,7 @@ async fn execute_prepared(
                     return ExecuteOutcome::Finished(changed_automatic_permission(&name));
                 }
                 let Some(ref preview) = prepared.recheck_preview else {
-                    batch_rejection.mark_rejected();
+                    batch_rejection.mark_rejected(call_seq);
                     drop(prompt_guard.take());
                     return ExecuteOutcome::Rejected(
                         ExecutedCall::terminal(
@@ -3739,19 +3805,30 @@ async fn execute_prepared(
                         .with_mcp_identity(&prepared.origin, &prepared.args, false),
                     );
                 };
-                match await_preview_permission(
-                    &ctx,
-                    &batch_rejection.cancel,
-                    &call_id,
-                    &name,
-                    preview,
-                    prepared.recheck_grant.clone(),
-                )
-                .await
-                {
+                let prompt_cancel = cancel.child_token();
+                let decision = {
+                    let prompt = await_preview_permission(
+                        &ctx,
+                        &prompt_cancel,
+                        &call_id,
+                        &name,
+                        preview,
+                        prepared.recheck_grant.clone(),
+                    );
+                    tokio::pin!(prompt);
+                    tokio::select! {
+                        decision = &mut prompt => decision,
+                        _ = batch_rejection.wait_rejected_for(call_seq) => {
+                            prompt_cancel.cancel();
+                            prompt.await
+                        }
+                    }
+                };
+                match decision {
                     PermissionDecision::Allow => {
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
                         latest_evaluated = check_eval;
+                        drop(prompt_guard.take());
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
                     }
@@ -3761,11 +3838,12 @@ async fn execute_prepared(
                         }
                         approval_origin = ApprovalOrigin::ExplicitOrStatic;
                         latest_evaluated = check_eval;
+                        drop(prompt_guard.take());
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
                     }
                     PermissionDecision::Deny => {
-                        batch_rejection.mark_rejected();
+                        batch_rejection.mark_rejected(call_seq);
                         drop(prompt_guard.take());
                         return ExecuteOutcome::Rejected(
                             ExecutedCall::terminal(
@@ -3778,7 +3856,7 @@ async fn execute_prepared(
                     }
                     PermissionDecision::Cancelled => {
                         drop(prompt_guard.take());
-                        if batch_rejection.is_rejected() && !cancel.is_cancelled() {
+                        if batch_rejection.is_rejected_for(call_seq) && !cancel.is_cancelled() {
                             return ExecuteOutcome::Finished(skipped_execution(&name, &prepared));
                         }
                         return ExecuteOutcome::Finished(cancelled_execution(
@@ -7014,12 +7092,14 @@ pub(super) mod tests {
             let pending =
                 super::reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
             let batch_rejection = super::BatchRejection::new(&cancel);
+            let call_seq = batch_rejection.alloc_seq();
             let job = tokio::spawn(super::execute_prepared(
                 ctx,
                 *prepared,
                 pending,
                 cancel,
                 batch_rejection,
+                call_seq,
                 tools,
             ));
             timeout(Duration::from_secs(5), async {
@@ -9818,6 +9898,7 @@ pub(super) mod tests {
             let ctx = ctx.clone();
             let cancel = cancel.clone();
             let batch_rejection = super::BatchRejection::new(&cancel);
+            let call_seq = batch_rejection.alloc_seq();
             let tools_snap = tools_snap.clone();
             async move {
                 super::execute_prepared(
@@ -9826,6 +9907,7 @@ pub(super) mod tests {
                     pending_lock,
                     cancel,
                     batch_rejection,
+                    call_seq,
                     tools_snap,
                 )
                 .await

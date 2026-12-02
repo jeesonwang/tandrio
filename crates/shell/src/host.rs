@@ -112,6 +112,7 @@ pub struct SessionWiring {
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
     mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    aux_sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
     small_model: crate::aux_model::SmallModelRoute,
@@ -170,6 +171,7 @@ impl SessionWiring {
             interaction: None,
             mcp_interaction: None,
             sampling_access: None,
+            aux_sampling_access: None,
             disabled_providers: None,
             inbox_drainer: None,
             small_model: crate::aux_model::SmallModelRoute::Unconfigured,
@@ -185,6 +187,11 @@ impl SessionWiring {
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
         self.sampling_access = Some(access);
+        self
+    }
+
+    pub fn with_aux_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
+        self.aux_sampling_access = Some(access);
         self
     }
 
@@ -844,7 +851,7 @@ fn finish_session(
     let aux_model = build_aux_model_router(
         wiring.small_model,
         aux_live_slot,
-        wiring.sampling_access,
+        wiring.aux_sampling_access.or(wiring.sampling_access),
         event_tx.budget(),
         wiring.disabled_providers.clone(),
         wiring.aux_llm_client,
@@ -1078,6 +1085,7 @@ pub(crate) struct ChildSessionWiring {
     pub tandrio_home: Option<PathBuf>,
     pub protected_skill_roots: Vec<PathBuf>,
     pub sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    pub aux_sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     pub disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     pub small_model: crate::aux_model::SmallModelRoute,
     pub aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
@@ -1227,7 +1235,9 @@ fn finish_child_session_inner(
     let aux_model = build_aux_model_router(
         child_wiring.small_model,
         Arc::new(Mutex::new(config.route.clone())),
-        child_wiring.sampling_access,
+        child_wiring
+            .aux_sampling_access
+            .or(child_wiring.sampling_access),
         delivery.budget().cloned(),
         child_wiring.disabled_providers.clone(),
         child_wiring.aux_llm_client,
@@ -1897,6 +1907,9 @@ fn build_child_factory_from_wiring(
     }
     if let Some(access) = wiring.sampling_access.clone() {
         factory = factory.with_sampling_access(access);
+    }
+    if let Some(access) = wiring.aux_sampling_access.clone() {
+        factory = factory.with_aux_sampling_access(access);
     }
     if let Some(client) = wiring.aux_llm_client.clone() {
         factory = factory.with_aux_llm_client(client);

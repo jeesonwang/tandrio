@@ -344,6 +344,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         }
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
+    let effort_auto = rt.handle.effort_auto();
+    if rt.status.effort_auto != effort_auto {
+        rt.status.effort_auto = effort_auto;
+        publish_model_footer(view, &rt.status, &rt.catalog);
+    }
     view.bind_subagent_reader(rt.handle.agent_control());
     publish_running_tasks(view, &rt.handle);
     let mut changes_rx = rt.handle.subscribe_changes();
@@ -812,7 +817,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
-                        rt.status.effort_auto = false;
+                        rt.status.effort_auto = rt.handle.effort_auto();
                         view.set_permission_mode(
                             rt.permission.bypass(),
                             rt.permission.accept_edits(),

@@ -2885,3 +2885,345 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     assert!(snap.effort_auto, "effort_auto must restore on resume");
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_later_deny_preserves_earlier(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let session_path = base.join("p1_allow_no_deadlock.jsonl");
+    let f1 = base.join("f1.txt");
+    let f2 = base.join("f2.txt");
+
+    let alpha = route_snapshot("alpha", "model-alpha", true, Some(ThinkingLevel::Medium), {
+        let mut map = BTreeMap::new();
+        map.insert(ThinkingLevel::Medium, "medium".into());
+        map
+    });
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+
+    let prompt_started = Arc::new(Notify::new());
+    let prompt_release = Arc::new(Notify::new());
+    let perm = RecordingPermission::new([PermissionDecision::Allow, PermissionDecision::Allow])
+        .auto_on();
+    perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
+    let mut def = AgentDefinition::builtin();
+    def.permission_mode = agent::PermissionMode::Auto;
+
+    let cmd1 = format!("printf one > {}", f1.display());
+    let cmd2 = format!("printf two > {}", f2.display());
+    let (sampler_handle, _ctrl) = scripted_handle(vec![
+        completed_calls(vec![
+            tool_call("b1", "bash", json!({"command": cmd1})),
+            tool_call("b2", "bash", json!({"command": cmd2})),
+        ]),
+        completed_text("both-allowed"),
+    ]);
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha.clone())
+    .with_small_model(SmallModelRoute::Available(small.clone()))
+    .with_aux_llm_client(aux);
+    let handle =
+        AgentHost::new_session_with_handles(base.clone(), def, sampler_handle, chat, perm.clone(), wiring);
+
+    let bridge_lock = handle.file_op_lock().expect("session lock");
+    let ext_guard = bridge_lock.wait_for_exclusive().await;
+    let mut ev = handle.subscribe().unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-allow".into(),
+        text: "run both".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    let mut waiting = std::collections::BTreeSet::new();
+    timeout(Duration::from_secs(5), async {
+        while waiting.len() < 2 {
+            if let Some(SessionEvent::ToolPhaseChanged {
+                call_id,
+                phase: InvocationPhase::WaitingForExecution,
+            }) = ev.recv().await
+            {
+                waiting.insert(call_id);
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    perm.set_auto_approve(false);
+    drop(ext_guard);
+
+    // Wait for first prompt and release it; once unlocked, b2 proceeds through its own Allow prompt.
+    timeout(Duration::from_secs(5), prompt_started.notified())
+        .await
+        .unwrap();
+    prompt_release.notify_waiters();
+
+    let outcome = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed { final_text: "both-allowed".into() });
+    assert_eq!(std::fs::read_to_string(&f1).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "two");
+    handle.shutdown().await.unwrap();
+
+    // Part 2 (P1-2): 3 disjoint write_file calls queued in AUTO mode; turning AUTO off and denying
+    // the middle call (seq 1) skips only seq 2 (`c.txt`), leaving earlier seq 0 (`a.txt`) unskipped.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let base2 = std::fs::canonicalize(tmp2.path()).unwrap();
+    let fa = base2.join("a.txt");
+    let fb = base2.join("b.txt");
+    let fc = base2.join("c.txt");
+    let perm_p12 = RecordingPermission::new([
+        // seq 1 (`b.txt`) denies first, then seq 0 (`a.txt`) allows.
+        PermissionDecision::Deny,
+        PermissionDecision::Allow,
+    ])
+    .auto_on();
+    let mut def2 = AgentDefinition::builtin();
+    def2.permission_mode = agent::PermissionMode::Auto;
+    let (sampler_p12, _ctrl_p12) = scripted_handle(vec![completed_calls(vec![
+        tool_call("wa", "write_file", json!({"path": fa, "content": "ok-a"})),
+        tool_call("wb", "write_file", json!({"path": fb, "content": "no-b"})),
+        tool_call("wc", "write_file", json!({"path": fc, "content": "no-c"})),
+    ])]);
+    let chat_p12 = ChatStateHandle::spawn(base2.join("p12.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let wiring_p12 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "alpha",
+        "model-alpha",
+    ))
+    .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
+    .with_active_route(alpha);
+    let handle_p12 =
+        AgentHost::new_session_with_handles(base2, def2, sampler_p12, chat_p12, perm_p12.clone(), wiring_p12);
+    let lock_p12 = handle_p12.file_op_lock().expect("p12 lock");
+    let guard_a = lock_p12.wait_for_path(fa.to_str().unwrap()).await;
+    let guard_b = lock_p12.wait_for_path(fb.to_str().unwrap()).await;
+    let guard_c = lock_p12.wait_for_path(fc.to_str().unwrap()).await;
+    let mut ev_p12 = handle_p12.subscribe().unwrap();
+    let (tx_p12, rx_p12) = oneshot::channel();
+    handle_p12.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p12".into(),
+        text: "write three files".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx_p12,
+    });
+    let mut waiting_p12 = std::collections::BTreeSet::new();
+    timeout(Duration::from_secs(5), async {
+        while waiting_p12.len() < 3 {
+            if let Some(SessionEvent::ToolPhaseChanged {
+                call_id,
+                phase: InvocationPhase::WaitingForExecution,
+            }) = ev_p12.recv().await
+            {
+                waiting_p12.insert(call_id);
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    perm_p12.set_auto_approve(false);
+    // Deny middle call (`wb`) while `wa` and `wc` are still waiting on their own path locks.
+    drop(guard_b);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::ToolFinished {
+                call_id,
+                outcome: InvocationOutcome::Denied,
+                ..
+            }) = ev_p12.recv().await
+            {
+                if call_id == "wb" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Now release `guard_c` and `guard_a`: `wc` must skip, while earlier `wa` must still prompt+write.
+    drop(guard_c);
+    drop(guard_a);
+    let outcome_p12 = timeout(Duration::from_secs(5), rx_p12).await.unwrap().unwrap();
+    assert_eq!(outcome_p12, TurnOutcome::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&fa).unwrap(), "ok-a");
+    assert!(!fb.exists());
+    assert!(!fc.exists());
+    handle_p12.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let session_path = base.join("rewind_effort_auto.jsonl");
+
+    let reasoning_route =
+        route_snapshot("alpha", "model-alpha", true, Some(ThinkingLevel::Medium), {
+            let mut map = BTreeMap::new();
+            map.insert(ThinkingLevel::Medium, "medium".into());
+            map.insert(ThinkingLevel::High, "high".into());
+            map
+        });
+    let non_reasoning_route =
+        route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]);
+    let def = AgentDefinition::builtin();
+    let (sampler_handle, _ctrl) = scripted_handle(vec![
+        completed_text("turn-on-beta"),
+        completed_text("turn-on-alpha"),
+    ]);
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "beta",
+        "model-beta",
+    ))
+    .with_route_catalog(
+        vec![non_reasoning_route.clone(), reasoning_route.clone()],
+        ThinkingLevel::Medium,
+    )
+    .with_route_slots(
+        non_reasoning_route.clone(),
+        Arc::new(std::sync::Mutex::new(non_reasoning_route.clone())),
+    )
+    .with_active_route(non_reasoning_route.clone())
+    .with_persisted_routes(true);
+    let handle = AgentHost::new_session_with_handles(
+        base.clone(),
+        def.clone(),
+        sampler_handle,
+        chat,
+        perm,
+        wiring,
+    );
+
+    // Turn 1 on non-reasoning `beta`.
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p1".into(),
+        text: "first on beta".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    assert!(matches!(
+        timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+
+    // Switch to reasoning `alpha`, turn on `effort_auto = true`, run Turn 2.
+    handle
+        .submit_config(
+            shell::SessionConfigChange::Route {
+                provider: "alpha".into(),
+                model: "model-alpha".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let committed = handle
+        .submit_config(
+            shell::SessionConfigChange::EffortAuto(true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(committed.effort_auto);
+
+    let (tx2, rx2) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p2".into(),
+        text: "second on alpha".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx2,
+    });
+    assert!(matches!(
+        timeout(Duration::from_secs(5), rx2).await.unwrap().unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+
+    // Rewind Turn 1 (`target: Some(1)`): truncates Turn 1, Turn 2, and `Route("alpha")`, restoring
+    // `startup_route` (`beta`, non-reasoning). Both memory & sidecar must clear `effort_auto`.
+    let (rtx, rrx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: Some(1),
+        respond_to: rtx,
+    });
+    let report = timeout(Duration::from_secs(5), rrx).await.unwrap().unwrap();
+    assert_eq!(report.message, "rewound");
+    let snap_after_rewind = handle.config_snapshot().await.unwrap();
+    assert!(!snap_after_rewind.effort_auto);
+    handle.shutdown().await.unwrap();
+    drop(handle);
+
+    let perm2 = RecordingPermission::new([]);
+    let (sampler2, _ctrl2) = scripted_handle(vec![]);
+    let chat2 = {
+        let mut attempts = 0usize;
+        loop {
+            match ChatStateHandle::spawn(session_path.clone(), "sys".into()).await {
+                Ok(chat) => break chat,
+                Err(chat::ChatError::WriterActive) if attempts < 50 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("reopen failed: {err}"),
+            }
+        }
+    };
+    let wiring2 = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "beta",
+        "model-beta",
+    ))
+    .with_route_catalog(vec![non_reasoning_route.clone(), reasoning_route], ThinkingLevel::Medium)
+    .with_route_slots(
+        non_reasoning_route.clone(),
+        Arc::new(std::sync::Mutex::new(non_reasoning_route.clone())),
+    )
+    .with_active_route(non_reasoning_route)
+    .with_persisted_routes(true);
+    let handle2 = AgentHost::new_session_with_handles(base, def, sampler2, chat2, perm2, wiring2);
+    let resumed = handle2.config_snapshot().await.unwrap();
+    assert!(
+        !resumed.effort_auto,
+        "rewinding to non-reasoning route must persist effort_auto=false to sidecar"
+    );
+    handle2.shutdown().await.unwrap();
+}

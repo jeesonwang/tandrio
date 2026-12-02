@@ -86,11 +86,16 @@ pub struct KillResponse {
     pub outcome: String,
 }
 
-pub async fn queue(inner: &GatewayInner, request: QueueRequest) -> Result<AcceptedResponse, Error> {
+pub async fn queue(
+    inner: &GatewayInner,
+    request: QueueRequest,
+    flavor: crate::ProtocolFlavor,
+) -> Result<AcceptedResponse, Error> {
     if !inner.extensions.lock().expect("extensions").queue {
         return Err(Error::method_not_found());
     }
     let cell = session(inner, &request.session_id)?;
+    crate::auth_wire::prompt_authorized(inner, cell.active_provider().as_deref(), flavor)?;
     if request.text.trim().is_empty() {
         return Err(Error::invalid_params().data("queue text is empty"));
     }

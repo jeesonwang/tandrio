@@ -160,20 +160,34 @@ pub fn build_title_conversation_excerpt_for_session(
         }
     }
 
-    let recent = &dialog[dialog.len().saturating_sub(RECENT_MESSAGE_WINDOW)..];
-    if !recent.iter().any(|(is_user, _)| *is_user) {
-        return None;
-    }
+    let recent: Vec<(bool, &str)> = {
+        let slice = &dialog[dialog.len().saturating_sub(RECENT_MESSAGE_WINDOW)..];
+        if slice.iter().any(|(is_user, _)| *is_user) {
+            slice
+                .iter()
+                .map(|(is_user, text)| (*is_user, text.as_str()))
+                .collect()
+        } else {
+            let (_, latest_user_text) =
+                dialog.iter().rev().find(|(is_user, _)| *is_user)?;
+            let tail_len = RECENT_MESSAGE_WINDOW.saturating_sub(1);
+            let tail = &dialog[dialog.len().saturating_sub(tail_len)..];
+            let mut merged = Vec::with_capacity(1 + tail.len());
+            merged.push((true, latest_user_text.as_str()));
+            merged.extend(tail.iter().map(|(is_user, text)| (*is_user, text.as_str())));
+            merged
+        }
+    };
 
     let mut transcript = String::new();
     let mut latest_user: Option<(usize, &str)> = None;
-    for (is_user, text) in recent {
+    for (is_user, text) in &recent {
         let prefix = if *is_user { "User: " } else { "Assistant: " };
         if !transcript.is_empty() {
             transcript.push('\n');
         }
         if *is_user {
-            latest_user = Some((transcript.chars().count() + prefix.chars().count(), text));
+            latest_user = Some((transcript.chars().count() + prefix.chars().count(), *text));
         }
         transcript.push_str(prefix);
         transcript.push_str(text);

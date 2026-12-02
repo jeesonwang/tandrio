@@ -206,16 +206,27 @@ impl MessagesAccumulator {
                     Some("tool_use") => {
                         let id = block["id"].as_str().unwrap_or("").to_string();
                         let name = block["name"].as_str().unwrap_or("").to_string();
-                        let slot = self.tools.len();
                         self.record_block(index);
+                        let slot = if let Some(&existing) = self.tool_slots.get(&index) {
+                            self.tools[existing] = AccumTool {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: String::new(),
+                                provider_item_id: None,
+                            };
+                            existing
+                        } else {
+                            let slot = self.tools.len();
+                            self.tools.push(AccumTool {
+                                id: id.clone(),
+                                name: name.clone(),
+                                arguments: String::new(),
+                                provider_item_id: None,
+                            });
+                            self.tool_slots.insert(index, slot);
+                            slot
+                        };
                         self.blocks.insert(index, BlockKind::Tool(slot));
-                        self.tools.push(AccumTool {
-                            id: id.clone(),
-                            name: name.clone(),
-                            arguments: String::new(),
-                            provider_item_id: None,
-                        });
-                        self.tool_slots.insert(index, slot);
                         self.saw_output = true;
                         vec![Delta::Tool {
                             index,
@@ -444,13 +455,18 @@ impl MessagesAccumulator {
         };
         let tools_bytes: usize = self
             .tools
-            .iter()
-            .map(|t| {
-                t.id.len()
-                    .saturating_add(t.name.len())
-                    .saturating_add(t.arguments.len())
-            })
-            .sum();
+            .len()
+            .saturating_mul(std::mem::size_of::<AccumTool>())
+            .saturating_add(
+                self.tools
+                    .iter()
+                    .map(|t| {
+                        t.id.len()
+                            .saturating_add(t.name.len())
+                            .saturating_add(t.arguments.len())
+                    })
+                    .sum::<usize>(),
+            );
         let block_meta_bytes = self
             .blocks
             .len()

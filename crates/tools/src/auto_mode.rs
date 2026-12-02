@@ -195,6 +195,15 @@ fn evaluate_local_fast_path(
     let abs_requested = absolutize(cwd, requested);
     let abs_verified = absolutize(cwd, verified_path);
 
+    if path_has_symlink_before_parent_dir(&abs_requested)
+        || path_has_symlink_before_parent_dir(&abs_verified)
+    {
+        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+            requested: requested.to_path_buf(),
+            reason: "symlinked parent directory before '..' cannot use fast path".to_string(),
+        });
+    }
+
     let resolved_requested = match resolve_local_target(&abs_requested) {
         Ok(path) => path,
         Err(reason) => {
@@ -299,9 +308,19 @@ fn evaluate_remote_fast_path(
     let logical_identity = normalize_lexically(&identity.logical_path);
     let verified_path = Path::new(&identity.verified);
 
-    let tandrio_home_roots = build_lexical_protected_roots(tandrio_home.into_iter());
-    let extra_roots =
-        build_lexical_protected_roots(extra_protected_roots.iter().map(PathBuf::as_path));
+    let local_namespace =
+        workspace.is_none_or(|ws| matches!(ws.namespace(), "" | "native" | "local"));
+
+    let tandrio_home_roots = if local_namespace {
+        build_local_protected_roots(tandrio_home.into_iter())
+    } else {
+        build_lexical_protected_roots(tandrio_home.into_iter())
+    };
+    let extra_roots = if local_namespace {
+        build_local_protected_roots(extra_protected_roots.iter().map(PathBuf::as_path))
+    } else {
+        build_lexical_protected_roots(extra_protected_roots.iter().map(PathBuf::as_path))
+    };
 
     let remote_protected_ignore_case = true;
     for (candidate, resolved) in [
@@ -322,6 +341,19 @@ fn evaluate_remote_fast_path(
                 rule,
             });
         }
+        if local_namespace {
+            if let Some(rule) =
+                is_auto_protected_write_path(candidate, tandrio_home, extra_protected_roots)
+            {
+                let resolved_local =
+                    resolve_local_target(candidate).unwrap_or_else(|_| resolved.clone());
+                return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                    requested: requested.to_path_buf(),
+                    resolved: resolved_local,
+                    rule,
+                });
+            }
+        }
     }
 
     if let Some(rule) = match_protected_candidate(
@@ -340,6 +372,19 @@ fn evaluate_remote_fast_path(
             resolved,
             rule,
         });
+    }
+    if local_namespace && verified_path.is_absolute() {
+        if let Some(rule) =
+            is_auto_protected_write_path(verified_path, tandrio_home, extra_protected_roots)
+        {
+            let resolved_local = resolve_local_target(verified_path)
+                .unwrap_or_else(|_| normalize_lexically(verified_path));
+            return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                requested: requested.to_path_buf(),
+                resolved: resolved_local,
+                rule,
+            });
+        }
     }
 
     let primary_root = workspace
@@ -371,6 +416,43 @@ fn evaluate_remote_fast_path(
                 resolved: normalized_verified,
             });
         }
+    } else if let Some(rel) = parse_native_pinned_relative(&identity.verified) {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel.contains('\\')
+            || rel_path
+                .components()
+                .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+                requested: requested.to_path_buf(),
+                reason: "invalid relative path inside pinned identity".to_string(),
+            });
+        }
+        let matches_logical = allowed_roots.iter().any(|root| {
+            logical_identity
+                .strip_prefix(root)
+                .ok()
+                .is_some_and(|stripped| stripped == rel_path)
+        });
+        if !matches_logical {
+            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+                requested: requested.to_path_buf(),
+                reason: "pinned identity relative path does not match logical target".to_string(),
+            });
+        }
+        if let Some(rule) = match_protected_candidate(
+            rel_path,
+            &tandrio_home_roots,
+            &extra_roots,
+            remote_protected_ignore_case,
+        ) {
+            return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                requested: requested.to_path_buf(),
+                resolved: logical_identity,
+                rule,
+            });
+        }
     } else if verified_path
         .components()
         .any(|comp| matches!(comp, Component::ParentDir))
@@ -384,6 +466,47 @@ fn evaluate_remote_fast_path(
     }
 
     FastPathOutcome::Allow
+}
+
+fn parse_native_pinned_relative(verified: &str) -> Option<&str> {
+    let rest = verified.strip_prefix("native:")?;
+    let (dev, rest) = rest.split_once(':')?;
+    let (ino, rel) = rest.split_once(':')?;
+    if dev.is_empty()
+        || ino.is_empty()
+        || !dev.bytes().all(|b| b.is_ascii_digit())
+        || !ino.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+fn path_has_symlink_before_parent_dir(path: &Path) -> bool {
+    if !path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return false;
+    }
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return false;
+            }
+            other => {
+                prefix.push(other.as_os_str());
+                if std::fs::symlink_metadata(&prefix)
+                    .ok()
+                    .is_some_and(|meta| meta.file_type().is_symlink())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn absolutize(cwd: &Path, path: &Path) -> PathBuf {

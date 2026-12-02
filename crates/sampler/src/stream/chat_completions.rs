@@ -1,4 +1,5 @@
 use crate::events::SamplingError;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::stream::{
@@ -13,7 +14,7 @@ use protocol::{
 pub struct ChatCompletionsAccumulator {
     pub content: String,
     pub reasoning: String,
-    pub tools: Vec<AccumTool>,
+    pub tools: BTreeMap<u32, AccumTool>,
     pub emitted_tool_done: usize,
     pub saw_output: bool,
     pub saw_done: bool,
@@ -34,7 +35,7 @@ impl ChatCompletionsAccumulator {
         Self {
             content: String::new(),
             reasoning: String::new(),
-            tools: Vec::new(),
+            tools: BTreeMap::new(),
             emitted_tool_done: 0,
             saw_output: false,
             saw_done: false,
@@ -52,16 +53,18 @@ impl ChatCompletionsAccumulator {
     }
 
     fn flush_remaining_tools(&mut self, out: &mut Vec<Delta>) {
-        for idx in self.emitted_tool_done..self.tools.len() {
-            let tool = &self.tools[idx];
+        let emitted_u32 = u32::try_from(self.emitted_tool_done).unwrap_or(u32::MAX);
+        let keys: Vec<u32> = self.tools.range(emitted_u32..).map(|(&idx, _)| idx).collect();
+        for idx in keys {
+            let tool = &self.tools[&idx];
             if !tool.id.is_empty() && !tool.name.is_empty() {
                 out.push(Delta::ToolDone {
-                    index: idx as u32,
+                    index: idx,
                     call: tool.to_tool_call(),
                 });
             }
+            self.emitted_tool_done = (idx as usize).saturating_add(1);
         }
-        self.emitted_tool_done = self.tools.len();
     }
 
     pub fn apply_chunk(&mut self, v: &serde_json::Value) -> Vec<Delta> {
@@ -99,37 +102,36 @@ impl ChatCompletionsAccumulator {
             if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                 for call in calls {
                     let index = call.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                    let index_usize = index as usize;
-                    if index_usize > self.emitted_tool_done {
-                        for prev_idx in self.emitted_tool_done..index_usize {
-                            if let Some(tool) = self.tools.get(prev_idx) {
-                                if !tool.id.is_empty()
-                                    && !tool.name.is_empty()
-                                    && serde_json::from_str::<serde_json::Value>(&tool.arguments)
-                                        .is_ok()
-                                {
-                                    out.push(Delta::ToolDone {
-                                        index: prev_idx as u32,
-                                        call: tool.to_tool_call(),
-                                    });
-                                    self.emitted_tool_done = prev_idx + 1;
-                                } else {
-                                    break;
-                                }
+                    let emitted_u32 = u32::try_from(self.emitted_tool_done).unwrap_or(u32::MAX);
+                    if index > emitted_u32 {
+                        let ready: Vec<u32> = self
+                            .tools
+                            .range(emitted_u32..index)
+                            .map(|(&k, _)| k)
+                            .collect();
+                        for prev_idx in ready {
+                            let tool = &self.tools[&prev_idx];
+                            if !tool.id.is_empty()
+                                && !tool.name.is_empty()
+                                && serde_json::from_str::<serde_json::Value>(&tool.arguments)
+                                    .is_ok()
+                            {
+                                out.push(Delta::ToolDone {
+                                    index: prev_idx,
+                                    call: tool.to_tool_call(),
+                                });
+                                self.emitted_tool_done = (prev_idx as usize).saturating_add(1);
                             } else {
                                 break;
                             }
                         }
                     }
-                    while self.tools.len() <= index_usize {
-                        self.tools.push(AccumTool {
-                            id: String::new(),
-                            name: String::new(),
-                            arguments: String::new(),
-                            provider_item_id: None,
-                        });
-                    }
-                    let slot = &mut self.tools[index_usize];
+                    let slot = self.tools.entry(index).or_insert_with(|| AccumTool {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                        provider_item_id: None,
+                    });
                     let id = call.get("id").and_then(|x| x.as_str()).map(str::to_string);
                     let name = call
                         .pointer("/function/name")
@@ -183,7 +185,8 @@ impl ChatCompletionsAccumulator {
                     }
                     "stop" | "end" => {
                         self.stop_reason = Some(StopReason::Stop);
-                        if self.emitted_tool_done < self.tools.len() {
+                        let emitted_u32 = u32::try_from(self.emitted_tool_done).unwrap_or(u32::MAX);
+                        if self.tools.range(emitted_u32..).next().is_some() {
                             self.flush_remaining_tools(&mut out);
                         }
                     }
@@ -223,7 +226,7 @@ impl ChatCompletionsAccumulator {
         }
         let tools: Vec<ToolCall> = self
             .tools
-            .into_iter()
+            .into_values()
             .map(AccumTool::into_tool_call)
             .collect();
         if !self.content.is_empty() || !tools.is_empty() {
@@ -239,12 +242,17 @@ impl ChatCompletionsAccumulator {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
+        let tool_struct_bytes = self
+            .tools
+            .len()
+            .saturating_mul(std::mem::size_of::<AccumTool>().saturating_add(16));
         self.content
             .len()
             .saturating_add(self.reasoning.len())
+            .saturating_add(tool_struct_bytes)
             .saturating_add(
                 self.tools
-                    .iter()
+                    .values()
                     .map(|t| {
                         t.id.len()
                             .saturating_add(t.name.len())

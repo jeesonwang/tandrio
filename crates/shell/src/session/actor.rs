@@ -5616,6 +5616,9 @@ impl SessionActor {
                             .routes
                             .retain(|route| !providers.contains(&route.route_name));
                         self.turn_ctx.routes.extend(routes);
+                        self.turn_ctx
+                            .aux_model
+                            .sync_catalog_routes(&self.turn_ctx.routes);
                     }
                     Ok(())
                 }
@@ -6034,7 +6037,10 @@ impl SessionActor {
                 compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
                 effort_auto: false,
             };
-            let _ = self.save_config_state(stored).await;
+            if let Err(err) = self.save_config_state(stored).await {
+                let _ = respond_to.send(Err(err));
+                return;
+            }
         }
         self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
         self.store_thinking(Some(level));
@@ -6069,7 +6075,7 @@ impl SessionActor {
             let _ = respond_to.send(Err(err));
             return;
         }
-        self.turn_ctx.effort_auto.store(enabled, Ordering::Relaxed);
+        self.turn_ctx.effort_auto.store(enabled, Ordering::Release);
         self.publish_effort_live();
         let _ = respond_to.send(Ok(()));
     }
@@ -6271,13 +6277,18 @@ impl SessionActor {
         self.turn_ctx.aux_model.sync_live_slot(&snapshot);
     }
 
-    fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
+    async fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
         self.turn_ctx.reasoning = bind.state.reasoning;
-        if !self.turn_ctx.reasoning {
-            self.turn_ctx.effort_auto.store(false, Ordering::Relaxed);
+        if !self.turn_ctx.reasoning && self.turn_ctx.effort_auto.swap(false, Ordering::Relaxed) {
+            let stored = super::config_commit::StoredConfig {
+                mode: self.committed_config().mode,
+                compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                effort_auto: false,
+            };
+            let _ = self.save_config_state(stored).await;
         }
         self.turn_ctx.thinking_map = bind.state.thinking_map;
         self.store_thinking(bind.state.thinking);
@@ -6731,7 +6742,7 @@ impl SessionActor {
         }
         if !shutting_down {
             if let Some(bind) = bind {
-                self.apply_route_bind(bind, origin);
+                self.apply_route_bind(bind, origin).await;
             }
             for pending in pending_efforts {
                 match pending {
@@ -7236,7 +7247,7 @@ impl SessionActor {
                             }
                             self.turn_ctx
                                 .effort_auto
-                                .store(config.effort_auto && self.turn_ctx.reasoning, Ordering::Relaxed);
+                                .store(config.effort_auto && self.turn_ctx.reasoning, Ordering::Release);
                             self.turn_ctx
                                 .sampler
                                 .set_auto_compact_threshold_percent(config.compact_threshold);

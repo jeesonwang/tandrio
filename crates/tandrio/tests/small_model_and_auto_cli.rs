@@ -612,4 +612,20 @@ model = "gpt-5"
             );
         }
     }
+
+    // Also ensure unknown key names and secret-like/control-char provider/model ids never leak.
+    let secret_key_toml = format!(
+        "api_key = \"test-key\"\nmodel = \"gpt-5\"\n[small_model]\nprovider = \"default\"\nmodel = \"gpt-5\"\n\"{secret}\" = \"1\"\n"
+    );
+    let loaded_key = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&secret_key_toml)).unwrap();
+    assert!(loaded_key.catalog.warnings.iter().all(|w| !w.contains(secret)));
+
+    let dirty_val_toml = format!(
+        "api_key = \"test-key\"\nmodel = \"gpt-5\"\n[small_model]\nprovider = \"https://u:{secret}@host/v1\"\nmodel = \"m\\u001b[31m\"\n"
+    );
+    let loaded_val = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&dirty_val_toml)).unwrap();
+    for w in &loaded_val.catalog.warnings {
+        assert!(!w.contains(secret));
+        assert!(!w.contains('\x1b'));
+    }
 }

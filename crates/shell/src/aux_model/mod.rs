@@ -241,7 +241,7 @@ impl AuxLlmClient for UnavailableAuxClient {
 
 #[derive(Clone)]
 pub struct AuxModelRouter {
-    small_model: SmallModelRoute,
+    small_model: Arc<std::sync::RwLock<SmallModelRoute>>,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
     sampling_access: Option<Arc<dyn SamplingAccess>>,
@@ -261,7 +261,7 @@ impl AuxModelRouter {
         client: Arc<dyn AuxLlmClient>,
     ) -> Self {
         Self {
-            small_model,
+            small_model: Arc::new(std::sync::RwLock::new(small_model)),
             main_route,
             live_slot: None,
             sampling_access,
@@ -364,8 +364,35 @@ impl AuxModelRouter {
         )
     }
 
-    pub fn small_model(&self) -> &SmallModelRoute {
-        &self.small_model
+    pub fn sync_catalog_routes(&self, routes: &[RouteSnapshot]) {
+        let mut guard = self
+            .small_model
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (provider, model) = match &*guard {
+            SmallModelRoute::Unconfigured => return,
+            SmallModelRoute::Available(route) => {
+                (route.route_name.clone(), route.model_id.clone())
+            }
+            SmallModelRoute::UnavailableInConnection { provider, model } => {
+                (provider.clone(), model.clone())
+            }
+        };
+        if let Some(updated) = routes
+            .iter()
+            .find(|route| route.route_name == provider && route.model_id == model)
+        {
+            *guard = SmallModelRoute::Available(updated.clone());
+        } else {
+            *guard = SmallModelRoute::UnavailableInConnection { provider, model };
+        }
+    }
+
+    pub fn small_model(&self) -> SmallModelRoute {
+        self.small_model
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn main_route(&self) -> RouteSnapshot {
@@ -384,7 +411,8 @@ impl AuxModelRouter {
     }
 
     pub fn resolve_route(&self, _role: AuxModelRole) -> Result<(RouteSnapshot, bool), AuxLlmError> {
-        match &self.small_model {
+        let small_model = self.small_model();
+        match small_model {
             SmallModelRoute::Unconfigured => {
                 let main = self.main_route();
                 if self.is_provider_disabled(&main.route_name) {
@@ -403,8 +431,8 @@ impl AuxModelRouter {
                     )));
                 }
                 let main = self.main_route();
-                let distinct = !routes_match(small, &main);
-                Ok((small.clone(), distinct))
+                let distinct = !routes_match(&small, &main);
+                Ok((small, distinct))
             }
             SmallModelRoute::UnavailableInConnection { provider, model } => {
                 Err(AuxLlmError::UnauthorizedOrDisabled(format!(
@@ -614,7 +642,7 @@ pub(crate) fn strip_attached_file_blocks(raw: &str) -> String {
         out.push_str(&remaining[..start]);
         let after_open = &remaining[start + OPEN_PREFIX.len()..];
         let after_open_lower = after_open.to_ascii_lowercase();
-        if let Some(end) = after_open_lower.find(CLOSE) {
+        if let Some(end) = after_open_lower.rfind(CLOSE) {
             remaining = &after_open[end + CLOSE.len()..];
         } else {
             break;

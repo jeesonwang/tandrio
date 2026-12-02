@@ -211,6 +211,7 @@ pub struct ShellSessionFactory {
     small_model: shell::SmallModelRoute,
     files_backend: Option<Arc<dyn tools::FileBackend>>,
     access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
+    aux_access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
 }
 
 impl ShellSessionFactory {
@@ -227,6 +228,7 @@ impl ShellSessionFactory {
             small_model: shell::SmallModelRoute::Unconfigured,
             files_backend: None,
             access_slot: Arc::new(Mutex::new(None)),
+            aux_access_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -238,6 +240,13 @@ impl ShellSessionFactory {
     pub fn install_sampling_access(&self, access: Arc<dyn SamplingAccess>) {
         *self
             .access_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
+    }
+
+    pub fn install_aux_sampling_access(&self, access: Arc<dyn SamplingAccess>) {
+        *self
+            .aux_access_slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
     }
@@ -427,6 +436,14 @@ impl SessionFactory for ShellSessionFactory {
                     guarded_child_sampler(config, child_access.clone())
                 });
             }
+        }
+        let aux_access = self
+            .aux_access_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(aux_access) = aux_access {
+            wiring = wiring.with_aux_sampling_access(aux_access);
         }
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());

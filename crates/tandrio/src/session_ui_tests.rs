@@ -12475,3 +12475,191 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     assert_eq!(timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
+    // P1-10 Option B: `rt.status.effort_auto` restores from sidecar on startup & `/resume`.
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(temp.path()).unwrap();
+    let root = cwd.join("sessions");
+    let layout = chat::SessionStorageLayout { root };
+    let mut sampler = test_sampler_config();
+    sampler.model = "gpt-5".into();
+    let thinking_map = std::collections::BTreeMap::from([
+        (protocol::ThinkingLevel::Low, "low".to_string()),
+        (protocol::ThinkingLevel::High, "high".to_string()),
+    ]);
+    let cfg_route = shell::RouteSnapshot {
+        route_name: "default".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: sampler.base_url.clone(),
+            api_key: Some("k".into()),
+            api_backend: sampler.api_backend,
+            auth_scheme: sampler.auth_scheme,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: sampler.context_window,
+            max_completion_tokens: sampler.max_completion_tokens,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+        },
+        reasoning: true,
+        startup_thinking: Some(protocol::ThinkingLevel::High),
+        thinking_map,
+        parallel_tool_calls: None,
+    };
+
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let seed_session = |effort_auto: bool| {
+        let layout = layout.clone();
+        let ws = ws.clone();
+        async move {
+            let (_, path) = chat::create_session(&layout, &ws).unwrap();
+            let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            chat.push_user_message("prev-turn".into()).await.unwrap();
+            chat.shutdown_history().await.unwrap();
+            std::fs::write(
+                path.with_extension("config.json"),
+                serde_json::json!({
+                    "mode": "Default",
+                    "compact_threshold": 85,
+                    "effort_auto": effort_auto
+                })
+                .to_string(),
+            )
+            .unwrap();
+            path
+        }
+    };
+    let startup_path = seed_session(true).await;
+    let resumed_path = seed_session(true).await;
+
+    let startup_def = AgentDefinition::builtin();
+    let (sampler_handle, _probe) = scripted_handle(vec![]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let live_slot = Arc::new(Mutex::new(cfg_route.clone()));
+    let mut wiring = test_wiring()
+        .with_storage(layout)
+        .with_route_slots(cfg_route.clone(), live_slot)
+        .with_active_route(cfg_route.clone())
+        .with_sampler_override(sampler_handle);
+    wiring.routes = vec![cfg_route];
+    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        cwd.clone(),
+        startup_def.clone(),
+        route_memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live_threshold,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        startup_def.clone(),
+        sampler.clone(),
+        permission.clone(),
+        Some(startup_path),
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let footers = view.model_footers.clone();
+    let ui_ops = view.ui_ops.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            startup_def,
+            sampler,
+            wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    async fn wait_cond<F: FnMut() -> bool>(mut pred: F, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {label}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    wait_cond(
+        || {
+            footers
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|(_, label)| label.clone())
+                == Some("auto".to_string())
+        },
+        "startup footer auto sync",
+    )
+    .await;
+
+    // Switch to fixed effort in-session (`high`), then `/resume` into another `effort_auto: true` session.
+    input_tx.send(InputEvent::Line("/effort high".into())).unwrap();
+    wait_cond(
+        || {
+            footers
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|(_, label)| label.clone())
+                == Some("high".to_string())
+        },
+        "/effort high applied",
+    )
+    .await;
+
+    let ops_mark = ui_ops.lock().unwrap().len();
+    input_tx.send(InputEvent::ResumeSession(resumed_path)).unwrap();
+    wait_cond(
+        || {
+            let ops = ui_ops.lock().unwrap();
+            ops.len() > ops_mark && ops.last() == Some(&None)
+        },
+        "/resume done",
+    )
+    .await;
+    wait_cond(
+        || {
+            footers
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|(_, label)| label.clone())
+                == Some("auto".to_string())
+        },
+        "/resume onto effort_auto=true session must restore TUI footer to auto",
+    )
+    .await;
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(), 0);
+}
