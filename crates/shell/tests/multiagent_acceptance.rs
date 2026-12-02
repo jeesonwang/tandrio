@@ -6631,7 +6631,7 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             calls_response(vec![tool_call(
                 "c-bg-slow",
                 "bash",
-                json!({"command": "sleep 1.2", "block_until_ms": 0}),
+                json!({"command": "i=0; while [ ! -f release_bg_gate ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done", "block_until_ms": 0}),
             )]),
             completed("p1-done"),
             // p2 (will be rewound)
@@ -6681,6 +6681,11 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
         respond_to: rw3_tx,
     });
     assert_eq!(rw3_rx.await.unwrap().message, "rewound");
+    std::fs::write(
+        f_rew.root_path.parent().unwrap().join("release_bg_gate"),
+        "go",
+    )
+    .unwrap();
 
     // Wait for slow bg task to complete and trigger BackgroundWake -> spawn_agent -> hold before wake finishes.
     timeout(Duration::from_secs(10), async {
