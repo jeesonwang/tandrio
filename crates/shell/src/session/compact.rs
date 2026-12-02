@@ -1400,7 +1400,7 @@ pub(crate) fn validate_restored_agents_md_path(
             .user_dir
             .as_ref()
             .is_some_and(|user| key.starts_with(protocol::workspace::normalize_lexically(user)));
-        let in_workspace = ctx.workspace.as_ref().is_none_or(|ws| {
+        let in_workspace = ctx.workspace.as_ref().is_some_and(|ws| {
             ws.roots()
                 .iter()
                 .any(|root| key.starts_with(protocol::workspace::normalize_lexically(root)))
@@ -1635,7 +1635,11 @@ async fn build_compaction_agents_plan(
             ReadOutcome::Missing => continue,
             ReadOutcome::TransientErr => None,
         };
-        let display = tools::format_session_display_path(&ctx.cwd, roots.home.as_deref(), &path);
+        let display = if remote {
+            tools::format_session_display_path_lexical(&ctx.cwd, roots.home.as_deref(), &path)
+        } else {
+            tools::format_session_display_path(&ctx.cwd, roots.home.as_deref(), &path)
+        };
         let escaped_path = protocol::escape_xml_attr(&display);
         loaded.push((escaped_path, content));
     }
@@ -1644,8 +1648,13 @@ async fn build_compaction_agents_plan(
         return None;
     }
 
-    // Reserve bytes for `<agents_md_manifest>` wrapper + optional omitted comment so manifest <= 4 KiB.
-    let manifest_overhead = AGENTS_MD_MANIFEST_BEGIN.len() + 1 + AGENTS_MD_MANIFEST_END.len() + 64;
+    // Reserve bytes for compaction prefix + `<agents_md_manifest>` wrapper + optional omitted comment so manifest <= 4 KiB.
+    let manifest_overhead = AGENTS_MD_COMPACTION_PREFIX.len()
+        + 1
+        + AGENTS_MD_MANIFEST_BEGIN.len()
+        + 1
+        + AGENTS_MD_MANIFEST_END.len()
+        + 96;
     let mut manifest_used = manifest_overhead;
     let mut kept_entries = Vec::new();
     let mut omitted = base_omitted;
@@ -1899,9 +1908,14 @@ pub fn format_runtime_compaction_reminder(
 
 async fn recent_file_labels(ctx: &TurnCtx) -> Vec<String> {
     let home = ctx.extensions.discovery_roots().home;
+    let remote = uses_remote_agents_paths(ctx);
     let mut labels = Vec::new();
     for path in ctx.rewind.recently_touched_paths().await {
-        let label = tools::format_session_display_path(&ctx.cwd, home.as_deref(), &path);
+        let label = if remote {
+            tools::format_session_display_path_lexical(&ctx.cwd, home.as_deref(), &path)
+        } else {
+            tools::format_session_display_path(&ctx.cwd, home.as_deref(), &path)
+        };
         if !label.is_empty() {
             labels.push(label);
         }
@@ -2445,30 +2459,107 @@ fn has_truncated_compact_tag_tail(text: &str) -> bool {
     .any(|prefix| prefix.starts_with(lower.as_str()) || lower.starts_with(prefix))
 }
 
-pub(crate) fn format_compact_summary(raw: &str) -> String {
-    let mut rest = raw.trim();
-    while let Some(after_open) = rest.strip_prefix("<analysis>") {
-        let Some(close_at) = after_open.find("</analysis>") else {
-            return String::new();
+fn strip_leading_analysis_blocks(mut rest: &str) -> Option<&str> {
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(after_first) = lower.strip_prefix("<analysis>") else {
+            if lower.starts_with("<analysis") {
+                return None;
+            }
+            return Some(rest);
         };
-        rest = after_open[close_at + "</analysis>".len()..].trim_start();
+        let mut offset = "<analysis>".len();
+        let mut depth = 1usize;
+        let mut tail = after_first;
+        while depth > 0 {
+            let next_open = tail.find("<analysis>");
+            let next_close = tail.find("</analysis>");
+            match (next_open, next_close) {
+                (Some(open_pos), Some(close_pos)) if open_pos < close_pos => {
+                    depth += 1;
+                    let advance = open_pos + "<analysis>".len();
+                    offset += advance;
+                    tail = &tail[advance..];
+                }
+                (_, Some(close_pos)) => {
+                    depth -= 1;
+                    let advance = close_pos + "</analysis>".len();
+                    offset += advance;
+                    tail = &tail[advance..];
+                }
+                (_, None) => return None,
+            }
+        }
+        rest = rest[offset..].trim_start();
     }
-    if rest.starts_with("<analysis") {
+}
+
+fn neutralize_compact_tags(input: &str) -> String {
+    const TAGS: [&str; 6] = [
+        "<summary>",
+        "</summary>",
+        "<analysis>",
+        "</analysis>",
+        "<summary_request>",
+        "</summary_request>",
+    ];
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest_lower = &lower[i..];
+        if rest_lower.starts_with('<') && TAGS.iter().any(|tag| rest_lower.starts_with(tag)) {
+            out.push('<');
+            out.push('\u{200b}');
+            i += 1;
+            continue;
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("non-empty UTF-8 slice should yield a char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_summary_tag_like(lower: &str) -> bool {
+    for pat in ["<summary", "</summary"] {
+        let mut rest = lower;
+        while let Some(pos) = rest.find(pat) {
+            let after = &rest[pos + pat.len()..];
+            if after
+                .bytes()
+                .next()
+                .is_none_or(|b| b == b'>' || b.is_ascii_whitespace())
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+pub(crate) fn format_compact_summary(raw: &str) -> String {
+    let Some(rest) = strip_leading_analysis_blocks(raw.trim()) else {
         return String::new();
-    }
+    };
     if has_truncated_compact_tag_tail(rest) {
         return String::new();
     }
 
-    let mut result = if rest.contains("<summary") || rest.contains("</summary") {
-        let Some(start) = rest.find("<summary>") else {
+    let lower = rest.to_ascii_lowercase();
+    let extracted = if contains_summary_tag_like(&lower) {
+        let Some(start) = lower.find("<summary>") else {
             return String::new();
         };
-        if rest[..start].contains("<summary") || rest[..start].contains("</summary") {
+        if contains_summary_tag_like(&lower[..start]) {
             return String::new();
         }
         let after_start = start + "<summary>".len();
-        let Some(end) = rest.rfind("</summary>") else {
+        let Some(end) = lower.rfind("</summary>") else {
             return String::new();
         };
         if end < after_start {
@@ -2478,22 +2569,19 @@ pub(crate) fn format_compact_summary(raw: &str) -> String {
         if !trailing.trim().is_empty() {
             return String::new();
         }
-        let inner = &rest[after_start..end];
-        if inner.contains("<summary>") || inner.contains("</summary>") {
+        let inner_lower = &lower[after_start..end];
+        if contains_summary_tag_like(inner_lower) {
             return String::new();
         }
-        inner.to_string()
+        rest[after_start..end].to_string()
     } else {
+        if lower.contains("<analysis") || lower.contains("</analysis") {
+            return String::new();
+        }
         rest.to_string()
     };
 
-    result = result
-        .replace("</summary>", "<\u{200b}/summary>")
-        .replace("<summary>", "<\u{200b}summary>")
-        .replace("</analysis>", "<\u{200b}/analysis>")
-        .replace("<analysis>", "<\u{200b}analysis>")
-        .replace("</summary_request>", "<\u{200b}/summary_request>")
-        .replace("<summary_request>", "<\u{200b}summary_request>");
+    let mut result = neutralize_compact_tags(&extracted);
 
     while result.contains("\n\n\n") {
         result = result.replace("\n\n\n", "\n\n");
@@ -4906,5 +4994,98 @@ mod tests {
             "trimmed monorepo directory must be rediscoverable on next tool access: {after_items:?}"
         );
         handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn format_compact_summary_handles_case_insensitive_nested_analysis_and_plain_text_tags() {
+        let nested = "<ANALYSIS>step 1 <analysis>inner</analysis> tail</ANALYSIS>\n<SUMMARY>Done: </summary_request> and <Analysis>kept</Analysis></SUMMARY>";
+        assert_eq!(
+            format_compact_summary(nested),
+            "Done: <\u{200b}/summary_request> and <\u{200b}Analysis>kept<\u{200b}/Analysis>"
+        );
+
+        let leaked_plain = "Intro paragraph\n<analysis>should invalidate plain output</analysis>";
+        assert_eq!(format_compact_summary(leaked_plain), "");
+
+        let nested_unclosed =
+            "<Analysis>outer <analysis>inner</analysis> still open<summary>ok</summary>";
+        assert_eq!(format_compact_summary(nested_unclosed), "");
+    }
+
+    #[tokio::test]
+    async fn validate_restored_agents_md_path_fails_closed_when_remote_lacks_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text("ok")]);
+        let (events, _rx) = super::super::session_event_channel();
+        let ctx = TurnCtx {
+            workspace: None,
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(std::sync::Mutex::new(None)),
+            chat,
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "gpt-5",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events,
+            max_turns: None,
+            rewind: Arc::new(super::super::RewindState::new(
+                dir.path().join("session.jsonl"),
+            )),
+            compact: super::super::CompactPolicy::new(),
+            cwd: dir.path().to_path_buf(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: String::new(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
+        };
+        let roots = skills::DiscoveryRoots {
+            cwd: PathBuf::from("/remote/repo"),
+            git_root: Some(PathBuf::from("/remote/repo")),
+            ..Default::default()
+        };
+        let key = PathBuf::from("/remote/repo/AGENTS.md");
+        assert!(!validate_restored_agents_md_path(
+            &ctx,
+            &key,
+            &roots,
+            &HashSet::new(),
+            true,
+        ));
     }
 }

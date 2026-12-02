@@ -3155,9 +3155,10 @@ fn parse_subagents_config(
         };
         let _ = role_cfg.color;
         let can_background_bash = role_cfg.can_background_bash.unwrap_or_else(|| {
-            allowed_tools
-                .as_ref()
-                .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
+            !disallowed_tools.contains("bash")
+                && allowed_tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
         });
         let role = AgentRole {
             name: key,

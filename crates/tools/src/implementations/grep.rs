@@ -656,8 +656,9 @@ async fn run_local_grep_with_program(
     let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
     if let Some(label) = stdin_label.as_deref() {
         stdout = relabel_stdin(&stdout, label);
+    } else {
+        stdout = redact_grep_heading_paths(&stdout, &ctx.cwd, ctx.home_dir.as_deref());
     }
-    stdout = scrub_home_dir_text(&stdout, ctx.home_dir.as_deref());
     let stderr = String::from_utf8_lossy(&stderr);
     let code = status.code().unwrap_or(-1);
     if (code == 1 && stdout.is_empty())
@@ -1418,13 +1419,20 @@ async fn remote_grep(
                     continue;
                 };
                 let label = if explicit_root {
-                    format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root)
+                    crate::paths::format_session_display_path_lexical(
+                        &ctx.cwd,
+                        ctx.home_dir.as_deref(),
+                        &root,
+                    )
                 } else {
                     let relative = path
                         .strip_prefix(&root)
                         .map_err(|_| RemoteGrepError::failure("remote search path left root"))?;
-                    let base =
-                        format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root);
+                    let base = crate::paths::format_session_display_path_lexical(
+                        &ctx.cwd,
+                        ctx.home_dir.as_deref(),
+                        &root,
+                    );
                     PathBuf::from(base)
                         .join(relative)
                         .to_string_lossy()
@@ -1455,7 +1463,6 @@ async fn remote_grep(
     if output.is_empty() {
         return Ok(no_matches());
     }
-    output = scrub_home_dir_text(&output, ctx.home_dir.as_deref());
     let (prompt_text, match_count, truncated) = format_content_output(
         &output,
         output_line_limit(head_limit),
@@ -1466,10 +1473,9 @@ async fn remote_grep(
     } else {
         format!("{match_count} matches")
     };
-    let redacted_scope = args
-        .path
-        .as_deref()
-        .map(|_| format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root));
+    let redacted_scope = args.path.as_deref().map(|_| {
+        crate::paths::format_session_display_path_lexical(&ctx.cwd, ctx.home_dir.as_deref(), &root)
+    });
     let scope = redacted_scope
         .as_deref()
         .or(args.glob.as_deref())
@@ -1529,6 +1535,37 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
             buf.push(b);
         }
     }
+}
+
+fn redact_grep_heading_paths(stdout: &str, cwd: &Path, session_home: Option<&Path>) -> String {
+    if session_home.is_none() || stdout.is_empty() {
+        return stdout.to_string();
+    }
+    let mut out = String::with_capacity(stdout.len());
+    let mut expect_heading = true;
+    for segment in stdout.split_inclusive('\n') {
+        let (line, eol) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+        if line.is_empty() {
+            expect_heading = true;
+            out.push_str(line);
+        } else if line == "--" {
+            out.push_str(line);
+        } else if expect_heading {
+            let formatted = format_session_display_path(cwd, session_home, Path::new(line));
+            out.push_str(&formatted);
+            expect_heading = false;
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(eol);
+    }
+    out
 }
 
 fn relabel_stdin(stdout: &str, label: &str) -> String {
@@ -2948,5 +2985,34 @@ mod tests {
             timed_out.prompt_text
         );
         assert_eq!(reaper.pending_count(), 0);
+    }
+
+    #[test]
+    fn redact_grep_heading_paths_preserves_content_context_and_separator_lines() {
+        let home = Path::new("/Users/alice");
+        let input = concat!(
+            "/Users/alice/repo/src/lib.rs\n",
+            "10:const LITERAL: &str = \"/Users/alice/secret\";\n",
+            "11-let ctx = \"/Users/alice/context\";\n",
+            "--\n",
+            "14:let after_sep = \"/Users/alice/still_match\";\n",
+            "\n",
+            "/Users/alice/repo/src/main.rs\n",
+            "1:fn main() {}\n",
+        );
+        let scrubbed = redact_grep_heading_paths(input, Path::new("/other/ws"), Some(home));
+        assert_eq!(
+            scrubbed,
+            concat!(
+                "$HOME/repo/src/lib.rs\n",
+                "10:const LITERAL: &str = \"/Users/alice/secret\";\n",
+                "11-let ctx = \"/Users/alice/context\";\n",
+                "--\n",
+                "14:let after_sep = \"/Users/alice/still_match\";\n",
+                "\n",
+                "$HOME/repo/src/main.rs\n",
+                "1:fn main() {}\n",
+            )
+        );
     }
 }

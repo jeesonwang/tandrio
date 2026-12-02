@@ -89,6 +89,10 @@ impl AgentBuilder {
     }
 
     pub fn build(self) -> Agent {
+        self.build_with_agents_text().0
+    }
+
+    pub fn build_with_agents_text(self) -> (Agent, Option<String>) {
         let explicit_tools = self.tools.is_some();
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
         tools.set_agents_md_remote_paths(self.remote_workspace);
@@ -189,11 +193,17 @@ impl AgentBuilder {
         } else {
             render_environment_context_with_shell(&self.cwd, now, &env_shell)
         };
-        Agent {
+        let initial_agents_text = if self.definition.agents_md {
+            effective_agents_text
+        } else {
+            None
+        };
+        let agent = Agent {
             definition: self.definition,
             system_prompt,
             environment_context,
             tools,
-        }
+        };
+        (agent, initial_agents_text)
     }
 }

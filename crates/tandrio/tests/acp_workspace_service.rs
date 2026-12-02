@@ -624,3 +624,20 @@ async fn more_than_sixteen_cancelled_reads_keep_the_connection_usable() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn missing_directory_rpc_returns_missing_sentinel() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let client = start(&root, &root, 4096).await;
+    let res = rpc(
+        &client,
+        "tandrio_workspace/directory",
+        &root.join("does-not-exist"),
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res, json!({ "missing": true }));
+    client.shutdown().await.unwrap();
+}

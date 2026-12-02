@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use protocol::ThinkingLevel;
@@ -11,7 +11,8 @@ use tools::{strip_matching_quotes, strip_mcp_prefix};
 use crate::config::PromptMode;
 use crate::roles::{AgentRole, RoleCatalog};
 
-pub const MAX_ROLE_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_ROLE_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_ROLES_PER_DIR: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleDiscoveryOutcome {
@@ -76,8 +77,15 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
             .map(str::to_string)
             .ok_or_else(|| format!("{}: cannot determine role name from path", path.display()))?,
     };
+    validate_role_name(path, &name)?;
 
-    let description = optional_string_aliases(&mapping, &["description"])?.unwrap_or_default();
+    let raw_description = optional_string_aliases(&mapping, &["description"])?.unwrap_or_default();
+    let description = raw_description
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let body_trimmed = body.trim();
     let instructions = if !body_trimmed.is_empty() {
         body_trimmed.to_string()
@@ -145,9 +153,10 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         ],
     )?
     .unwrap_or_else(|| {
-        allowed_tools
-            .as_ref()
-            .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
+        !disallowed_tools.contains("bash")
+            && allowed_tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
     });
 
     let max_turns = optional_u32_aliases(&mapping, &["max_turns", "max-turns", "maxTurns"])?;
@@ -228,7 +237,19 @@ pub fn discover_custom_roles_local(
 ) -> RoleDiscoveryOutcome {
     let mut outcome = RoleDiscoveryOutcome::default();
     for dir in discover_agent_role_dirs(roots, false) {
-        let entries = match fs::read_dir(&dir) {
+        let trust_root = match fs::canonicalize(&dir) {
+            Ok(root) => root,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                outcome.had_io_error = true;
+                outcome.diagnostics.push(format!(
+                    "{}: failed to resolve agent directory: {err}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        let entries = match fs::read_dir(&trust_root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
@@ -275,18 +296,84 @@ pub fn discover_custom_roles_local(
             md_paths.push(path);
         }
         md_paths.sort();
+        if md_paths.len() > MAX_ROLES_PER_DIR {
+            push_role_notice(
+                &mut outcome,
+                format!(
+                    "{}: directory contains {} role files; capping at {MAX_ROLES_PER_DIR}",
+                    dir.display(),
+                    md_paths.len()
+                ),
+            );
+            md_paths.truncate(MAX_ROLES_PER_DIR);
+        }
         for path in md_paths {
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
+            let canonical = match fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => {
                     outcome.had_io_error = true;
                     outcome.diagnostics.push(format!(
-                        "{}: failed to read role file: {err}",
+                        "{}: failed to resolve role file: {err}",
                         path.display()
                     ));
                     continue;
                 }
             };
+            if !canonical.starts_with(&trust_root) {
+                push_role_notice(
+                    &mut outcome,
+                    format!(
+                        "{}: role symlink escapes authorized directory {}",
+                        path.display(),
+                        dir.display()
+                    ),
+                );
+                continue;
+            }
+            let meta = match fs::metadata(&canonical) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    outcome.had_io_error = true;
+                    outcome.diagnostics.push(format!(
+                        "{}: failed to inspect role file metadata: {err}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                push_role_notice(
+                    &mut outcome,
+                    format!("{}: role entry is not a regular file", path.display()),
+                );
+                continue;
+            }
+            let file = match fs::File::open(&canonical) {
+                Ok(file) => file,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    outcome.had_io_error = true;
+                    outcome.diagnostics.push(format!(
+                        "{}: failed to open role file: {err}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(err) = file
+                .take((MAX_ROLE_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+            {
+                outcome.had_io_error = true;
+                outcome.diagnostics.push(format!(
+                    "{}: failed to read role file: {err}",
+                    path.display()
+                ));
+                continue;
+            }
             ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
         }
     }
@@ -326,6 +413,17 @@ pub async fn discover_custom_roles_with(
             .map(|entry| entry.path)
             .collect();
         md_paths.sort();
+        if md_paths.len() > MAX_ROLES_PER_DIR {
+            push_role_notice(
+                &mut outcome,
+                format!(
+                    "{}: directory contains {} role files; capping at {MAX_ROLES_PER_DIR}",
+                    dir.display(),
+                    md_paths.len()
+                ),
+            );
+            md_paths.truncate(MAX_ROLES_PER_DIR);
+        }
         for path in md_paths {
             let bytes = match source.read(path.clone()).await {
                 Ok(bytes) => bytes,
@@ -350,6 +448,28 @@ pub async fn discover_custom_roles_with(
 fn push_role_notice(outcome: &mut RoleDiscoveryOutcome, message: String) {
     outcome.diagnostics.push(message.clone());
     outcome.user_notices.push(message);
+}
+
+fn validate_role_name(path: &Path, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(format!(
+            "{}: role name '{name}' must be between 1 and 64 characters",
+            path.display()
+        ));
+    }
+    if name == "root" {
+        return Err(format!("{}: role name 'root' is reserved", path.display()));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "{}: role name '{name}' must match [a-z0-9_-]{{1,64}}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn ingest_role_bytes(
@@ -722,5 +842,87 @@ mod tests {
         let helper = catalog.get("remote_helper").unwrap();
         assert_eq!(helper.description, "Remote helper");
         assert_eq!(helper.max_turns, Some(4));
+    }
+
+    #[test]
+    fn roles_md_validation_caps_symlink_escape_multiline_desc_and_bash_disallowed() {
+        for bad in ["../evil", "root", "Upper", "has space", &"a".repeat(65)] {
+            assert!(
+                validate_role_name(Path::new("/tmp/test.md"), bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".tandrio/agents");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Oversized file is diagnosed and skipped.
+        let big_body = format!(
+            "---\ndescription: big\n---\n{}",
+            "x".repeat(MAX_ROLE_FILE_BYTES + 32)
+        );
+        fs::write(dir.join("too_big.md"), big_body).unwrap();
+
+        // 2. Multi-line description collapses to a single line and disallowed bash disables background bash.
+        fs::write(
+            dir.join("multiline.md"),
+            "---\ndescription: |\n  line one\n  line two\ndisallowed_tools:\n  - bash\n---\nbody",
+        )
+        .unwrap();
+
+        // 3. Symlink escaping trust root is rejected.
+        let outside = tmp.path().join("outside.md");
+        fs::write(&outside, "---\ndescription: outside\n---\nescaped").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("escaped.md")).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut catalog = RoleCatalog::builtin();
+        let outcome = discover_custom_roles_local(&roots, &mut catalog);
+        assert!(catalog.get("too_big").is_none());
+        assert!(catalog.get("escaped").is_none());
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("too_big.md") || d.contains("exceeds")),
+            "{:?}",
+            outcome.diagnostics
+        );
+        let role = catalog.get("multiline").unwrap();
+        assert!(!role.description.contains('\n'));
+        assert_eq!(role.description, "line one line two");
+        assert!(!role.can_background_bash);
+
+        // 4. Cap at MAX_ROLES_PER_DIR = 64 per directory.
+        let cap_tmp = tempfile::tempdir().unwrap();
+        let cap_dir = cap_tmp.path().join(".tandrio/agents");
+        fs::create_dir_all(&cap_dir).unwrap();
+        for i in 0..70 {
+            fs::write(
+                cap_dir.join(format!("role_{i:02}.md")),
+                format!("---\ndescription: r{i}\n---\nprompt {i}"),
+            )
+            .unwrap();
+        }
+        let cap_roots = DiscoveryRoots {
+            cwd: cap_tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut cap_catalog = RoleCatalog::builtin();
+        let cap_outcome = discover_custom_roles_local(&cap_roots, &mut cap_catalog);
+        let loaded = (0..70)
+            .filter(|i| cap_catalog.get(&format!("role_{i:02}")).is_some())
+            .count();
+        assert_eq!(loaded, MAX_ROLES_PER_DIR);
+        assert!(
+            cap_outcome.diagnostics.iter().any(|d| d.contains("64")),
+            "{:?}",
+            cap_outcome.diagnostics
+        );
     }
 }

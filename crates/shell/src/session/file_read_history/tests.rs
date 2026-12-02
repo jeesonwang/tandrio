@@ -1224,3 +1224,42 @@ async fn home_path_read_replay_handles_legacy_physical_display_and_literal_home_
     .unwrap();
     assert!(open_keys.contains(&ws_literal_key), "{open_keys:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn read_display_accepts_legacy_display_when_session_home_is_unset_without_proof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_cwd = tmp.path().join("real");
+    let link_cwd = tmp.path().join("link");
+    std::fs::create_dir_all(&real_cwd).unwrap();
+    std::os::unix::fs::symlink(&real_cwd, &link_cwd).unwrap();
+    let file = link_cwd.join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+
+    let scope = ReplayScope {
+        cwd: &real_cwd,
+        session_home: None,
+        workspace: None,
+        path_mode: FileReadPathMode::Native,
+        native_fallback: false,
+    };
+    let args = ReadFileArgs {
+        target_file: file.to_string_lossy().into_owned(),
+        offset: Some(1),
+        limit: Some(10),
+    };
+    let legacy_path = tools::workspace_display_path(&real_cwd, &args.target_file);
+    assert_ne!(legacy_path, "note.txt");
+    let res = result(
+        "1|hello",
+        Some(ToolDisplayData::Read(tools::ReadDisplay {
+            path: legacy_path,
+            content: "hello".into(),
+            truncated: false,
+            start_line: 1,
+            total_lines: 1,
+        })),
+        None,
+    );
+    assert!(read_display(&res, &args, &scope, None, false, false).is_some());
+}

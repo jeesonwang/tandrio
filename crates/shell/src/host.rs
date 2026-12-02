@@ -434,6 +434,7 @@ struct BuiltTools {
     bridge: Arc<ToolBridge>,
     base_capabilities: AgentCapabilities,
     workspace_git_root: Option<PathBuf>,
+    initial_agents_text: Option<String>,
 }
 
 fn extract_explicit_custom_roles(catalog: &RoleCatalog) -> Vec<agent::AgentRole> {
@@ -582,12 +583,13 @@ fn build_agent_and_bridge(
                 .with_agent_paths(paths, git_root, chain);
         }
     }
-    let agent = builder.build();
+    let (agent, initial_agents_text) = builder.build_with_agents_text();
     BuiltTools {
         agent,
         bridge,
         base_capabilities,
         workspace_git_root,
+        initial_agents_text,
     }
 }
 
@@ -783,6 +785,7 @@ fn finish_session(
         remote_workspace,
         workspace_git_root: built.workspace_git_root,
         explicit_config_roles,
+        last_agents_rendered: Arc::new(std::sync::Mutex::new(built.initial_agents_text)),
     }));
     let turn_ctx = TurnCtx {
         sampler,
@@ -1532,7 +1535,10 @@ impl AgentHost {
                 .with_discovery_files(Arc::clone(&backends.discovery_files));
             if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
             {
-                let mut roots = prepared.handle.extensions().discovery_roots();
+                let mut roots = crate::discovery_backend::filter_remote_discovery_roots(
+                    prepared.handle.extensions().discovery_roots(),
+                    &workspace,
+                );
                 roots.git_root = agents.as_ref().and_then(|(_, root)| root.clone());
                 let config = prepared.handle.extensions().skills_config();
                 let catalog = crate::discovery_backend::discover_authorized(
@@ -1778,13 +1784,16 @@ async fn prepare_agents(
         CancellationToken::new(),
     )
     .await;
-    let roots = DiscoveryRoots {
-        cwd,
-        git_root: git_root.clone(),
-        user_dir: wiring.skill_user_dir.clone(),
-        home: wiring.skill_home.clone(),
-        config_dir: wiring.skill_config_dir.clone(),
-    };
+    let roots = crate::discovery_backend::filter_remote_discovery_roots(
+        DiscoveryRoots {
+            cwd,
+            git_root: git_root.clone(),
+            user_dir: wiring.skill_user_dir.clone(),
+            home: wiring.skill_home.clone(),
+            config_dir: wiring.skill_config_dir.clone(),
+        },
+        workspace,
+    );
     let remote = crate::discovery_backend::read_agents_markdown(
         Arc::clone(&backends.discovery_files),
         workspace,
@@ -1803,7 +1812,7 @@ async fn prepare_roles(
     let cwd = workspace.roots().first().cloned().unwrap_or_default();
     if let Some(backends) = wiring.backends.as_ref() {
         if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
-            let roots = crate::discovery_backend::filter_remote_role_roots(
+            let roots = crate::discovery_backend::filter_remote_discovery_roots(
                 DiscoveryRoots {
                     cwd,
                     git_root: agents_git_root.map(Path::to_path_buf),

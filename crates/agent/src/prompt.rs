@@ -572,7 +572,14 @@ fn render_capabilities_section(
         } else {
             lines.push("- Available roles:".to_string());
             for role in &caps.available_roles {
-                let mut line = format!("  - `{}`: {}", role.name, role.description);
+                let single_line_desc = role
+                    .description
+                    .split(['\r', '\n'])
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut line = format!("  - `{}`: {}", role.name, single_line_desc);
                 match (role.default_model.as_deref(), role.default_reasoning_effort) {
                     (Some(model), Some(effort)) => {
                         line.push_str(&format!(

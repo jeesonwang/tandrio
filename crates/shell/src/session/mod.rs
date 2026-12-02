@@ -492,6 +492,7 @@ pub struct SystemPromptRebuildSpec {
     pub remote_workspace: bool,
     pub workspace_git_root: Option<PathBuf>,
     pub explicit_config_roles: Vec<agent::AgentRole>,
+    pub last_agents_rendered: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub struct RunningTurn {

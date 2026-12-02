@@ -2557,3 +2557,17 @@ fn tools_config_table_parses_modes_eager_and_rejects_invalid_entries() {
         );
     }
 }
+
+#[test]
+fn custom_role_toml_infers_can_background_bash_false_when_bash_disallowed() {
+    let toml = r#"
+api_key = "test-key"
+
+[subagents.roles.no_bash_role]
+description = "Role without bash"
+disallowed_tools = ["bash"]
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(toml)).unwrap();
+    let role = cfg.role_catalog.get("no_bash_role").unwrap();
+    assert!(!role.can_background_bash);
+}

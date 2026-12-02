@@ -1062,7 +1062,11 @@ impl SessionActor {
         let cancel = immediate
             .as_ref()
             .map(|owner| owner.token.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                client_submission
+                    .turn_cancel()
+                    .map_or_else(CancellationToken::new, |token| token.child_token())
+            });
         if self.turn_ctx.extensions.skills_dirty() {
             if let Ok((scanned_epoch, catalog)) =
                 self.turn_ctx.extensions.scan_skills_strict(&cancel).await
@@ -6244,6 +6248,7 @@ impl SessionActor {
     fn run_resources_reload(&mut self, respond_to: oneshot::Sender<Result<String, String>>) {
         if self.running.is_some()
             || self.holding_release.is_some()
+            || self.waiting_user
             || !self.queued.is_empty()
             || self.exclusive_operation_active()
             || self.extension_op.is_some()
@@ -10566,6 +10571,30 @@ mod tests {
             !items.iter().any(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "must not persist")),
             "failed idle inbox flush must fail before persisting UserItem"
         );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_resources_reload_returns_busy_during_waiting_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("reload-busy.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+
+        actor.waiting_user = true;
+        let (tx1, rx1) = oneshot::channel();
+        actor.run_resources_reload(tx1);
+        assert_eq!(rx1.await.unwrap().unwrap_err(), super::EXTENSION_BUSY);
+        actor.waiting_user = false;
+
         actor.shutdown_session().await;
     }
 }

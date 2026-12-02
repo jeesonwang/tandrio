@@ -313,6 +313,16 @@ impl SessionFactory for TandrioSessionFactory {
         let mut backends = bindings.backends.clone();
         backends.files = files;
         backends.discovery_files = discovery;
+        let (skill_user_dir, skill_home, skill_config_dir) =
+            if matches!(bindings.workspace.namespace(), "native" | "local") {
+                (
+                    self.skill_user_dir.clone(),
+                    self.skill_home.clone(),
+                    self.skill_config_dir.clone(),
+                )
+            } else {
+                (None, None, None)
+            };
         wiring = wiring
             .with_policy(policy)
             .with_storage(self.storage.clone())
@@ -324,11 +334,7 @@ impl SessionFactory for TandrioSessionFactory {
             .with_route_slots(startup.clone(), live)
             .with_active_route(startup.clone())
             .with_persisted_routes(true)
-            .with_skill_roots(
-                self.skill_user_dir.clone(),
-                self.skill_home.clone(),
-                self.skill_config_dir.clone(),
-            )
+            .with_skill_roots(skill_user_dir, skill_home, skill_config_dir)
             .with_sampling_access(access.clone())
             .with_sampler_override(SamplerHandle::spawn_with_access(
                 scope.clone(),

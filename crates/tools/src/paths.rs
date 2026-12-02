@@ -39,6 +39,23 @@ pub fn resolve_session_path(cwd: &Path, session_home: Option<&Path>, raw: &str) 
 }
 
 pub fn format_session_display_path(cwd: &Path, session_home: Option<&Path>, path: &Path) -> String {
+    format_session_display_path_inner(cwd, session_home, path, true)
+}
+
+pub fn format_session_display_path_lexical(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    path: &Path,
+) -> String {
+    format_session_display_path_inner(cwd, session_home, path, false)
+}
+
+fn format_session_display_path_inner(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    path: &Path,
+    allow_canonicalize: bool,
+) -> String {
     let resolved = if path.as_os_str().is_empty() {
         cwd.to_path_buf()
     } else if path.is_absolute() {
@@ -51,7 +68,7 @@ pub fn format_session_display_path(cwd: &Path, session_home: Option<&Path>, path
         return ".".to_string();
     }
     if !cwd.as_os_str().is_empty() {
-        if let Some(rel) = strip_relative_to_root(&norm, &resolved, cwd) {
+        if let Some(rel) = strip_relative_to_root(&norm, &resolved, cwd, allow_canonicalize) {
             return if rel.as_os_str().is_empty() {
                 ".".to_string()
             } else {
@@ -61,7 +78,7 @@ pub fn format_session_display_path(cwd: &Path, session_home: Option<&Path>, path
     }
     if let Some(home) = session_home {
         if !home.as_os_str().is_empty() {
-            if let Some(rel) = strip_relative_to_root(&norm, &resolved, home) {
+            if let Some(rel) = strip_relative_to_root(&norm, &resolved, home, allow_canonicalize) {
                 return if rel.as_os_str().is_empty() {
                     "$HOME".to_string()
                 } else {
@@ -110,12 +127,18 @@ fn replace_home_prefix_boundary(input: &str, needle: &str) -> String {
     let mut rest = input;
     while let Some(idx) = rest.find(needle) {
         let after = &rest[idx + needle.len()..];
-        let boundary_ok = after
+        let prev_char = rest[..idx]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
+        let left_boundary_ok = prev_char
+            .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.' | '/' | '\\'));
+        let right_boundary_ok = after
             .chars()
             .next()
             .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-' | '.'));
         out.push_str(&rest[..idx]);
-        if boundary_ok {
+        if left_boundary_ok && right_boundary_ok {
             out.push_str("$HOME");
         } else {
             out.push_str(needle);
@@ -129,19 +152,26 @@ fn replace_home_prefix_boundary(input: &str, needle: &str) -> String {
     out
 }
 
-fn strip_relative_to_root(norm_path: &Path, raw_path: &Path, root: &Path) -> Option<PathBuf> {
+fn strip_relative_to_root(
+    norm_path: &Path,
+    raw_path: &Path,
+    root: &Path,
+    allow_canonicalize: bool,
+) -> Option<PathBuf> {
     let norm_root = normalize_lexically(root);
     if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
         return Some(rel.to_path_buf());
+    }
+    if !allow_canonicalize {
+        return None;
     }
     if let Ok(canon_root) = std::fs::canonicalize(root) {
         if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
             return Some(rel.to_path_buf());
         }
-        if let Ok(canon_path) = std::fs::canonicalize(raw_path) {
-            if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
-                return Some(rel.to_path_buf());
-            }
+        let canon_or_ancestor = normalize_path(raw_path.to_path_buf());
+        if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
+            return Some(rel.to_path_buf());
         }
     }
     None
@@ -312,4 +342,48 @@ pub fn ceil_char_boundary(s: &str, index: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod path_regression_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn format_session_display_path_lexical_never_canonicalizes_and_local_keeps_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("real");
+        let link_root = tmp.path().join("link");
+        std::fs::create_dir_all(real_root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        let target = real_root.join("sub/file.txt");
+        std::fs::write(&target, "hi").unwrap();
+
+        assert_eq!(
+            format_session_display_path(&link_root, None, &target),
+            "sub/file.txt"
+        );
+        let lexical = format_session_display_path_lexical(&link_root, None, &target);
+        assert_ne!(lexical, "sub/file.txt");
+        assert!(lexical.ends_with("/real/sub/file.txt"), "{lexical}");
+        assert_eq!(
+            format_session_display_path_lexical(&link_root, None, &link_root.join("sub/file.txt")),
+            "sub/file.txt"
+        );
+        assert_eq!(
+            format_session_display_path(&link_root, None, &real_root.join("missing/next.txt")),
+            "missing/next.txt"
+        );
+    }
+
+    #[test]
+    fn scrub_home_dir_text_enforces_left_and_right_boundaries() {
+        let home = Path::new("/Users/alice");
+        let input = "/Users/alice/work \"/Users/alice/.env\" foo/Users/alice/bar my_prefix/Users/alice/baz /Users/alice_extra/x";
+        let scrubbed = scrub_home_dir_text(input, Some(home));
+        assert_eq!(
+            scrubbed,
+            "$HOME/work \"$HOME/.env\" foo/Users/alice/bar my_prefix/Users/alice/baz /Users/alice_extra/x"
+        );
+    }
 }

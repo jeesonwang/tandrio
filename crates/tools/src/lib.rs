@@ -36,13 +36,14 @@ pub use terminal_presentation::{
 pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
     build_gitignore, escape_agents_md_body, format_agents_md_discovery_reminder,
-    format_startup_agents_md, git_root, is_ignored, parse_agents_md_compaction_manifest,
-    parse_agents_md_discovery_reminder, parse_agents_md_reminder_paths, startup_dir_chain,
-    unescape_xml_attr, AgentsMdTracker, FormattedStartupAgentsMd, ParsedAgentsMdReminder,
-    AGENTS_MD_DISCOVERY_PREFIX, AGENTS_MD_FILENAME, AGENTS_MD_MANIFEST_BEGIN,
-    AGENTS_MD_MANIFEST_END, DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
-    MAX_COMPACTION_AGENTS_MD_INLINE_BYTES, MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES,
-    MAX_COMPACTION_AGENTS_MD_PATHS, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    format_startup_agents_md, format_startup_agents_md_with_mode, git_root, is_ignored,
+    parse_agents_md_compaction_manifest, parse_agents_md_discovery_reminder,
+    parse_agents_md_reminder_paths, startup_dir_chain, unescape_xml_attr, AgentsMdTracker,
+    FormattedStartupAgentsMd, ParsedAgentsMdReminder, AGENTS_MD_DISCOVERY_PREFIX,
+    AGENTS_MD_FILENAME, AGENTS_MD_MANIFEST_BEGIN, AGENTS_MD_MANIFEST_END,
+    DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES, MAX_COMPACTION_AGENTS_MD_INLINE_BYTES,
+    MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES, MAX_COMPACTION_AGENTS_MD_PATHS,
+    STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
@@ -104,9 +105,9 @@ pub use implementations::tool_search::{
     HARD_MAX_RESULTS,
 };
 pub use paths::{
-    canonicalize_nearest_existing, format_session_display_path, logical_workspace_path,
-    normalize_path, resolve_path, resolve_session_path, scrub_home_dir_text,
-    workspace_display_path,
+    canonicalize_nearest_existing, format_session_display_path,
+    format_session_display_path_lexical, logical_workspace_path, normalize_path, resolve_path,
+    resolve_session_path, scrub_home_dir_text, workspace_display_path,
 };
 pub use permission::{
     grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,

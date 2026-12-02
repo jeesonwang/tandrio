@@ -15,6 +15,7 @@ pub struct AgentsAndRolesCandidate {
     pub(crate) new_system: String,
     pub(crate) new_roles: RoleCatalog,
     pub(crate) new_seed: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    pub(crate) agents_rendered: String,
     pub(crate) agents_count: usize,
     pub(crate) roles_count: usize,
     pub(crate) scanned_agents_epoch: u64,
@@ -168,24 +169,27 @@ async fn scan_agents_for_reload(
         }));
     }
     let roots = ctx.extensions.discovery_roots();
-    if spec.remote_workspace {
+    if spec.remote_workspace || ctx.discovery_files.is_some() {
         let (Some(files), Some(ws)) = (&ctx.discovery_files, &ctx.workspace) else {
             return Err("remote AGENTS.md discovery backend unavailable".into());
         };
-        let git_root = crate::discovery_backend::workspace_git_root(
+        let git_root = crate::discovery_backend::try_workspace_git_root(
             Arc::clone(files),
             ws,
             &ctx.cwd,
             cancel.clone(),
         )
-        .await;
-        let scan_roots = skills::DiscoveryRoots {
-            cwd: ctx.cwd.clone(),
-            git_root: git_root.clone(),
-            user_dir: roots.user_dir.clone(),
-            home: roots.home.clone(),
-            config_dir: roots.config_dir.clone(),
-        };
+        .await?;
+        let scan_roots = crate::discovery_backend::filter_remote_discovery_roots(
+            skills::DiscoveryRoots {
+                cwd: ctx.cwd.clone(),
+                git_root: git_root.clone(),
+                user_dir: roots.user_dir.clone(),
+                home: roots.home.clone(),
+                config_dir: roots.config_dir.clone(),
+            },
+            ws,
+        );
         let remote =
             try_read_agents_markdown(Arc::clone(files), ws, &scan_roots, cancel.clone()).await?;
         let mut initial_paths = remote.inlined_paths;
@@ -231,9 +235,29 @@ async fn scan_roles_for_reload(
     }
     let mut catalog = RoleCatalog::builtin();
     let roots = ctx.extensions.discovery_roots();
-    let outcome = if let Some(source) = ctx.extensions.discovery_source() {
+    let explicit_source: Option<Arc<dyn DiscoverySource>> =
+        ctx.extensions.discovery_source().or_else(|| {
+            ctx.discovery_files.as_ref().map(|files| {
+                Arc::new(crate::discovery_backend::BackendDiscoverySource::new(
+                    Arc::clone(files),
+                    cancel.clone(),
+                    crate::discovery_backend::startup_owner(),
+                )) as Arc<dyn DiscoverySource>
+            })
+        });
+    if spec.remote_workspace && explicit_source.is_none() {
+        return Err("remote role discovery backend unavailable".into());
+    }
+    let outcome = if let Some(source) = explicit_source {
         let roots = match ctx.workspace.as_ref() {
-            Some(ws) => crate::discovery_backend::filter_remote_role_roots(roots, ws),
+            Some(ws) => crate::discovery_backend::filter_remote_discovery_roots(roots, ws),
+            None if spec.remote_workspace => skills::DiscoveryRoots {
+                cwd: roots.cwd,
+                git_root: roots.git_root,
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
             None => roots,
         };
         let bound = CancelDiscovery {
@@ -331,6 +355,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
         new_system,
         new_roles,
         new_seed,
+        agents_rendered: agents_scan.rendered,
         agents_count,
         roles_count,
         scanned_agents_epoch,
@@ -380,6 +405,19 @@ pub(crate) async fn commit_agents_and_roles(
 
     let agents_changed = if !ctx.agents_md_enabled {
         false
+    } else if let Some(spec) = &ctx.system_prompt_spec {
+        let mut guard = spec
+            .last_agents_rendered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let changed = guard
+            .as_deref()
+            .is_some_and(|prev| prev != candidate.agents_rendered)
+            || (guard.is_none() && (!candidate.agents_rendered.is_empty() || old_had_agents));
+        if changed || guard.is_none() {
+            *guard = Some(candidate.agents_rendered);
+        }
+        changed
     } else if !roles_changed {
         system_changed
     } else {

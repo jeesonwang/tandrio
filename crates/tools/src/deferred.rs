@@ -101,7 +101,10 @@ impl ToolsConfig {
         if matches!(name, "tool_search" | "tool_call") {
             return false;
         }
-        if self.is_permission_deferred(name, false) || name.contains("__") {
+        if self.is_permission_deferred(name, false)
+            || name.contains("__")
+            || name == "read_mcp_resource"
+        {
             return true;
         }
         let should_defer = matches!(

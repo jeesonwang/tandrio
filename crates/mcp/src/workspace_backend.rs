@@ -526,51 +526,69 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        let entries = value
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| BackendError::io("workspace directory response is missing entries"))?;
-        let parent = tools::logical_workspace_path(Path::new("."), &path.logical_path);
-        let mut seen = HashSet::new();
-        entries
-            .iter()
-            .map(|entry| {
-                let raw = entry
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .filter(|path| !path.is_empty())
-                    .ok_or_else(|| {
-                        BackendError::io("workspace directory entry is missing a path")
-                    })?;
-                let raw = Path::new(raw);
-                if raw
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir))
-                {
-                    return Err(BackendError::io(
-                        "workspace directory entry is not a direct child",
-                    ));
-                }
-                let child = tools::logical_workspace_path(&parent, raw);
-                if child.parent() != Some(parent.as_path()) || !seen.insert(child.clone()) {
-                    return Err(BackendError::io(
-                        "workspace directory entry is not a unique direct child",
-                    ));
-                }
-                let kind = match entry.get("kind").and_then(Value::as_str) {
-                    Some("file") => DirectoryEntryKind::File,
-                    Some("directory") => DirectoryEntryKind::Directory,
-                    Some("symlink") => DirectoryEntryKind::Symlink,
-                    _ => {
-                        return Err(BackendError::io(
-                            "workspace directory entry has an unknown kind",
-                        ))
-                    }
-                };
-                Ok(DirectoryEntry { path: child, kind })
-            })
-            .collect()
+        directory_entries_from_value(&value, &path.logical_path).map_err(|err| *err)
     }
+}
+
+fn directory_entries_from_value(
+    value: &Value,
+    logical_path: &Path,
+) -> Result<Vec<DirectoryEntry>, Box<BackendError>> {
+    if value.get("missing").and_then(Value::as_bool) == Some(true) {
+        return Err(Box::new(BackendError::not_found(
+            "directory resource is missing",
+        )));
+    }
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Box::new(BackendError::io(
+                "workspace directory response is missing entries",
+            ))
+        })?;
+    let parent = tools::logical_workspace_path(Path::new("."), logical_path);
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .map(|entry| {
+            let raw = entry
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    Box::new(BackendError::io(
+                        "workspace directory entry is missing a path",
+                    ))
+                })?;
+            let raw = Path::new(raw);
+            if raw
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory entry is not a direct child",
+                )));
+            }
+            let child = tools::logical_workspace_path(&parent, raw);
+            if child.parent() != Some(parent.as_path()) || !seen.insert(child.clone()) {
+                return Err(Box::new(BackendError::io(
+                    "workspace directory entry is not a unique direct child",
+                )));
+            }
+            let kind = match entry.get("kind").and_then(Value::as_str) {
+                Some("file") => DirectoryEntryKind::File,
+                Some("directory") => DirectoryEntryKind::Directory,
+                Some("symlink") => DirectoryEntryKind::Symlink,
+                _ => {
+                    return Err(Box::new(BackendError::io(
+                        "workspace directory entry has an unknown kind",
+                    )))
+                }
+            };
+            Ok(DirectoryEntry { path: child, kind })
+        })
+        .collect()
 }
 
 // Custom workspace results must not claim success and failure at once.
@@ -625,5 +643,20 @@ fn backend_rpc(err: McpRpcError) -> BackendError {
         BackendError::cancelled()
     } else {
         BackendError::io(err.to_string()).with_untrusted_detail()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_entries_from_value_maps_missing_sentinel_to_not_found() {
+        let err = directory_entries_from_value(
+            &json!({"missing": true}),
+            Path::new("/remote/ws/.agents/skills"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), tools::BackendErrorKind::NotFound);
     }
 }

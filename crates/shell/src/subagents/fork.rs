@@ -141,28 +141,33 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>, bool), SubagentError> {
-    let (selected_route, from_catalog) = match explicit_model {
-        Some(token) if token.trim().eq_ignore_ascii_case("inherit") => {
-            (parent_route.clone(), false)
-        }
-        Some(token) => (
-            find_route_by_token(routes, parent_route, token)?,
-            !routes.is_empty(),
-        ),
-        None => match fork_turns {
-            ForkTurns::All => (parent_route.clone(), false),
-            ForkTurns::None => match role
-                .default_model
-                .as_deref()
-                .filter(|model| !model.trim().eq_ignore_ascii_case("inherit"))
-            {
-                Some(role_model) => (
-                    find_route_by_token(routes, parent_route, role_model)?,
-                    !routes.is_empty(),
-                ),
-                None => (parent_route.clone(), false),
+    let explicit_is_inherit =
+        explicit_model.is_some_and(|token| token.trim().eq_ignore_ascii_case("inherit"));
+    let effective_explicit_model = if explicit_is_inherit {
+        None
+    } else {
+        explicit_model
+    };
+    let effective_role_model = agent::normalize_role_model(role.default_model.as_deref());
+    let (selected_route, from_catalog) = if explicit_is_inherit {
+        (parent_route.clone(), false)
+    } else {
+        match effective_explicit_model {
+            Some(token) => (
+                find_route_by_token(routes, parent_route, token)?,
+                !routes.is_empty(),
+            ),
+            None => match fork_turns {
+                ForkTurns::All => (parent_route.clone(), false),
+                ForkTurns::None => match effective_role_model.as_deref() {
+                    Some(role_model) => (
+                        find_route_by_token(routes, parent_route, role_model)?,
+                        !routes.is_empty(),
+                    ),
+                    None => (parent_route.clone(), false),
+                },
             },
-        },
+        }
     };
 
     if let Some(raw_effort) = explicit_reasoning_effort {
@@ -212,13 +217,13 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
             }
         }
         ForkTurns::None => {
-            if explicit_model.is_some() {
+            if effective_explicit_model.is_some() {
                 selected_route
                     .startup_thinking
                     .or(role.default_reasoning_effort)
                     .or(parent_thinking)
                     .unwrap_or(default_thinking_level)
-            } else if role.default_model.is_some() {
+            } else if !explicit_is_inherit && effective_role_model.is_some() {
                 role.default_reasoning_effort
                     .or(selected_route.startup_thinking)
                     .or(parent_thinking)
@@ -572,6 +577,7 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
     let mut caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
+        .with_session_home(config.discovery_roots.home.clone())
         .tools(Arc::clone(&bridge))
         .with_capabilities(caps);
     if remote_workspace {
@@ -2499,5 +2505,46 @@ mod tests {
             inherited_from_catalog,
         );
         assert_eq!(inherited_cfg.reload_spec.provider.revision, "rev-v1");
+    }
+
+    #[test]
+    fn inherit_explicit_and_role_model_normalize_to_parent_route_and_effort() {
+        let parent_route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            true,
+            None,
+            &[ThinkingLevel::Low, ThinkingLevel::High],
+            64_000,
+            false,
+        );
+        let alt_route = test_route(
+            "anthropic",
+            "claude-sonnet",
+            ApiBackend::Messages,
+            true,
+            None,
+            &[ThinkingLevel::Low, ThinkingLevel::High],
+            64_000,
+            false,
+        );
+        let mut role = RoleCatalog::builtin().get("worker").unwrap().clone();
+        role.default_model = Some("inherit".into());
+
+        let (route, effort, from_catalog) = resolve_child_route_and_effort_with_source(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &[parent_route.clone(), alt_route],
+            &role,
+            ForkTurns::None,
+            Some("inherit"),
+            None,
+            ThinkingLevel::Low,
+        )
+        .unwrap();
+        assert!(!from_catalog);
+        assert_eq!(route.model_id, "gpt-5");
+        assert_eq!(effort, Some(ThinkingLevel::High));
     }
 }

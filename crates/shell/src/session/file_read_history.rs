@@ -370,7 +370,9 @@ fn read_display(
         tools::format_session_display_path(scope.cwd, effective_session_home, &resolved);
     let expected_legacy = tools::workspace_display_path(scope.cwd, &resolved.to_string_lossy());
     if !result.images.is_empty()
-        || (display.path != expected_modern && !(has_proof && display.path == expected_legacy))
+        || (display.path != expected_modern
+            && !((has_proof || effective_session_home.is_none())
+                && display.path == expected_legacy))
     {
         return None;
     }

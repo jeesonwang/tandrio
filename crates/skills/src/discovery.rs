@@ -271,7 +271,8 @@ fn ingest_bytes(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| path.to_path_buf());
-            info.model_base_directory = format_skill_model_dir(&info.base_directory, roots);
+            info.model_base_directory =
+                format_skill_model_dir_with_mode(&info.base_directory, roots, true);
             let relative = path
                 .strip_prefix(trust_root)
                 .map(path_to_unix)
@@ -316,16 +317,24 @@ fn collect_scan_roots(
             roots,
             layer.join(".tandrio").join("skills"),
             &mut priority,
+            remote,
         );
         push_root(
             &mut out,
             roots,
             layer.join(".agents").join("skills"),
             &mut priority,
+            remote,
         );
     }
     if let Some(user_dir) = &roots.user_dir {
-        push_root(&mut out, roots, user_dir.join("skills"), &mut priority);
+        push_root(
+            &mut out,
+            roots,
+            user_dir.join("skills"),
+            &mut priority,
+            remote,
+        );
     }
     if let Some(home) = &roots.home {
         push_root(
@@ -333,6 +342,7 @@ fn collect_scan_roots(
             roots,
             home.join(".agents").join("skills"),
             &mut priority,
+            remote,
         );
     }
     let base = roots
@@ -342,7 +352,7 @@ fn collect_scan_roots(
         .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        push_root(&mut out, roots, path, &mut priority);
+        push_root(&mut out, roots, path, &mut priority, remote);
     }
     Ok(out)
 }
@@ -357,8 +367,14 @@ pub fn discovery_root_paths(
         .unwrap_or_default()
 }
 
-fn push_root(out: &mut Vec<ScanRoot>, roots: &DiscoveryRoots, path: PathBuf, priority: &mut u32) {
-    let model_source = format_skill_model_dir(&path, roots);
+fn push_root(
+    out: &mut Vec<ScanRoot>,
+    roots: &DiscoveryRoots,
+    path: PathBuf,
+    priority: &mut u32,
+    remote: bool,
+) {
+    let model_source = format_skill_model_dir_with_mode(&path, roots, remote);
     out.push(ScanRoot {
         source: path.display().to_string(),
         model_source,
@@ -369,15 +385,24 @@ fn push_root(out: &mut Vec<ScanRoot>, roots: &DiscoveryRoots, path: PathBuf, pri
 }
 
 pub fn format_skill_model_dir(path: &Path, roots: &DiscoveryRoots) -> String {
+    format_skill_model_dir_with_mode(path, roots, false)
+}
+
+pub fn format_skill_model_dir_with_mode(
+    path: &Path,
+    roots: &DiscoveryRoots,
+    remote: bool,
+) -> String {
+    let allow_canonicalize = !remote;
     let norm = normalize_lexical(path);
     if !roots.cwd.as_os_str().is_empty() {
-        if let Some(rel) = strip_relative_root(&norm, path, &roots.cwd) {
+        if let Some(rel) = strip_relative_root(&norm, path, &roots.cwd, allow_canonicalize) {
             return if rel.is_empty() { ".".to_string() } else { rel };
         }
     }
     if let Some(home) = &roots.home {
         if !home.as_os_str().is_empty() {
-            if let Some(rel) = strip_relative_root(&norm, path, home) {
+            if let Some(rel) = strip_relative_root(&norm, path, home, allow_canonicalize) {
                 return if rel.is_empty() {
                     "$HOME".to_string()
                 } else {
@@ -389,22 +414,54 @@ pub fn format_skill_model_dir(path: &Path, roots: &DiscoveryRoots) -> String {
     norm.to_string_lossy().replace('\\', "/")
 }
 
-fn strip_relative_root(norm_path: &Path, raw_path: &Path, root: &Path) -> Option<String> {
+fn strip_relative_root(
+    norm_path: &Path,
+    raw_path: &Path,
+    root: &Path,
+    allow_canonicalize: bool,
+) -> Option<String> {
     let norm_root = normalize_lexical(root);
     if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
         return Some(path_to_unix(rel));
+    }
+    if !allow_canonicalize {
+        return None;
     }
     if let Ok(canon_root) = fs::canonicalize(root) {
         if let Ok(rel) = norm_path.strip_prefix(&canon_root) {
             return Some(path_to_unix(rel));
         }
-        if let Ok(canon_path) = fs::canonicalize(raw_path) {
-            if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
-                return Some(path_to_unix(rel));
-            }
+        let canon_or_ancestor = normalize_existing_or_ancestor(raw_path);
+        if let Ok(rel) = canon_or_ancestor.strip_prefix(&canon_root) {
+            return Some(path_to_unix(rel));
         }
     }
     None
+}
+
+fn normalize_existing_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut rest = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        rest.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) => {
+                if let Ok(canon) = fs::canonicalize(parent) {
+                    let mut out = canon;
+                    for part in rest.iter().rev() {
+                        out.push(part);
+                    }
+                    return out;
+                }
+                cursor = parent;
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
 }
 
 fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
@@ -809,5 +866,39 @@ fn io_diagnostic(path: &Path, err: io::Error) -> SkillDiagnostic {
         path: path.to_path_buf(),
         kind: SkillDiagnosticKind::Io,
         message: err.to_string(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod discovery_path_tests {
+    use super::*;
+
+    #[test]
+    fn remote_skill_model_dir_uses_lexical_formatting_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(real.join(".agents/skills/demo")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: link.clone(),
+            ..Default::default()
+        };
+        let target = real.join(".agents/skills/demo");
+        assert_eq!(
+            format_skill_model_dir_with_mode(&target, &roots, false),
+            ".agents/skills/demo"
+        );
+        let remote_formatted = format_skill_model_dir_with_mode(&target, &roots, true);
+        assert_ne!(remote_formatted, ".agents/skills/demo");
+        assert!(
+            remote_formatted.ends_with("/real/.agents/skills/demo"),
+            "{remote_formatted}"
+        );
+        assert_eq!(
+            format_skill_model_dir_with_mode(&link.join(".agents/skills/demo"), &roots, true),
+            ".agents/skills/demo"
+        );
     }
 }

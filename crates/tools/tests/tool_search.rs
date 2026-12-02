@@ -1537,3 +1537,9 @@ fn cap_external_inline_description_stays_within_200_bytes_and_auto_degrades_per_
     assert!(!snap.is_deferred_and_hidden("beta__tiny"));
     assert!(snap.definitions().iter().any(|s| s.name == "beta__tiny"));
 }
+
+#[test]
+fn tools_config_allows_deferring_read_mcp_resource() {
+    let cfg = tools::ToolsConfig::default();
+    assert!(cfg.may_defer_tool_name("read_mcp_resource"));
+}

@@ -1761,3 +1761,58 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
     );
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_missing_remote_dirs()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = PathBuf::from("/remote/ws");
+
+    let backend = MockDiscovery::new("container");
+    backend.insert(ws.join(".git/HEAD"), "ref: refs/heads/main\n");
+    backend.insert(ws.join("AGENTS.md"), "REMOTE-AGENTS-UNCHANGED\n");
+    backend.insert(
+        ws.join(".tandrio/agents/init_role.md"),
+        "---\ndescription: Init role\n---\nInit\n",
+    );
+    // Intentionally omit `.agents/skills` and `.agents/agents` so they return NotFound.
+
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let workspace = WorkspaceIdentity::new("container".into(), ws.clone(), vec![]).unwrap();
+    let handle = AgentHost::new_session_in_workspace(
+        workspace,
+        AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        test_wiring(&root)
+            .with_backends(
+                WorkspaceIdentity::new("container".into(), ws.clone(), vec![]).unwrap(),
+                ToolBackends {
+                    files: Arc::clone(&backend) as Arc<dyn FileBackend>,
+                    commands: Arc::new(NativeCommandBackend::default()),
+                    discovery_files: Arc::clone(&backend) as Arc<dyn FileBackend>,
+                },
+            )
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    backend.insert(
+        ws.join(".tandrio/agents/added_role.md"),
+        "---\ndescription: Added role\n---\nAdded\n",
+    );
+    let report = reload_resources(&handle).await.unwrap();
+    assert!(report.contains("roles ("), "unexpected report: {report}");
+    assert!(
+        !report.contains("AGENTS.md"),
+        "role-only reload must not report AGENTS.md changed: {report}"
+    );
+    let sys = system_text(&handle).await;
+    assert!(sys.contains("REMOTE-AGENTS-UNCHANGED"));
+    assert!(sys.contains("added_role"));
+    let _ = handle.shutdown().await;
+}

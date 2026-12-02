@@ -3300,14 +3300,6 @@ impl<'a> InFlightLogicalDirsGuard<'a> {
         }
     }
 
-    fn extend(&mut self, more: Vec<std::path::PathBuf>) {
-        for dir in more {
-            if !self.remaining.contains(&dir) {
-                self.remaining.push(dir);
-            }
-        }
-    }
-
     fn take(&mut self, dir: &std::path::Path) {
         self.remaining.retain(|d| d != dir);
     }
@@ -3326,42 +3318,56 @@ async fn resolve_logical_grep_start_dir(
     workspace: &protocol::WorkspaceIdentity,
     target: &std::path::Path,
     cancel: &CancellationToken,
-) -> std::path::PathBuf {
+) -> Option<std::path::PathBuf> {
     let norm = protocol::workspace::normalize_lexically(target);
     let inside = workspace
         .roots()
         .iter()
         .any(|root| norm.starts_with(protocol::workspace::normalize_lexically(root)));
-    if inside {
-        let op = BackendOperationContext {
-            owner: crate::discovery_backend::startup_owner(),
-            cancel: cancel.clone(),
-            phase: ReadGuardPhase::Preview,
-        };
-        if let Ok(Ok(identity)) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            discovery.resolve(&norm, FileIntent::Read, &op),
-        )
-        .await
-        {
-            if identity.authority == discovery.authority()
-                && identity.logical_path == norm
-                && matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        discovery.list_dir(&identity, &op),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                )
-            {
-                return norm;
-            }
-        }
+    if !inside {
+        return None;
     }
-    norm.parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or(norm)
+    let parent_or_norm = || {
+        norm.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| norm.clone())
+    };
+    let op = BackendOperationContext {
+        owner: crate::discovery_backend::startup_owner(),
+        cancel: cancel.clone(),
+        phase: ReadGuardPhase::Preview,
+    };
+    let identity = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        discovery.resolve(&norm, FileIntent::Read, &op),
+    )
+    .await
+    {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                tools::BackendErrorKind::NotFound | tools::BackendErrorKind::Denied
+            ) =>
+        {
+            return Some(parent_or_norm());
+        }
+        Ok(Err(_)) | Err(_) => return None,
+    };
+    if identity.authority != discovery.authority() || identity.logical_path != norm {
+        return Some(parent_or_norm());
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        discovery.list_dir(&identity, &op),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(norm),
+        Ok(Err(err)) if err.kind() == tools::BackendErrorKind::Cancelled => None,
+        Ok(Err(_)) => Some(parent_or_norm()),
+        Err(_) => None,
+    }
 }
 
 async fn probe_logical_dirs(
@@ -3461,8 +3467,17 @@ async fn persist_slots(
                             .unwrap_or(norm)
                     }
                     DiscoveryTarget::LogicalGrep(path) => {
-                        resolve_logical_grep_start_dir(discovery, workspace, path, &probe_cancel)
-                            .await
+                        let Some(dir) = resolve_logical_grep_start_dir(
+                            discovery,
+                            workspace,
+                            path,
+                            &probe_cancel,
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        dir
                     }
                     DiscoveryTarget::Local(_) => continue,
                 };
@@ -3482,6 +3497,8 @@ async fn persist_slots(
                     }
                 }
             }
+            let attempted: std::collections::HashSet<std::path::PathBuf> =
+                initial_reserved.iter().cloned().collect();
             if !initial_reserved.is_empty() {
                 probe_logical_dirs(
                     ctx,
@@ -3495,17 +3512,27 @@ async fn persist_slots(
                 .await;
             }
             // Re-check once for dirs that were in-flight in a concurrent branch and released
-            // via transient error without entering `checked_dirs`.
+            // via transient error without entering `checked_dirs`, skipping dirs this batch
+            // already attempted.
             let mut followup_reserved = Vec::new();
+            let mut skipped_attempted = Vec::new();
             for dir in &start_dirs {
                 for pending in ctx
                     .bridge
                     .pending_unchecked_logical_dirs(dir, workspace.roots())
                 {
-                    if !followup_reserved.contains(&pending) {
+                    if attempted.contains(&pending) {
+                        if !skipped_attempted.contains(&pending) {
+                            skipped_attempted.push(pending);
+                        }
+                    } else if !followup_reserved.contains(&pending) {
                         followup_reserved.push(pending);
                     }
                 }
+            }
+            if !skipped_attempted.is_empty() {
+                ctx.bridge
+                    .release_in_flight_logical_dirs(&skipped_attempted);
             }
             if !followup_reserved.is_empty() {
                 probe_logical_dirs(
@@ -3519,7 +3546,6 @@ async fn persist_slots(
                 )
                 .await;
             }
-            let _ = &mut InFlightLogicalDirsGuard::extend;
         }
     }
     for slot in &slots {
@@ -3903,7 +3929,13 @@ fn discovery_targets(
             ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => {
                 push_path(&mut paths, path.clone())
             }
-            ToolAccess::Read(None) => push_path(&mut paths, ctx.cwd.clone()),
+            ToolAccess::Read(None) => {
+                if is_logical {
+                    paths.push(DiscoveryTarget::LogicalDir(to_logical(&ctx.cwd)));
+                } else {
+                    paths.push(DiscoveryTarget::Local(ctx.cwd.clone()));
+                }
+            }
             ToolAccess::Bash(_) | ToolAccess::Mcp { .. } => {}
         }
     }
@@ -9570,5 +9602,250 @@ pub(super) mod tests {
         assert!(exec_bash.content_truncated);
         assert!(exec_bash.content.len() <= super::MAX_DISPLAY_BYTES);
         assert!(exec_bash.content.contains("narrower path"));
+    }
+
+    #[tokio::test]
+    async fn resolve_logical_grep_start_dir_handles_dir_file_timeout_and_cancel() {
+        enum Mode {
+            Dir,
+            File,
+            SlowResolve,
+        }
+        struct MockGrepDiscovery(Mode);
+        #[async_trait]
+        impl tools::FileBackend for MockGrepDiscovery {
+            fn authority(&self) -> String {
+                "remote-test".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                if op.cancel.is_cancelled() {
+                    return Err(tools::BackendError::cancelled());
+                }
+                if matches!(self.0, Mode::SlowResolve) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                Err(tools::BackendError::unsupported("read"))
+            }
+            async fn list_dir(
+                &self,
+                path: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                match self.0 {
+                    Mode::Dir => Ok(vec![tools::DirectoryEntry {
+                        path: path.logical_path.join("a.rs"),
+                        kind: tools::DirectoryEntryKind::File,
+                    }]),
+                    Mode::File => Err(tools::BackendError::io("ENOTDIR")),
+                    Mode::SlowResolve => Ok(vec![]),
+                }
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let ws =
+            protocol::WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/ws"), vec![])
+                .unwrap();
+        let target = PathBuf::from("/remote/ws/sub/item");
+        let dir_backend: Arc<dyn tools::FileBackend> = Arc::new(MockGrepDiscovery(Mode::Dir));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &dir_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            Some(target.clone())
+        );
+
+        let file_backend: Arc<dyn tools::FileBackend> = Arc::new(MockGrepDiscovery(Mode::File));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &file_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            Some(PathBuf::from("/remote/ws/sub"))
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(&dir_backend, &ws, &target, &cancelled).await,
+            None
+        );
+
+        tokio::time::pause();
+        let slow_backend: Arc<dyn tools::FileBackend> =
+            Arc::new(MockGrepDiscovery(Mode::SlowResolve));
+        assert_eq!(
+            super::resolve_logical_grep_start_dir(
+                &slow_backend,
+                &ws,
+                &target,
+                &CancellationToken::new()
+            )
+            .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_targets_maps_unpathed_logical_grep_to_cwd_and_persist_slots_avoids_retry_or_leak(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientListBackend {
+            read_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl tools::FileBackend for TransientListBackend {
+            fn authority(&self) -> String {
+                "remote-test".into()
+            }
+            async fn resolve(
+                &self,
+                path: &std::path::Path,
+                _: tools::FileIntent,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                Ok(tools::PathIdentity {
+                    authority: self.authority(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: "v1".into(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                Err(tools::BackendError::io("transient read"))
+            }
+            async fn list_dir(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                Err(tools::BackendError::io("transient list"))
+            }
+            async fn write_text(
+                &self,
+                _: &tools::PathIdentity,
+                _: &str,
+                _: tools::WritePrecondition,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("write"))
+            }
+            async fn read_binary(
+                &self,
+                _: &tools::PathIdentity,
+                _: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                Err(tools::BackendError::unsupported("bin"))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = PathBuf::from("/remote/ws");
+        let sub_dir = ws_root.join("sub");
+        let ws =
+            protocol::WorkspaceIdentity::new("remote".into(), ws_root.clone(), vec![]).unwrap();
+        let backend = Arc::new(TransientListBackend {
+            read_calls: AtomicUsize::new(0),
+        });
+        let (mut ctx, _, _) = turn_ctx_with_backends(
+            tmp.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        ctx.bridge
+            .seed_agents_md(Vec::new(), Some(ws_root.clone()), vec![ws_root], None);
+        ctx.cwd = sub_dir.clone();
+        ctx.workspace = Some(ws.clone());
+        ctx.discovery_files = Some(Arc::clone(&backend) as Arc<dyn tools::FileBackend>);
+        ctx.agents_md_enabled = true;
+
+        let targets =
+            super::discovery_targets(&ctx, "grep", &[tools::ToolAccess::Read(None)], true);
+        assert!(
+            matches!(targets.as_slice(), [super::DiscoveryTarget::LogicalDir(p)] if p == &sub_dir),
+            "expected single LogicalDir({sub_dir:?}), got non-matching targets"
+        );
+
+        let mut exec = super::ExecutedCall::from_result(
+            "list_dir",
+            ToolRunResult::new(true, "ok", "ok"),
+            &ToolOrigin::Builtin,
+            &serde_json::json!({}),
+        );
+        exec.discovery_targets = targets;
+        let slot = super::Slot {
+            lock_key: super::MutationLockKey::SharedRead,
+            applied: false,
+            selected_call_matches: true,
+            bridged: false,
+            id: "s1".into(),
+            display_id: "s1".into(),
+            binding: None,
+            name: "list_dir".into(),
+            origin: Some(ToolOrigin::Builtin),
+            args: serde_json::json!({}),
+            outcome: Some(exec),
+            handle: None,
+            lock_releaser: None,
+            mutating: false,
+            finished: true,
+        };
+        super::persist_slots(vec![slot], &ctx, &CancellationToken::new(), false, false).await;
+
+        assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctx.bridge
+                .pending_unchecked_logical_dirs(&sub_dir, ws.roots()),
+            vec![sub_dir]
+        );
     }
 }

@@ -108,6 +108,16 @@ pub fn format_startup_agents_md(
     entries: &[(PathBuf, String)],
     max_inline_bytes: usize,
 ) -> FormattedStartupAgentsMd {
+    format_startup_agents_md_with_mode(cwd, session_home, entries, max_inline_bytes, false)
+}
+
+pub fn format_startup_agents_md_with_mode(
+    cwd: &Path,
+    session_home: Option<&Path>,
+    entries: &[(PathBuf, String)],
+    max_inline_bytes: usize,
+    remote: bool,
+) -> FormattedStartupAgentsMd {
     if entries.is_empty() {
         return FormattedStartupAgentsMd::default();
     }
@@ -118,7 +128,11 @@ pub fn format_startup_agents_md(
     let mut used_bytes = 0usize;
 
     for (path, content) in entries {
-        let display_path = crate::paths::format_session_display_path(cwd, session_home, path);
+        let display_path = if remote {
+            crate::paths::format_session_display_path_lexical(cwd, session_home, path)
+        } else {
+            crate::paths::format_session_display_path(cwd, session_home, path)
+        };
         let escaped_path = protocol::escape_xml_attr(&display_path);
         let escaped_body = escape_agents_md_body(content);
         let block = if escaped_body.ends_with('\n') {

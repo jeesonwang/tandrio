@@ -155,9 +155,11 @@ pub fn uses_explicit_discovery(files: &dyn FileBackend) -> bool {
     authority != "native" && authority != "local"
 }
 
-/// Strip host-side optional discovery roots (`user_dir`, `home`, `config_dir`) that fall
-/// outside `workspace.roots()` when discovering custom roles over a remote workspace backend.
-pub(crate) fn filter_remote_role_roots(
+/// Strip host-side optional `home` and `config_dir` discovery roots that fall
+/// outside `workspace.roots()` when discovering roles, skills, or workspace context
+/// over a remote workspace backend. Caller-supplied `user_dir` is preserved as
+/// explicitly authorized (`acp_factory.rs` passes `None` for remote ACP sessions).
+pub(crate) fn filter_remote_discovery_roots(
     mut roots: DiscoveryRoots,
     workspace: &WorkspaceIdentity,
 ) -> DiscoveryRoots {
@@ -173,7 +175,6 @@ pub(crate) fn filter_remote_role_roots(
         let norm = protocol::workspace::normalize_lexically(path);
         normalized_roots.iter().any(|root| norm.starts_with(root))
     };
-    roots.user_dir = roots.user_dir.filter(in_workspace);
     roots.home = roots.home.filter(in_workspace);
     roots.config_dir = roots.config_dir.filter(in_workspace);
     roots
@@ -195,13 +196,14 @@ pub async fn discover_authorized(
 }
 
 /// Find a Git ancestor only through the bound authority and only within
-/// roots authorized for this session. An unverified listing stops the walk.
-pub async fn workspace_git_root(
+/// roots authorized for this session. Propagates cancellation and non-NotFound
+/// backend errors instead of treating transient errors as a missing `.git`.
+pub async fn try_workspace_git_root(
     files: Arc<dyn FileBackend>,
     workspace: &WorkspaceIdentity,
     cwd: &std::path::Path,
     cancel: CancellationToken,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     let op = BackendOperationContext {
         owner: startup_owner(),
         cancel: cancel.clone(),
@@ -209,32 +211,63 @@ pub async fn workspace_git_root(
     };
     let find = async move {
         let mut current = protocol::workspace::normalize_lexically(cwd);
+        let normalized_roots: Vec<PathBuf> = workspace
+            .roots()
+            .iter()
+            .map(|root| protocol::workspace::normalize_lexically(root))
+            .collect();
         loop {
-            if !workspace
-                .roots()
+            if !normalized_roots
                 .iter()
                 .any(|root| current.starts_with(root))
             {
-                return None;
+                return Ok(None);
             }
-            let identity = files.resolve(&current, FileIntent::Read, &op).await.ok()?;
-            validate_discovery_identity(files.as_ref(), &current, &identity).ok()?;
-            let entries = files.list_dir(&identity, &op).await.ok()?;
+            let identity = match files.resolve(&current, FileIntent::Read, &op).await {
+                Ok(identity) => identity,
+                Err(error) if error.kind() == BackendErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
+            if validate_discovery_identity(files.as_ref(), &current, &identity).is_err() {
+                return Ok(None);
+            }
+            let entries = match files.list_dir(&identity, &op).await {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == BackendErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
             let expected = current.join(".git");
             if entries
                 .iter()
                 .any(|entry| protocol::workspace::normalize_lexically(&entry.path) == expected)
             {
-                return Some(current);
+                return Ok(Some(current));
             }
-            current = current.parent()?.to_path_buf();
+            let Some(parent) = current.parent() else {
+                return Ok(None);
+            };
+            current = parent.to_path_buf();
         }
     };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
+        _ = cancel.cancelled() => Err("workspace git root lookup cancelled".into()),
         result = find => result,
     }
+}
+
+/// Find a Git ancestor only through the bound authority and only within
+/// roots authorized for this session. An unverified listing stops the walk.
+pub async fn workspace_git_root(
+    files: Arc<dyn FileBackend>,
+    workspace: &WorkspaceIdentity,
+    cwd: &std::path::Path,
+    cancel: CancellationToken,
+) -> Option<PathBuf> {
+    try_workspace_git_root(files, workspace, cwd, cancel)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub const MAX_REMOTE_AGENTS_MD_FILE_BYTES: usize = 256 * 1024;
@@ -333,11 +366,12 @@ async fn collect_agents_markdown_inner(
             }
         }
     }
-    let formatted = tools::format_startup_agents_md(
+    let formatted = tools::format_startup_agents_md_with_mode(
         &roots.cwd,
         roots.home.as_deref(),
         &entries,
         tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
+        true,
     );
     Ok(RemoteStartupAgentsMd {
         rendered: formatted.rendered,
@@ -404,23 +438,40 @@ pub async fn read_remote_agent_file(
 }
 
 pub fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots) -> Vec<PathBuf> {
+    let normalized_roots: Vec<PathBuf> = workspace
+        .roots()
+        .iter()
+        .map(|root| protocol::workspace::normalize_lexically(root))
+        .collect();
+
     let mut dirs = Vec::new();
     if let Some(user) = &roots.user_dir {
         push_unique_dir(&mut dirs, user);
     }
+
+    let push_ancestors = |target: &PathBuf, out: &mut Vec<PathBuf>| {
+        let mut ancestors: Vec<&PathBuf> = normalized_roots
+            .iter()
+            .filter(|root| target.starts_with(root) && *root != target)
+            .collect();
+        ancestors.sort_by_key(|root| root.components().count());
+        for root in ancestors {
+            push_unique_dir(out, root);
+        }
+    };
+
+    let cwd_norm = protocol::workspace::normalize_lexically(&roots.cwd);
     if let Some(git_root) = &roots.git_root {
         let git_root = protocol::workspace::normalize_lexically(git_root);
-        let mut current = protocol::workspace::normalize_lexically(&roots.cwd);
+        let mut current = cwd_norm.clone();
         if current.starts_with(&git_root)
-            && workspace
-                .roots()
+            && normalized_roots
                 .iter()
                 .any(|root| git_root.starts_with(root))
         {
             let mut chain = Vec::new();
             loop {
-                if !workspace
-                    .roots()
+                if !normalized_roots
                     .iter()
                     .any(|root| current.starts_with(root))
                 {
@@ -437,12 +488,22 @@ pub fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots)
                 };
                 current = parent.to_path_buf();
             }
-            for dir in chain.iter().rev() {
-                push_unique_dir(&mut dirs, dir);
+            if !chain.is_empty() {
+                push_ancestors(&git_root, &mut dirs);
+                for dir in chain.iter().rev() {
+                    push_unique_dir(&mut dirs, dir);
+                }
             }
         }
+    } else if normalized_roots
+        .iter()
+        .any(|root| cwd_norm.starts_with(root))
+    {
+        push_ancestors(&cwd_norm, &mut dirs);
+        push_unique_dir(&mut dirs, &cwd_norm);
     }
-    for root in workspace.roots() {
+
+    for root in &normalized_roots {
         push_unique_dir(&mut dirs, root);
     }
     dirs
@@ -667,5 +728,97 @@ mod discovery_error_tests {
         assert!(read_error.is_cancelled() && !read_error.is_not_found());
         assert_eq!(list_error.to_string(), "cancelled");
         assert_eq!(read_error.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn allowed_agent_dirs_orders_ancestors_includes_non_git_cwd_and_filters_remote_home_config() {
+        let ws = WorkspaceIdentity::new(
+            "acp-remote".into(),
+            PathBuf::from("/remote/org"),
+            vec![PathBuf::from("/remote/org/repo")],
+        )
+        .unwrap();
+
+        let with_git = allowed_agent_dirs(
+            &ws,
+            &DiscoveryRoots {
+                cwd: PathBuf::from("/remote/org/repo/pkg"),
+                git_root: Some(PathBuf::from("/remote/org/repo")),
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
+        );
+        assert_eq!(
+            with_git,
+            vec![
+                PathBuf::from("/remote/org"),
+                PathBuf::from("/remote/org/repo"),
+                PathBuf::from("/remote/org/repo/pkg"),
+            ]
+        );
+
+        let without_git = allowed_agent_dirs(
+            &ws,
+            &DiscoveryRoots {
+                cwd: PathBuf::from("/remote/org/repo/pkg"),
+                git_root: None,
+                user_dir: Some(PathBuf::from("/remote/org/.tandrio")),
+                home: None,
+                config_dir: None,
+            },
+        );
+        assert_eq!(
+            without_git,
+            vec![
+                PathBuf::from("/remote/org/.tandrio"),
+                PathBuf::from("/remote/org"),
+                PathBuf::from("/remote/org/repo"),
+                PathBuf::from("/remote/org/repo/pkg"),
+            ]
+        );
+
+        let filtered = filter_remote_discovery_roots(
+            DiscoveryRoots {
+                cwd: PathBuf::from("/remote/org/repo"),
+                git_root: None,
+                user_dir: Some(PathBuf::from("/authorized/user_dir")),
+                home: Some(PathBuf::from("/Users/host")),
+                config_dir: Some(PathBuf::from("/Users/host/.config/tandrio")),
+            },
+            &ws,
+        );
+        assert_eq!(
+            filtered.user_dir,
+            Some(PathBuf::from("/authorized/user_dir"))
+        );
+        assert_eq!(filtered.home, None);
+        assert_eq!(filtered.config_dir, None);
+    }
+
+    #[tokio::test]
+    async fn try_workspace_git_root_propagates_io_error_and_cancellation() {
+        let ws = WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/project"), vec![])
+            .unwrap();
+        let err_backend = Arc::new(FaultyBackend {
+            error: BackendError::io("boom"),
+            fail_list: true,
+        });
+        assert!(try_workspace_git_root(
+            err_backend.clone(),
+            &ws,
+            Path::new("/remote/project/sub"),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(
+            try_workspace_git_root(err_backend, &ws, Path::new("/remote/project"), cancel,)
+                .await
+                .is_err()
+        );
     }
 }
