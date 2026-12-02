@@ -176,9 +176,6 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
             None => None,
         };
 
-    // Lenient fallback for `color` (accept any YAML value without failing role loading).
-    let _color = mapping_get_aliases(&mapping, &["color"]);
-
     Ok(AgentRole {
         name,
         description,

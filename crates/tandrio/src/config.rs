@@ -510,7 +510,6 @@ struct SubagentRoleFileConfig {
     can_background_bash: Option<bool>,
     max_turns: Option<u32>,
     prompt_mode: Option<String>,
-    color: Option<toml::Value>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -3153,7 +3152,6 @@ fn parse_subagents_config(
             }
             None => None,
         };
-        let _ = role_cfg.color;
         let can_background_bash = role_cfg.can_background_bash.unwrap_or_else(|| {
             !disallowed_tools.contains("bash")
                 && allowed_tools

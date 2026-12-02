@@ -2462,6 +2462,7 @@ description = "Unrestricted tools"
     for unknown_key_toml in [
         "api_key = \"test-key\"\n\n[subagents]\nunknown_setting = 1\n",
         "api_key = \"test-key\"\n\n[subagents.roles.reviewer]\ndescription = \"ok\"\nunknown_role_field = true\n",
+        "api_key = \"test-key\"\n\n[subagents.roles.reviewer]\ndescription = \"ok\"\ncolor = \"mint\"\n",
     ] {
         let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(unknown_key_toml))
             .unwrap_err();
@@ -2481,7 +2482,6 @@ disallowed_tools = ["bash", "mcp__fs__unlink"]
 model = "inherit"
 max_turns = 12
 prompt_mode = "full"
-color = "mint"
 "#;
     let ext_cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(extended_toml)).unwrap();
     let role = ext_cfg.role_catalog.get("custom_full").unwrap();
