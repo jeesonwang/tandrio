@@ -92,6 +92,20 @@ impl SkillCatalog {
         next
     }
 
+    pub fn apply_disabled_set(&self, disabled: &[String]) -> Self {
+        let disabled_set: std::collections::HashSet<String> = disabled
+            .iter()
+            .map(|n| normalize_skill_name(n))
+            .filter(|n| !n.is_empty())
+            .collect();
+        let mut next = self.clone();
+        for skill in next.skills.values_mut() {
+            let key = normalize_skill_name(&skill.name);
+            skill.enabled = !disabled_set.contains(&key);
+        }
+        next
+    }
+
     pub fn model_listing(&self) -> Result<String, SkillError> {
         let mut out = String::new();
         for skill in self.skills.values() {

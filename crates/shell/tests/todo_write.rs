@@ -80,6 +80,12 @@ async fn turn_ctx(
         live_root_policy: None,
         caller_taint: None,
         event_correlation: None,
+        agents_md_enabled: true,
+        discovery_files: None,
+        role_catalog: TurnCtx::idle_role_catalog(),
+        system_prompt_spec: None,
+        agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+        agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
     };
     (ctx, chat, rx)
 }

@@ -699,7 +699,7 @@ pub fn resolve_registered_tool_name(raw: &str, snapshot: &ToolSnapshot) -> ToolN
     }
 }
 
-pub(crate) fn strip_mcp_prefix(name: &str) -> Option<&str> {
+pub fn strip_mcp_prefix(name: &str) -> Option<&str> {
     let prefix = name.get(..5)?;
     if prefix.eq_ignore_ascii_case("mcp__") && name.len() > 5 {
         let rest = &name[5..];

@@ -220,6 +220,10 @@ pub(crate) enum ChatCommand {
         items: crate::history_items::HistoryItems,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    UpdateSystemPrompt {
+        system_prompt: String,
+        reply: oneshot::Sender<ChatResult<bool>>,
+    },
     DiscardUnacceptedPrompt {
         prompt_index: u64,
         previous_items: crate::history_items::HistoryItems,

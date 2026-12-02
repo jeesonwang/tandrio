@@ -1528,8 +1528,10 @@ fn slash_card_includes_skill_rows_after_builtins() {
     let _ = v.draw();
     assert!(buffer_has(&v, "/resume"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "/rewind"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "/reload"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "/rename"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "/review"), "{}", buffer_text(&v));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());

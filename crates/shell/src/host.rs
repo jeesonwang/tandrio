@@ -432,6 +432,17 @@ pub struct AgentHost;
 struct BuiltTools {
     agent: Agent,
     bridge: Arc<ToolBridge>,
+    base_capabilities: AgentCapabilities,
+    workspace_git_root: Option<PathBuf>,
+}
+
+fn extract_explicit_custom_roles(catalog: &RoleCatalog) -> Vec<agent::AgentRole> {
+    catalog
+        .roles()
+        .into_iter()
+        .filter(|role| !RoleCatalog::is_builtin_role(&role.name))
+        .cloned()
+        .collect()
 }
 
 struct SessionHandles {
@@ -500,6 +511,8 @@ fn build_agent_and_bridge(
         }
     }
     let bridge = Arc::new(bridge);
+    let remote_workspace = extras.as_ref().is_some_and(|extra| extra.remote_workspace);
+    bridge.set_agents_md_remote_paths(remote_workspace);
     let dropped_without_bridge = bridge.dropped_without_bridge();
     if !dropped_without_bridge.is_empty() {
         tracing::warn!(
@@ -540,8 +553,21 @@ fn build_agent_and_bridge(
         registered_tools,
         deferred_tools,
     };
+    let base_capabilities = caps.clone();
+    let remote_ws = extras.as_ref().is_some_and(|e| e.remote_workspace);
+    let workspace_git_root = extras
+        .as_ref()
+        .and_then(|e| e.agent_paths.as_ref().and_then(|(_, root, _)| root.clone()))
+        .or_else(|| {
+            if remote_ws {
+                None
+            } else {
+                tools::git_root(&cwd)
+            }
+        });
     let mut builder = AgentBuilder::new(cwd, definition)
         .tools(Arc::clone(&bridge))
+        .with_session_home(wiring.skill_home.clone())
         .with_capabilities(caps);
     if let Some(extras) = extras {
         if extras.remote_workspace {
@@ -557,7 +583,12 @@ fn build_agent_and_bridge(
         }
     }
     let agent = builder.build();
-    BuiltTools { agent, bridge }
+    BuiltTools {
+        agent,
+        bridge,
+        base_capabilities,
+        workspace_git_root,
+    }
 }
 
 struct SessionBoot {
@@ -621,6 +652,7 @@ fn finish_session(
     wiring: SessionWiring,
     boot: SessionBoot,
     changes: Option<Arc<crate::ChangesLedger>>,
+    explicit_config_roles: Vec<agent::AgentRole>,
 ) -> crate::session::PreparedSession {
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
@@ -731,6 +763,27 @@ fn finish_session(
     )));
     let root_wait_bounds = wiring.wait_bounds;
     let root_max_resident = wiring.max_resident_subagents;
+    let discovery_files = wiring
+        .backends
+        .as_ref()
+        .filter(|backends| {
+            crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
+        })
+        .map(|backends| Arc::clone(&backends.discovery_files));
+    let agents_md_enabled = built.agent.definition.agents_md;
+    let role_catalog = Arc::new(std::sync::RwLock::new(wiring.role_catalog.clone()));
+    let remote_workspace = wiring
+        .workspace
+        .as_ref()
+        .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
+        || wiring.policy.policy.uses_remote_paths();
+    let system_prompt_spec = Some(Arc::new(crate::session::SystemPromptRebuildSpec {
+        definition: built.agent.definition.clone(),
+        base_capabilities: built.base_capabilities,
+        remote_workspace,
+        workspace_git_root: built.workspace_git_root,
+        explicit_config_roles,
+    }));
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -779,6 +832,12 @@ fn finish_session(
             turn_id: None,
             tool_call_id: None,
         }),
+        agents_md_enabled,
+        discovery_files,
+        role_catalog,
+        system_prompt_spec,
+        agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+        agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(
@@ -861,16 +920,22 @@ pub(crate) async fn build_child_bridge_overrides(
                 "child cwd is outside authorized workspace".into(),
             ));
         }
-        let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
+        let remote = crate::discovery_backend::read_agents_markdown(
             Arc::clone(&inherited.backends.discovery_files),
             workspace,
             &config.discovery_roots,
             CancellationToken::new(),
         )
         .await;
+        let mut initial_paths = remote.inlined_paths;
+        initial_paths.extend(remote.overflow_paths);
         (
-            Some(text),
-            Some((paths, config.discovery_roots.git_root.clone(), chain)),
+            Some(remote.rendered),
+            Some((
+                initial_paths,
+                config.discovery_roots.git_root.clone(),
+                remote.allowed_dirs,
+            )),
         )
     } else {
         (None, None)
@@ -1076,6 +1141,14 @@ fn finish_child_session_inner(
         config.routes.clone()
     };
 
+    let child_discovery_files = if explicit_discovery {
+        inherited
+            .as_ref()
+            .map(|item| Arc::clone(&item.backends.discovery_files))
+    } else {
+        None
+    };
+    let child_agents_md_enabled = config.definition.agents_md;
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -1119,6 +1192,12 @@ fn finish_child_session_inner(
         live_root_policy: child_wiring.live_root_policy,
         caller_taint: child_wiring.caller_taint,
         event_correlation: child_wiring.event_correlation,
+        agents_md_enabled: child_agents_md_enabled,
+        discovery_files: child_discovery_files,
+        role_catalog: TurnCtx::idle_role_catalog(),
+        system_prompt_spec: None,
+        agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+        agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
     };
     let mut prepared = session::prepare_session(
         agent,
@@ -1302,16 +1381,28 @@ impl AgentHost {
                 wiring.inbox_drainer = Some(Arc::clone(drainer) as Arc<dyn AgentInboxDrainer>);
             }
         }
+        let explicit_config_roles = extract_explicit_custom_roles(&wiring.role_catalog);
         let agents = prepare_agents(&wiring, &workspace).await;
+        let role_notices = prepare_roles(
+            &mut wiring,
+            &workspace,
+            agents.as_ref().and_then(|(_, root)| root.as_deref()),
+        )
+        .await;
+        for role in &explicit_config_roles {
+            let _ = wiring.role_catalog.upsert_custom(role.clone());
+        }
         let built = build_agent_and_bridge(
             cwd.clone(),
             definition,
             &wiring,
             slot.clone(),
             Some(AgentBuildExtras {
-                agents_text: agents.as_ref().map(|(text, _, _, _)| text.clone()),
-                agent_paths: agents.as_ref().map(|(_, paths, chain, git_root)| {
-                    (paths.clone(), git_root.clone(), chain.clone())
+                agents_text: agents.as_ref().map(|(remote, _)| remote.rendered.clone()),
+                agent_paths: agents.as_ref().map(|(remote, git_root)| {
+                    let mut paths = remote.inlined_paths.clone();
+                    paths.extend(remote.overflow_paths.clone());
+                    (paths, git_root.clone(), remote.allowed_dirs.clone())
                 }),
                 remote_workspace,
             }),
@@ -1391,6 +1482,7 @@ impl AgentHost {
                 );
             }
         }
+        boot.notices.extend(role_notices);
         let loaded = if assemble {
             let resolver = wiring
                 .child_config_resolver
@@ -1431,6 +1523,7 @@ impl AgentHost {
             wiring.clone(),
             boot,
             changes,
+            explicit_config_roles,
         );
         prepared.handle = prepared.handle.with_workspace(workspace.clone());
         if let Some(backends) = wiring.backends.clone() {
@@ -1440,7 +1533,7 @@ impl AgentHost {
             if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
             {
                 let mut roots = prepared.handle.extensions().discovery_roots();
-                roots.git_root = agents.as_ref().and_then(|(_, _, _, root)| root.clone());
+                roots.git_root = agents.as_ref().and_then(|(_, root)| root.clone());
                 let config = prepared.handle.extensions().skills_config();
                 let catalog = crate::discovery_backend::discover_authorized(
                     Arc::clone(&backends.discovery_files),
@@ -1594,6 +1687,7 @@ impl AgentHost {
             .file_read_initialization()
             .try_lock()
             .expect("unpublished bridge") = tools::FileReadInitialization::Pending;
+        let explicit_config_roles = extract_explicit_custom_roles(&wiring.role_catalog);
         let mut prepared = finish_session(
             cwd,
             built,
@@ -1605,6 +1699,7 @@ impl AgentHost {
             wiring.clone(),
             boot,
             changes,
+            explicit_config_roles,
         );
         if let Some(backends) = wiring.backends.as_ref() {
             prepared.handle = prepared
@@ -1667,7 +1762,10 @@ fn install_native(workspace: &WorkspaceIdentity, mut wiring: SessionWiring) -> S
 async fn prepare_agents(
     wiring: &SessionWiring,
     workspace: &WorkspaceIdentity,
-) -> Option<(String, Vec<PathBuf>, Vec<PathBuf>, Option<PathBuf>)> {
+) -> Option<(
+    crate::discovery_backend::RemoteStartupAgentsMd,
+    Option<PathBuf>,
+)> {
     let backends = wiring.backends.as_ref()?;
     if !crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
         return None;
@@ -1687,14 +1785,79 @@ async fn prepare_agents(
         home: wiring.skill_home.clone(),
         config_dir: wiring.skill_config_dir.clone(),
     };
-    let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
+    let remote = crate::discovery_backend::read_agents_markdown(
         Arc::clone(&backends.discovery_files),
         workspace,
         &roots,
         CancellationToken::new(),
     )
     .await;
-    Some((text, paths, chain, git_root))
+    Some((remote, git_root))
+}
+
+async fn prepare_roles(
+    wiring: &mut SessionWiring,
+    workspace: &WorkspaceIdentity,
+    agents_git_root: Option<&Path>,
+) -> Vec<String> {
+    let cwd = workspace.roots().first().cloned().unwrap_or_default();
+    if let Some(backends) = wiring.backends.as_ref() {
+        if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
+            let roots = crate::discovery_backend::filter_remote_role_roots(
+                DiscoveryRoots {
+                    cwd,
+                    git_root: agents_git_root.map(Path::to_path_buf),
+                    user_dir: wiring.skill_user_dir.clone(),
+                    home: wiring.skill_home.clone(),
+                    config_dir: wiring.skill_config_dir.clone(),
+                },
+                workspace,
+            );
+            let source = crate::discovery_backend::BackendDiscoverySource::new(
+                Arc::clone(&backends.discovery_files),
+                CancellationToken::new(),
+                crate::discovery_backend::startup_owner(),
+            );
+            return match agent::discover_custom_roles_with(
+                &source,
+                &roots,
+                &mut wiring.role_catalog,
+            )
+            .await
+            {
+                Ok(outcome) => finish_role_discovery(outcome),
+                Err(err) => {
+                    tracing::warn!(error = %err.message, "custom role discovery failed");
+                    Vec::new()
+                }
+            };
+        }
+    }
+    if !matches!(workspace.namespace(), "native" | "local") {
+        return Vec::new();
+    }
+    let roots = DiscoveryRoots {
+        git_root: tools::git_root(&cwd),
+        cwd,
+        user_dir: wiring.skill_user_dir.clone(),
+        home: wiring.skill_home.clone(),
+        config_dir: wiring.skill_config_dir.clone(),
+    };
+    finish_role_discovery(agent::discover_custom_roles_local(
+        &roots,
+        &mut wiring.role_catalog,
+    ))
+}
+
+fn finish_role_discovery(outcome: agent::RoleDiscoveryOutcome) -> Vec<String> {
+    if outcome.had_io_error {
+        for diag in &outcome.diagnostics {
+            if !outcome.user_notices.contains(diag) {
+                tracing::warn!(diagnostic = %diag, "custom role discovery I/O diagnostic");
+            }
+        }
+    }
+    outcome.user_notices
 }
 
 fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
@@ -1769,7 +1932,7 @@ fn bind_agent_tree_manager(
         boot,
         resolver,
         AgentTreeManagerConfig {
-            role_catalog: wiring.role_catalog.clone(),
+            role_catalog: handle.role_catalog(),
             default_thinking_level: wiring.default_thinking_level,
             max_resident_subagents: wiring.max_resident_subagents,
             wait_bounds: wiring.wait_bounds,

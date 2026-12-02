@@ -8,9 +8,11 @@ license.workspace = true
 chrono = { workspace = true }
 dirs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_yaml_ng = "0.10"
 skills = { path = "../skills" }
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true }

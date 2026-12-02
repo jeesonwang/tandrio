@@ -382,11 +382,11 @@ fn summarizer_submit_count(probe: &ScriptedProbe) -> usize {
     compact_requests(probe).len()
 }
 
-fn assert_structured_compact_request(request: &ConversationRequest) {
+fn assert_verbatim_compact_request(request: &ConversationRequest) {
     assert_eq!(request.tool_choice, ToolChoice::None);
     assert!(
         !request.tools.is_empty(),
-        "compact must send session tool defs, not tools: []"
+        "Verbatim compact must send session tool defs, not tools: []"
     );
     match request.items.first() {
         Some(ConversationItem::System(system)) => {
@@ -417,7 +417,43 @@ fn assert_structured_compact_request(request: &ConversationRequest) {
                 .items
                 .iter()
                 .any(|item| matches!(item, ConversationItem::Assistant(_))),
-        "compact request must stay a structured conversation, not one flattened user string: {:?}",
+        "Verbatim compact request must stay a structured conversation: {:?}",
+        request.items
+    );
+}
+
+fn assert_degraded_compact_request(request: &ConversationRequest) {
+    assert_eq!(request.tool_choice, ToolChoice::None);
+    assert!(
+        request.tools.is_empty(),
+        "Fitted/Lossy compact must drop tool schemas (tools = [])"
+    );
+    match request.items.first() {
+        Some(ConversationItem::System(system)) => {
+            assert!(
+                system.content.contains("summarizing conversations"),
+                "Fitted/Lossy compact must use COMPACT_SYSTEM_PROMPT: {}",
+                system.content
+            );
+        }
+        other => panic!("compact request must start with System, got {other:?}"),
+    }
+    match request.items.last() {
+        Some(ConversationItem::User(user)) => {
+            assert!(
+                user.content.contains("1. Primary Request and Intent")
+                    && user.content.contains("5. Current Work and Next Step"),
+                "trailing user must be the 5-section summarizer prompt"
+            );
+        }
+        other => panic!("compact request must end with summarizer User, got {other:?}"),
+    }
+    assert!(
+        !request
+            .items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "Fitted/Lossy compact request must project ToolResult to plain text: {:?}",
         request.items
     );
 }
@@ -1060,7 +1096,7 @@ async fn preflight_budget_compacts_before_first_user_sample() {
 
 #[tokio::test]
 async fn auto_then_tool_overflow_compacts_second_time() {
-    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 2.4k–2.7k)
+    // Window must sit between post-compact request_tokens (tools+skeleton ≈ 3.2k–3.5k)
     // and the post-tool estimate. Window 64 always sets sticky because builtin tool
     // schemas alone exceed it (see fit_still_over_window_sets_sticky).
     let (handle, probe, chat, cwd) = spawn_session_with_chat_context_perm(
@@ -1073,7 +1109,7 @@ async fn auto_then_tool_overflow_compacts_second_time() {
             completed_compact_summary("hard"),
             completed_text("after two compacts"),
         ],
-        3600,
+        4800,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1114,7 +1150,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
             completed_compact_summary("refill-auto"),
             completed_text("after refill auto"),
         ],
-        3600,
+        4800,
         Arc::new(AtomicPermission::allow_all()),
     )
     .await;
@@ -1889,18 +1925,17 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
 #[tokio::test]
 async fn complete_conservative_over_window_keeps_valid_text() {
     let text = "完".repeat(700);
-    // Pre-response occupancy is about 2715 and the post-response ledger is
-    // about 3100. Auto-compact is 85% of the window, and the post-response
-    // check uses the ledger, not the conservative CJK estimate (about 4000).
-    // 3000 crossed the auto line once `todo_write` joined the tool schemas.
-    // Stay under that conservative estimate so a valid completion is kept.
+    // Pre-response occupancy includes tool schemas + seed turns; auto-compact is
+    // 85% of the window, and the post-response check uses the ledger, not the
+    // conservative CJK estimate (about 4800+). Keep ledger under 85% while the
+    // conservative estimate stays above the window so a valid completion is kept.
     let (handle, probe, chat) = spawn_session_with_chat_context(
         vec![
             completed_text(&text),
             completed_compact_summary("should-not-compact"),
             completed_text("resampled"),
         ],
-        4200,
+        5000,
     )
     .await;
     seed_user_turns_with(&chat, 2, &"x".repeat(400)).await;
@@ -2100,7 +2135,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
 async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
     const TOOL_PAYLOAD: usize = 20_000;
     let (h, _, chat) =
-        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 3600).await;
+        spawn_session_with_chat_context(vec![completed_compact_summary("sum")], 4800).await;
     chat.push_indexed_user_message("only".into(), 1)
         .await
         .unwrap();
@@ -2215,7 +2250,7 @@ async fn compact_skips_verbatim_sample_when_estimate_exceeds_window() {
             );
         }
         Some(first) => {
-            assert_structured_compact_request(first);
+            assert_degraded_compact_request(first);
             assert!(
                 first.items.len() < live_len,
                 "first compact submit must already be fitted or lossy (item count {} vs live {}), not full Verbatim",
@@ -2269,8 +2304,8 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         "413 on Verbatim must demote and sample Fitted, got {} compact submits",
         compact.len()
     );
-    assert_structured_compact_request(&compact[0]);
-    assert_structured_compact_request(&compact[1]);
+    assert_verbatim_compact_request(&compact[0]);
+    assert_degraded_compact_request(&compact[1]);
     assert!(
         compact[0]
             .items
@@ -2286,11 +2321,19 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         compact[0].items.len()
     );
     assert!(
-        compact[1]
+        !compact[1]
             .items
             .iter()
             .any(|item| matches!(item, ConversationItem::ToolResult(_))),
-        "Fitted compact request must still have a standalone ToolResult, not one flattened user string: {:?}",
+        "Fitted compact request must project ToolResult to plain text: {:?}",
+        compact[1].items
+    );
+    assert!(
+        compact[1].items.iter().any(|item| match item {
+            ConversationItem::User(u) => u.content.contains("KEEP_RESULT"),
+            _ => false,
+        }),
+        "Fitted compact request must preserve KEEP_RESULT text in a plain user message: {:?}",
         compact[1].items
     );
 }
@@ -2362,7 +2405,7 @@ async fn compact_response_with_tool_calls_is_not_executed() {
         compact.len()
     );
     for request in &compact {
-        assert_structured_compact_request(request);
+        assert_verbatim_compact_request(request);
     }
 }
 

@@ -411,6 +411,7 @@ pub(crate) async fn install_prepared_session(
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &mut Vec<SkillInfo>,
+    reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<u64>,
@@ -440,6 +441,7 @@ pub(crate) async fn install_prepared_session(
     *skills_rx = None;
     *skill_toggle_rx = None;
     *skills_cache = handle.skills_status();
+    *reload_rx = None;
     *delete_rx = None;
     *pending_line = None;
     *pending_rewind = None;

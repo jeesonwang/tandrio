@@ -2214,6 +2214,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     let mut skills_rx = None;
     let mut skill_toggle_rx = None;
     let mut skills_cache = Vec::new();
+    let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
@@ -2237,6 +2238,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         &mut skills_rx,
         &mut skill_toggle_rx,
         &mut skills_cache,
+        &mut reload_rx,
         &mut delete_rx,
         &mut pending_line,
         &mut pending_rewind,
@@ -4089,6 +4091,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
     let mut skills_rx = None;
     let mut skill_toggle_rx = None;
     let mut skills_cache = Vec::new();
+    let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
@@ -4110,6 +4113,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
             &mut skills_rx,
             &mut skill_toggle_rx,
             &mut skills_cache,
+            &mut reload_rx,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,

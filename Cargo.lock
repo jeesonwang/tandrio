@@ -47,8 +47,10 @@ dependencies = [
  "dirs",
  "protocol",
  "serde",
+ "serde_yaml_ng",
  "skills",
  "tempfile",
+ "tokio",
  "tools",
 ]
 

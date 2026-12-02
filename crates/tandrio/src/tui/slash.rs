@@ -138,6 +138,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [reload | <name>]",
     },
     SlashEntry {
+        command: "/reload",
+        help: "Reload AGENTS.md, skills, and subagent roles",
+        tab: "/reload ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/agents",
         help: "List subagents",
         tab: "/agents ",
@@ -441,7 +447,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 22);
+        assert_eq!(slash_matches("/").len(), 23);
     }
 
     #[test]
@@ -491,7 +497,7 @@ mod tests {
                 && tasks < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
     }
 
     #[test]
@@ -672,6 +678,12 @@ mod tests {
                     "List skills, reload, or invoke one",
                     "/skills ",
                     " [reload | <name>]"
+                ),
+                (
+                    "/reload",
+                    "Reload AGENTS.md, skills, and subagent roles",
+                    "/reload ",
+                    ""
                 ),
                 ("/agents", "List subagents", "/agents ", ""),
                 ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
@@ -931,6 +943,7 @@ mod tests {
             vec![
                 "/resume".to_string(),
                 "/rewind".to_string(),
+                "/reload".to_string(),
                 "/rename".to_string(),
                 "/always-approve".to_string(),
                 "/review".to_string()

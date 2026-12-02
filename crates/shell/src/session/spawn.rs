@@ -108,7 +108,8 @@ pub(crate) fn prepare_session(
     .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone())
     .with_live_root_policy(turn_ctx.live_root_policy.clone())
-    .with_caller_taint(turn_ctx.caller_taint.clone());
+    .with_caller_taint(turn_ctx.caller_taint.clone())
+    .with_role_catalog(Arc::clone(&turn_ctx.role_catalog));
     if let Some(workspace) = workspace {
         handle = handle
             .with_workspace(workspace.clone())

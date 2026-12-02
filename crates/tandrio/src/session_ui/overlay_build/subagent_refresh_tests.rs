@@ -60,6 +60,7 @@ async fn model_command(
             &None,
             &None,
             &None,
+            &None,
             Some(path),
             catalog,
             memory,

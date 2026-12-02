@@ -1115,7 +1115,7 @@ impl GatedTreeFixture {
             boot,
             resolver as Arc<dyn ChildConfigResolver>,
             AgentTreeManagerConfig {
-                role_catalog: RoleCatalog::builtin(),
+                role_catalog: std::sync::Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
                 default_thinking_level: ThinkingLevel::Medium,
                 max_resident_subagents: max_resident,
                 wait_bounds,

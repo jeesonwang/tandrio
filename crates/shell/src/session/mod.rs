@@ -21,6 +21,7 @@ pub use processing::{
 pub(crate) mod file_read_history;
 mod handle;
 mod mentions;
+pub(crate) mod reload;
 mod rewind_cmd;
 pub mod rewind_state;
 mod route_bind;
@@ -74,7 +75,7 @@ pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
-    SubmittedSkill, TreeCleanupCoordinator,
+    SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
@@ -470,6 +471,27 @@ pub struct TurnCtx {
     pub caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
     /// Optional base correlation metadata for `TaskStarted`/`TaskCompleted` events.
     pub event_correlation: Option<AgentEventCorrelation>,
+    /// Whether `AGENTS.md` startup & runtime discovery is enabled for this session.
+    pub agents_md_enabled: bool,
+    /// Explicit remote/authorized file backend for `AGENTS.md` discovery & compaction reads.
+    pub discovery_files: Option<Arc<dyn tools::FileBackend>>,
+    /// Shared mutable role catalog (with `AgentTreeManager` on root sessions).
+    pub role_catalog: Arc<std::sync::RwLock<agent::RoleCatalog>>,
+    /// Root-only system prompt rebuild specification used by `/reload` and dirty refreshes.
+    pub system_prompt_spec: Option<Arc<SystemPromptRebuildSpec>>,
+    /// Dirty flag set when tools modify startup-chain `AGENTS.md`.
+    pub agents_md_dirty: Arc<AtomicBool>,
+    /// Monotonic epoch incremented on each startup-chain `AGENTS.md` edit.
+    pub agents_md_dirty_epoch: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SystemPromptRebuildSpec {
+    pub definition: agent::AgentDefinition,
+    pub base_capabilities: agent::AgentCapabilities,
+    pub remote_workspace: bool,
+    pub workspace_git_root: Option<PathBuf>,
+    pub explicit_config_roles: Vec<agent::AgentRole>,
 }
 
 pub struct RunningTurn {
@@ -528,6 +550,18 @@ impl TurnCtx {
 
     pub fn idle_current_turn_id() -> Arc<Mutex<Option<String>>> {
         Arc::new(Mutex::new(None))
+    }
+
+    pub fn idle_role_catalog() -> Arc<std::sync::RwLock<agent::RoleCatalog>> {
+        Arc::new(std::sync::RwLock::new(agent::RoleCatalog::builtin()))
+    }
+
+    pub fn idle_agents_md_dirty() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    pub fn idle_agents_md_dirty_epoch() -> Arc<AtomicU64> {
+        Arc::new(AtomicU64::new(0))
     }
 
     pub fn effective_policy(&self) -> SessionPolicy {
@@ -642,6 +676,8 @@ struct ExtensionOpsInner {
     skills_reload_cv: Condvar,
     skills_reload_started: AtomicU64,
     skills_published: AtomicU64,
+    skills_dirty: AtomicBool,
+    skills_dirty_state: Mutex<(bool, u64)>,
 }
 
 #[derive(Clone)]
@@ -734,6 +770,8 @@ impl ExtensionOps {
                 skills_reload_cv: Condvar::new(),
                 skills_reload_started: AtomicU64::new(0),
                 skills_published: AtomicU64::new(0),
+                skills_dirty: AtomicBool::new(false),
+                skills_dirty_state: Mutex::new((false, 0)),
             }),
         }
     }
@@ -872,6 +910,10 @@ impl ExtensionOps {
 
     pub fn same_runtime(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn lifetime_token(&self) -> CancellationToken {
+        self.inner.lifetime.clone()
     }
 
     pub fn skills_config(&self) -> SkillsConfig {
@@ -1059,9 +1101,7 @@ impl ExtensionOps {
             .expect("skills_config")
             .clone();
         let roots = self.inner.skill_roots.lock().expect("skill_roots").clone();
-        discover(&roots, &config)
-            .map(Arc::new)
-            .map_err(|error| error.to_string())
+        validate_strict_skill_catalog(discover(&roots, &config).map_err(|error| error.to_string())?)
     }
 
     /// Await an explicit discovery source on the caller runtime. `cancel` stops the reload.
@@ -1088,15 +1128,113 @@ impl ExtensionOps {
             biased;
             _ = cancel.cancelled() => Err("cancelled".into()),
             result = discover_with(&bound, &roots, &config) => {
-                result.map(Arc::new).map_err(|error| error.to_string())
+                validate_strict_skill_catalog(result.map_err(|error| error.to_string())?)
             }
         }
     }
+
+    pub fn skills_dirty(&self) -> bool {
+        self.inner.skills_dirty.load(Ordering::SeqCst)
+    }
+
+    pub fn skills_dirty_epoch(&self) -> u64 {
+        self.inner
+            .skills_dirty_state
+            .lock()
+            .expect("skills_dirty_state")
+            .1
+    }
+
+    pub fn mark_skills_dirty(&self) -> u64 {
+        let mut guard = self
+            .inner
+            .skills_dirty_state
+            .lock()
+            .expect("skills_dirty_state");
+        guard.0 = true;
+        guard.1 = guard.1.wrapping_add(1);
+        self.inner.skills_dirty.store(true, Ordering::SeqCst);
+        guard.1
+    }
+
+    pub fn clear_skills_dirty_if_epoch(&self, expected: u64) -> bool {
+        let mut guard = self
+            .inner
+            .skills_dirty_state
+            .lock()
+            .expect("skills_dirty_state");
+        if guard.1 != expected {
+            return false;
+        }
+        guard.0 = false;
+        guard.1 = guard.1.wrapping_add(1);
+        self.inner.skills_dirty.store(false, Ordering::SeqCst);
+        true
+    }
+
+    pub(crate) fn apply_disabled_config(&self, catalog: &SkillCatalog) -> Arc<SkillCatalog> {
+        let config = self.skills_config();
+        Arc::new(catalog.apply_disabled_set(&config.disabled))
+    }
+
+    /// Lock-free strict scan for dirty-flag turn-boundary and frontend preflight refreshes.
+    /// Does NOT touch `hang_skills_reload` lock or mutate live `ExtensionOps.skills`.
+    pub async fn scan_skills_strict(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, Arc<SkillCatalog>), String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let scanned_epoch = self.skills_dirty_epoch();
+        let config = self.skills_config();
+        let roots = self.discovery_roots();
+        let catalog = if let Some(source) = self.discovery_source() {
+            let bound = CancelDiscovery {
+                inner: source,
+                cancel: cancel.clone(),
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                result = discover_with(&bound, &roots, &config) => {
+                    result.map_err(|error| error.to_string())?
+                }
+            }
+        } else {
+            let join = tokio::task::spawn_blocking(move || discover(&roots, &config));
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("cancelled".into()),
+                res = join => {
+                    res.map_err(|err| format!("skills scan task failed: {err}"))?
+                        .map_err(|err| err.to_string())?
+                }
+            }
+        };
+        let validated = validate_strict_skill_catalog(catalog)?;
+        Ok((scanned_epoch, self.apply_disabled_config(&validated)))
+    }
 }
 
-struct CancelDiscovery {
-    inner: Arc<dyn DiscoverySource>,
-    cancel: CancellationToken,
+fn validate_strict_skill_catalog(catalog: SkillCatalog) -> Result<Arc<SkillCatalog>, String> {
+    if let Some(diag) = catalog
+        .diagnostics()
+        .iter()
+        .find(|d| d.kind == skills::SkillDiagnosticKind::Io)
+    {
+        return Err(format!(
+            "incomplete skill scan ({}): {}",
+            diag.path.display(),
+            diag.message
+        ));
+    }
+    Ok(Arc::new(catalog))
+}
+
+pub(crate) struct CancelDiscovery {
+    pub(crate) inner: Arc<dyn DiscoverySource>,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl DiscoverySource for CancelDiscovery {

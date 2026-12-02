@@ -195,10 +195,7 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
         | ConversationItem::AgentMessage(_)
         | ConversationItem::TurnAborted(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
-        ConversationItem::SystemReminder(r)
-            if r.content
-                .starts_with("The user sent a message while you were working:") =>
-        {
+        ConversationItem::SystemReminder(r) if protocol::is_steer_system_reminder(&r.content) => {
             true
         }
         _ => false,

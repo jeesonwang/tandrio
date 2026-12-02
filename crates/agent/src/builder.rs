@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tools::{build_gitignore, startup_dir_chain, BackendShell, ToolBridge, AGENTS_MD_FILENAME};
+use tools::{build_gitignore, startup_dir_chain, BackendShell, ToolBridge};
 
 use crate::agent::Agent;
 use crate::config::{AgentDefinition, PromptAudience};
 use crate::prompt::{
-    render_environment_context_with_shell, render_remote_environment_context_with_shell,
+    collect_startup_agents_md_with_roots, render_environment_context_with_shell,
+    render_remote_environment_context_with_shell,
     render_system_prompt_with_capabilities_and_agents_and_git,
     render_system_prompt_with_tools_and_agents_and_git, tandrio_user_dir,
 };
@@ -21,6 +22,7 @@ pub struct AgentBuilder {
     agents_text: Option<String>,
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
     workspace_git_root: Option<Option<PathBuf>>,
+    session_home: Option<Option<PathBuf>>,
     remote_workspace: bool,
     capabilities: Option<AgentCapabilities>,
 }
@@ -34,9 +36,15 @@ impl AgentBuilder {
             agents_text: None,
             agent_paths: None,
             workspace_git_root: None,
+            session_home: None,
             remote_workspace: false,
             capabilities: None,
         }
+    }
+
+    pub fn with_session_home(mut self, session_home: Option<PathBuf>) -> Self {
+        self.session_home = Some(session_home);
+        self
     }
 
     /// Pre-read AGENTS.md text. `None` keeps the local scan. `Some` never reads the local files.
@@ -83,13 +91,31 @@ impl AgentBuilder {
     pub fn build(self) -> Agent {
         let explicit_tools = self.tools.is_some();
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
-        if self.definition.agents_md {
+        tools.set_agents_md_remote_paths(self.remote_workspace);
+        let effective_agents_text = if self.definition.agents_md {
             if let Some((paths, git_root, chain)) = self.agent_paths.clone() {
                 tools.seed_agents_md(paths, git_root, chain, None);
-            } else if self.agents_text.is_none() {
-                seed_agents_md_tracker(&tools, &self.cwd);
+                self.agents_text
+            } else if self.agents_text.is_none() && !self.remote_workspace {
+                let home = self.session_home.clone().unwrap_or_else(dirs::home_dir);
+                let user_dir = tandrio_user_dir();
+                let formatted = collect_startup_agents_md_with_roots(
+                    &self.cwd,
+                    user_dir.as_deref(),
+                    home.as_deref(),
+                );
+                let (git_root, chain) = startup_dir_chain(&self.cwd);
+                let mut initial_paths = formatted.inlined_paths;
+                initial_paths.extend(formatted.overflow_paths);
+                let gitignore = git_root.as_deref().and_then(build_gitignore);
+                tools.seed_agents_md(initial_paths, git_root, chain, gitignore);
+                Some(formatted.rendered)
+            } else {
+                self.agents_text
             }
-        }
+        } else {
+            self.agents_text
+        };
         let is_git_repo = match &self.workspace_git_root {
             Some(root) => root.is_some(),
             None if self.remote_workspace => false,
@@ -127,7 +153,7 @@ impl AgentBuilder {
                 &self.definition,
                 now,
                 Some(caps),
-                self.agents_text.as_deref(),
+                effective_agents_text.as_deref(),
                 is_git_repo,
             )
         } else if explicit_tools {
@@ -140,7 +166,7 @@ impl AgentBuilder {
                 &hidden_bridge,
                 can_background_bash,
                 is_git_repo,
-                self.agents_text.as_deref(),
+                effective_agents_text.as_deref(),
             )
         } else {
             render_system_prompt_with_capabilities_and_agents_and_git(
@@ -148,7 +174,7 @@ impl AgentBuilder {
                 &self.definition,
                 now,
                 None,
-                self.agents_text.as_deref(),
+                effective_agents_text.as_deref(),
                 is_git_repo,
             )
         };
@@ -170,23 +196,4 @@ impl AgentBuilder {
             tools,
         }
     }
-}
-
-fn seed_agents_md_tracker(tools: &ToolBridge, cwd: &std::path::Path) {
-    let (git_root, chain) = startup_dir_chain(cwd);
-    let mut initial_paths = Vec::new();
-    if let Some(dir) = tandrio_user_dir() {
-        let path = dir.join(AGENTS_MD_FILENAME);
-        if path.is_file() {
-            initial_paths.push(path);
-        }
-    }
-    for dir in &chain {
-        let path = dir.join(AGENTS_MD_FILENAME);
-        if path.is_file() {
-            initial_paths.push(path);
-        }
-    }
-    let gitignore = git_root.as_deref().and_then(build_gitignore);
-    tools.seed_agents_md(initial_paths, git_root, chain, gitignore);
 }

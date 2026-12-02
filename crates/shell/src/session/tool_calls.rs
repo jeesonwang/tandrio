@@ -11,15 +11,15 @@ use tools::{
     format_agents_md_discovery_reminder, format_session_display_path,
     grant_for_registered_mode_with_home, history_summary_with_home, is_auto_allow, is_edit_tool,
     mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission::approval_scope,
-    permission_preview_for_checked_target, resolve_session_path, skill_header_summary,
-    skill_status_label, started_display_for_with_home, started_display_with_home,
-    truncate_head_tail, ApprovedAccessSet, EditOpKind, ExecutionOwner, FileOpLockReleaser,
-    FileReadEvidence, FileReadPathMode, FileReadState, LoadSkillTool, McpResultPreview,
-    PendingFileOpLock, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
-    ReadGuardPhase, ReadPathGuard, RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry,
-    ToolAccess, ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult,
-    WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
+    permission::approval_scope, permission_preview_for_checked_target, resolve_session_path,
+    skill_header_summary, skill_status_label, started_display_for_with_home,
+    started_display_with_home, truncate_head_tail, ApprovedAccessSet, BackendOperationContext,
+    EditOpKind, ExecutionOwner, FileIntent, FileOpLockReleaser, FileReadEvidence, FileReadPathMode,
+    FileReadState, LoadSkillTool, McpResultPreview, PendingFileOpLock, PermissionDecision,
+    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
+    RegisteredTool, SandboxRequirement, SessionPolicy, TaskRegistry, ToolAccess, ToolBridge,
+    ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard,
+    MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
 };
 
 use super::events::SessionSendError;
@@ -397,6 +397,14 @@ struct PreparedCall {
     invocation: PreparedInvocation,
 }
 
+#[derive(Clone, Debug)]
+enum DiscoveryTarget {
+    Local(std::path::PathBuf),
+    LogicalDir(std::path::PathBuf),
+    LogicalParent(std::path::PathBuf),
+    LogicalGrep(std::path::PathBuf),
+}
+
 struct ExecutedCall {
     evidence: Option<FileReadEvidence>,
     local_cache: Option<tools::LocalReadCache>,
@@ -408,7 +416,7 @@ struct ExecutedCall {
     preview: String,
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
-    discovery_targets: Vec<std::path::PathBuf>,
+    discovery_targets: Vec<DiscoveryTarget>,
     todo_list: Option<tools::TodoListSnapshot>,
     images: Vec<ImageRef>,
     control: Option<tools::ToolControl>,
@@ -3249,10 +3257,157 @@ async fn execute_prepared(
             .mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
-    if !logical_operation(&ctx, standalone) {
-        executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
+    if executed.ok && !matches!(executed.control, Some(tools::ToolControl::Rejected { .. })) {
+        if matches!(name.as_str(), "write_file" | "edit_file") {
+            mark_self_edit_dirty(&ctx, &prepared.accesses);
+        }
+        if ctx.agents_md_enabled {
+            let is_logical = logical_operation(&ctx, standalone);
+            executed.discovery_targets =
+                discovery_targets(&ctx, &name, &prepared.accesses, is_logical);
+        }
     }
     executed
+}
+
+fn mark_self_edit_dirty(ctx: &TurnCtx, accesses: &[ToolAccess]) {
+    for access in accesses {
+        let ToolAccess::Edit(path) = access else {
+            continue;
+        };
+        if super::reload::path_in_startup_agents_scope(ctx, path) {
+            ctx.agents_md_dirty_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            ctx.agents_md_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if super::reload::path_in_skills_scope(ctx, path) {
+            ctx.extensions.mark_skills_dirty();
+        }
+    }
+}
+
+struct InFlightLogicalDirsGuard<'a> {
+    bridge: &'a ToolBridge,
+    remaining: Vec<std::path::PathBuf>,
+}
+
+impl<'a> InFlightLogicalDirsGuard<'a> {
+    fn new(bridge: &'a ToolBridge, dirs: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            bridge,
+            remaining: dirs,
+        }
+    }
+
+    fn extend(&mut self, more: Vec<std::path::PathBuf>) {
+        for dir in more {
+            if !self.remaining.contains(&dir) {
+                self.remaining.push(dir);
+            }
+        }
+    }
+
+    fn take(&mut self, dir: &std::path::Path) {
+        self.remaining.retain(|d| d != dir);
+    }
+}
+
+impl Drop for InFlightLogicalDirsGuard<'_> {
+    fn drop(&mut self) {
+        if !self.remaining.is_empty() {
+            self.bridge.release_in_flight_logical_dirs(&self.remaining);
+        }
+    }
+}
+
+async fn resolve_logical_grep_start_dir(
+    discovery: &Arc<dyn tools::FileBackend>,
+    workspace: &protocol::WorkspaceIdentity,
+    target: &std::path::Path,
+    cancel: &CancellationToken,
+) -> std::path::PathBuf {
+    let norm = protocol::workspace::normalize_lexically(target);
+    let inside = workspace
+        .roots()
+        .iter()
+        .any(|root| norm.starts_with(protocol::workspace::normalize_lexically(root)));
+    if inside {
+        let op = BackendOperationContext {
+            owner: crate::discovery_backend::startup_owner(),
+            cancel: cancel.clone(),
+            phase: ReadGuardPhase::Preview,
+        };
+        if let Ok(Ok(identity)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            discovery.resolve(&norm, FileIntent::Read, &op),
+        )
+        .await
+        {
+            if identity.authority == discovery.authority()
+                && identity.logical_path == norm
+                && matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        discovery.list_dir(&identity, &op),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                )
+            {
+                return norm;
+            }
+        }
+    }
+    norm.parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or(norm)
+}
+
+async fn probe_logical_dirs(
+    ctx: &TurnCtx,
+    discovery: &Arc<dyn tools::FileBackend>,
+    workspace: &protocol::WorkspaceIdentity,
+    git_root: Option<&std::path::Path>,
+    probe_cancel: &CancellationToken,
+    dirs: Vec<std::path::PathBuf>,
+    discovered: &mut Vec<std::path::PathBuf>,
+) {
+    let mut guard = InFlightLogicalDirsGuard::new(&ctx.bridge, dirs.clone());
+    for dir in dirs {
+        if probe_cancel.is_cancelled() {
+            break;
+        }
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::discovery_backend::probe_allowed_agent_file(
+                Arc::clone(discovery),
+                Some(workspace),
+                git_root,
+                &dir,
+                probe_cancel,
+            ),
+        )
+        .await
+        .unwrap_or(crate::discovery_backend::RemoteAgentProbe::TransientErr);
+        match probe {
+            crate::discovery_backend::RemoteAgentProbe::Present(path) => {
+                guard.take(&dir);
+                if let Some(key) = ctx.bridge.commit_checked_logical_dir(&dir, Some(path)) {
+                    discovered.push(key);
+                }
+            }
+            crate::discovery_backend::RemoteAgentProbe::Missing
+            | crate::discovery_backend::RemoteAgentProbe::DisallowedOrRedirected => {
+                guard.take(&dir);
+                let _ = ctx.bridge.commit_checked_logical_dir(&dir, None);
+            }
+            crate::discovery_backend::RemoteAgentProbe::TransientErr => {
+                // Leave in `guard.remaining` so Drop releases `in_flight_dirs`
+                // WITHOUT marking `dir` in `checked_dirs`.
+            }
+        }
+    }
 }
 
 async fn persist_slots(
@@ -3262,15 +3417,109 @@ async fn persist_slots(
     force_cancel: bool,
     rejected: bool,
 ) -> ToolBatch {
-    let mut discovered = Vec::new();
+    let mut local_targets = Vec::new();
+    let mut logical_targets = Vec::new();
     for slot in &mut slots {
         if let Some(handle) = slot.handle.take() {
             let _ = handle.await;
         }
         if let Some(outcome) = &mut slot.outcome {
-            for target in &outcome.discovery_targets {
-                discovered.extend(ctx.bridge.discover_agents_md(target));
+            if ctx.agents_md_enabled
+                && outcome.ok
+                && !matches!(outcome.control, Some(tools::ToolControl::Rejected { .. }))
+            {
+                for target in &outcome.discovery_targets {
+                    match target {
+                        DiscoveryTarget::Local(path) => local_targets.push(path.clone()),
+                        other => logical_targets.push(other.clone()),
+                    }
+                }
             }
+        }
+    }
+    let mut discovered = Vec::new();
+    for target in &local_targets {
+        discovered.extend(ctx.bridge.discover_agents_md(target));
+    }
+    if ctx.agents_md_enabled && !logical_targets.is_empty() {
+        if let (Some(discovery), Some(workspace)) = (&ctx.discovery_files, &ctx.workspace) {
+            let probe_cancel = ctx.extensions.lifetime_token().child_token();
+            let git_root = ctx
+                .bridge
+                .agents_md_git_root()
+                .or_else(|| ctx.extensions.discovery_roots().git_root);
+            let mut start_dirs = Vec::new();
+            for target in &logical_targets {
+                let dir = match target {
+                    DiscoveryTarget::LogicalDir(path) => {
+                        protocol::workspace::normalize_lexically(path)
+                    }
+                    DiscoveryTarget::LogicalParent(path) => {
+                        let norm = protocol::workspace::normalize_lexically(path);
+                        norm.parent()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or(norm)
+                    }
+                    DiscoveryTarget::LogicalGrep(path) => {
+                        resolve_logical_grep_start_dir(discovery, workspace, path, &probe_cancel)
+                            .await
+                    }
+                    DiscoveryTarget::Local(_) => continue,
+                };
+                if !start_dirs.contains(&dir) {
+                    start_dirs.push(dir);
+                }
+            }
+
+            let mut initial_reserved = Vec::new();
+            for dir in &start_dirs {
+                for pending in ctx
+                    .bridge
+                    .pending_unchecked_logical_dirs(dir, workspace.roots())
+                {
+                    if !initial_reserved.contains(&pending) {
+                        initial_reserved.push(pending);
+                    }
+                }
+            }
+            if !initial_reserved.is_empty() {
+                probe_logical_dirs(
+                    ctx,
+                    discovery,
+                    workspace,
+                    git_root.as_deref(),
+                    &probe_cancel,
+                    initial_reserved,
+                    &mut discovered,
+                )
+                .await;
+            }
+            // Re-check once for dirs that were in-flight in a concurrent branch and released
+            // via transient error without entering `checked_dirs`.
+            let mut followup_reserved = Vec::new();
+            for dir in &start_dirs {
+                for pending in ctx
+                    .bridge
+                    .pending_unchecked_logical_dirs(dir, workspace.roots())
+                {
+                    if !followup_reserved.contains(&pending) {
+                        followup_reserved.push(pending);
+                    }
+                }
+            }
+            if !followup_reserved.is_empty() {
+                probe_logical_dirs(
+                    ctx,
+                    discovery,
+                    workspace,
+                    git_root.as_deref(),
+                    &probe_cancel,
+                    followup_reserved,
+                    &mut discovered,
+                )
+                .await;
+            }
+            let _ = &mut InFlightLogicalDirsGuard::extend;
         }
     }
     for slot in &slots {
@@ -3610,16 +3859,8 @@ async fn restore_agents_md_history(ctx: &TurnCtx) {
     }
     match ctx.chat.items().await {
         Ok(items) => {
-            let mut paths = Vec::new();
-            for item in &items {
-                let ConversationItem::SystemReminder(reminder) = item else {
-                    continue;
-                };
-                let Some(found) = parse_agents_md_discovery_reminder(&reminder.content) else {
-                    continue;
-                };
-                paths.extend(found);
-            }
+            let (_startup_set, paths) =
+                super::compact::collect_validated_agents_md_paths(ctx, &items, false).await;
             if paths.is_empty() {
                 ctx.bridge.mark_agents_md_history_restored();
             } else {
@@ -3634,12 +3875,35 @@ fn discovery_targets(
     ctx: &TurnCtx,
     name: &str,
     accesses: &[ToolAccess],
-) -> Vec<std::path::PathBuf> {
+    is_logical: bool,
+) -> Vec<DiscoveryTarget> {
     let mut paths = Vec::new();
+    let to_logical = |raw: &std::path::Path| {
+        if raw.is_absolute() {
+            protocol::workspace::normalize_lexically(raw)
+        } else {
+            protocol::workspace::normalize_lexically(&ctx.cwd.join(raw))
+        }
+    };
+    let push_path = |out: &mut Vec<DiscoveryTarget>, path: std::path::PathBuf| {
+        if is_logical {
+            let logical = to_logical(&path);
+            let target = match name {
+                "list_dir" | "bash" => DiscoveryTarget::LogicalDir(logical),
+                "grep" => DiscoveryTarget::LogicalGrep(logical),
+                _ => DiscoveryTarget::LogicalParent(logical),
+            };
+            out.push(target);
+        } else {
+            out.push(DiscoveryTarget::Local(path));
+        }
+    };
     for access in accesses {
         match access {
-            ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => paths.push(path.clone()),
-            ToolAccess::Read(None) => paths.push(ctx.cwd.clone()),
+            ToolAccess::Read(Some(path)) | ToolAccess::Edit(path) => {
+                push_path(&mut paths, path.clone())
+            }
+            ToolAccess::Read(None) => push_path(&mut paths, ctx.cwd.clone()),
             ToolAccess::Bash(_) | ToolAccess::Mcp { .. } => {}
         }
     }
@@ -3652,7 +3916,7 @@ fn discovery_targets(
             .map(|state| state.cwd.clone())
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| ctx.cwd.clone());
-        paths.push(shell_cwd);
+        push_path(&mut paths, shell_cwd);
     }
     paths
 }
@@ -5224,6 +5488,12 @@ pub(super) mod tests {
             live_root_policy: None,
             caller_taint: None,
             event_correlation: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         };
         (ctx, chat, rx)
     }

@@ -544,6 +544,7 @@ pub(crate) async fn handle_model_command(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     config_path: Option<&Path>,
     catalog: &mut ProviderCatalog,
     memory: &mut RouteMemory,
@@ -595,8 +596,8 @@ pub(crate) async fn handle_model_command(
         Some(id) => {
             let routes = memory.routes();
             apply_model_id(
-                handle, &id, queue, compact_rx, rewind_rx, skills_rx, catalog, &routes, memory,
-                status, view,
+                handle, &id, queue, compact_rx, rewind_rx, skills_rx, reload_rx, catalog, &routes,
+                memory, status, view,
             )
             .await;
         }
@@ -611,6 +612,7 @@ pub(crate) async fn apply_model_id(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     catalog: &ProviderCatalog,
     routes: &[shell::RouteSnapshot],
     memory: &RouteMemory,
@@ -636,7 +638,7 @@ pub(crate) async fn apply_model_id(
         }
     };
     let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
-    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() {
+    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() || reload_rx.is_some() {
         if same {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
         } else {
@@ -1342,11 +1344,34 @@ pub(crate) fn refresh_skills_overlay(
     }));
 }
 
+pub(crate) fn sync_skills_cache_and_view(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    skills_cache: &mut Vec<SkillInfo>,
+    fresh: Option<Vec<SkillInfo>>,
+    user_dir: Option<&Path>,
+    skill_home: Option<&Path>,
+) {
+    *skills_cache = fresh.unwrap_or_else(|| handle.skills_status());
+    view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
+    if view.overlay_open(OverlayKind::Skills) {
+        refresh_skills_overlay(
+            view,
+            skills_cache,
+            &handle.skills_diagnostics(),
+            user_dir,
+            skill_home,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_mcp_reconnect(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
     server: String,
@@ -1355,6 +1380,7 @@ pub(crate) fn start_mcp_reconnect(
     if session_busy(queue, compact_rx, rewind_rx)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
+        || reload_rx.is_some()
     {
         notify_user(view, overlay_open, "busy", SystemKind::Error);
         return;
@@ -1410,11 +1436,40 @@ pub(crate) fn finish_skills_reload(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_resources_reload(
+    handle: &SessionHandle,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    mcp_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    skill_toggle_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
+    view: &mut dyn SessionView,
+) {
+    if session_busy(queue, compact_rx, rewind_rx)
+        || handle.extension_snapshot().in_flight.is_some()
+        || mcp_rx.is_some()
+        || skills_rx.is_some()
+        || skill_toggle_rx.is_some()
+        || reload_rx.is_some()
+    {
+        view.system("busy", SystemKind::Error);
+        return;
+    }
+    let submitted = handle.submit_reload_resources();
+    *reload_rx = Some(submitted.completion);
+    view.system("reloading resources", SystemKind::Info);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_skills_reload(
     handle: &SessionHandle,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
 ) {
@@ -1422,6 +1477,7 @@ pub(crate) fn start_skills_reload(
     if session_busy(queue, compact_rx, rewind_rx)
         || handle.extension_snapshot().in_flight.is_some()
         || skills_rx.is_some()
+        || reload_rx.is_some()
     {
         notify_user(view, overlay_open, "busy", SystemKind::Error);
         return;
@@ -1484,6 +1540,7 @@ pub(crate) struct SkillToggleContext<'a> {
     pub compact_rx: &'a Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: &'a Option<oneshot::Receiver<RewindReport>>,
     pub skills_rx: &'a Option<oneshot::Receiver<Result<(), String>>>,
+    pub reload_rx: &'a Option<oneshot::Receiver<Result<String, String>>>,
     pub skill_toggle_rx: &'a mut Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: &'a mut [SkillInfo],
     pub config_path: Option<&'a Path>,
@@ -1502,6 +1559,7 @@ pub(crate) fn toggle_skill_enabled(
         compact_rx,
         rewind_rx,
         skills_rx,
+        reload_rx,
         skill_toggle_rx,
         skills_cache,
         config_path,
@@ -1511,6 +1569,7 @@ pub(crate) fn toggle_skill_enabled(
     let overlay_open = view.overlay_open(OverlayKind::Skills);
     if session_busy(queue, compact_rx, rewind_rx)
         || skills_rx.is_some()
+        || reload_rx.is_some()
         || skill_toggle_rx.is_some()
     {
         notify_user(view, overlay_open, "busy", SystemKind::Error);

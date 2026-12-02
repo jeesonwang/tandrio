@@ -22,6 +22,7 @@ pub enum SlashCommand {
     McpReconnect(String),
     SkillsList,
     SkillsReload,
+    Reload,
     SkillInvoke {
         name: String,
         args: String,
@@ -102,6 +103,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
             "/fork" => parse_fork_command(line),
             "/mcps" | "/mcp" => parse_mcp_command(parts),
             "/skills" => parse_skills_command(line, parts),
+            "/reload" if parts.next().is_none() => SlashCommand::Reload,
+            "/reload" => SlashCommand::InvalidUsage {
+                command: "/reload",
+                usage: "/reload",
+            },
             "/copy" => match (parts.next(), parts.next()) {
                 (None, _) => SlashCommand::Copy,
                 (Some("last"), None) => SlashCommand::Copy,
@@ -191,6 +197,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "mcp",
     "mcps",
     "skills",
+    "reload",
     "agents",
     "skill",
     "copy",
@@ -414,6 +421,11 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         "List, reload, or invoke a skill",
         Some("[reload | <name> [args]]"),
     ),
+    (
+        "reload",
+        "Reload AGENTS.md, skills, and subagent roles",
+        None,
+    ),
     ("copy", "Show the latest assistant text", Some("[last]")),
     ("status", "Show session status", None),
     (
@@ -541,6 +553,7 @@ mod tests {
                 "mcp",
                 "mcps",
                 "skills",
+                "reload",
                 "agents",
                 "skill",
                 "copy",

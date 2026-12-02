@@ -29,12 +29,14 @@ pub use session::{
     SessionEventSender, SessionHandle, SessionOperation, SessionTaskCoordinator, SessionTaskRecord,
     SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason, StopCause,
     SubagentAcceptSendHold, SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation,
-    SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx, TurnKey, TurnOutcome,
-    TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
+    SubmittedResourcesReload, SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx,
+    TurnKey, TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
     CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
-pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
+pub use skills::{
+    DiscoverySource, SkillDiagnostic, SkillInfo, SkillSourceEntry, SkillSourceError, SkillsConfig,
+};
 pub use subagents::{
     child_control_for, default_child_role, definition_fingerprint, root_control, AgentControlSlot,
     AgentControlView, AgentInboxDrainerSlot, AgentRecord, AgentTreeManager, AgentTreeManagerConfig,

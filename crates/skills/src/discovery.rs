@@ -347,6 +347,16 @@ fn collect_scan_roots(
     Ok(out)
 }
 
+pub fn discovery_root_paths(
+    roots: &DiscoveryRoots,
+    config: &SkillsConfig,
+    remote: bool,
+) -> Vec<PathBuf> {
+    collect_scan_roots(roots, config, remote)
+        .map(|items| items.into_iter().map(|r| r.path).collect())
+        .unwrap_or_default()
+}
+
 fn push_root(out: &mut Vec<ScanRoot>, roots: &DiscoveryRoots, path: PathBuf, priority: &mut u32) {
     let model_source = format_skill_model_dir(&path, roots);
     out.push(ScanRoot {

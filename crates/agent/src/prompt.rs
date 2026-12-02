@@ -7,7 +7,7 @@ use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
 use tools::{
     format_startup_agents_md, git_root, resolve_posix_shell, startup_dir_chain, BackendShell,
-    AGENTS_MD_FILENAME, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    FormattedStartupAgentsMd, AGENTS_MD_FILENAME, DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
 };
 
 use crate::config::{AgentDefinition, InteractionMode, PromptAudience, PromptMode};
@@ -34,6 +34,15 @@ pub fn collect_agents_md(cwd: &Path) -> String {
 }
 
 pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> String {
+    let session_home = dirs::home_dir();
+    collect_startup_agents_md_with_roots(cwd, user_dir, session_home.as_deref()).rendered
+}
+
+pub fn collect_startup_agents_md_with_roots(
+    cwd: &Path,
+    user_dir: Option<&Path>,
+    session_home: Option<&Path>,
+) -> FormattedStartupAgentsMd {
     let mut entries = Vec::new();
     if let Some(dir) = user_dir {
         push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
@@ -42,12 +51,11 @@ pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> S
     for dir in dirs {
         push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
     }
-    let session_home = dirs::home_dir();
     format_startup_agents_md(
         cwd,
-        session_home.as_deref(),
+        session_home,
         &entries,
-        STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+        DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
     )
 }
 
@@ -55,6 +63,53 @@ fn push_agents_entry(entries: &mut Vec<(PathBuf, String)>, path: PathBuf) {
     if let Ok(content) = fs::read_to_string(&path) {
         entries.push((path, content));
     }
+}
+
+pub fn try_collect_startup_agents_md_with_roots(
+    cwd: &Path,
+    user_dir: Option<&Path>,
+    session_home: Option<&Path>,
+) -> Result<
+    (
+        tools::FormattedStartupAgentsMd,
+        Option<PathBuf>,
+        Vec<PathBuf>,
+    ),
+    String,
+> {
+    let mut entries = Vec::new();
+    let mut try_push = |path: PathBuf| -> Result<(), String> {
+        match fs::metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(format!("failed to read {}: {err}", path.display()));
+            }
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                entries.push((path, content));
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+        }
+    };
+    if let Some(dir) = user_dir {
+        try_push(dir.join(AGENTS_MD_FILENAME))?;
+    }
+    let (git_root, dirs) = startup_dir_chain(cwd);
+    for dir in &dirs {
+        try_push(dir.join(AGENTS_MD_FILENAME))?;
+    }
+    let formatted = format_startup_agents_md(
+        cwd,
+        session_home,
+        &entries,
+        DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
+    );
+    Ok((formatted, git_root, dirs))
 }
 
 pub const SKILL_CATALOG_BEGIN: &str = "<skill_catalog>";
@@ -710,7 +765,7 @@ pub(crate) fn render_system_prompt_with_capabilities_and_agents(
     )
 }
 
-pub(crate) fn render_system_prompt_with_capabilities_and_agents_and_git(
+pub fn render_system_prompt_with_capabilities_and_agents_and_git(
     cwd: &Path,
     definition: &AgentDefinition,
     now: NaiveDate,
@@ -805,12 +860,12 @@ pub fn render_fork_boundary_message(
 
     format!(
         "<fork_context agent_path=\"{}\" session_id=\"{}\" role=\"{}\">\n\
-         以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容。\n\n\
-         - 当前子代理路径：{}\n\
-         - 会话 ID：{}\n\
-         - 角色：{}\n\
-         - 初始任务：{}\n\n\
-         注意：继承的工具调用只是历史记录，活的工具会话和进程句柄不继承；未返回结果的调用在父会话继续跑，`interrupted` 只表示继承到此为止，不代表父会话的工具失败了。\n\
+         Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session.\n\n\
+         - Child agent path: {}\n\
+         - Session ID: {}\n\
+         - Role: {}\n\
+         - Initial task: {}\n\n\
+         Note: Inherited tool calls are read-only historical context; live tool sessions and process handles are not inherited. Any inherited tool call whose result appears as \"interrupted\" may still be running in the parent session — \"interrupted\" only marks the fork cutoff, not a failure in the parent.\n\
          </fork_context>",
         xml_attr(agent_path),
         xml_attr(session_id),

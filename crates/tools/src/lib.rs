@@ -36,8 +36,13 @@ pub use terminal_presentation::{
 pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
     build_gitignore, escape_agents_md_body, format_agents_md_discovery_reminder,
-    format_startup_agents_md, git_root, parse_agents_md_discovery_reminder, startup_dir_chain,
-    AgentsMdTracker, AGENTS_MD_FILENAME, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+    format_startup_agents_md, git_root, is_ignored, parse_agents_md_compaction_manifest,
+    parse_agents_md_discovery_reminder, parse_agents_md_reminder_paths, startup_dir_chain,
+    unescape_xml_attr, AgentsMdTracker, FormattedStartupAgentsMd, ParsedAgentsMdReminder,
+    AGENTS_MD_DISCOVERY_PREFIX, AGENTS_MD_FILENAME, AGENTS_MD_MANIFEST_BEGIN,
+    AGENTS_MD_MANIFEST_END, DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
+    MAX_COMPACTION_AGENTS_MD_INLINE_BYTES, MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES,
+    MAX_COMPACTION_AGENTS_MD_PATHS, STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
@@ -70,8 +75,8 @@ pub use deferred::{
     cap_external_inline_description, deferred_declaration_fingerprint, escape_json_tag_chars,
     floor_char_boundary, parse_executed_tool_metadata, render_deferred_tools_reminder,
     resolve_persisted_tool_call, resolve_registered_tool_name, strip_matching_quotes,
-    truncate_deferred_summary, DeferredToolSummary, ExecutedToolMetadata, ExecutedToolOrigin,
-    ReviewedDeclarations, ToolNameResolution, ToolsConfig, ToolsLoadMode,
+    strip_mcp_prefix, truncate_deferred_summary, DeferredToolSummary, ExecutedToolMetadata,
+    ExecutedToolOrigin, ReviewedDeclarations, ToolNameResolution, ToolsConfig, ToolsLoadMode,
     EXECUTED_TOOL_METADATA_KEY, EXECUTED_TOOL_METADATA_VERSION, MAX_DEFERRED_CATALOG_BYTES,
     MAX_DEFERRED_TOOL_DESC_BYTES, TOOL_DOCS_PER_TOOL_CAP_BYTES, TOOL_DOCS_TOTAL_BUDGET_BYTES,
     TOOL_EXTERNAL_DESC_CAP_BYTES,

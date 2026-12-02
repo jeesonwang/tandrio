@@ -122,6 +122,7 @@ struct RecordingView<V: SessionView = NullView> {
     queue: Arc<Mutex<PromptQueueView>>,
     users: Arc<Mutex<Vec<String>>>,
     skill_echoes: Arc<Mutex<Vec<(String, String, String)>>>,
+    skill_slash_entries: Arc<Mutex<Vec<String>>>,
     hosted: bool,
     cancelling: Arc<AtomicUsize>,
     cancelling_cleared: Arc<AtomicUsize>,
@@ -162,6 +163,7 @@ impl<V: SessionView> RecordingView<V> {
             queue: Arc::new(Mutex::new(PromptQueueView::default())),
             users: Arc::new(Mutex::new(Vec::new())),
             skill_echoes: Arc::new(Mutex::new(Vec::new())),
+            skill_slash_entries: Arc::new(Mutex::new(Vec::new())),
             hosted: false,
             cancelling: Arc::new(AtomicUsize::new(0)),
             cancelling_cleared: Arc::new(AtomicUsize::new(0)),
@@ -331,6 +333,13 @@ impl<V: SessionView> SessionView for RecordingView<V> {
         self.inner.toast(text, _duration, kind);
     }
     fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        *self
+            .skill_slash_entries
+            .lock()
+            .expect("skill_slash_entries") = entries
+            .iter()
+            .map(|e| e.command.trim_start_matches('/').to_string())
+            .collect();
         self.inner.set_skill_slash_entries(entries);
     }
     fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
@@ -520,6 +529,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         skills_rx: None,
         skill_toggle_rx: None,
         skills_cache: Vec::new(),
+        reload_rx: None,
         delete_rx: None,
         pending_delete: false,
         pending_rewind: None,
@@ -718,6 +728,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::Rewind { respond_to, .. } => {
                     let _ = respond_to.send(RewindReport::default());
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -754,6 +767,8 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -902,6 +917,9 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -938,6 +956,8 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -4809,6 +4829,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -4845,6 +4868,8 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -5184,6 +5209,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -5220,6 +5248,8 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -6047,6 +6077,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -6083,6 +6116,8 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -6211,6 +6246,9 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -6247,6 +6285,8 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -6372,6 +6412,9 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -6408,6 +6451,8 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -6521,6 +6566,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Err(message.into()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -6557,6 +6605,8 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -6674,6 +6724,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -6710,6 +6763,8 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -7135,6 +7190,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -7171,6 +7229,8 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -7379,6 +7439,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. } => {
@@ -7418,6 +7481,8 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -7834,6 +7899,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ReloadResources { respond_to, .. } => {
+                    let _ = respond_to.send(Err("busy".into()));
+                }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
@@ -7870,6 +7938,8 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. }
+                | SessionCommand::ReloadResourcesCompleted { .. }
+                | SessionCommand::SkillsDirtyRefreshCompleted { .. }
                 | SessionCommand::PersistAcceptedBackgroundWakeTaint { .. } => {}
                 SessionCommand::InsertLocal {
                     client_submission,
@@ -8962,6 +9032,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
     let mut skills_rx = None;
     let mut skill_toggle_rx = None;
     let mut skills_cache = Vec::new();
+    let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
@@ -8983,6 +9054,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
             &mut skills_rx,
             &mut skill_toggle_rx,
             &mut skills_cache,
+            &mut reload_rx,
             &mut delete_rx,
             &mut pending_line,
             &mut pending_rewind,
@@ -9753,6 +9825,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     let mut skills_rx = None;
     let mut skill_toggle_rx = None;
     let mut skills_cache = Vec::new();
+    let mut reload_rx = None;
     let mut delete_rx = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
@@ -9773,6 +9846,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         &mut skills_rx,
         &mut skill_toggle_rx,
         &mut skills_cache,
+        &mut reload_rx,
         &mut delete_rx,
         &mut pending_line,
         &mut pending_rewind,
@@ -11674,4 +11748,331 @@ async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_sett
         !view.turn_status.animation_active(),
         "cancelling spinner must be cleared once PromptQueueState goes idle"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_direct_slash_invocation(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+
+    // Part A: Before idle refresh finishes, /<new-skill> and /skills <new-skill> both work via preview_fresh_skills.
+    let (sampler_a, probe_a) = scripted_handle(vec![
+        completed_text("pre-idle-1 ok"),
+        completed_text("pre-idle-2 ok"),
+    ]);
+    let handle_a = AgentHost::new_session(
+        ws.clone(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("storage-a"),
+            })
+            .with_skill_roots(Some(root.join("u-a")), None, Some(root.join("c-a")))
+            .with_sampler_override(sampler_a),
+    )
+    .await
+    .unwrap();
+    let mut rt = runtime_with_handle(handle_a);
+    let mut view_a = RecordingView::new();
+    let mut events_a = rt.handle.subscribe().unwrap();
+
+    let s1 = ws.join(".tandrio/skills/pre-idle/SKILL.md");
+    std::fs::create_dir_all(s1.parent().unwrap()).unwrap();
+    std::fs::write(
+        &s1,
+        "---\nname: pre-idle\ndescription: pre idle\n---\nPRE-IDLE-1\n",
+    )
+    .unwrap();
+    let s2 = ws.join(".tandrio/skills/pre-idle-two/SKILL.md");
+    std::fs::create_dir_all(s2.parent().unwrap()).unwrap();
+    std::fs::write(
+        &s2,
+        "---\nname: pre-idle-two\ndescription: pre idle 2\n---\nPRE-IDLE-2\n",
+    )
+    .unwrap();
+    rt.handle.extensions().mark_skills_dirty();
+    assert!(rt.skills_cache.is_empty());
+
+    assert!(rt
+        .handle_line_with_route("/pre-idle".into(), &mut view_a, false)
+        .await
+        .is_none());
+    assert!(rt
+        .handle_line_with_route("/skills pre-idle-two".into(), &mut view_a, false)
+        .await
+        .is_none());
+
+    let systems_a = view_a.systems.lock().unwrap().clone();
+    assert!(
+        !systems_a.iter().any(|s| s.contains("unknown command")),
+        "preflight must avoid unknown command on fresh dirty skills: {systems_a:?}"
+    );
+    assert!(view_a
+        .skill_slash_entries
+        .lock()
+        .unwrap()
+        .contains(&"pre-idle-two".to_string()));
+    assert!(rt.queue.has_unconfirmed());
+    timeout(Duration::from_secs(5), async {
+        let mut seen = 0usize;
+        while seen < 2 {
+            if matches!(
+                events_a.recv().await.expect("events"),
+                SessionEvent::TurnEnded { .. }
+            ) {
+                seen += 1;
+            }
+        }
+    })
+    .await
+    .expect("part A turns finish");
+    {
+        let reqs = probe_a.requests.lock().unwrap();
+        assert!(reqs[0].items.iter().any(|i| matches!(
+            i,
+            ConversationItem::User(u) if u.content.contains("PRE-IDLE-1")
+        )));
+        assert!(reqs[1].items.iter().any(|i| matches!(
+            i,
+            ConversationItem::User(u) if u.content.contains("PRE-IDLE-2")
+        )));
+    }
+    let _ = rt.handle.shutdown().await;
+
+    // Part B: event_loop receives CommandsChanged after Turn 1 writes SKILL.md and invokes /live-skill cleanly.
+    let ws_b = root.join("ws-b");
+    std::fs::create_dir_all(ws_b.join(".git")).unwrap();
+    let live_skill = ws_b.join(".tandrio/skills/live-skill/SKILL.md");
+    let (sampler_b, probe_b) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "w1",
+                "write_file",
+                &format!(
+                    r#"{{"path":"{}","content":"---\nname: live-skill\ndescription: live\n---\nLIVE-BODY\n"}}"#,
+                    live_skill.display()
+                ),
+            )],
+        ),
+        completed_text("turn1 wrote skill"),
+        completed_text("live skill turn finished"),
+    ]);
+    let handle_b = AgentHost::new_session(
+        ws_b,
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("storage-b"),
+            })
+            .with_skill_roots(Some(root.join("u-b")), None, Some(root.join("c-b")))
+            .with_sampler_override(sampler_b),
+    )
+    .await
+    .unwrap();
+    let events_b = handle_b.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view_b = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    let systems_b = view_b.systems.clone();
+    let slash_entries_b = view_b.skill_slash_entries.clone();
+    let turn_ended_b = view_b.turn_ended.clone();
+    let factory: SessionFactory = Arc::new(|_| Box::pin(async { std::future::pending().await }));
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle_b,
+            events_b,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view_b,
+        )
+        .await
+    });
+
+    input_tx
+        .send(InputEvent::Line("create live skill".into()))
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !slash_entries_b
+            .lock()
+            .unwrap()
+            .contains(&"live-skill".to_string())
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("CommandsChanged must refresh skill_slash_entries in TUI");
+
+    input_tx
+        .send(InputEvent::Line("/live-skill run".into()))
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while turn_ended_b.load(Ordering::SeqCst) < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Turn 2 /live-skill finish");
+
+    assert!(
+        !systems_b
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("unknown command")),
+        "live-skill must be recognized without unknown command"
+    );
+    assert!(probe_b
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content.contains("LIVE-BODY"))));
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("ui exit")
+        .unwrap();
+    assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permission_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    let skill_path = ws.join(".tandrio/skills/perm-skill/SKILL.md");
+
+    let (permission, mut asks_rx) = InteractivePermission::pair();
+    let perm_handle: Arc<dyn PermissionHandle> = permission.clone();
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "w1",
+                "write_file",
+                &format!(
+                    r#"{{"path":"{}","content":"---\nname: perm-skill\ndescription: perm\n---\nPERM-QUEUED-BODY\n"}}"#,
+                    skill_path.display()
+                ),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call("b1", "bash", r#"{"command":"echo gated"}"#)],
+        ),
+        completed_text("turn1 after perm"),
+        completed_text("turn2 perm-skill done"),
+    ]);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        perm_handle,
+        None,
+        test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("storage"),
+            })
+            .with_skill_roots(Some(root.join("u-p")), None, Some(root.join("c-p")))
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let mut events = handle.subscribe().unwrap();
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+
+    // Start Turn 1: writes SKILL.md (approve ask1), then blocks on bash ask2.
+    assert!(rt
+        .handle_line_with_route("start turn1".into(), &mut view, false)
+        .await
+        .is_none());
+    let ask1 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("ask1 timeout")
+        .unwrap();
+    assert!(ask1.reply.send(PermissionDecision::Allow).is_ok());
+
+    let ask2 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("ask2 timeout")
+        .unwrap();
+    assert_eq!(ask2.name, "bash");
+    assert!(rt.handle.skills_dirty());
+
+    // While Turn 1 is actively blocked waiting on permission ask2, submit /perm-skill!
+    // preview_fresh_skills reads ExtensionOps directly without touching actor mailbox -> ZERO deadlock!
+    timeout(
+        Duration::from_secs(2),
+        rt.handle_line_with_route("/perm-skill".into(), &mut view, false),
+    )
+    .await
+    .expect("preflight must not deadlock active permission prompt");
+    assert!(
+        !view
+            .systems
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("unknown command")),
+        "systems={:?}",
+        view.systems.lock().unwrap()
+    );
+    assert!(view
+        .skill_slash_entries
+        .lock()
+        .unwrap()
+        .contains(&"perm-skill".to_string()));
+
+    // Release ask2 (and bypass remaining prompts if any) so Turn 1 finishes and queued Turn 2 runs.
+    rt.permission.set_bypass(true);
+    assert!(ask2.reply.send(PermissionDecision::Allow).is_ok());
+
+    timeout(Duration::from_secs(10), async {
+        let mut ended = 0usize;
+        while ended < 2 {
+            if matches!(
+                events.recv().await.expect("events"),
+                SessionEvent::TurnEnded { .. }
+            ) {
+                ended += 1;
+            }
+        }
+    })
+    .await
+    .expect("both Turn 1 and queued Turn 2 finish");
+
+    assert!(probe
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .any(|i| matches!(i, ConversationItem::User(u) if u.content.contains("PERM-QUEUED-BODY"))));
+    let _ = rt.handle.shutdown().await;
 }

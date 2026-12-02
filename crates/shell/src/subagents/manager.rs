@@ -408,7 +408,7 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
 
 #[derive(Clone, Debug)]
 pub struct AgentTreeManagerConfig {
-    pub role_catalog: RoleCatalog,
+    pub role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
     pub default_thinking_level: ThinkingLevel,
     pub max_resident_subagents: usize,
     pub wait_bounds: WaitBounds,
@@ -418,7 +418,7 @@ pub struct AgentTreeManagerConfig {
 impl Default for AgentTreeManagerConfig {
     fn default() -> Self {
         Self {
-            role_catalog: RoleCatalog::builtin(),
+            role_catalog: Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
             default_thinking_level: ThinkingLevel::Medium,
             max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
             wait_bounds: WaitBounds::default(),
@@ -458,7 +458,7 @@ struct SharedTree {
     store: SubagentStore,
     factory: ChildSessionFactory,
     config_resolver: Arc<dyn ChildConfigResolver>,
-    role_catalog: RoleCatalog,
+    role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
     default_thinking_level: ThinkingLevel,
     wait_bounds: WaitBounds,
     origins: SubagentOrigins,
@@ -2879,7 +2879,13 @@ impl AgentTreeManager {
             OpAdmission::Owner(guard) => guard,
         };
 
-        let role = match fork::resolve_role(&self.shared.role_catalog, agent_type) {
+        let role_catalog_snapshot = self
+            .shared
+            .role_catalog
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let role = match fork::resolve_role(&role_catalog_snapshot, agent_type) {
             Ok(role) => role,
             Err(err) => {
                 op_guard.rollback(err.clone());
@@ -3117,7 +3123,7 @@ impl AgentTreeManager {
             fork_turns,
             model: model.map(ToString::to_string),
             reasoning_effort: reasoning_effort.map(ToString::to_string),
-            role_catalog: self.shared.role_catalog.clone(),
+            role_catalog: role_catalog_snapshot,
             default_thinking_level: self.shared.default_thinking_level,
             live_root_policy,
             caller_taint: None,
@@ -4542,7 +4548,12 @@ impl AgentTreeManager {
             parent_session_id,
             session_id: target_sid.to_string(),
             agent_path: canonical_path,
-            role_catalog: self.shared.role_catalog.clone(),
+            role_catalog: self
+                .shared
+                .role_catalog
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             live_root_policy,
             caller_taint: Some(Arc::clone(&caller_taint)),
             inbox_drainer: Some(node_drainer),

@@ -72,6 +72,12 @@ pub struct RoleCatalog {
 }
 
 impl RoleCatalog {
+    pub const BUILTIN_ROLE_NAMES: &[&str] = &["default", "explorer", "worker"];
+
+    pub fn is_builtin_role(name: &str) -> bool {
+        Self::BUILTIN_ROLE_NAMES.contains(&name)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -168,6 +174,25 @@ impl RoleCatalog {
         }
         if self.roles.contains_key(&role.name) {
             return Err(format!("role '{}' is already registered", role.name));
+        }
+        self.roles.insert(role.name.clone(), role);
+        Ok(())
+    }
+
+    /// Insert or replace a custom role while rejecting overrides of built-in roles.
+    pub fn upsert_custom(&mut self, role: AgentRole) -> Result<(), String> {
+        let trimmed = role.name.trim();
+        if trimmed.is_empty() {
+            return Err("role name must not be empty".to_string());
+        }
+        if trimmed != role.name {
+            return Err(format!(
+                "role name '{}' must not have leading or trailing whitespace",
+                role.name
+            ));
+        }
+        if Self::is_builtin_role(&role.name) {
+            return Err(format!("cannot override built-in role '{}'", role.name));
         }
         self.roles.insert(role.name.clone(), role);
         Ok(())

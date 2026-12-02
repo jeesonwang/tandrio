@@ -155,6 +155,30 @@ pub fn uses_explicit_discovery(files: &dyn FileBackend) -> bool {
     authority != "native" && authority != "local"
 }
 
+/// Strip host-side optional discovery roots (`user_dir`, `home`, `config_dir`) that fall
+/// outside `workspace.roots()` when discovering custom roles over a remote workspace backend.
+pub(crate) fn filter_remote_role_roots(
+    mut roots: DiscoveryRoots,
+    workspace: &WorkspaceIdentity,
+) -> DiscoveryRoots {
+    if matches!(workspace.namespace(), "native" | "local") {
+        return roots;
+    }
+    let normalized_roots: Vec<PathBuf> = workspace
+        .roots()
+        .iter()
+        .map(|root| protocol::workspace::normalize_lexically(root))
+        .collect();
+    let in_workspace = |path: &PathBuf| {
+        let norm = protocol::workspace::normalize_lexically(path);
+        normalized_roots.iter().any(|root| norm.starts_with(root))
+    };
+    roots.user_dir = roots.user_dir.filter(in_workspace);
+    roots.home = roots.home.filter(in_workspace);
+    roots.config_dir = roots.config_dir.filter(in_workspace);
+    roots
+}
+
 pub async fn discover_authorized(
     files: Arc<dyn FileBackend>,
     roots: &DiscoveryRoots,
@@ -213,6 +237,32 @@ pub async fn workspace_git_root(
     }
 }
 
+pub const MAX_REMOTE_AGENTS_MD_FILE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteStartupAgentsMd {
+    pub rendered: String,
+    pub inlined_paths: Vec<PathBuf>,
+    pub overflow_paths: Vec<PathBuf>,
+    pub allowed_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAgentProbe {
+    Present(PathBuf),
+    Missing,
+    DisallowedOrRedirected,
+    TransientErr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAgentContent {
+    Present { path: PathBuf, text: String },
+    Missing,
+    DisallowedOrRedirected,
+    TransientErr(String),
+}
+
 /// Read AGENTS.md through the discovery authority. Does not stat the local disk.
 ///
 /// Eligible files are inside workspace roots or an already authorized user dir.
@@ -223,7 +273,30 @@ pub async fn read_agents_markdown(
     workspace: &WorkspaceIdentity,
     roots: &DiscoveryRoots,
     cancel: CancellationToken,
-) -> (String, Vec<PathBuf>, Vec<PathBuf>) {
+) -> RemoteStartupAgentsMd {
+    collect_agents_markdown_inner(files, workspace, roots, cancel, false)
+        .await
+        .unwrap_or_default()
+}
+
+/// Strictly read startup AGENTS.md through the discovery authority; transient backend
+/// errors or cancellations return `Err` instead of publishing an incomplete snapshot.
+pub async fn try_read_agents_markdown(
+    files: Arc<dyn FileBackend>,
+    workspace: &WorkspaceIdentity,
+    roots: &DiscoveryRoots,
+    cancel: CancellationToken,
+) -> Result<RemoteStartupAgentsMd, String> {
+    collect_agents_markdown_inner(files, workspace, roots, cancel, true).await
+}
+
+async fn collect_agents_markdown_inner(
+    files: Arc<dyn FileBackend>,
+    workspace: &WorkspaceIdentity,
+    roots: &DiscoveryRoots,
+    cancel: CancellationToken,
+    strict: bool,
+) -> Result<RemoteStartupAgentsMd, String> {
     let allowed = allowed_agent_dirs(workspace, roots);
     let op = BackendOperationContext {
         owner: startup_owner(),
@@ -231,33 +304,106 @@ pub async fn read_agents_markdown(
         phase: ReadGuardPhase::Preview,
     };
     let mut entries = Vec::new();
-    let mut paths = Vec::new();
     for dir in &allowed {
         let requested = dir.join(AGENTS_MD_FILENAME);
         if !agent_file_allowed(&requested, &allowed) {
             continue;
         }
-        let found =
-            read_allowed_agent_file(Arc::clone(&files), &cancel, &op, requested, allowed.clone())
-                .await;
-        if let Some((path, text)) = found {
-            if !agent_file_allowed(&path, &allowed) {
-                continue;
+        match probe_and_read_allowed_agent_file(
+            Arc::clone(&files),
+            &cancel,
+            &op,
+            requested,
+            &allowed,
+        )
+        .await
+        {
+            RemoteAgentContent::Present { path, mut text } => {
+                if text.len() > MAX_REMOTE_AGENTS_MD_FILE_BYTES {
+                    let cut = tools::floor_char_boundary(&text, MAX_REMOTE_AGENTS_MD_FILE_BYTES);
+                    text.truncate(cut);
+                }
+                entries.push((path, text));
             }
-            entries.push((path.clone(), text));
-            paths.push(path);
+            RemoteAgentContent::Missing | RemoteAgentContent::DisallowedOrRedirected => {}
+            RemoteAgentContent::TransientErr(err) => {
+                if strict {
+                    return Err(err);
+                }
+            }
         }
     }
     let formatted = tools::format_startup_agents_md(
         &roots.cwd,
         roots.home.as_deref(),
         &entries,
-        tools::STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
+        tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
     );
-    (formatted, paths, allowed)
+    Ok(RemoteStartupAgentsMd {
+        rendered: formatted.rendered,
+        inlined_paths: formatted.inlined_paths,
+        overflow_paths: formatted.overflow_paths,
+        allowed_dirs: allowed,
+    })
 }
 
-fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots) -> Vec<PathBuf> {
+pub async fn probe_allowed_agent_file(
+    files: Arc<dyn FileBackend>,
+    workspace: Option<&WorkspaceIdentity>,
+    git_root: Option<&std::path::Path>,
+    dir: &std::path::Path,
+    cancel: &CancellationToken,
+) -> RemoteAgentProbe {
+    let Some(workspace) = workspace else {
+        return RemoteAgentProbe::DisallowedOrRedirected;
+    };
+    let dir_norm = protocol::workspace::normalize_lexically(dir);
+    let mut allowed: Vec<PathBuf> = workspace
+        .roots()
+        .iter()
+        .map(|root| protocol::workspace::normalize_lexically(root))
+        .collect();
+    if let Some(root) = git_root {
+        let root_norm = protocol::workspace::normalize_lexically(root);
+        if !allowed.iter().any(|base| root_norm.starts_with(base)) {
+            return RemoteAgentProbe::DisallowedOrRedirected;
+        }
+        if !dir_norm.starts_with(&root_norm) {
+            return RemoteAgentProbe::DisallowedOrRedirected;
+        }
+        allowed = vec![root_norm];
+    } else if !allowed.iter().any(|base| dir_norm.starts_with(base)) {
+        return RemoteAgentProbe::DisallowedOrRedirected;
+    }
+    let requested = dir_norm.join(AGENTS_MD_FILENAME);
+    let op = BackendOperationContext {
+        owner: startup_owner(),
+        cancel: cancel.clone(),
+        phase: ReadGuardPhase::Preview,
+    };
+    match probe_and_read_allowed_agent_file(files, cancel, &op, requested, &allowed).await {
+        RemoteAgentContent::Present { path, .. } => RemoteAgentProbe::Present(path),
+        RemoteAgentContent::Missing => RemoteAgentProbe::Missing,
+        RemoteAgentContent::DisallowedOrRedirected => RemoteAgentProbe::DisallowedOrRedirected,
+        RemoteAgentContent::TransientErr(_) => RemoteAgentProbe::TransientErr,
+    }
+}
+
+pub async fn read_remote_agent_file(
+    files: Arc<dyn FileBackend>,
+    allowed: &[PathBuf],
+    requested: PathBuf,
+    cancel: &CancellationToken,
+) -> RemoteAgentContent {
+    let op = BackendOperationContext {
+        owner: startup_owner(),
+        cancel: cancel.clone(),
+        phase: ReadGuardPhase::Preview,
+    };
+    probe_and_read_allowed_agent_file(files, cancel, &op, requested, allowed).await
+}
+
+pub fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(user) = &roots.user_dir {
         push_unique_dir(&mut dirs, user);
@@ -318,27 +464,51 @@ fn agent_file_allowed(path: &std::path::Path, dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|dir| path.starts_with(dir))
 }
 
-async fn read_allowed_agent_file(
+async fn probe_and_read_allowed_agent_file(
     files: Arc<dyn FileBackend>,
     cancel: &CancellationToken,
     op: &BackendOperationContext,
     requested: PathBuf,
-    allowed: Vec<PathBuf>,
-) -> Option<(PathBuf, String)> {
+    allowed: &[PathBuf],
+) -> RemoteAgentContent {
+    let requested_norm = protocol::workspace::normalize_lexically(&requested);
+    if !agent_file_allowed(&requested_norm, allowed) {
+        return RemoteAgentContent::DisallowedOrRedirected;
+    }
     let read = async move {
-        let identity = files.resolve(&requested, FileIntent::Read, op).await.ok()?;
-        validate_discovery_identity(files.as_ref(), &requested, &identity).ok()?;
-        if !agent_file_allowed(&identity.logical_path, &allowed) {
-            return None;
+        let identity = match files.resolve(&requested_norm, FileIntent::Read, op).await {
+            Ok(id) => id,
+            Err(err) => {
+                return if err.kind() == BackendErrorKind::NotFound {
+                    RemoteAgentContent::Missing
+                } else {
+                    RemoteAgentContent::TransientErr(err.user_message())
+                };
+            }
+        };
+        if validate_discovery_identity(files.as_ref(), &requested_norm, &identity).is_err()
+            || !agent_file_allowed(&identity.logical_path, allowed)
+        {
+            return RemoteAgentContent::DisallowedOrRedirected;
         }
-        match files.read_text(&identity, op).await.ok()? {
-            TextSnapshot::Present { text, .. } => Some((identity.logical_path, text)),
-            TextSnapshot::Missing => None,
+        match files.read_text(&identity, op).await {
+            Ok(TextSnapshot::Present { text, .. }) => RemoteAgentContent::Present {
+                path: identity.logical_path,
+                text,
+            },
+            Ok(TextSnapshot::Missing) => RemoteAgentContent::Missing,
+            Err(err) => {
+                if err.kind() == BackendErrorKind::NotFound {
+                    RemoteAgentContent::Missing
+                } else {
+                    RemoteAgentContent::TransientErr(err.user_message())
+                }
+            }
         }
     };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
+        _ = cancel.cancelled() => RemoteAgentContent::TransientErr("cancelled".into()),
         result = read => result,
     }
 }

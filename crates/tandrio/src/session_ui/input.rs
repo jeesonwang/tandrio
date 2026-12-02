@@ -82,6 +82,10 @@ impl SessionRuntime {
             InputEvent::RewindConfirm { target } => {
                 self.pending_rewind = None;
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
+                if self.reload_rx.is_some() {
+                    view.system("cannot rewind while reload is running", SystemKind::Error);
+                    return None;
+                }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
                     view.system(
                         reject_rewind_message(self.rewind_rx.is_some()),
@@ -104,6 +108,10 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                 if self.rewind_rx.is_some() {
                     view.system("cannot delete while rewind is running", SystemKind::Error);
+                    return None;
+                }
+                if self.reload_rx.is_some() {
+                    view.system("cannot delete while reload is running", SystemKind::Error);
                     return None;
                 }
                 if self.delete_rx.is_some() {
@@ -144,6 +152,10 @@ impl SessionRuntime {
                         Duration::from_secs(2),
                         ToastKind::Danger,
                     );
+                    return None;
+                }
+                if self.reload_rx.is_some() {
+                    view.system("cannot fork while reload is running", SystemKind::Error);
                     return None;
                 }
                 let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
@@ -248,6 +260,13 @@ impl SessionRuntime {
                     );
                     return None;
                 }
+                if self.reload_rx.is_some() {
+                    view.system(
+                        "cannot switch session while reload is running",
+                        SystemKind::Error,
+                    );
+                    return None;
+                }
                 let abandon_path = session_is_empty(&self.handle)
                     .await
                     .then(|| self.handle.session_path());
@@ -276,6 +295,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.reload_rx,
                     &mut self.mcp_rx,
                     view,
                     server,
@@ -288,6 +308,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.reload_rx,
                     &mut self.skills_rx,
                     view,
                 );
@@ -301,6 +322,7 @@ impl SessionRuntime {
                         compact_rx: &self.compact_rx,
                         rewind_rx: &self.rewind_rx,
                         skills_rx: &self.skills_rx,
+                        reload_rx: &self.reload_rx,
                         skill_toggle_rx: &mut self.skill_toggle_rx,
                         skills_cache: &mut self.skills_cache,
                         config_path: self.config_path.as_deref(),
@@ -579,8 +601,10 @@ impl SessionRuntime {
                     return None;
                 }
                 let connecting = self.handle.extension_snapshot().in_flight.is_some();
-                let extension_busy =
-                    connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
+                let extension_busy = connecting
+                    || self.mcp_rx.is_some()
+                    || self.skills_rx.is_some()
+                    || self.reload_rx.is_some();
                 let root_outstanding = ctrl_c_work_outstanding(
                     &self.queue,
                     &self.compact_rx,

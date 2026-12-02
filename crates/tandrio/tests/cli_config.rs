@@ -2470,6 +2470,32 @@ description = "Unrestricted tools"
             "expected unknown field error for {unknown_key_toml:?}, got {err:?}"
         );
     }
+
+    let extended_toml = r#"
+api_key = "test-key"
+
+[subagents.roles.custom_full]
+description = "Extended fields"
+tools = ["read_file", "mcp__github__list_issues"]
+disallowed_tools = ["bash", "mcp__fs__unlink"]
+model = "inherit"
+max_turns = 12
+prompt_mode = "full"
+color = "mint"
+"#;
+    let ext_cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(extended_toml)).unwrap();
+    let role = ext_cfg.role_catalog.get("custom_full").unwrap();
+    assert_eq!(
+        role.allowed_tools,
+        Some(vec!["read_file".into(), "github__list_issues".into()])
+    );
+    assert_eq!(
+        role.disallowed_tools,
+        std::collections::BTreeSet::from(["bash".into(), "fs__unlink".into()])
+    );
+    assert_eq!(role.default_model, None);
+    assert_eq!(role.max_turns, Some(12));
+    assert_eq!(role.prompt_mode, Some(agent::PromptMode::Full));
 }
 
 #[test]

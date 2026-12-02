@@ -277,6 +277,36 @@ async fn prepare_turn(
     if cancel.is_cancelled() {
         return PrepareOutcome::Cancelled;
     }
+    if ctx.agents_md_enabled
+        && ctx
+            .agents_md_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        if let Ok(Some(candidate)) =
+            super::reload::scan_agents_and_roles_candidate(ctx, false, cancel).await
+        {
+            if let Ok((system_changed, _, _, _)) =
+                super::reload::commit_agents_and_roles(ctx, candidate).await
+            {
+                if system_changed {
+                    ctx.emit_usage().await;
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return PrepareOutcome::Cancelled;
+        }
+    }
+    if ctx.extensions.skills_dirty() {
+        if let Ok((scanned_epoch, catalog)) = ctx.extensions.scan_skills_strict(cancel).await {
+            if super::reload::publish_skills_catalog_and_commands(ctx, catalog, None).is_ok() {
+                let _ = ctx.extensions.clear_skills_dirty_if_epoch(scanned_epoch);
+            }
+        }
+        if cancel.is_cancelled() {
+            return PrepareOutcome::Cancelled;
+        }
+    }
     if !ctx.extensions.has_enabled_mcp_servers() {
         return PrepareOutcome::Ready;
     }
@@ -2971,7 +3001,7 @@ mod tests {
                     completed_compact_summary("summary"),
                     completed_text("after compact"),
                 ],
-                3600,
+                4800,
                 8,
             );
             let handle = AgentHost::new_session_with_handles(
@@ -3534,6 +3564,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -3749,6 +3785,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent2 =
             agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
@@ -3899,6 +3941,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent3 =
             agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
@@ -4031,6 +4079,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4364,6 +4418,12 @@ mod tests {
                 caller_taint: None,
                 event_correlation: None,
                 workspace: None,
+                agents_md_enabled: true,
+                discovery_files: None,
+                role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+                system_prompt_spec: None,
+                agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+                agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -4546,6 +4606,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4808,6 +4874,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())
@@ -4944,6 +5016,12 @@ mod tests {
             caller_taint: None,
             event_correlation: None,
             workspace: None,
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
         };
         let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
             .tools(ctx.bridge.clone())

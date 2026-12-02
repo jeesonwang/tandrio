@@ -692,6 +692,13 @@ impl ToolBridge {
         self.tasks.set_owner_session_id(session_id);
     }
 
+    pub fn set_agents_md_remote_paths(&self, remote: bool) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .set_remote_paths(remote);
+    }
+
     pub fn seed_agents_md(
         &self,
         initial_paths: Vec<PathBuf>,
@@ -705,6 +712,70 @@ impl ToolBridge {
             initial_chain,
             gitignore,
         );
+    }
+
+    pub fn replace_agents_md_seed(
+        &self,
+        initial_paths: Vec<PathBuf>,
+        git_root: Option<PathBuf>,
+        initial_chain: Vec<PathBuf>,
+        gitignore: Option<Gitignore>,
+    ) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .replace_startup_seed(initial_paths, git_root, initial_chain, gitignore);
+    }
+
+    pub fn initial_agents_md_paths(&self) -> Option<std::collections::HashSet<PathBuf>> {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .initial_agents_md_paths()
+    }
+
+    pub fn agents_md_git_root(&self) -> Option<PathBuf> {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .git_root()
+            .map(PathBuf::from)
+    }
+
+    pub fn is_agents_md_ignored(&self, path: &std::path::Path) -> bool {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .is_ignored_path(path)
+    }
+
+    pub fn pending_unchecked_logical_dirs(
+        &self,
+        start_dir: &std::path::Path,
+        allowed_roots: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .pending_unchecked_logical_dirs(start_dir, allowed_roots)
+    }
+
+    pub fn commit_checked_logical_dir(
+        &self,
+        dir: &std::path::Path,
+        present_agent: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .commit_checked_logical_dir(dir, present_agent)
+    }
+
+    pub fn release_in_flight_logical_dirs(&self, dirs: &[PathBuf]) {
+        self.agents_md
+            .lock()
+            .expect("agents md tracker")
+            .release_in_flight_logical_dirs(dirs);
     }
 
     pub fn discover_agents_md(&self, path: &std::path::Path) -> Vec<PathBuf> {

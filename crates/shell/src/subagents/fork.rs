@@ -142,13 +142,20 @@ pub(crate) fn resolve_child_route_and_effort_with_source(
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>, bool), SubagentError> {
     let (selected_route, from_catalog) = match explicit_model {
+        Some(token) if token.trim().eq_ignore_ascii_case("inherit") => {
+            (parent_route.clone(), false)
+        }
         Some(token) => (
             find_route_by_token(routes, parent_route, token)?,
             !routes.is_empty(),
         ),
         None => match fork_turns {
             ForkTurns::All => (parent_route.clone(), false),
-            ForkTurns::None => match role.default_model.as_deref() {
+            ForkTurns::None => match role
+                .default_model
+                .as_deref()
+                .filter(|model| !model.trim().eq_ignore_ascii_case("inherit"))
+            {
                 Some(role_model) => (
                     find_route_by_token(routes, parent_route, role_model)?,
                     !routes.is_empty(),
@@ -447,6 +454,11 @@ pub(crate) fn build_child_config_for_spawn_with_source(
             vec![CredentialRef::Unavailable]
         };
     }
+    let max_turns = match role.max_turns {
+        Some(cap) => parent_config.max_turns.min(cap.max(1)),
+        None => parent_config.max_turns,
+    };
+    reload_spec.max_turns = max_turns;
     reload_spec.role_name = role.name.clone();
     reload_spec.role_instructions = role.instructions.clone();
     reload_spec.effective_tool_scope = effective_tool_scope.clone();
@@ -465,7 +477,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
         skills: parent_config.skills.clone(),
         discovery_roots: parent_config.discovery_roots.clone(),
         auto_compact_threshold_percent: parent_config.auto_compact_threshold_percent,
-        max_turns: parent_config.max_turns,
+        max_turns,
         role,
         effective_tool_scope,
         can_background_bash,
@@ -1297,7 +1309,7 @@ mod tests {
             ConversationItem::SystemReminder(rem) => {
                 assert!(rem.content.starts_with("<fork_context"));
                 assert!(rem.content.contains(
-                    "以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"
+                    "Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session."
                 ));
                 assert!(rem.content.contains(child_id));
                 assert!(rem.content.contains("/root/build"));
@@ -1589,6 +1601,35 @@ mod tests {
             SubagentError::InvalidArguments(_)
         ));
 
+        // `model = "inherit"` (either explicit or on role.default_model) resolves to parent_route.
+        let mut inherit_role = role_with_defaults.clone();
+        inherit_role.default_model = Some("INHERIT".to_string());
+        let (r_role_inherit, _) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &inherit_role,
+            ForkTurns::None,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_role_inherit.model_id, "gpt-5");
+
+        let (r_explicit_inherit, _) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &role_with_defaults,
+            ForkTurns::None,
+            Some("inherit"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_explicit_inherit.model_id, "gpt-5");
+
         // tighten_session_policy verification.
         let tmp = tempfile::tempdir().unwrap();
         let root_a = tmp.path().join("workspace");
@@ -1754,6 +1795,107 @@ mod tests {
         .unwrap();
         assert!(report.skeleton_tokens <= 1_000);
         assert!(report.exceeds_full_window);
+    }
+
+    #[test]
+    fn role_max_turns_clamps_to_min_of_parent_and_at_least_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let mut parent = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            definition: agent::AgentDefinition::builtin(),
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
+                    &agent::AgentDefinition::builtin(),
+                ),
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 50,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(&route, None),
+                provider: crate::subagents::config::ConfigRef {
+                    source: crate::subagents::config::ConfigSourceRef::Ephemeral,
+                    selector: "gpt-5".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::None,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+        let origins = SubagentOrigins::default();
+
+        for (cap, expected) in [(Some(5), 5), (Some(0), 1), (Some(200), 50), (None, 50)] {
+            let role = AgentRole {
+                name: "capped".into(),
+                max_turns: cap,
+                ..Default::default()
+            };
+            let cfg = build_child_config_for_spawn_with_source(
+                &parent,
+                &origins,
+                role,
+                ForkTurns::None,
+                route.clone(),
+                None,
+                None,
+                false,
+            );
+            assert_eq!(cfg.max_turns, expected, "cap={cap:?}");
+            assert_eq!(cfg.reload_spec.max_turns, expected, "cap={cap:?}");
+        }
+        parent.max_turns = 1;
+        let role = AgentRole {
+            name: "tight".into(),
+            max_turns: Some(10),
+            ..Default::default()
+        };
+        let cfg = build_child_config_for_spawn_with_source(
+            &parent,
+            &origins,
+            role,
+            ForkTurns::None,
+            route,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(cfg.max_turns, 1);
     }
 
     #[test]

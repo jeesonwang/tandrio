@@ -619,14 +619,16 @@ fn fork_boundary_message_contains_required_spec_copy() {
         agent::render_fork_boundary_message("/root/build", "sess-123", "worker", "run tests");
     assert!(boundary.starts_with("<fork_context"));
     assert!(boundary.ends_with("</fork_context>"));
-    assert!(
-        boundary.contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容")
-    );
+    assert!(boundary.contains(
+        "Inherited parent conversation history ends at this spawn point; everything after this block belongs to this child session."
+    ));
     assert!(boundary.contains("/root/build"));
     assert!(boundary.contains("sess-123"));
     assert!(boundary.contains("worker"));
     assert!(boundary.contains("run tests"));
-    assert!(boundary.contains("继承的工具调用只是历史记录，活的工具会话和进程句柄不继承；未返回结果的调用在父会话继续跑，`interrupted` 只表示继承到此为止，不代表父会话的工具失败了"));
+    assert!(boundary.contains(
+        "Note: Inherited tool calls are read-only historical context; live tool sessions and process handles are not inherited."
+    ));
 }
 
 #[test]

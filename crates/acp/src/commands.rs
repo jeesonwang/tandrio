@@ -211,6 +211,7 @@ impl CommandExecutor {
             SlashCommand::McpReconnect(server) => self.reconnect(cell, server).await,
             SlashCommand::SkillsList => Ok(done(skills_text(cell))),
             SlashCommand::SkillsReload => self.reload_skills(cell).await,
+            SlashCommand::Reload => self.reload_resources(cell).await,
             SlashCommand::SkillInvoke { .. } => {
                 Err(ProtocolError::invalid_request("skill prompts are turns"))
             }
@@ -451,6 +452,15 @@ impl CommandExecutor {
         let submitted = cell.handle().submit_skills_reload();
         match submitted.completion.await {
             Ok(Ok(())) => Ok(done("skills reloaded".into())),
+            Ok(Err(error)) => Err(extension_operation_error(error)),
+            Err(_) => Err(ProtocolError::internal("session actor closed")),
+        }
+    }
+
+    async fn reload_resources(&self, cell: &SessionCell) -> AcpResult<CommandResult> {
+        let submitted = cell.handle().submit_reload_resources();
+        match submitted.completion.await {
+            Ok(Ok(summary)) => Ok(done(summary)),
             Ok(Err(error)) => Err(extension_operation_error(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }

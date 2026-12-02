@@ -1380,6 +1380,30 @@ pub(crate) async fn run(
                 }
                 let _ = reply.send(result);
             }
+            ChatCommand::UpdateSystemPrompt {
+                system_prompt,
+                reply,
+            } => {
+                let result = if pending_native.is_some() {
+                    Err(ChatError::ConcurrentMutation)
+                } else {
+                    update_system_prompt_impl(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        history_epoch,
+                        &notices,
+                        next_prompt_index,
+                        &mut boundary,
+                        system_prompt,
+                    )
+                    .await
+                };
+                let _ = reply.send(result);
+            }
             ChatCommand::DiscardUnacceptedPrompt {
                 prompt_index,
                 previous_items,
@@ -2238,6 +2262,100 @@ async fn append_prepared_item(
         Err(err) => {
             *failed = Some(err.to_string());
             Err(err)
+        }
+    }
+}
+
+fn apply_system_prompt_ledger_update(
+    ledger: &mut TokenLedger,
+    old_sys_tokens: u64,
+    new_sys_tokens: u64,
+    inserted: bool,
+) {
+    let delta = (new_sys_tokens as i128 - old_sys_tokens as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    if let Some(total) = ledger.authoritative_total {
+        ledger.authoritative_total = Some(total.saturating_add_signed(delta));
+        ledger.estimate_at_last_response = ledger
+            .estimate_at_last_response
+            .saturating_add_signed(delta);
+        if inserted {
+            ledger.usage_anchor_item_count = ledger.usage_anchor_item_count.saturating_add(1);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_system_prompt_impl(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
+    next_prompt_index: u64,
+    boundary: &mut crate::model_context::ModelContextBoundary,
+    system_prompt: String,
+) -> ChatResult<bool> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let Some(swap) = items.begin_update_system_prompt(system_prompt)? else {
+        return Ok(false);
+    };
+    let new_sys_tokens = crate::usage::estimate_items_tokens(&items[..1]);
+    match persistence {
+        ChatPersistence::File { .. } => {
+            let wm = persistence.watermark().cloned();
+            let admit = || true;
+            let rewrite = persistence
+                .rewrite_guarded_v4(items, None, wm.as_ref(), None, Some(&admit), None)
+                .await;
+            match recover_committed_rewrite(persistence, rewrite, failed).await {
+                Ok(true) => {
+                    let (old_sys_tokens, inserted) = items.commit_system_prompt(swap);
+                    apply_system_prompt_ledger_update(
+                        ledger,
+                        old_sys_tokens,
+                        new_sys_tokens,
+                        inserted,
+                    );
+                    let _ = persist_meta(
+                        persistence,
+                        items,
+                        ledger,
+                        next_prompt_index,
+                        meta_dirty,
+                        history_epoch,
+                        notices,
+                    );
+                    store_boundary(boundary, persistence, items, history_epoch);
+                    if let Some(message) = failed.as_ref() {
+                        return Err(ChatError::PersistenceFailed(message.clone()));
+                    }
+                    Ok(true)
+                }
+                Ok(false) => {
+                    items.rollback_system_prompt(swap);
+                    Ok(false)
+                }
+                Err(err) => {
+                    items.rollback_system_prompt(swap);
+                    Err(err)
+                }
+            }
+        }
+        ChatPersistence::Injected(_) => {
+            let (old_sys_tokens, inserted) = items.commit_system_prompt(swap);
+            apply_system_prompt_ledger_update(ledger, old_sys_tokens, new_sys_tokens, inserted);
+            Ok(true)
+        }
+        ChatPersistence::Poisoned { .. } => {
+            items.rollback_system_prompt(swap);
+            Err(ChatError::PersistenceFailed(
+                "session persistence writer is closed".into(),
+            ))
         }
     }
 }
@@ -4536,5 +4654,150 @@ mod idle_native_display_identity_tests {
             crate::SessionWriteLease::acquire(&path).is_ok(),
             "writer lease must be released after shutdown_history retry"
         );
+    }
+
+    #[tokio::test]
+    async fn update_system_prompt_file_noop_and_preserves_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = crate::ChatStateHandle::spawn(path.clone(), "sys-v1".into())
+            .await
+            .unwrap();
+        let epoch_before = chat.history_epoch().await.unwrap();
+        assert!(!chat.update_system_prompt("sys-v1".into()).await.unwrap());
+        assert!(chat.update_system_prompt("sys-v2".into()).await.unwrap());
+        assert_eq!(chat.history_epoch().await.unwrap(), epoch_before);
+        let items = chat.items().await.unwrap();
+        assert_eq!(
+            items.first(),
+            Some(&ConversationItem::system("sys-v2".to_string()))
+        );
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+
+        let (_ver, persisted) = crate::persist::read_jsonl(&path).unwrap();
+        assert_eq!(
+            persisted.first(),
+            Some(&ConversationItem::system("sys-v2".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn update_system_prompt_write_failure_rolls_back_without_poisoning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = crate::ChatStateHandle::spawn(path.clone(), "sys-old".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("hello".into(), 1)
+            .await
+            .unwrap();
+
+        crate::persist::fault::fail_atomic_replace_for(path.clone());
+        let err = chat
+            .update_system_prompt("sys-new".into())
+            .await
+            .expect_err("injected write failure must surface");
+        assert!(
+            matches!(err, crate::ChatError::PersistenceFailed(_)),
+            "{err:?}"
+        );
+
+        // Memory + disk stay on sys-old and writer is NOT poisoned so retry succeeds.
+        assert_eq!(
+            chat.items().await.unwrap().first(),
+            Some(&ConversationItem::system("sys-old".to_string()))
+        );
+        assert!(chat.update_system_prompt("sys-new".into()).await.unwrap());
+        assert_eq!(
+            chat.items().await.unwrap().first(),
+            Some(&ConversationItem::system("sys-new".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn update_system_prompt_injected_and_token_ledger_anchor_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let injected_path = dir.path().join("injected.jsonl");
+        let injected =
+            crate::ChatStateHandle::spawn_with_writer(injected_path, Vec::new(), "sys-1".into())
+                .await
+                .unwrap();
+        assert!(injected
+            .update_system_prompt("sys-injected".into())
+            .await
+            .unwrap());
+        assert_eq!(
+            injected.items().await.unwrap().first(),
+            Some(&ConversationItem::system("sys-injected".to_string()))
+        );
+
+        // Missing System[0] insertion increments usage_anchor_item_count and updates authoritative_total.
+        let mut persistence = super::ChatPersistence::Injected(Box::new(tokio::io::sink()));
+        let mut items =
+            crate::history_items::HistoryItems::unbudgeted(vec![ConversationItem::indexed_user(
+                "u1", 1,
+            )]);
+        let mut ledger = crate::usage::TokenLedger {
+            authoritative_total: Some(100),
+            estimate_at_last_response: 80,
+            usage_anchor_item_count: 1,
+            ..Default::default()
+        };
+        let mut failed = None;
+        let mut meta_dirty = false;
+        let rewind_pause = None;
+        let notices = super::NoticeBook::default();
+        let mut boundary = crate::model_context::ModelContextBoundary::default();
+        assert!(super::update_system_prompt_impl(
+            &mut persistence,
+            &mut items,
+            &mut ledger,
+            &mut failed,
+            &mut meta_dirty,
+            &rewind_pause,
+            0,
+            &notices,
+            2,
+            &mut boundary,
+            "x".repeat(400),
+        )
+        .await
+        .unwrap());
+        assert_eq!(ledger.usage_anchor_item_count, 2);
+        assert!(ledger.authoritative_total.unwrap() > 100);
+        assert!(ledger.estimate_at_last_response > 80);
+
+        // File-backed delta when replacing existing System[0] with authoritative_total.
+        let file_path = dir.path().join("file_ledger.jsonl");
+        let chat = crate::ChatStateHandle::spawn(file_path, "tiny".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("hello".into(), 1)
+            .await
+            .unwrap();
+        chat.push_assistant(protocol::AssistantItem {
+            content: "ok".into(),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+        chat.record_usage(Some(protocol::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            total_tokens: Some(110),
+            completeness: protocol::UsageCompleteness::Complete,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert!(chat.update_system_prompt("y".repeat(400)).await.unwrap());
+        let updated = chat.usage_snapshot().await.unwrap();
+        assert!(updated.authoritative_total.unwrap() > 110);
+        assert!(updated.estimate_at_last_response > 0);
     }
 }
