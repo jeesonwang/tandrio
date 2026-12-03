@@ -421,23 +421,29 @@ impl ConnectionAuth {
         {
             Ok(credentials) if credentials.provider_id == provider => Ok(credentials),
             Ok(_) => Err(AuthError::InvalidConfiguration),
-            Err(AuthError::InvalidProvider) => state
-                .discovered
-                .get(provider)
-                .cloned()
-                .ok_or(AuthError::InvalidProvider)
-                .and_then(|state| self.source.configure_discovered_cache(provider, state)),
+            Err(AuthError::InvalidProvider) => {
+                self.refresh_discovered_cache(state, provider, snapshot, AuthError::InvalidProvider)
+            }
             // A file provider that is missing its key stays AuthRequired.
-            // An id that is not in the file may use a discovery result that
-            // still matches this overlay's URL, headers, and API.
             Err(AuthError::AuthRequired) if self.absent_from_source(provider)? => {
-                self.source.configure_discovered_cache(
-                    provider,
-                    published_discovery(state, provider, snapshot)?,
-                )
+                self.refresh_discovered_cache(state, provider, snapshot, AuthError::AuthRequired)
             }
             Err(error) => Err(error),
         }
+    }
+    fn refresh_discovered_cache(
+        &self,
+        state: &ConnectionState,
+        provider: &str,
+        snapshot: &ProviderOverlaySnapshot,
+        absent: AuthError,
+    ) -> Result<CredentialState, AuthError> {
+        let discovered = state.discovered.get(provider).ok_or(absent)?;
+        let overlay = snapshot
+            .overrides
+            .get(provider)
+            .ok_or(AuthError::AuthRequired)?;
+        apply_discovered_cache(self.source.as_ref(), provider, overlay, discovered)
     }
     fn absent_from_source(&self, provider: &str) -> Result<bool, AuthError> {
         Ok(!self
@@ -560,17 +566,7 @@ impl ConnectionAuth {
             .overrides
             .get(provider)
             .ok_or(AuthError::AuthRequired)?;
-        let sample = credentials
-            .models
-            .values()
-            .next()
-            .ok_or(AuthError::AuthRequired)?;
-        if sample.base_url != overlay.base_url
-            || sample.headers.as_slice() != overlay.headers.pairs()
-            || sample.api_backend.as_str() != overlay.api_type
-        {
-            return Err(AuthError::AuthRequired);
-        }
+        validate_discovery_binding(provider, overlay, &credentials)?;
         state.discovered.insert(provider.to_string(), credentials);
         Ok(())
     }
@@ -932,35 +928,48 @@ impl SamplingAccess for AuxSamplingAccess {
             && same_catalog(&snapshot, &self.0.catalog.snapshot())
     }
 }
-fn published_discovery(
-    state: &ConnectionState,
+fn validate_discovery_binding(
     provider: &str,
-    snapshot: &ProviderOverlaySnapshot,
-) -> Result<CredentialState, AuthError> {
-    if snapshot.disabled.contains(provider) {
-        return Err(AuthError::ProviderDisabled);
-    }
-    let found = state
-        .discovered
-        .get(provider)
-        .cloned()
-        .ok_or(AuthError::AuthRequired)?;
-    let overlay = snapshot
-        .overrides
-        .get(provider)
-        .ok_or(AuthError::AuthRequired)?;
-    let sample = found
-        .models
-        .values()
-        .next()
-        .ok_or(AuthError::AuthRequired)?;
-    if sample.base_url != overlay.base_url
-        || sample.headers.as_slice() != overlay.headers.pairs()
-        || sample.api_backend.as_str() != overlay.api_type
+    overlay: &ProviderEndpointOverride,
+    credentials: &CredentialState,
+) -> Result<(), AuthError> {
+    if credentials.provider_id != provider
+        || credentials.models.values().any(|config| {
+            config.base_url != overlay.base_url
+                || config.headers.as_slice() != overlay.headers.pairs()
+                || config.api_backend.as_str() != overlay.api_type
+        })
     {
         return Err(AuthError::AuthRequired);
     }
-    Ok(found)
+    Ok(())
+}
+
+/// The public hook returns a full credential state. Only cache policy, local
+/// preferences and warnings may change for this already-bound model batch.
+fn apply_discovered_cache(
+    source: &dyn CredentialSource,
+    provider: &str,
+    overlay: &ProviderEndpointOverride,
+    discovered: &CredentialState,
+) -> Result<CredentialState, AuthError> {
+    validate_discovery_binding(provider, overlay, discovered)?;
+    let configured = source.configure_discovered_cache(provider, discovered.clone())?;
+    if configured.provider_id != provider
+        || configured.models.len() != discovered.models.len()
+        || discovered.models.iter().any(|(model, bound)| {
+            configured.models.get(model).is_none_or(|updated| {
+                // Parallel-tool hints are outside the historical grant-epoch comparison.
+                !same_authorization_fields(bound, updated)
+                    || bound.parallel_tool_calls != updated.parallel_tool_calls
+                    || bound.parallel_tool_calls_overridden
+                        != updated.parallel_tool_calls_overridden
+            })
+        })
+    {
+        return Err(AuthError::AuthRequired);
+    }
+    Ok(configured)
 }
 fn pending_candidate(
     state: &ConnectionState,
@@ -1025,7 +1034,12 @@ fn discovered_credentials(
             provider_scope: protocol::ProviderScope::new(api_backend, provider, model.id),
         });
     }
-    source.configure_discovered_cache(provider, CredentialState::new(provider, configs)?)
+    apply_discovered_cache(
+        source,
+        provider,
+        overlay,
+        &CredentialState::new(provider, configs)?,
+    )
 }
 fn advance(state: &mut ConnectionState) {
     // Never recycle a generation even after a source failure or logout.
@@ -1076,6 +1090,11 @@ fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState)
     }
 }
 fn same_config(a: &SamplerConfig, b: &SamplerConfig) -> bool {
+    a.prompt_cache == b.prompt_cache
+        && a.prompt_cache_overrides == b.prompt_cache_overrides
+        && same_authorization_fields(a, b)
+}
+fn same_authorization_fields(a: &SamplerConfig, b: &SamplerConfig) -> bool {
     (
         &a.base_url,
         &a.api_key,
@@ -1100,27 +1119,25 @@ fn same_config(a: &SamplerConfig, b: &SamplerConfig) -> bool {
         b.context_window_overridden,
         b.max_completion_tokens,
         b.max_completion_tokens_overridden,
-    ) && a.prompt_cache == b.prompt_cache
-        && a.prompt_cache_overrides == b.prompt_cache_overrides
-        && (
-            a.auto_compact_threshold_percent,
-            a.model_discovery,
-            &a.models_url,
-            a.models_inherit_request_config,
-            a.include_stream_options,
-            a.accepts_images,
-            a.generation,
-            &a.provider_scope,
-        ) == (
-            b.auto_compact_threshold_percent,
-            b.model_discovery,
-            &b.models_url,
-            b.models_inherit_request_config,
-            b.include_stream_options,
-            b.accepts_images,
-            b.generation,
-            &b.provider_scope,
-        )
+    ) && (
+        a.auto_compact_threshold_percent,
+        a.model_discovery,
+        &a.models_url,
+        a.models_inherit_request_config,
+        a.include_stream_options,
+        a.accepts_images,
+        a.generation,
+        &a.provider_scope,
+    ) == (
+        b.auto_compact_threshold_percent,
+        b.model_discovery,
+        &b.models_url,
+        b.models_inherit_request_config,
+        b.include_stream_options,
+        b.accepts_images,
+        b.generation,
+        &b.provider_scope,
+    )
 }
 fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthError> {
     if config.provider_scope.provider_id != provider

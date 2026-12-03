@@ -100,6 +100,127 @@ impl CredentialSource for Empty {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChangedBinding {
+    Url,
+    Headers,
+    Encoder,
+}
+
+#[derive(Default)]
+struct DiscoveryBindingSource(std::sync::Mutex<Option<ChangedBinding>>);
+
+impl CredentialSource for DiscoveryBindingSource {
+    fn reload(&self, _: &str) -> Result<acp::CredentialState, acp::AuthError> {
+        Err(acp::AuthError::InvalidProvider)
+    }
+
+    fn configure_discovered_cache(
+        &self,
+        provider: &str,
+        state: acp::CredentialState,
+    ) -> Result<acp::CredentialState, acp::AuthError> {
+        let Some(field) = *self.0.lock().unwrap() else {
+            return Ok(state);
+        };
+        let scope = |id| ProviderScope::new(ApiBackend::ChatCompletions, provider, id);
+        let first = state.sampler_config(&scope("first"))?;
+        let mut second = state.sampler_config(&scope("second"))?;
+        match field {
+            ChangedBinding::Url => second.base_url = "https://other.invalid/v1".into(),
+            ChangedBinding::Headers => second.headers = vec![("x-provider".into(), "other".into())],
+            ChangedBinding::Encoder => {
+                second.api_backend = ApiBackend::Messages;
+                second.provider_scope.backend = ApiBackend::Messages;
+            }
+        }
+        acp::CredentialState::new(provider, vec![first, second])
+    }
+}
+
+async fn discovery_binding_fixture() -> (
+    String,
+    Arc<DiscoveryBindingSource>,
+    ConnectionAuth,
+    Arc<CatalogAccess>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0; 2048];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let body = r#"{"data":[{"id":"first"},{"id":"second"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let source = Arc::new(DiscoveryBindingSource::default());
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = ConnectionAuth::new(source.clone(), "named", catalog.clone()).unwrap();
+    auth.install_endpoint("named", "chat_completions", &url, vec![])
+        .await
+        .unwrap();
+    auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
+    (url, source, auth, catalog)
+}
+
+#[tokio::test]
+async fn discovery_binding_rejected_install_keeps_the_existing_route() {
+    use sampler::SamplingAccess;
+    let (url, source, auth, catalog) = discovery_binding_fixture().await;
+    let scope = ProviderScope::new(ApiBackend::ChatCompletions, "named", "second");
+    let generation = auth.generation();
+    for field in [
+        ChangedBinding::Url,
+        ChangedBinding::Headers,
+        ChangedBinding::Encoder,
+    ] {
+        *source.0.lock().unwrap() = Some(field);
+        assert_eq!(
+            auth.install_endpoint(
+                "named",
+                "chat_completions",
+                &format!("{url}/candidate"),
+                vec![],
+            )
+            .await,
+            Err(acp::AuthError::AuthRequired)
+        );
+        assert_eq!(auth.generation(), generation);
+        assert_eq!(catalog.snapshot().overrides["named"].base_url, url);
+        assert_eq!(catalog.snapshot().models["named"], ["first", "second"]);
+        *source.0.lock().unwrap() = None;
+        assert!(auth.begin_turn(&scope).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn discovery_binding_rejected_reuse_cannot_issue_a_permit() {
+    use sampler::SamplingAccess;
+    let (url, source, auth, catalog) = discovery_binding_fixture().await;
+    for field in [
+        ChangedBinding::Url,
+        ChangedBinding::Headers,
+        ChangedBinding::Encoder,
+    ] {
+        *source.0.lock().unwrap() = None;
+        auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
+        *source.0.lock().unwrap() = Some(field);
+        // Even the unchanged first model must not receive a grant for this batch.
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "named", "first");
+        assert!(matches!(
+            auth.begin_turn(&scope),
+            Err(sampler::SamplingAccessError::AuthRequired)
+        ));
+        assert_eq!(catalog.snapshot().overrides["named"].base_url, url);
+    }
+}
+
 async fn provider_rig() -> AcpTestRig {
     let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
     rig.gateway()
