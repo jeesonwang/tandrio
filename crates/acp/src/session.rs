@@ -500,6 +500,19 @@ impl SessionCell {
         slot.take()
     }
 
+    /// Live observability of the translator selected for this session's protocol.
+    pub fn observability(&self) -> crate::observability::SessionObservability {
+        if self.inner.protocol_v2.load(Ordering::SeqCst) {
+            self.inner
+                .usage_v2
+                .lock()
+                .expect("v2 usage")
+                .usage_snapshot()
+        } else {
+            self.inner.usage.lock().expect("usage").usage_snapshot()
+        }
+    }
+
     pub(crate) fn active_provider(&self) -> Option<String> {
         self.inner.handle.live_route_slot().and_then(|slot| {
             let route = slot.lock().ok()?;
@@ -4459,6 +4472,8 @@ enum RouteUsageKind {
     PreparedWindowV2,
     PreparedUsageV1,
     PreparedUsageV2,
+    PreparedOrdinaryV1,
+    PreparedOrdinaryV2,
 }
 
 struct RootPrepared {
@@ -4541,9 +4556,9 @@ mod packet_layout_check {
                     context_window: window,
                 };
                 packet.set_usage_origin(Some(origin));
-                packet.mark_route_usage_prepared(v2);
+                packet.mark_usage_prepared(v2);
                 assert_eq!(packet.usage_origin(), Some(origin));
-                assert_eq!(packet.prepared_route_is_v2(), Some(v2));
+                assert_eq!(packet.prepared_usage_is_v2(), Some(v2));
             }
         }
     }
@@ -4604,7 +4619,9 @@ impl DequeuedEvent {
 
     fn usage_origin(&self) -> Option<shell::session::RouteUsageOrigin> {
         match self.route_usage_kind {
-            RouteUsageKind::None => None,
+            RouteUsageKind::None
+            | RouteUsageKind::PreparedOrdinaryV1
+            | RouteUsageKind::PreparedOrdinaryV2 => None,
             RouteUsageKind::Window
             | RouteUsageKind::PreparedWindowV1
             | RouteUsageKind::PreparedWindowV2 => Some(shell::session::RouteUsageOrigin::Window),
@@ -4625,20 +4642,26 @@ impl DequeuedEvent {
         )
     }
 
-    fn mark_route_usage_prepared(&mut self, v2: bool) {
+    fn mark_usage_prepared(&mut self, v2: bool) {
         self.route_usage_kind = match (self.route_usage_kind, v2) {
+            (RouteUsageKind::None, false) => RouteUsageKind::PreparedOrdinaryV1,
+            (RouteUsageKind::None, true) => RouteUsageKind::PreparedOrdinaryV2,
             (RouteUsageKind::Window, false) => RouteUsageKind::PreparedWindowV1,
             (RouteUsageKind::Window, true) => RouteUsageKind::PreparedWindowV2,
             (RouteUsageKind::Usage, false) => RouteUsageKind::PreparedUsageV1,
             (RouteUsageKind::Usage, true) => RouteUsageKind::PreparedUsageV2,
-            _ => unreachable!("route usage prepared once"),
+            _ => unreachable!("usage prepared once"),
         };
     }
 
-    fn prepared_route_is_v2(&self) -> Option<bool> {
+    fn prepared_usage_is_v2(&self) -> Option<bool> {
         match self.route_usage_kind {
-            RouteUsageKind::PreparedWindowV1 | RouteUsageKind::PreparedUsageV1 => Some(false),
-            RouteUsageKind::PreparedWindowV2 | RouteUsageKind::PreparedUsageV2 => Some(true),
+            RouteUsageKind::PreparedWindowV1
+            | RouteUsageKind::PreparedUsageV1
+            | RouteUsageKind::PreparedOrdinaryV1 => Some(false),
+            RouteUsageKind::PreparedWindowV2
+            | RouteUsageKind::PreparedUsageV2
+            | RouteUsageKind::PreparedOrdinaryV2 => Some(true),
             _ => None,
         }
     }
@@ -5596,8 +5619,9 @@ async fn admit_root_envelope(
                 owner,
                 bytes,
             );
-            if packet.usage_origin().is_some() {
-                packet.mark_route_usage_prepared(v2);
+            if packet.usage_origin().is_some() || matches!(packet.event, SessionEvent::Usage { .. })
+            {
+                packet.mark_usage_prepared(v2);
             }
             packet.root_updates = Some(prepared);
         }
@@ -5732,20 +5756,20 @@ async fn admit_root_envelope(
     }
     // Keep the tentative state on the original packet through retries. It is
     // committed only after its output and pending journal have been admitted.
-    if let Some(v2) = packet.prepared_route_is_v2() {
-        let origin = packet.usage_origin().expect("validated route usage origin");
+    if let Some(v2) = packet.prepared_usage_is_v2() {
+        let origin = packet.usage_origin();
         if v2 {
             inner
                 .usage_v2
                 .lock()
                 .expect("v2 usage")
-                .commit_route_usage(&packet.event, origin);
+                .commit_usage(&packet.event, origin);
         } else {
             inner
                 .usage
                 .lock()
                 .expect("usage")
-                .commit_route_usage(&packet.event, origin);
+                .commit_usage(&packet.event, origin);
         }
     }
     {

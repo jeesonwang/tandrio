@@ -317,17 +317,14 @@ impl V2Events {
         Ok(usage_record(next.observe_route(event, origin)?))
     }
 
-    pub(crate) fn commit_route_usage(
+    pub(crate) fn commit_usage(
         &mut self,
         event: &SessionEvent,
-        origin: shell::session::RouteUsageOrigin,
+        origin: Option<shell::session::RouteUsageOrigin>,
     ) {
-        self.observability
-            .observe_route(event, origin)
-            .expect("validated route usage origin");
+        self.observability.commit_usage(event, origin);
     }
 
-    #[cfg(test)]
     pub(crate) fn usage_snapshot(&self) -> SessionObservability {
         self.observability
     }
@@ -1690,7 +1687,13 @@ fn pc_observe_acp() {
     let translate =
         |translator: &mut V2Events, event: &SessionEvent| translator.translate(event).unwrap();
     translate(&mut events, &window);
-    let ordinary = translate(&mut events, &first.event(12));
+    let first_event = first.event(12);
+    let ordinary = translate(&mut events, &first_event);
+    assert_eq!(
+        events.usage_snapshot().cache_usage(),
+        CacheUsageSnapshot::default()
+    );
+    events.commit_usage(&first_event, None);
     assert_eq!(events.observability.cache_usage(), first);
     let event = next.event(12);
     assert!(events
@@ -1728,6 +1731,6 @@ fn pc_observe_acp() {
     };
     assert!(translate(&mut events, &child).is_empty());
     assert_eq!(events.observability.cache_usage(), first);
-    events.commit_route_usage(&event, origin);
+    events.commit_usage(&event, Some(origin));
     assert_eq!(events.observability.cache_usage(), next);
 }

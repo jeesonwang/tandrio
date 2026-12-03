@@ -125,7 +125,7 @@ pub(super) async fn stamp_prompt_cache(
     req: &mut RequestBuilder,
     binding: &SampleBinding<'_>,
     kind: CacheRequestKind,
-) -> ChatResult<Option<sampler::CacheTraceFields>> {
+) -> ChatResult<sampler::CacheTraceFields> {
     use std::borrow::Cow;
     let policy = binding.policy();
     let send_key = policy.enabled
@@ -165,29 +165,24 @@ pub(super) async fn stamp_prompt_cache(
     };
     req.set_prompt_cache(key.as_deref(), session_id.as_deref(), options)
         .map_err(|_| ChatError::ContentBudgetExceeded)?;
-    Ok(
-        tracing::enabled!(target: "tandrio::prompt_cache", tracing::Level::INFO).then(|| {
-            let wire = req.prompt_cache_key.as_deref();
-            match binding {
-                SampleBinding::Native(b) => {
-                    b.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
-                }
-                SampleBinding::Guarded(p) => {
-                    p.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
-                }
-            }
-        }),
-    )
+    let wire = req.prompt_cache_key.as_deref();
+    Ok(match binding {
+        SampleBinding::Native(b) => {
+            b.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
+        }
+        SampleBinding::Guarded(p) => {
+            p.cache_trace_fields(&ctx.executor_session_id, raw.as_deref(), wire)
+        }
+    })
 }
 
 /// Record this response's own usage, including a completion with no readings.
 pub(super) fn record_completion(
-    context: Option<&sampler::CacheTraceFields>,
+    context: &sampler::CacheTraceFields,
     request_id: &str,
     kind: CacheRequestKind,
     usage: Option<&protocol::TokenUsage>,
 ) {
-    let Some(context) = context else { return };
     let input = usage.and_then(|u| u.input_tokens);
     let cached = usage.and_then(|u| u.cached_input_tokens);
     let percent = cached

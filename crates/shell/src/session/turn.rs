@@ -124,7 +124,7 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
     mut response: ConversationResponse,
-    cache_trace: Option<&sampler::CacheTraceFields>,
+    cache_trace: &sampler::CacheTraceFields,
     request_id: &str,
     opened_text: bool,
     batch_mode: chat::ToolBatchMode,
@@ -1748,7 +1748,7 @@ async fn process_conversation_turn_inner(
             &ctx,
             sample_anchor,
             response,
-            cache_trace.as_ref(),
+            &cache_trace,
             &request_id,
             opened_text,
             batch_mode,
@@ -3532,7 +3532,10 @@ mod tests {
         };
 
         #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+        struct Capture {
+            rows: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+            enabled: Arc<std::sync::atomic::AtomicBool>,
+        }
         struct Fields(BTreeMap<String, String>);
         impl Visit for Fields {
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -3545,6 +3548,15 @@ mod tests {
         impl Subscriber for Capture {
             fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
                 metadata.target() == "tandrio::prompt_cache"
+                    && metadata.fields().field("request_id").is_some()
+                    && self.enabled.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
             }
             fn new_span(&self, _: &Attributes<'_>) -> Id {
                 Id::from_u64(1)
@@ -3556,7 +3568,7 @@ mod tests {
             fn event(&self, event: &tracing::Event<'_>) {
                 let mut fields = Fields(BTreeMap::new());
                 event.record(&mut fields);
-                self.0.lock().unwrap().push(fields.0);
+                self.rows.lock().unwrap().push(fields.0);
             }
         }
         let capture = Capture::default();
@@ -3574,8 +3586,17 @@ mod tests {
                 ..Default::default()
             })
         };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ScriptedResponse::Events(first) = completed_with_usage("hit", usage(25)) else {
+            unreachable!()
+        };
         let (sampler, _) = scripted_handle(vec![
-            completed_with_usage("hit", usage(25)),
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: first,
+            },
             completed_with_usage("missing", None),
             completed_with_usage(&compacted_summary("ok"), usage(70)),
         ]);
@@ -3598,6 +3619,15 @@ mod tests {
                 respond_to: reply,
                 image_spans: Vec::new(),
             });
+            if prompt == "hit" {
+                timeout(Duration::from_secs(3), started.notified())
+                    .await
+                    .unwrap();
+                capture
+                    .enabled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                release.notify_one();
+            }
             assert!(matches!(
                 timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
                 TurnOutcome::Completed { .. }
@@ -3627,7 +3657,7 @@ mod tests {
                 .total_cached_input_tokens,
             25
         );
-        let rows = capture.0.lock().unwrap();
+        let rows = capture.rows.lock().unwrap();
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!(
             (

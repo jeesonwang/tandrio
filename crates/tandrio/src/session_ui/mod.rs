@@ -2728,7 +2728,10 @@ id = "gpt-5-mini"
         );
         assert_eq!(
             overlay.last().unwrap(),
-            &("cache".into(), "last 25/100 (25%) · total 100/400 (25%)".into())
+            &(
+                "cache".into(),
+                "last 25/100 (25%) · total 100/400 (25%)".into()
+            )
         );
         assert_eq!(overlay[4].1, "always-approve");
         assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));

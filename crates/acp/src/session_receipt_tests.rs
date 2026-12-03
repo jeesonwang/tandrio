@@ -77,17 +77,6 @@ async fn route_test_cleanup(
     }
 }
 
-fn route_usage_snapshot(
-    cell: &SessionCell,
-    version: u64,
-) -> crate::observability::SessionObservability {
-    if version == 1 {
-        cell.inner.usage.lock().unwrap().usage_snapshot()
-    } else {
-        cell.inner.usage_v2.lock().unwrap().usage_snapshot()
-    }
-}
-
 #[cfg(feature = "test-local-accepted")]
 pub(crate) struct LocalDropSpawn {
     pub wire_id: String,
@@ -3955,6 +3944,15 @@ async fn root_actual_cursor_commits_only_after_complete_outbound_admission() {
 
 #[tokio::test]
 async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_retry() {
+    check_root_usage_outbound_rejection(true).await;
+}
+
+#[tokio::test]
+async fn pc_observe_ordinary_usage_outbound_rejection() {
+    check_root_usage_outbound_rejection(false).await;
+}
+
+async fn check_root_usage_outbound_rejection(routed: bool) {
     for version in [1, 2] {
         let (_home, gateway, cell, driver, mut client) =
             tokio::time::timeout(Duration::from_secs(10), fixture_for(version))
@@ -3994,29 +3992,35 @@ async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_r
         gateway.outbox().barrier(&old.writes).await.unwrap();
         receiver.finish_write_token(old.token.unwrap());
 
-        sender.send(window()).unwrap();
-        let mut route_window = actual_root_packet(&mut receiver).await;
-        route_window.set_usage_origin(Some(shell::session::RouteUsageOrigin::Window));
-        admit_actual_root(&cell, &mut route_window).await.unwrap();
-        assert!(route_window.writes.is_empty());
-        receiver.finish_write_token(route_window.token.unwrap());
-
+        if routed {
+            sender.send(window()).unwrap();
+            let mut route_window = actual_root_packet(&mut receiver).await;
+            route_window.set_usage_origin(Some(shell::session::RouteUsageOrigin::Window));
+            admit_actual_root(&cell, &mut route_window).await.unwrap();
+            assert!(route_window.writes.is_empty());
+            receiver.finish_write_token(route_window.token.unwrap());
+        }
         let next_cache = shell::CacheUsageSnapshot {
             last_input_tokens: Some(51), last_cached_input_tokens: Some(7),
             total_input_tokens: 91, total_cached_input_tokens: 17,
         };
         sender.send(next_cache.event(51)).unwrap();
         let mut route_usage = actual_root_packet(&mut receiver).await;
-        route_usage.set_usage_origin(Some(shell::session::RouteUsageOrigin::Usage { context_window: 100 }));
+        if routed {
+            route_usage.set_usage_origin(Some(shell::session::RouteUsageOrigin::Usage { context_window: 100 }));
+        }
         let original_token = route_usage.token;
-        let before = route_usage_snapshot(&cell, version);
+        let before = cell.observability();
         assert_eq!(before.cache_usage(), old_cache);
         let reserved = RouteTestReservations::saturate(gateway.outbox());
         assert!(admit_actual_root(&cell, &mut route_usage).await.is_err());
         assert_eq!(route_usage.token, original_token);
         assert!(route_usage.writes.is_empty());
         assert!(route_usage.root_updates.is_some(), "failure must follow route preparation");
-        assert_eq!(route_usage_snapshot(&cell, version), before, "rejected fresh usage must not commit any state");
+        assert_eq!(cell.observability().cache_usage(), old_cache, "rejected ordinary or route usage must keep the last admitted cache reading");
+        if routed {
+            assert_eq!(cell.observability(), before, "rejected route usage must not commit pairing state");
+        }
         drop(reserved);
         admit_actual_root(&cell, &mut route_usage).await.unwrap();
         assert_eq!(route_usage.token, original_token);
@@ -4046,10 +4050,10 @@ async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_r
             }
         }).await.expect("route usage retry wire deadline");
         assert_eq!(pairs, [(40, 100), (51, 100)]);
-        assert_eq!(route_usage_snapshot(&cell, version).cache_usage(), next_cache);
-        assert_ne!(route_usage_snapshot(&cell, version), before, "successful retry must commit fresh usage");
+        assert_eq!(cell.observability().cache_usage(), next_cache);
+        assert_ne!(cell.observability(), before, "successful retry must commit fresh usage");
         receiver.finish_write_token(route_usage.token.unwrap());
-        drop((first, old, route_window, route_usage, sender, receiver));
+        drop((first, old, route_usage, sender, receiver));
         }).catch_unwind()).await;
         route_test_cleanup(&gateway, &cell, driver, outcome).await;
     }
@@ -4087,14 +4091,14 @@ async fn route_window_journal_failure_preserves_state_until_retry() {
             let mut route = actual_root_packet(&mut receiver).await;
             route.set_usage_origin(Some(shell::session::RouteUsageOrigin::Window));
             let token = route.token;
-            let before = route_usage_snapshot(&cell, version);
+            let before = cell.observability();
             assert!(admit_actual_root(&cell, &mut route).await.is_err());
             assert!(route.root_updates.is_some(), "journal fault must follow preparation");
             assert!(route.writes.is_empty());
-            assert_eq!(route_usage_snapshot(&cell, version), before);
+            assert_eq!(cell.observability(), before);
             assert_eq!(route.token, token);
             admit_actual_root(&cell, &mut route).await.unwrap();
-            assert_ne!(route_usage_snapshot(&cell, version), before);
+            assert_ne!(cell.observability(), before);
             assert!(route.writes.is_empty());
             receiver.finish_write_token(token.unwrap());
             drop((first, used, route, sender, receiver));

@@ -404,13 +404,27 @@ impl SessionObservability {
     }
 
     pub(crate) fn observe_event(&mut self, event: &shell::SessionEvent) -> Option<UsageRecord> {
-        if let Some((used, cache)) = event.usage() {
-            self.cache = cache;
-            self.observe_used(used, None)
+        // Ordinary wire pairing advances at translation. Cache observers advance
+        // only after the packet's output and pending journal have been admitted.
+        if let shell::SessionEvent::Usage { used_tokens, .. } = event {
+            self.observe_used(*used_tokens, None)
         } else if let shell::SessionEvent::ModelWindows { context_window, .. } = event {
             self.observe_window(*context_window)
         } else {
             None
+        }
+    }
+
+    pub(crate) fn commit_usage(
+        &mut self,
+        event: &shell::SessionEvent,
+        origin: Option<shell::session::RouteUsageOrigin>,
+    ) {
+        if let Some(origin) = origin {
+            self.observe_route(event, origin)
+                .expect("validated route usage origin");
+        } else {
+            self.cache = event.usage().expect("prepared ordinary usage").1;
         }
     }
 

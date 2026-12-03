@@ -1029,7 +1029,7 @@ async fn compact_full_replace(
                     }
                     SampleOut::Response { response, .. } => {
                         super::prompt_cache::record_completion(
-                            cache_trace.as_ref(),
+                            &cache_trace,
                             &request_id,
                             CacheRequestKind::Compaction,
                             response.usage.as_ref(),
