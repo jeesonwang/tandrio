@@ -722,6 +722,9 @@ pub enum ProviderStateError {
     /// The encoded JSON length cannot be represented as a `usize`.
     EncodedValueSizeOverflow,
     UnsupportedImageUrl,
+    InvalidPromptCacheOptions {
+        reason: &'static str,
+    },
     UnfinishedToolGroup {
         missing_call_ids: Vec<String>,
     },
@@ -762,6 +765,9 @@ impl fmt::Display for ProviderStateError {
                 write!(f, "encoded JSON length exceeds usize::MAX")
             }
             Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
+            Self::InvalidPromptCacheOptions { reason } => {
+                write!(f, "invalid prompt cache options: {reason}")
+            }
             Self::UnfinishedToolGroup { missing_call_ids } => {
                 write!(
                     f,
