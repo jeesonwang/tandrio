@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{GuardedAccess, PermitSnapshot};
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
-use crate::client::{apply_auth, apply_headers, endpoint_url};
+use crate::client::{apply_auth, apply_headers, endpoint_url, execute_tracked};
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
 use crate::handle::{
@@ -969,6 +969,7 @@ async fn run_request(
     let mut format = RequestCacheFormat {
         initial,
         current: initial,
+        accepted_directly: false,
     };
     for attempt in 0..=MAX_RETRIES {
         // No provider error or retry text crosses the event boundary raw.
@@ -984,7 +985,7 @@ async fn run_request(
         .await;
         match outcome {
             AttemptOutcome::Success(response) => {
-                if format.current != format.initial {
+                if format.accepted_directly && format.current != format.initial {
                     cache_limit.confirm(format.current);
                 }
                 terminal.complete(response);
@@ -1033,6 +1034,7 @@ async fn run_request(
 struct RequestCacheFormat {
     initial: MessagesCacheFormat,
     current: MessagesCacheFormat,
+    accepted_directly: bool,
 }
 
 async fn do_attempt(
@@ -1083,7 +1085,7 @@ async fn do_attempt(
             Err(error) => return AttemptOutcome::Fatal(error),
         }
     };
-    let response = match send_encoded(
+    let (response, redirected) = match send_encoded(
         config,
         client,
         &url,
@@ -1098,6 +1100,7 @@ async fn do_attempt(
         Err(outcome) => return outcome,
     };
 
+    format.accepted_directly = !redirected;
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
@@ -1174,7 +1177,7 @@ async fn send_encoded(
     cancel: &CancellationToken,
     format: &mut MessagesCacheFormat,
     mut body: serde_json::Value,
-) -> Result<reqwest::Response, AttemptOutcome> {
+) -> Result<(reqwest::Response, bool), AttemptOutcome> {
     loop {
         let sent = if config.api_backend == ApiBackend::Messages {
             format.apply(&mut body)
@@ -1215,9 +1218,9 @@ async fn send_encoded(
                 });
             }
         }
-        let response = tokio::select! {
+        let (response, redirected) = tokio::select! {
             _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
-            res = client.execute(http) => match res {
+            res = execute_tracked(client, http) => match res {
                 Ok(r) => r,
                 Err(e) => {
                     let message = e.to_string();
@@ -1232,7 +1235,7 @@ async fn send_encoded(
 
         let status = response.status().as_u16();
         if status == 200 {
-            return Ok(response);
+            return Ok((response, redirected));
         }
         let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
         let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
@@ -1241,10 +1244,12 @@ async fn send_encoded(
             _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
             text = response.text() => text.unwrap_or_default(),
         };
-        if let Some(next) = next_cache_format(sent, status, &body) {
-            tracing::warn!(?sent, ?next, "provider rejected Messages cache controls");
-            *format = next;
-            continue;
+        if !redirected {
+            if let Some(next) = next_cache_format(sent, status, &body) {
+                tracing::warn!(?sent, ?next, "provider rejected Messages cache controls");
+                *format = next;
+                continue;
+            }
         }
         let normalized = normalize_provider_error(&body);
         let error_code = normalized.code;

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::Duration;
 
 use protocol::AuthScheme;
@@ -10,8 +11,31 @@ const SAMPLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Silence between response bytes. A successful read resets the timer.
 const SAMPLING_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+// The final URL alone cannot detect a 303 back to the same URL as a GET.
+tokio::task_local! {
+    static REDIRECTED: Cell<bool>;
+}
+
+/// Report redirects for this execution only. The policy runs while reqwest's
+/// response future is polled, including when Tokio moves it between workers.
+pub(crate) async fn execute_tracked(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> Result<(reqwest::Response, bool), reqwest::Error> {
+    REDIRECTED
+        .scope(Cell::new(false), async {
+            let response = client.execute(request).await?;
+            Ok((response, REDIRECTED.with(Cell::get)))
+        })
+        .await
+}
+
 pub(crate) fn sampling_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let _ = REDIRECTED.try_with(|flag| flag.set(true));
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }))
         .connect_timeout(SAMPLING_CONNECT_TIMEOUT)
         .read_timeout(SAMPLING_STREAM_IDLE_TIMEOUT)
         .build()

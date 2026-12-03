@@ -1190,3 +1190,72 @@ async fn pc_fallback_race_and_cancel() {
         assert_eq!(server.await.unwrap(), [true, false, true]);
     }
 }
+
+#[tokio::test]
+async fn pc_fallback_redirected_get_cannot_reject_post_markers() {
+    let server = fallback_server(vec![
+        ResponseTemplate::new(303).insert_header("Location", "/messages"),
+        fallback_ok(),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .respond_with(fallback_rejection())
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let first = fallback_turn(&handle, "redirect").await;
+    fallback_turn(&handle, "after").await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["POST", "GET", "POST"]
+    );
+    assert!(requests[1].body.is_empty());
+    assert!(matches!(first.last(), Some(SamplingEvent::Error { .. })));
+    assert!(requests[2]
+        .body_json::<serde_json::Value>()
+        .unwrap()
+        .pointer("/messages/0/content/0/cache_control")
+        .is_some());
+}
+
+#[tokio::test]
+async fn pc_fallback_redirected_success_cannot_confirm_endpoint_format() {
+    for status in [303, 307] {
+        let target = MockServer::start().await;
+        let expected_method = if status == 307 { "POST" } else { "GET" };
+        Mock::given(method(expected_method))
+            .respond_with(fallback_ok())
+            .expect(1)
+            .mount(&target)
+            .await;
+        let server = fallback_server(vec![
+            fallback_rejection(),
+            ResponseTemplate::new(status).insert_header("location", target.uri()),
+            fallback_ok(),
+        ])
+        .await;
+        let mut config = cfg(&server);
+        config.auth_scheme = AuthScheme::Bearer;
+        let handle = SamplerHandle::spawn(config);
+        let first = fallback_turn(&handle, "redirect").await;
+        fallback_turn(&handle, "after").await;
+        assert!(matches!(
+            first.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+        assert_eq!(fallback_bodies(&server).await, [true, false, true]);
+        let direct = server.received_requests().await.unwrap();
+        assert!(direct
+            .iter()
+            .all(|r| r.headers.contains_key("authorization")));
+        assert!(!target.received_requests().await.unwrap()[0]
+            .headers
+            .contains_key("authorization"));
+        target.verify().await;
+    }
+}
