@@ -2917,6 +2917,7 @@ async fn prepare_history_copy(
             )
         });
     meta.notice_receipts.clear();
+    meta.usage.reset_cache_usage_for_fork();
     if meta.schema_version == crate::persist::META_SCHEMA_VERSION {
         let source_stem = source.file_stem().and_then(|stem| stem.to_str());
         meta.cache_lineage = meta.cache_lineage.for_history_fork(source_stem);
@@ -3281,9 +3282,26 @@ mod task21_bounded_read_tests {
             chat.push_item(ConversationItem::user("hi")).await.unwrap();
             chat.shutdown_history().await.unwrap();
             if let Some((ordinary, shared)) = source_meta {
+                let mut ledger = crate::usage::TokenLedger::reseeded_for_items(
+                    &crate::persist::read_jsonl_transcript(&source)
+                        .unwrap()
+                        .items,
+                );
+                ledger.record_usage(
+                    &protocol::TokenUsage {
+                        input_tokens: Some(80),
+                        cached_input_tokens: Some(20),
+                        output_tokens: Some(2),
+                        completeness: protocol::UsageCompleteness::Complete,
+                        ..Default::default()
+                    },
+                    10,
+                    2,
+                );
                 std::fs::write(
                     crate::usage::meta_path_for(&source),
                     serde_json::to_vec(&serde_json::json!({
+                        "usage": ledger,
                         "schema_version": crate::persist::META_SCHEMA_VERSION,
                         "next_prompt_index": 2,
                         "jsonl_item_count": 2,
@@ -3334,8 +3352,18 @@ mod task21_bounded_read_tests {
             );
             assert_eq!(sidecar["notice_receipts"], serde_json::json!({}));
             assert_eq!(sidecar["jsonl_item_count"], 2);
-            if source_meta.is_none() {
-                assert_eq!(sidecar["usage"]["usage_anchor_item_count"], 2);
+            assert_eq!(sidecar["usage"]["usage_anchor_item_count"], 2);
+            assert_eq!(sidecar["usage"]["total_input_tokens"], 0);
+            assert_eq!(sidecar["usage"]["total_cached_input_tokens"], 0);
+            assert!(sidecar["usage"]["last_input_tokens"].is_null());
+            assert!(sidecar["usage"]["last_cached_input_tokens"].is_null());
+            if source_meta.is_some() {
+                assert_eq!(sidecar["usage"]["authoritative_total"], 82);
+                let source_meta = crate::usage::read_meta(&crate::usage::meta_path_for(&source))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(source_meta.usage.total_input_tokens, 80);
+                assert_eq!(source_meta.usage.total_cached_input_tokens, 20);
             }
             assert!(!crate::usage::meta_path_for(&target).exists());
         }

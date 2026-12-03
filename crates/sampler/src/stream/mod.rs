@@ -132,6 +132,7 @@ pub(crate) fn token_usage_from_fields(
     output_tokens: Option<u64>,
     total_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
 ) -> Option<TokenUsage> {
     token_usage_from_observed(
@@ -139,6 +140,7 @@ pub(crate) fn token_usage_from_fields(
         output_tokens,
         total_tokens,
         cached_input_tokens,
+        cache_creation_input_tokens,
         reasoning_tokens,
         input_tokens.is_some(),
         output_tokens.is_some(),
@@ -154,6 +156,7 @@ pub(crate) fn token_usage_from_observed(
     output_tokens: Option<u64>,
     total_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
     input_observed: bool,
     output_observed: bool,
@@ -163,10 +166,12 @@ pub(crate) fn token_usage_from_observed(
         && output_tokens.is_none()
         && total_tokens.is_none()
         && cached_input_tokens.is_none()
+        && cache_creation_input_tokens.is_none()
         && reasoning_tokens.is_none()
     {
         return None;
     }
+    // Cache creation is already part of input and does not establish completeness.
     let appeared = [
         input_tokens,
         output_tokens,
@@ -189,6 +194,7 @@ pub(crate) fn token_usage_from_observed(
         output_tokens,
         total_tokens,
         cached_input_tokens,
+        cache_creation_input_tokens,
         reasoning_tokens,
         completeness,
     })
@@ -439,21 +445,33 @@ mod tests {
 
     #[test]
     fn token_usage_requires_observed_input_and_output_for_complete() {
-        let missing_input = token_usage_from_fields(None, Some(2), None, Some(5), None).unwrap();
+        let missing_input =
+            token_usage_from_fields(None, Some(2), None, Some(5), None, None).unwrap();
         assert_eq!(missing_input.completeness, UsageCompleteness::Partial);
         assert_eq!(missing_input.authoritative_context_total(), None);
 
-        let all_zero = token_usage_from_fields(Some(0), Some(0), Some(0), Some(0), None).unwrap();
+        let all_zero =
+            token_usage_from_fields(Some(0), Some(0), Some(0), Some(0), None, None).unwrap();
         assert_eq!(all_zero.completeness, UsageCompleteness::Missing);
         assert_eq!(all_zero.authoritative_context_total(), None);
 
-        let zero_is_present = token_usage_from_fields(Some(0), Some(2), None, None, None).unwrap();
+        let zero_is_present =
+            token_usage_from_fields(Some(0), Some(2), None, None, None, None).unwrap();
         assert_eq!(zero_is_present.completeness, UsageCompleteness::Complete);
         assert_eq!(zero_is_present.authoritative_context_total(), Some(2));
 
-        let synthesized =
-            token_usage_from_observed(Some(7), Some(2), None, Some(5), None, false, true, false)
-                .unwrap();
+        let synthesized = token_usage_from_observed(
+            Some(7),
+            Some(2),
+            None,
+            Some(5),
+            None,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(synthesized.input_tokens, Some(7));
         assert_eq!(synthesized.completeness, UsageCompleteness::Partial);
         assert_eq!(synthesized.authoritative_context_total(), None);

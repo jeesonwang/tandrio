@@ -233,6 +233,7 @@ fn completed_with_stop_usage(
         output_tokens: output,
         total_tokens: total,
         cached_input_tokens: cached,
+        cache_creation_input_tokens: None,
         reasoning_tokens: None,
         completeness: UsageCompleteness::Complete,
     });

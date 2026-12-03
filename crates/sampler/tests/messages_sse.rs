@@ -720,6 +720,35 @@ fn text_thinking_text_keeps_provider_block_order() {
 }
 
 #[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = MessagesAccumulator::new(messages_scope());
+        let mut observed = serde_json::json!({"input_tokens": 10, "cache_read_input_tokens": 5});
+        if let Some(written) = written {
+            observed["cache_creation_input_tokens"] = written.into();
+        }
+        let event = serde_json::json!({"type": "message_start", "message": {"usage": observed}});
+        apply_messages(&mut acc, "message_start", &event.to_string());
+        apply_messages(
+            &mut acc,
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        );
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        let input = 15 + written.unwrap_or(0);
+        assert_eq!(usage.input_tokens, Some(input));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(input + 2));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn messages_cache_tokens_are_added_into_input() {
     let mut acc = MessagesAccumulator::new(messages_scope());
     apply_messages(

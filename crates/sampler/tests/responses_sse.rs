@@ -580,6 +580,33 @@ fn completed_output_captures_reasoning_before_assistant_and_keeps_raw_lexically(
 }
 
 #[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        let mut details = serde_json::json!({"cached_tokens": 5});
+        if let Some(written) = written {
+            details["cache_write_tokens"] = written.into();
+        }
+        let event = serde_json::json!({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": 18, "output_tokens": 2,
+                "input_tokens_details": details}, "output": []}
+        });
+        apply_responses(&mut acc, "response.completed", &event.to_string());
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(18));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(20));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn responses_cache_and_output_without_input_tokens_is_partial() {
     let mut acc = ResponsesAccumulator::new(responses_scope());
     apply_responses(

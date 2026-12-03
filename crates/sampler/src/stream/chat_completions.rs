@@ -81,6 +81,7 @@ impl ChatCompletionsAccumulator {
                 opt_u64(usage, "completion_tokens"),
                 opt_u64(usage, "total_tokens"),
                 chat_cached_tokens(usage),
+                pointer_u64(usage, "/prompt_tokens_details/cache_write_tokens"),
                 pointer_u64(usage, "/completion_tokens_details/reasoning_tokens"),
             );
         }

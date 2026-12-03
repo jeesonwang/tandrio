@@ -1744,11 +1744,7 @@ async fn rewind_blocked_live_delete_leaves_history_for_a_new_writer() {
     let old_store = chat.image_store().unwrap();
     let content = std::fs::read(&path).unwrap();
     let rewind = chat
-        .prepare_rewind(
-            chat.items().await.unwrap().to_vec(),
-            chat::TokenLedger::default(),
-            "rewind".into(),
-        )
+        .prepare_rewind(chat.items().await.unwrap().to_vec(), "rewind".into())
         .await
         .unwrap();
 

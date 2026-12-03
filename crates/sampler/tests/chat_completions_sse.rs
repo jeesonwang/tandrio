@@ -1385,6 +1385,32 @@ fn reasoning_field_is_accepted_when_reasoning_content_is_absent() {
 }
 
 #[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+        let mut details = serde_json::json!({"cached_tokens": 5});
+        if let Some(written) = written {
+            details["cache_write_tokens"] = written.into();
+        }
+        acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 18, "completion_tokens": 2,
+                "prompt_tokens_details": details}
+        }));
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(18));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(20));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn chat_completions_cache_tokens_are_not_added_into_input() {
     let mut acc = ChatCompletionsAccumulator::new(chat_scope());
     acc.apply_chunk(&serde_json::json!({

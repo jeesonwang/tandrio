@@ -1672,7 +1672,6 @@ pub(crate) async fn run(
             }
             ChatCommand::PrepareRewind {
                 items: next,
-                ledger: next_ledger,
                 txn_id,
                 reply,
             } => {
@@ -1689,7 +1688,6 @@ pub(crate) async fn run(
                         &notices,
                         &meta_state.cache_lineage,
                         next,
-                        next_ledger,
                         txn_id,
                     )
                     .await,
@@ -3065,7 +3063,7 @@ fn reseed_for_rewind(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    *ledger = TokenLedger::reseeded_for_items(items);
+    *ledger = ledger.for_rewind(items);
     let _ = persist_meta(
         persistence,
         items,
@@ -3182,7 +3180,6 @@ async fn prepare_rewind(
     notices: &NoticeBook,
     cache_lineage: &CacheLineage,
     new_items: Vec<ConversationItem>,
-    new_ledger: TokenLedger,
     txn_id: String,
 ) -> ChatResult<RewindPrepareInfo> {
     snapshot(failed, || ())?;
@@ -3240,6 +3237,7 @@ async fn prepare_rewind(
         &crate::usage::meta_path_for(&path),
         &format!(".rewind-{txn_id}.tmp"),
     );
+    let new_ledger = ledger.for_rewind(&new_items);
     let meta = SessionMeta::new(
         next_prompt_index,
         new_items.len() as u64,
@@ -3269,8 +3267,6 @@ async fn prepare_rewind(
         new_ledger,
         malformed_tail: rewritten_tail,
     });
-    let _ = items;
-    let _ = ledger;
     Ok(RewindPrepareInfo {
         conversation_tmp,
         meta_tmp,
@@ -4677,11 +4673,7 @@ mod idle_native_display_identity_tests {
             ConversationItem::user("u1"),
         ];
         let prep = chat
-            .prepare_rewind(
-                rewind_items.clone(),
-                crate::usage::TokenLedger::default(),
-                "txn-1".into(),
-            )
+            .prepare_rewind(rewind_items.clone(), "txn-1".into())
             .await
             .unwrap();
         prep.abort().await.unwrap();
@@ -4697,11 +4689,7 @@ mod idle_native_display_identity_tests {
 
         // Actual rewind to before the batch drops the batch items, but watermark must NOT regress.
         let prep2 = chat
-            .prepare_rewind(
-                rewind_items,
-                crate::usage::TokenLedger::default(),
-                "txn-2".into(),
-            )
+            .prepare_rewind(rewind_items, "txn-2".into())
             .await
             .unwrap();
         let mut txn2 = crate::rewind_txn::prepare_rewind_transaction(
@@ -4985,11 +4973,7 @@ mod idle_native_display_identity_tests {
         ];
         rewind_items.extend(snap_turn1.items[3..].iter().cloned());
         let prep = chat
-            .prepare_rewind(
-                rewind_items,
-                crate::usage::TokenLedger::default(),
-                "txn-env".into(),
-            )
+            .prepare_rewind(rewind_items, "txn-env".into())
             .await
             .unwrap();
         let staged = crate::persist::read_jsonl_transcript(prep.conversation_tmp()).unwrap();

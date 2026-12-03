@@ -149,6 +149,7 @@ fn completed_with_usage(text: &str, input_tokens: u64, output_tokens: u64) -> Sc
         output_tokens: Some(output_tokens),
         total_tokens: Some(input_tokens + output_tokens),
         cached_input_tokens: None,
+        cache_creation_input_tokens: None,
         reasoning_tokens: None,
         completeness: UsageCompleteness::Complete,
     });

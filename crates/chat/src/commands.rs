@@ -270,7 +270,6 @@ pub(crate) enum ChatCommand {
     },
     PrepareRewind {
         items: Vec<ConversationItem>,
-        ledger: TokenLedger,
         txn_id: String,
         reply: oneshot::Sender<ChatResult<RewindPrepareInfo>>,
     },

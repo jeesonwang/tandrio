@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use chat::rewind::{prepare_rewind_transaction, RewindPhase};
 use chat::{
-    arm_writer_pause_for_test, persist_fault, ChatStateHandle, ClientContentStore, TokenLedger,
-    WriterPause,
+    arm_writer_pause_for_test, persist_fault, ChatStateHandle, ClientContentStore, WriterPause,
 };
 use protocol::{ContentBudget, ConversationItem};
 
@@ -281,11 +280,7 @@ async fn real_rewind_commit_and_rollback_rebind_the_raw_tail() {
             ConversationItem::user("rewound"),
         ];
         let guard = writer
-            .prepare_rewind(
-                replacement.clone(),
-                TokenLedger::reseeded_for_items(&replacement),
-                "synthetic-rewind".into(),
-            )
+            .prepare_rewind(replacement.clone(), "synthetic-rewind".into())
             .await
             .unwrap();
         let staged = std::fs::read(guard.conversation_tmp()).unwrap();
