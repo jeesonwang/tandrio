@@ -7,8 +7,8 @@ use protocol::AuthScheme;
 use sampler::EndpointUpdate;
 use shell::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef,
-    CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedSessionPolicy,
-    ProviderOrigin, ReloadConfigError, RouteSnapshot, SubagentOrigins, AGENT_RECORD_VERSION,
+    CredentialRef, PersistedChildConfig, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
+    RouteSnapshot, SubagentOrigins, AGENT_RECORD_VERSION,
 };
 use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 use tools::SessionPolicy;
@@ -233,7 +233,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         }
         let effective_tool_scope = saved.effective_tool_scope.clone();
         let mut reload_spec = saved.clone();
-        reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
+        reload_spec.definition.sync_from_definition(&definition);
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
@@ -1017,5 +1017,76 @@ mod tests {
         assert_eq!(route.parallel_tool_calls, None);
         assert_eq!(route.endpoint.parallel_tool_calls, None);
         assert!(!route.endpoint.parallel_tool_calls_overridden);
+    }
+
+    #[tokio::test]
+    async fn resolver_preserves_historical_definition_and_rejects_unknown_permission_mode() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"providers = [
+  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+]
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap();
+        let app_cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &cfg_path).unwrap();
+        let resolver = app_cfg.child_config_resolver();
+        let origin = &app_cfg.subagent_origins().providers["a"];
+        let (_, routes) = crate::route_snapshots(&app_cfg);
+        let route = routes[0].clone();
+
+        let hist_def = shell::PersistedAgentDefinition {
+            name: "legacy-hist-name".to_string(),
+            description: "Legacy historical description".to_string(),
+            prompt_mode: "full".to_string(),
+            custom_system_prompt: None,
+            permission_mode: "bypass_permissions".to_string(),
+            tools: vec!["read_file".to_string()],
+            agents_md: false,
+            model: Some("legacy-hist-model".to_string()),
+        };
+
+        let mut saved = PersistedChildConfig {
+            version: AGENT_RECORD_VERSION,
+            cwd: dir.path().to_path_buf(),
+            definition: hist_def.clone(),
+            policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),
+            skills: Default::default(),
+            discovery_roots: Default::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            route: shell::PersistedRouteSettings::from_route(&route, None),
+            provider: origin.config_ref.clone(),
+            mcp: BTreeMap::new(),
+            credential_refs: origin.credential_refs.clone(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            effective_tool_scope: tools::ToolScope::All,
+            tools_config: tools::ToolsConfig::default(),
+            can_delegate: true,
+            can_background_bash: true,
+            fork_turns: tools::ForkTurns::None,
+            output: None,
+            fork_surface_path: None,
+            wait_bounds: tools::WaitBounds::default(),
+            max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+        };
+
+        let resolved = resolver.resolve(&saved).await.unwrap();
+        assert_eq!(resolved.reload_spec.definition, hist_def);
+        assert_eq!(
+            resolved.definition.permission_mode,
+            agent::PermissionMode::Default
+        );
+
+        saved.definition.permission_mode = "unknown_v1_perm".to_string();
+        assert_eq!(
+            resolver.resolve(&saved).await.unwrap_err(),
+            ReloadConfigError::ConfigChanged
+        );
     }
 }

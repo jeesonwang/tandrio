@@ -4601,7 +4601,8 @@ impl SessionActor {
         } else {
             self.turn_ctx.routes.clone()
         };
-        let definition = self.agent.definition.clone();
+        let mut definition = self.agent.definition.clone();
+        definition.permission_mode = agent::PermissionMode::Default;
         let policy = self.turn_ctx.effective_policy();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();
@@ -4619,7 +4620,7 @@ impl SessionActor {
         let can_background_bash = reload_spec.can_background_bash;
         reload_spec.version = crate::AGENT_RECORD_VERSION;
         reload_spec.cwd = self.turn_ctx.cwd.clone();
-        reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
+        reload_spec.definition.sync_from_definition(&definition);
         reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
         reload_spec.skills = skills.clone();
         reload_spec.discovery_roots = discovery_roots.clone();

@@ -343,14 +343,16 @@ impl ChildSessionFactory {
         self
     }
 
-    fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
+    pub(crate) fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
         config.definition.interaction_mode = self.host_interaction_mode;
         config.effective_tool_scope = config
             .effective_tool_scope
             .without_tool("ask_user")
             .intersect(&self.host_tool_scope);
-        config.reload_spec.definition =
-            super::config::PersistedAgentDefinition::from_definition(&config.definition);
+        config
+            .reload_spec
+            .definition
+            .sync_from_definition(&config.definition);
         config.reload_spec.effective_tool_scope = config.effective_tool_scope.clone();
     }
 

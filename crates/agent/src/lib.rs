@@ -7,7 +7,10 @@ mod roles_md;
 
 pub use agent::Agent;
 pub use builder::AgentBuilder;
-pub use config::{AgentDefinition, InteractionMode, PermissionMode, PromptAudience, PromptMode};
+pub use config::{
+    AgentDefinition, InteractionMode, PermissionMode, PromptAudience, PromptMode,
+    DEFAULT_MVP_PROMPT_TOOLS,
+};
 pub use prompt::{
     collect_agents_md, collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,
     render_current_environment_context, render_current_environment_context_with_shell,

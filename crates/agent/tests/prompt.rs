@@ -22,8 +22,8 @@ fn write(path: &Path, contents: &str) {
 #[test]
 fn builtin_tools_are_the_mvp_names() {
     assert_eq!(
-        AgentDefinition::builtin().tools,
-        vec![
+        agent::DEFAULT_MVP_PROMPT_TOOLS,
+        &[
             "read_file",
             "list_dir",
             "grep",
@@ -43,11 +43,22 @@ fn tool_descriptions_stay_small() {
     let definitions = bridge.tool_definitions();
     let names: std::collections::BTreeSet<_> =
         definitions.iter().map(|tool| tool.name.as_str()).collect();
-    let mut expected = AgentDefinition::builtin().tools;
-    expected.push("ask_user".into());
-    expected.push("tool_search".into());
-    expected.push("tool_call".into());
-    let expected: std::collections::BTreeSet<_> = expected.iter().map(String::as_str).collect();
+    let expected: std::collections::BTreeSet<_> = [
+        "read_file",
+        "list_dir",
+        "grep",
+        "write_file",
+        "edit_file",
+        "bash",
+        "get_task_output",
+        "kill_task",
+        "todo_write",
+        "ask_user",
+        "tool_search",
+        "tool_call",
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(names, expected);
     let joined: String = definitions.iter().map(|t| t.description.clone()).collect();
     assert!(

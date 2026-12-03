@@ -116,30 +116,37 @@ pub struct PersistedAgentDefinition {
 
 impl PersistedAgentDefinition {
     pub fn to_definition(&self) -> Result<AgentDefinition, String> {
+        let _validated_permission = parse_permission_mode(&self.permission_mode)?;
         Ok(AgentDefinition {
-            name: self.name.clone(),
-            description: self.description.clone(),
             prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
             custom_system_prompt: self.custom_system_prompt.clone(),
             interaction_mode: agent::InteractionMode::Interactive,
-            permission_mode: parse_permission_mode(&self.permission_mode)?,
-            tools: self.tools.clone(),
+            permission_mode: PermissionMode::Default,
             agents_md: self.agents_md,
-            model: self.model.clone(),
         })
     }
 
     pub fn from_definition(definition: &AgentDefinition) -> Self {
         Self {
-            name: definition.name.clone(),
-            description: definition.description.clone(),
+            name: "Tandrio".to_string(),
+            description: "CLI coding assistant".to_string(),
             prompt_mode: prompt_mode_name(definition.prompt_mode).to_string(),
             custom_system_prompt: definition.custom_system_prompt.clone(),
-            permission_mode: permission_mode_name(definition.permission_mode).to_string(),
-            tools: definition.tools.clone(),
+            permission_mode: "default".to_string(),
+            tools: agent::DEFAULT_MVP_PROMPT_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_string())
+                .collect(),
             agents_md: definition.agents_md,
-            model: definition.model.clone(),
+            model: None,
         }
+    }
+
+    /// Update only runtime-owned prompt fields while preserving historical v1 metadata.
+    pub fn sync_from_definition(&mut self, definition: &AgentDefinition) {
+        self.prompt_mode = prompt_mode_name(definition.prompt_mode).to_string();
+        self.custom_system_prompt = definition.custom_system_prompt.clone();
+        self.agents_md = definition.agents_md;
     }
 }
 
@@ -399,6 +406,7 @@ fn prompt_mode_name(mode: PromptMode) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn permission_mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
@@ -502,6 +510,278 @@ mod tests {
         assert_eq!(
             sanitize_base_url("https://api.example.com/users/@alice"),
             "https://api.example.com/users/@alice"
+        );
+    }
+
+    #[test]
+    fn v1_definition_wire_contract() {
+        // 1. Raw JSON decoding: permission modes, prompt modes, custom historical fields,
+        //    model: null, missing/null/empty/whitespace custom_system_prompt.
+        for mode_str in ["default", "accept_edits", "auto", "bypass_permissions"] {
+            let raw = serde_json::json!({
+                "name": "Tandrio",
+                "description": "CLI coding assistant",
+                "prompt_mode": "extend",
+                "permission_mode": mode_str,
+                "tools": ["read_file", "bash"],
+                "agents_md": true,
+                "model": null
+            });
+            let parsed: PersistedAgentDefinition = serde_json::from_value(raw).unwrap();
+            assert!(
+                parsed.to_definition().is_ok(),
+                "expected valid v1 definition for permission_mode={mode_str}"
+            );
+        }
+
+        let bad_prompt = serde_json::json!({
+            "name": "Tandrio",
+            "description": "CLI coding assistant",
+            "prompt_mode": "unknown_prompt_mode",
+            "permission_mode": "default",
+            "tools": ["read_file"],
+            "agents_md": true,
+            "model": null
+        });
+        let parsed_bad_prompt: PersistedAgentDefinition =
+            serde_json::from_value(bad_prompt).unwrap();
+        assert!(parsed_bad_prompt.to_definition().is_err());
+
+        let bad_perm = serde_json::json!({
+            "name": "Tandrio",
+            "description": "CLI coding assistant",
+            "prompt_mode": "extend",
+            "permission_mode": "unknown_permission_mode",
+            "tools": ["read_file"],
+            "agents_md": true,
+            "model": null
+        });
+        let parsed_bad_perm: PersistedAgentDefinition = serde_json::from_value(bad_perm).unwrap();
+        assert!(parsed_bad_perm.to_definition().is_err());
+
+        // Missing custom_system_prompt, null, empty, whitespace, distinct text, custom historical fields.
+        let hist_missing_raw = r#"{
+            "name": "legacy-custom-agent",
+            "description": "Legacy custom description",
+            "prompt_mode": "full",
+            "permission_mode": "bypass_permissions",
+            "tools": ["read_file", "custom_legacy_tool"],
+            "agents_md": false,
+            "model": null
+        }"#;
+        let hist_missing: PersistedAgentDefinition =
+            serde_json::from_str(hist_missing_raw).unwrap();
+        assert_eq!(hist_missing.name, "legacy-custom-agent");
+        assert_eq!(hist_missing.description, "Legacy custom description");
+        assert_eq!(
+            hist_missing.tools,
+            vec!["read_file".to_string(), "custom_legacy_tool".to_string()]
+        );
+        assert_eq!(hist_missing.model, None);
+        assert_eq!(hist_missing.custom_system_prompt, None);
+        let hist_missing_def = hist_missing.to_definition().unwrap();
+        assert_eq!(hist_missing_def.prompt_mode, PromptMode::Full);
+        assert_eq!(hist_missing_def.custom_system_prompt, None);
+        assert!(!hist_missing_def.agents_md);
+
+        let hist_null_raw = r#"{
+            "name": "legacy-custom-agent",
+            "description": "Legacy custom description",
+            "prompt_mode": "full",
+            "custom_system_prompt": null,
+            "permission_mode": "auto",
+            "tools": ["read_file"],
+            "agents_md": true,
+            "model": "legacy-model-v1"
+        }"#;
+        let hist_null: PersistedAgentDefinition = serde_json::from_str(hist_null_raw).unwrap();
+        assert_eq!(hist_null.custom_system_prompt, None);
+        assert_eq!(hist_null.model.as_deref(), Some("legacy-model-v1"));
+        assert!(hist_null.to_definition().is_ok());
+
+        for (body, expected) in [
+            ("", ""),
+            ("   \n\t ", "   \n\t "),
+            ("Custom body", "Custom body"),
+        ] {
+            let raw = serde_json::json!({
+                "name": "Tandrio",
+                "description": "CLI coding assistant",
+                "prompt_mode": "full",
+                "custom_system_prompt": body,
+                "permission_mode": "accept_edits",
+                "tools": ["read_file"],
+                "agents_md": true,
+                "model": null
+            });
+            let parsed: PersistedAgentDefinition = serde_json::from_value(raw).unwrap();
+            let def = parsed.to_definition().unwrap();
+            assert_eq!(def.custom_system_prompt.as_deref(), Some(expected));
+        }
+
+        // 2. New record creation: must write fixed v1 defaults and permission_mode = "default"
+        //    even if parent started with another permission mode.
+        let expected_tools = vec![
+            serde_json::json!("read_file"),
+            serde_json::json!("list_dir"),
+            serde_json::json!("grep"),
+            serde_json::json!("write_file"),
+            serde_json::json!("edit_file"),
+            serde_json::json!("bash"),
+            serde_json::json!("get_task_output"),
+            serde_json::json!("kill_task"),
+            serde_json::json!("todo_write"),
+        ];
+        for parent_perm in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::BypassPermissions,
+        ] {
+            let mut parent_def = AgentDefinition::builtin();
+            parent_def.permission_mode = parent_perm;
+            parent_def.interaction_mode = agent::InteractionMode::Acp;
+            let created = PersistedAgentDefinition::from_definition(&parent_def);
+            let value = serde_json::to_value(&created).unwrap();
+            let obj = value.as_object().unwrap();
+            let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            let expected_keys: std::collections::BTreeSet<&str> = [
+                "name",
+                "description",
+                "prompt_mode",
+                "permission_mode",
+                "tools",
+                "agents_md",
+                "model",
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(keys, expected_keys, "keys mismatch for {parent_perm:?}");
+            assert_eq!(obj["name"], serde_json::json!("Tandrio"));
+            assert_eq!(
+                obj["description"],
+                serde_json::json!("CLI coding assistant")
+            );
+            assert_eq!(obj["prompt_mode"], serde_json::json!("extend"));
+            assert_eq!(
+                obj["permission_mode"],
+                serde_json::json!("default"),
+                "new child record must write permission_mode = default even when parent had {parent_perm:?}"
+            );
+            assert_eq!(
+                obj["tools"],
+                serde_json::Value::Array(expected_tools.clone())
+            );
+            assert_eq!(obj["agents_md"], serde_json::json!(true));
+            assert_eq!(obj["model"], serde_json::Value::Null);
+        }
+
+        let mut custom_def = AgentDefinition::builtin();
+        custom_def.prompt_mode = PromptMode::Full;
+        custom_def.custom_system_prompt = Some(String::new());
+        custom_def.agents_md = false;
+        let created_custom = PersistedAgentDefinition::from_definition(&custom_def);
+        let custom_val = serde_json::to_value(&created_custom).unwrap();
+        let custom_obj = custom_val.as_object().unwrap();
+        assert_eq!(custom_obj["prompt_mode"], serde_json::json!("full"));
+        assert_eq!(custom_obj["custom_system_prompt"], serde_json::json!(""));
+        assert_eq!(custom_obj["agents_md"], serde_json::json!(false));
+
+        // 3. Updating existing historical record (e.g. enforce_host_constraints) must preserve
+        //    historical v1 fields (name, description, tools, model, permission_mode).
+        let legacy_persisted: PersistedAgentDefinition =
+            serde_json::from_str(hist_null_raw).unwrap();
+        let legacy_def = legacy_persisted.to_definition().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let route = RouteSnapshot {
+            route_name: "openai".to_string(),
+            model_id: "gpt-5".to_string(),
+            endpoint: sampler::EndpointUpdate {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: "gpt-5".to_string(),
+                context_window: 64_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: false,
+                accepts_images: false,
+            },
+            parallel_tool_calls: None,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        };
+        let policy = SessionPolicy::default();
+        let mut child_cfg = ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            definition: legacy_def,
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: policy.clone(),
+            mcp_servers: BTreeMap::new(),
+            skills: SkillsConfig::default(),
+            discovery_roots: DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            role: default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            fork_surface: None,
+            reload_spec: PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: legacy_persisted.clone(),
+                policy: PersistedSessionPolicy::from_policy(&policy),
+                skills: SkillsConfig::default(),
+                discovery_roots: DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 50,
+                route: PersistedRouteSettings::from_route(&route, None),
+                provider: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: "provider:openai".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::None,
+                output: None,
+                fork_surface_path: None,
+                wait_bounds: WaitBounds::default(),
+                max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+        let factory = crate::subagents::factory::ChildSessionFactory::new(
+            std::sync::Arc::new(tools::AtomicPermission::deny_by_default()),
+            dir.path().to_path_buf(),
+        )
+        .with_host_interaction_mode(agent::InteractionMode::Headless);
+        factory.enforce_host_constraints(&mut child_cfg);
+        assert_eq!(
+            child_cfg.definition.interaction_mode,
+            agent::InteractionMode::Headless
+        );
+        assert_eq!(
+            child_cfg.reload_spec.definition, legacy_persisted,
+            "updating host constraints must preserve historical v1 definition fields"
         );
     }
 }

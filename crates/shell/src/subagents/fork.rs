@@ -497,6 +497,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
 
     let mut child_definition = parent_config.definition.clone();
+    child_definition.permission_mode = agent::PermissionMode::Default;
     if fork_turns == ForkTurns::None && role.prompt_mode == Some(agent::PromptMode::Full) {
         child_definition.prompt_mode = agent::PromptMode::Full;
         child_definition.custom_system_prompt = Some(role.instructions.clone());
@@ -2757,5 +2758,112 @@ mod tests {
         assert!(!from_catalog);
         assert_eq!(route.model_id, "gpt-5");
         assert_eq!(effort, Some(ThinkingLevel::High));
+    }
+
+    #[test]
+    fn new_child_from_historical_or_non_default_parent_rebuilds_fresh_v1_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let mut parent_def = agent::AgentDefinition::builtin();
+        parent_def.permission_mode = agent::PermissionMode::BypassPermissions;
+        let legacy_parent_persisted = crate::subagents::config::PersistedAgentDefinition {
+            name: "legacy-parent".to_string(),
+            description: "Legacy parent description".to_string(),
+            prompt_mode: "full".to_string(),
+            custom_system_prompt: Some("Legacy parent prompt".to_string()),
+            permission_mode: "bypass_permissions".to_string(),
+            tools: vec!["read_file".to_string()],
+            agents_md: false,
+            model: Some("legacy-parent-model".to_string()),
+        };
+        let parent_cfg = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            definition: parent_def,
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            fork_surface: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: legacy_parent_persisted,
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 50,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(&route, None),
+                provider: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: "provider:openai".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::None,
+                output: None,
+                fork_surface_path: None,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+        let role = RoleCatalog::builtin().get("explorer").unwrap().clone();
+        let child_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            role,
+            ForkTurns::None,
+            route,
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            child_cfg.definition.permission_mode,
+            agent::PermissionMode::Default
+        );
+        assert_eq!(child_cfg.reload_spec.definition.name, "Tandrio");
+        assert_eq!(
+            child_cfg.reload_spec.definition.description,
+            "CLI coding assistant"
+        );
+        assert_eq!(child_cfg.reload_spec.definition.permission_mode, "default");
+        assert_eq!(
+            child_cfg.reload_spec.definition.tools,
+            agent::DEFAULT_MVP_PROMPT_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(child_cfg.reload_spec.definition.model, None);
     }
 }

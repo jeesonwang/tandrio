@@ -10,6 +10,7 @@ use tools::{
     FormattedStartupAgentsMd, AGENTS_MD_FILENAME, DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
 };
 
+pub use crate::config::DEFAULT_MVP_PROMPT_TOOLS;
 use crate::config::{AgentDefinition, InteractionMode, PromptAudience, PromptMode};
 use crate::roles::AgentCapabilities;
 
@@ -275,7 +276,10 @@ pub fn render_environment_context_with_shell(
 }
 
 fn default_builtin_tools() -> BTreeSet<String> {
-    AgentDefinition::builtin().tools.into_iter().collect()
+    DEFAULT_MVP_PROMPT_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 fn format_backtick_list(items: &[&str]) -> String {

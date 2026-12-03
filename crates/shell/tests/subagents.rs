@@ -1840,7 +1840,6 @@ fn marker_policy(root: PathBuf) -> tools::SessionPolicy {
 fn agent_definition(mode: agent::PermissionMode) -> agent::AgentDefinition {
     let mut definition = agent::AgentDefinition::builtin();
     definition.permission_mode = mode;
-    definition.name = "parent-agent".into();
     definition
 }
 
