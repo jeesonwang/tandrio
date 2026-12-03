@@ -764,9 +764,10 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
         parts.push("background bash disabled".to_string());
     }
     if let Some(ref output) = config.role.output {
-        if let Ok(schema_json) = serde_json::to_string(output) {
-            parts.push(format!("required JSON output schema: {schema_json}"));
-        }
+        parts.push(format!(
+            "required JSON output schema (top-level JSON object): {}",
+            output.render_summary()
+        ));
     }
     if parts.is_empty() {
         None

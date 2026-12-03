@@ -10168,7 +10168,7 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         "dropcheck",
         "m",
         None,
-        ForkTurns::None,
+        Some(ForkTurns::None),
         None,
         None,
     );
@@ -13460,4 +13460,140 @@ async fn abandoned_teardown_guard_surfaces_in_cleanup_report() {
             .any(|(path, msg)| path == "/root/abandoned-child" && msg.contains("GuardAbandoned")),
         "abandoned TeardownGuard reason must surface in report.errors: {report:?}"
     );
+}
+
+#[test]
+fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
+    use super::super::config::ForkRequestSurface;
+    use crate::session::{ActiveSurfaceBatchGuard, CapturedRequestContext, ForkSurfaceSlot};
+
+    let slot = Arc::new(Mutex::new(ForkSurfaceSlot::default()));
+    let role_catalog = Arc::new(RoleCatalog::builtin());
+    let make_ctx = |label: &str| CapturedRequestContext {
+        surface: Arc::new(ForkRequestSurface {
+            effective_system_prompt: format!("sys-{label}"),
+            tool_specs: Vec::new(),
+            inherited_environment_context: None,
+            effective_route: crate::PersistedRouteSettings {
+                provider_id: "p".into(),
+                model_id: "m".into(),
+                api_backend: protocol::ApiBackend::ChatCompletions,
+                auth_scheme: protocol::AuthScheme::None,
+                base_url: "https://test.invalid/v1".into(),
+                context_window: 64_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                accepts_images: false,
+                reasoning: false,
+                thinking_level: Some(ThinkingLevel::Medium),
+                thinking_map: std::collections::BTreeMap::new(),
+                model_discovery: false,
+                include_stream_options: false,
+            },
+            effective_thinking_level: Some(ThinkingLevel::Medium),
+        }),
+        role_catalog: Arc::clone(&role_catalog),
+    };
+
+    let batch_guard = ActiveSurfaceBatchGuard::enter(&slot);
+    let batch_id = batch_guard.batch_id();
+    {
+        let mut s = slot.lock().unwrap();
+        for i in 0..135usize {
+            s.record_in_batch(
+                batch_id,
+                Some("turn-1".into()),
+                format!("call-{i}"),
+                make_ctx(&i.to_string()),
+            );
+        }
+        // Every entry from 0..135 must still be readable while batch_guard is active.
+        assert_eq!(
+            s.get(Some("turn-1"), "call-0")
+                .expect("first call in 135-call batch must stay pinned")
+                .surface
+                .effective_system_prompt,
+            "sys-0"
+        );
+        assert_eq!(
+            s.get(Some("turn-1"), "call-134")
+                .expect("last call in batch")
+                .surface
+                .effective_system_prompt,
+            "sys-134"
+        );
+    }
+
+    // Dropping the active batch guard unpins and trims oldest entries back down to 128.
+    drop(batch_guard);
+    {
+        let s = slot.lock().unwrap();
+        assert!(s.get(Some("turn-1"), "call-0").is_none());
+        assert!(s.get(Some("turn-1"), "call-6").is_none());
+        assert!(s.get(Some("turn-1"), "call-7").is_some());
+        assert!(s.get(Some("turn-1"), "call-134").is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_retry_after_role_reload_returns_cached_receipt() {
+    let h = TreeHarness::new(4, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // Register a custom role defaulting to `ForkTurns::None` before the first spawn.
+    {
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        let mut custom = catalog.get("explorer").unwrap().clone();
+        custom.name = "custom_probe".to_string();
+        custom.fork_turns = Some(ForkTurns::None);
+        catalog.upsert_custom(custom).unwrap();
+    }
+
+    // First spawn omits `fork_turns` while `custom_probe` defaults to `ForkTurns::None`.
+    let first = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "ex_retry",
+            "scan files".into(),
+            Some("custom_probe"),
+            None,
+            None,
+            None,
+            Some("t1"),
+            "sc-retry-reload",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    // Reload role catalog so `custom_probe` default flips from `none` to `all`.
+    {
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        let mut updated = catalog.get("custom_probe").unwrap().clone();
+        updated.fork_turns = Some(ForkTurns::All);
+        catalog.upsert_custom(updated).unwrap();
+    }
+
+    // Retry with identical call_id and identical raw args (`fork_turns: None`) returns original receipt.
+    let retry = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "ex_retry",
+            "scan files".into(),
+            Some("custom_probe"),
+            None,
+            None,
+            None,
+            Some("t1"),
+            "sc-retry-reload",
+            &cancel,
+        )
+        .await
+        .expect("idempotent retry after role reload must return cached receipt");
+    assert_eq!(retry, first);
 }

@@ -7023,7 +7023,21 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
         "---\nname: added_after_spawn\ndescription: added later\n---\nnew role\n",
     )
     .unwrap();
-    let _ = root_handle.submit_reload().completion.await.unwrap();
+    root_handle
+        .submit_reload_resources()
+        .completion
+        .await
+        .unwrap()
+        .expect("reload_resources must succeed");
+    assert!(
+        root_handle
+            .role_catalog()
+            .read()
+            .unwrap()
+            .get("added_after_spawn")
+            .is_some(),
+        "reloaded root role catalog must contain added_after_spawn"
+    );
     root_handle.begin_idle_checkpoint_for_test(2);
     ctrl.spawn_agent(
         "evictor",
@@ -7804,6 +7818,556 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
     assert!(
         rev_notice.contains("Raw output:\n{\"overall_correctness\":\"XXXX"),
         "bounded validation error must preserve Raw output start of JSON: {rev_notice}"
+    );
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_in_flight_child_sampling_pins_pre_reload_role_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let c1_turn1_started = Arc::new(Notify::new());
+    let c1_turn1_release = Arc::new(Notify::new());
+
+    let (root_sampler, _) = scripted_handle_with_limits(
+        vec![
+            calls_response(vec![tool_call(
+                "sp-c1",
+                "spawn_agent",
+                json!({
+                    "task_name": "c1",
+                    "message": "delegate later",
+                    "fork_turns": "all"
+                }),
+            )]),
+            completed("root-1"),
+            calls_response(vec![tool_call(
+                "sp-send-c1",
+                "send_agent_message",
+                json!({
+                    "target": "/root/c1",
+                    "message": "start turn 2",
+                    "mode": "queue"
+                }),
+            )]),
+            completed("root-2"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let c1_batches = Arc::new(Mutex::new(VecDeque::from(vec![vec![
+        // Child turn 1: parked in-flight while root reloads explorer none -> all;
+        // once released, calls spawn_agent(explorer) omitting fork_turns -> MUST use pre-reload `none`!
+        gated_calls(
+            Arc::clone(&c1_turn1_started),
+            Arc::clone(&c1_turn1_release),
+            vec![tool_call(
+                "c1-sp-grand1",
+                "spawn_agent",
+                json!({
+                    "task_name": "grand_pre",
+                    "message": "from pre-reload request",
+                    "agent_type": "explorer"
+                }),
+            )],
+        ),
+        calls_response(vec![tool_call(
+            "c1-wt-1",
+            "wait_agent",
+            json!({"timeout_ms": 5000}),
+        )]),
+        completed("c1-turn1-done"),
+        // Child turn 2 (submitted after reload): calling spawn_agent(explorer) omitting fork_turns
+        // picks up the new reloaded default `all`.
+        calls_response(vec![tool_call(
+            "c1-sp-grand2",
+            "spawn_agent",
+            json!({
+                "task_name": "grand_post",
+                "message": "from post-reload request",
+                "agent_type": "explorer"
+            }),
+        )]),
+        calls_response(vec![tool_call(
+            "c1-wt-2",
+            "wait_agent",
+            json!({"timeout_ms": 5000}),
+        )]),
+        completed("c1-turn2-done"),
+    ]])));
+    let ex_batches = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed("grand-pre-done")],
+        vec![completed("grand-post-done")],
+    ])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_max_resident_subagents(4)
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_child_sampler_factory(move |cfg| {
+        let batch = if cfg.role.name == "explorer" {
+            ex_batches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed("ex-fallback")])
+        } else {
+            c1_batches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed("c1-fallback")])
+        };
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs
+            .lock()
+            .unwrap()
+            .entry(cfg.role.name.clone())
+            .or_default()
+            .push(p);
+        s
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd.clone(),
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let root_out = prompt_outcome(&root_handle, "p-root-1", "spawn c1").await;
+    assert!(matches!(root_out, TurnOutcome::Completed { .. }));
+
+    // Park c1 inside turn 1's in-flight sampling request before `/reload`.
+    timeout(Duration::from_secs(10), c1_turn1_started.notified())
+        .await
+        .expect("c1 turn 1 sampling must be in-flight");
+
+    let agents_dir = cwd.join(".tandrio/agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("explorer.md"),
+        "---\nname: explorer\ndescription: reloaded all explorer\nfork_turns: all\ntools: [read_file, grep, list_dir]\n---\nreloaded explorer instructions\n",
+    )
+    .unwrap();
+    root_handle
+        .submit_reload_resources()
+        .completion
+        .await
+        .unwrap()
+        .expect("reload_resources must succeed");
+    assert_eq!(
+        root_handle
+            .role_catalog()
+            .read()
+            .unwrap()
+            .get("explorer")
+            .unwrap()
+            .fork_turns,
+        Some(ForkTurns::All)
+    );
+
+    // Release c1's pre-reload sampling request -> grand_pre MUST inherit pre-reload `none`!
+    c1_turn1_release.notify_one();
+    let ctrl = root_handle.agent_control().unwrap();
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/c1",
+        AgentStatus::Completed,
+        "c1-turn1-done",
+    )
+    .await;
+    let grand_pre_snap = snap_by_path(ctrl.as_ref(), "/root/c1/grand_pre").await;
+    let grand_pre_history =
+        read_jsonl_items(Path::new(grand_pre_snap.session_path.as_deref().unwrap()));
+    assert!(
+        !grand_pre_history.iter().any(is_fork_boundary_reminder),
+        "fork_turns=none grandchild must not inherit parent's fork_context reminder"
+    );
+    assert!(
+        !grand_pre_history.iter().any(
+            |item| matches!(item, ConversationItem::TurnAborted(t) if t.reason == "fork_boundary")
+        ),
+        "fork_turns=none grandchild must not inherit parent's fork_boundary history"
+    );
+
+    // Now submit c1 turn 2 (new sampling request AFTER reload) -> grand_post uses reloaded `all`!
+    let root_out2 = prompt_outcome(&root_handle, "p-root-2", "trigger c1 turn 2").await;
+    assert!(matches!(root_out2, TurnOutcome::Completed { .. }));
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/c1",
+        AgentStatus::Completed,
+        "c1-turn2-done",
+    )
+    .await;
+    let grand_post_snap = snap_by_path(ctrl.as_ref(), "/root/c1/grand_post").await;
+    let grand_post_history =
+        read_jsonl_items(Path::new(grand_post_snap.session_path.as_deref().unwrap()));
+    assert!(
+        grand_post_history.iter().any(is_fork_boundary_reminder),
+        "post-reload sampling request must see updated explorer fork_turns=all with fork_context"
+    );
+    assert!(
+        grand_post_history.iter().any(
+            |item| matches!(item, ConversationItem::TurnAborted(t) if t.reason == "fork_boundary")
+        ),
+        "post-reload sampling request must see updated explorer fork_turns=all with fork_boundary"
+    );
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_large_batch_129_spawn_agent_keeps_first_request_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let mut batch_calls = vec![tool_call(
+        "sp-first",
+        "spawn_agent",
+        json!({
+            "task_name": "first_explorer",
+            "message": "keep surface",
+            "agent_type": "explorer",
+            "fork_turns": "all"
+        }),
+    )];
+    // 128 invalid-name sibling spawn_agent calls push total batch size to 129 (> 128 cache limit).
+    for i in 1..=128 {
+        batch_calls.push(tool_call(
+            &format!("sp-extra-{i}"),
+            "spawn_agent",
+            json!({
+                "task_name": "BAD NAME!",
+                "message": "fast fail after surface bind",
+                "agent_type": "explorer",
+                "fork_turns": "all"
+            }),
+        ));
+    }
+
+    let (root_sampler, root_probe) = scripted_handle_with_limits(
+        vec![
+            calls_response(batch_calls),
+            calls_response(vec![tool_call(
+                "wt-first",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("batch-129-done"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![vec![completed("ex-ok")]])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_child_sampler_factory(move |cfg| {
+        let batch = child_batches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![completed("fallback")]);
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs.lock().unwrap().push(p);
+        s
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let out = prompt_outcome(&root_handle, "p-129", "spawn 129 batch").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = root_handle.agent_control().unwrap();
+    wait_for_status(
+        ctrl.as_ref(),
+        "/root/first_explorer",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    let root_reqs = root_probe.captured_requests();
+    let child_reqs = {
+        let probes = child_probes.lock().unwrap();
+        assert_eq!(probes.len(), 1);
+        probes[0].captured_requests()
+    };
+    assert_eq!(
+        child_reqs[0].tools, root_reqs[0].tools,
+        "call #0 in 129-call spawn_agent batch must retain parent's verbatim tools"
+    );
+    assert_eq!(child_reqs[0].items.first(), root_reqs[0].items.first());
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+struct ComplexDifficultyAuxClient;
+
+#[async_trait]
+impl shell::AuxLlmClient for ComplexDifficultyAuxClient {
+    async fn complete(
+        &self,
+        _route: &RouteSnapshot,
+        _request: ConversationRequest,
+        options: &shell::AuxCallOptions,
+        _cancel: &CancellationToken,
+    ) -> Result<ConversationResponse, shell::AuxLlmError> {
+        let text = match options.role {
+            shell::AuxModelRole::DifficultyClassify => r#"{"difficulty":"complex"}"#,
+            shell::AuxModelRole::SessionTitle => r#"{"title":"auto effort test"}"#,
+            shell::AuxModelRole::ApprovalClassify => r#"{"verdict":"allow"}"#,
+        };
+        Ok(ConversationResponse::assistant(text, Vec::new()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_flat_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let (root_sampler, _) = scripted_handle_with_limits(
+        vec![
+            // Spawn default child with fork_turns="none" (inherits effort_auto High -> Medium baseline).
+            calls_response(vec![tool_call(
+                "sp-none-eff",
+                "spawn_agent",
+                json!({
+                    "task_name": "none_worker",
+                    "message": "inherit promoted effort",
+                    "fork_turns": "none"
+                }),
+            )]),
+            // Spawn explorer with fork_turns="all" (inherits tool_call decl, denied by role scope).
+            calls_response(vec![tool_call(
+                "sp-ex-bridge",
+                "spawn_agent",
+                json!({
+                    "task_name": "ex_bridge",
+                    "message": "try bridged tool_call",
+                    "agent_type": "explorer",
+                    "fork_turns": "all"
+                }),
+            )]),
+            // Spawn reviewer with fork_turns="all" to check flat schema in <fork_context>.
+            calls_response(vec![tool_call(
+                "sp-rev-all",
+                "spawn_agent",
+                json!({
+                    "task_name": "rev_all",
+                    "message": "review cleanly",
+                    "agent_type": "reviewer",
+                    "fork_turns": "all"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-all-3",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("done-all"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let ex_batches = Arc::new(Mutex::new(VecDeque::from(vec![vec![
+        calls_response(vec![tool_call(
+            "ex-try-bridge",
+            "tool_call",
+            json!({"name": "bash", "arguments": {"command": "echo nope"}}),
+        )]),
+        completed("ex-handled-denied"),
+    ]])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+    .with_small_model(shell::SmallModelRoute::Available(route))
+    .with_aux_llm_client(Arc::new(ComplexDifficultyAuxClient))
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_max_resident_subagents(4)
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_child_sampler_factory(move |cfg| {
+        let batch = match cfg.role.name.as_str() {
+            "explorer" => ex_batches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed("ex-fallback")]),
+            "reviewer" => vec![completed(
+                r#"{"overall_correctness":"correct","explanation":"ok","confidence":0.9}"#,
+            )],
+            _ => vec![completed("none-ok")],
+        };
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs
+            .lock()
+            .unwrap()
+            .entry(cfg.role.name.clone())
+            .or_default()
+            .push(p);
+        s
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    root_handle.set_effort_auto(true).await.unwrap();
+
+    let out = prompt_outcome(&root_handle, "p-p2-bundle", "complex multi-spawn prompt").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = root_handle.agent_control().unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/none_worker", AgentStatus::Completed).await;
+    wait_for_status(ctrl.as_ref(), "/root/ex_bridge", AgentStatus::Completed).await;
+    let rev_snap = wait_for_status(ctrl.as_ref(), "/root/rev_all", AgentStatus::Completed).await;
+
+    // [P2 #2]: `none` child inherited `High` promoted by `effort_auto` on parent's sampling request!
+    let none_probe = child_probes.lock().unwrap()["default"][0].clone();
+    assert_eq!(
+        none_probe.captured_requests()[0].reasoning,
+        protocol::ReasoningRequest::Effort("high".into()),
+        "fork_turns=none child must inherit parent's effort_auto-promoted thinking level"
+    );
+
+    // [P2 #4]: explorer under `all` calling `tool_call` gets Denied + role scope restriction message.
+    let ex_probe = child_probes.lock().unwrap()["explorer"][0].clone();
+    let ex_reqs = ex_probe.captured_requests();
+    let bridge_res = ex_reqs[1]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "ex-try-bridge" => Some(r),
+            _ => None,
+        })
+        .expect("missing ToolResult for explorer tool_call invocation");
+    assert_eq!(bridge_res.ok, Some(false));
+    assert!(
+        bridge_res
+            .content
+            .contains("not allowed in this agent session"),
+        "expected role-restriction Denial message, got: {}",
+        bridge_res.content
+    );
+    assert!(
+        !bridge_res
+            .content
+            .contains("is not registered in this session"),
+        "must not misreport disallowed tool_call as missing: {}",
+        bridge_res.content
+    );
+
+    // [P2 #5]: reviewer under `all` gets flat JSON schema in <fork_context>, NOT nested `"fields":`.
+    let rev_history = read_jsonl_items(Path::new(rev_snap.session_path.as_deref().unwrap()));
+    let fork_ctx = rev_history
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
+                Some(r.content.as_str())
+            }
+            _ => None,
+        })
+        .expect("missing <fork_context> for reviewer");
+    assert!(
+        fork_ctx.contains("\"confidence\": number")
+            && fork_ctx.contains("\"explanation\": string")
+            && fork_ctx.contains("\"overall_correctness\": correct | incorrect"),
+        "expected flat JSON fields in <fork_context>: {fork_ctx}"
+    );
+    assert!(
+        !fork_ctx.contains("\"fields\""),
+        "must not leak RoleOutputSchema wrapper field `fields`: {fork_ctx}"
     );
 
     root_handle.shutdown_tree_with_report().await.unwrap();

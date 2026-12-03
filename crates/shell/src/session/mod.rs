@@ -503,44 +503,117 @@ pub struct TurnCtx {
 
 const MAX_FORK_SURFACE_ENTRIES: usize = 128;
 
-/// Bounded per-call cache of exact wire surfaces captured right before sampling.
+/// Immutable per-request context captured right before sampling so `spawn_agent`
+/// sees the same wire surface and role catalog snapshot that triggered the call.
+#[derive(Clone, Debug)]
+pub struct CapturedRequestContext {
+    pub surface: Arc<crate::subagents::ForkRequestSurface>,
+    pub role_catalog: Arc<agent::RoleCatalog>,
+}
+
+/// Bounded per-call cache of exact request contexts captured right before sampling.
+/// Entries referenced by any in-flight tool batch (`active_batches`) are pinned until
+/// the batch finishes, so large batches (> `MAX_FORK_SURFACE_ENTRIES` calls) never
+/// evict sibling entries within the same batch.
 #[derive(Debug, Default)]
 pub struct ForkSurfaceSlot {
+    next_batch_id: u64,
+    active_batches: std::collections::HashSet<u64>,
     order: std::collections::VecDeque<(Option<String>, String)>,
-    entries: std::collections::HashMap<
-        (Option<String>, String),
-        Arc<crate::subagents::ForkRequestSurface>,
-    >,
+    entries: std::collections::HashMap<(Option<String>, String), (u64, CapturedRequestContext)>,
+}
+
+/// RAII guard pinning all request-context entries recorded for an active tool batch.
+pub struct ActiveSurfaceBatchGuard {
+    slot: Arc<Mutex<ForkSurfaceSlot>>,
+    batch_id: u64,
+}
+
+impl ActiveSurfaceBatchGuard {
+    pub fn enter(slot: &Arc<Mutex<ForkSurfaceSlot>>) -> Self {
+        let batch_id = slot.lock().unwrap_or_else(|p| p.into_inner()).begin_batch();
+        Self {
+            slot: Arc::clone(slot),
+            batch_id,
+        }
+    }
+
+    pub fn batch_id(&self) -> u64 {
+        self.batch_id
+    }
+}
+
+impl Drop for ActiveSurfaceBatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.end_batch(self.batch_id);
+        }
+    }
 }
 
 impl ForkSurfaceSlot {
+    pub fn begin_batch(&mut self) -> u64 {
+        self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
+        self.active_batches.insert(self.next_batch_id);
+        self.next_batch_id
+    }
+
+    pub fn end_batch(&mut self, batch_id: u64) {
+        self.active_batches.remove(&batch_id);
+        self.trim_inactive();
+    }
+
+    #[cfg(test)]
     pub fn record(
         &mut self,
         turn_id: Option<String>,
         call_id: impl Into<String>,
-        surface: Arc<crate::subagents::ForkRequestSurface>,
+        context: CapturedRequestContext,
+    ) {
+        self.record_in_batch(0, turn_id, call_id, context);
+    }
+
+    pub fn record_in_batch(
+        &mut self,
+        batch_id: u64,
+        turn_id: Option<String>,
+        call_id: impl Into<String>,
+        context: CapturedRequestContext,
     ) {
         let key = (turn_id, call_id.into());
         if self.entries.contains_key(&key) {
             self.order.retain(|existing| existing != &key);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, surface);
-        while self.entries.len() > MAX_FORK_SURFACE_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
+        self.entries.insert(key, (batch_id, context));
+        self.trim_inactive();
     }
 
-    pub fn get(
-        &self,
-        turn_id: Option<&str>,
-        call_id: &str,
-    ) -> Option<Arc<crate::subagents::ForkRequestSurface>> {
+    fn trim_inactive(&mut self) {
+        if self.entries.len() <= MAX_FORK_SURFACE_ENTRIES {
+            return;
+        }
+        let mut excess = self.entries.len() - MAX_FORK_SURFACE_ENTRIES;
+        let mut retained = std::collections::VecDeque::with_capacity(self.order.len());
+        while let Some(key) = self.order.pop_front() {
+            if excess > 0
+                && self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|(batch_id, _)| !self.active_batches.contains(batch_id))
+            {
+                self.entries.remove(&key);
+                excess -= 1;
+            } else {
+                retained.push_back(key);
+            }
+        }
+        self.order = retained;
+    }
+
+    pub fn get(&self, turn_id: Option<&str>, call_id: &str) -> Option<CapturedRequestContext> {
         let key = (turn_id.map(str::to_string), call_id.to_string());
-        self.entries.get(&key).cloned()
+        self.entries.get(&key).map(|(_, ctx)| ctx.clone())
     }
 }
 

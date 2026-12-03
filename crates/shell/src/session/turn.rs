@@ -1476,6 +1476,16 @@ async fn process_conversation_turn_inner(
             effective_thinking_level_for_request(&ctx, effective_override);
         let step_surface =
             capture_fork_request_surface(&ctx, &req, effective_thinking_level, sampling.as_ref());
+        let step_role_catalog = Arc::new(
+            ctx.role_catalog
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        );
+        let step_context = super::CapturedRequestContext {
+            surface: step_surface,
+            role_catalog: step_role_catalog,
+        };
         let agent_message_ids: Vec<String> = req
             .items
             .iter()
@@ -1501,13 +1511,16 @@ async fn process_conversation_turn_inner(
             drainer.on_sampling_submitted(&agent_message_ids);
         }
         let reads = BatchFileReads::new(&ctx, reads);
+        let surface_batch_guard = super::ActiveSurfaceBatchGuard::enter(&ctx.request_surfaces);
+        let batch_id = surface_batch_guard.batch_id();
         let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
         let stream_dispatch = (!ctx.events.is_reliable()).then_some((
             &ctx,
             &exec,
             &reads,
             &mut stream_dispatcher,
-            &step_surface,
+            batch_id,
+            &step_context,
         ));
         let (mut response, opened_text) = match drain_sample(
             ctx.sampler.clone(),
@@ -1898,10 +1911,11 @@ async fn process_conversation_turn_inner(
             let reviewed = ctx.bridge.reviewed_declarations();
             for call in &tool_calls {
                 if super::tool_calls::is_spawn_agent_invocation(call, &exec.tools, reviewed) {
-                    slot.record(
+                    slot.record_in_batch(
+                        batch_id,
                         bind_turn_id.clone(),
                         call.id.clone(),
-                        Arc::clone(&step_surface),
+                        step_context.clone(),
                     );
                 }
             }
@@ -1951,6 +1965,7 @@ async fn process_conversation_turn_inner(
                 .finish_native_batch(tool_calls, committed_batch.as_ref())
                 .await
         };
+        drop(surface_batch_guard);
         match batch {
             ToolBatch::Continue => {
                 if let Some((prepared, received)) = output_barrier {
@@ -2015,7 +2030,8 @@ pub(crate) type StreamDispatchCtx<'a> = (
     &'a TurnExecution,
     &'a BatchFileReads,
     &'a mut Option<StreamToolDispatcher>,
-    &'a Arc<crate::subagents::ForkRequestSurface>,
+    u64,
+    &'a super::CapturedRequestContext,
 );
 
 pub(crate) async fn drain_sample(
@@ -2050,7 +2066,7 @@ pub(crate) async fn drain_sample(
                     return SampleOut::Outcome(outcome);
                 }
                 sampler.cancel(request_id);
-                if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
+                if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
                     if let Some(d) = dispatcher.take() {
                         d.abort_discard().await;
                     }
@@ -2126,8 +2142,14 @@ pub(crate) async fn drain_sample(
                     }
                     match &event {
                         SamplingEvent::ToolCallReady { call, .. } => {
-                            if let Some((ctx, exec, reads, ref mut dispatcher, step_surface)) =
-                                stream_dispatch
+                            if let Some((
+                                ctx,
+                                exec,
+                                reads,
+                                ref mut dispatcher,
+                                batch_id,
+                                step_context,
+                            )) = stream_dispatch
                             {
                                 if super::tool_calls::is_spawn_agent_invocation(
                                     call,
@@ -2135,21 +2157,27 @@ pub(crate) async fn drain_sample(
                                     ctx.bridge.reviewed_declarations(),
                                 ) {
                                     if let Ok(mut slot) = ctx.request_surfaces.lock() {
-                                        slot.record(
+                                        slot.record_in_batch(
+                                            batch_id,
                                             active_turn_id(ctx),
                                             call.id.clone(),
-                                            Arc::clone(step_surface),
+                                            (*step_context).clone(),
                                         );
                                     }
                                 }
                                 let d = dispatcher.get_or_insert_with(|| {
-                                    StreamToolDispatcher::with_reads(ctx, cancel, &exec.tools, reads.clone())
+                                    StreamToolDispatcher::with_reads(
+                                        ctx,
+                                        cancel,
+                                        &exec.tools,
+                                        reads.clone(),
+                                    )
                                 });
                                 d.push(call.clone());
                             }
                         }
                         SamplingEvent::Retrying { .. } => {
-                            if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
+                            if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
                                 if let Some(d) = dispatcher.take() {
                                     d.abort_discard().await;
                                 }
@@ -2167,7 +2195,7 @@ pub(crate) async fn drain_sample(
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     sampler.release_lagged(skipped);
-                    if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }
@@ -2175,7 +2203,7 @@ pub(crate) async fn drain_sample(
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    if let Some((_, _, _, ref mut dispatcher, _)) = stream_dispatch {
+                    if let Some((_, _, _, ref mut dispatcher, _, _)) = stream_dispatch {
                         if let Some(d) = dispatcher.take() {
                             d.abort_discard().await;
                         }

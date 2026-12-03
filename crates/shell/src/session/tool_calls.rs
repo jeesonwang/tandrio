@@ -3065,6 +3065,7 @@ fn check_live_post_lock_permission(
 
 fn enrich_spawn_agent_projection(
     ctx: &TurnCtx,
+    call_id: &str,
     args: &serde_json::Value,
     mut projection: tools::ClassifierProjection,
 ) -> tools::ClassifierProjection {
@@ -3081,18 +3082,46 @@ fn enrich_spawn_agent_projection(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let change_turn_id = ctx
+        .change_turn
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let active_turn_id = ctx
+        .current_turn_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| (!change_turn_id.is_empty()).then_some(change_turn_id));
+    let captured_role = ctx
+        .request_surfaces
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id))
+        .and_then(|captured| {
+            captured
+                .role_catalog
+                .get(agent_type.unwrap_or("default"))
+                .cloned()
+        });
     let (effective_fork_turns, fork_none) = match raw_fork {
         Some("all") => ("all", false),
         Some("none") => ("none", true),
         Some(other) => (other, false),
-        None => match ctx
-            .bridge
-            .agent_control()
-            .and_then(|control| control.role_default_fork_turns(agent_type))
-        {
-            Some(tools::ForkTurns::None) => ("none", true),
-            Some(tools::ForkTurns::All) | None => ("all", false),
-        },
+        None => {
+            let role_default = captured_role
+                .as_ref()
+                .and_then(|role| role.fork_turns)
+                .or_else(|| {
+                    ctx.bridge
+                        .agent_control()
+                        .and_then(|control| control.role_default_fork_turns(agent_type))
+                });
+            match role_default {
+                Some(tools::ForkTurns::None) => ("none", true),
+                Some(tools::ForkTurns::All) | None => ("all", false),
+            }
+        }
     };
     let parent_provider = if !ctx.route_name.is_empty() {
         ctx.route_name.as_str()
@@ -3109,9 +3138,13 @@ fn enrich_spawn_agent_projection(
     let requested_token = if explicit_model.is_some() {
         explicit_model
     } else if fork_none {
-        ctx.bridge
-            .agent_control()
-            .and_then(|control| control.role_default_model(agent_type))
+        captured_role
+            .and_then(|role| role.default_model)
+            .or_else(|| {
+                ctx.bridge
+                    .agent_control()
+                    .and_then(|control| control.role_default_model(agent_type))
+            })
     } else {
         None
     };
@@ -3685,7 +3718,7 @@ async fn preflight_one(
                 let mut projection = registered.tool.classifier_projection(args);
                 if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent"
                 {
-                    projection = enrich_spawn_agent_projection(ctx, args, projection);
+                    projection = enrich_spawn_agent_projection(ctx, &call.id, args, projection);
                 }
                 if projection.truncated {
                     preview.classifier_reason =

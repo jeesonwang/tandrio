@@ -369,6 +369,7 @@ pub fn discover_custom_roles_local(
             md_paths.truncate(MAX_ROLES_PER_DIR);
         }
         for path in md_paths {
+            let stem_name = candidate_role_name_from_path(&path);
             let canonical = match fs::canonicalize(&path) {
                 Ok(canon) => canon,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -382,11 +383,13 @@ pub fn discover_custom_roles_local(
                 }
             };
             if !canonical.starts_with(&trust_root) {
-                push_role_notice(
+                warn_role_skip(
                     &mut outcome,
-                    format!(
-                        "{}: role symlink escapes authorized directory {}",
-                        path.display(),
+                    catalog,
+                    &path,
+                    &stem_name,
+                    &format!(
+                        "role symlink escapes authorized directory {}",
                         dir.display()
                     ),
                 );
@@ -400,25 +403,33 @@ pub fn discover_custom_roles_local(
             ) {
                 Ok(tools::BoundedRegularRead::Bytes(bytes)) => bytes,
                 Ok(tools::BoundedRegularRead::TooLarge { limit }) => {
-                    push_role_notice(
+                    warn_role_skip(
                         &mut outcome,
-                        format!("{}: role file exceeds {limit} bytes", path.display()),
+                        catalog,
+                        &path,
+                        &stem_name,
+                        &format!("role file exceeds {limit} bytes"),
                     );
                     continue;
                 }
                 Ok(tools::BoundedRegularRead::NotRegularFile) => {
-                    push_role_notice(
+                    warn_role_skip(
                         &mut outcome,
-                        format!("{}: role entry is not a regular file", path.display()),
+                        catalog,
+                        &path,
+                        &stem_name,
+                        "role entry is not a regular file",
                     );
                     continue;
                 }
                 Ok(tools::BoundedRegularRead::NotUnderRoot) => {
-                    push_role_notice(
+                    warn_role_skip(
                         &mut outcome,
-                        format!(
-                            "{}: role symlink escapes authorized directory {}",
-                            path.display(),
+                        catalog,
+                        &path,
+                        &stem_name,
+                        &format!(
+                            "role symlink escapes authorized directory {}",
                             dir.display()
                         ),
                     );
@@ -449,9 +460,12 @@ pub fn discover_custom_roles_local(
                     }
                 };
                 if !meta.is_file() {
-                    push_role_notice(
+                    warn_role_skip(
                         &mut outcome,
-                        format!("{}: role entry is not a regular file", path.display()),
+                        catalog,
+                        &path,
+                        &stem_name,
+                        "role entry is not a regular file",
                     );
                     continue;
                 }
@@ -1363,6 +1377,41 @@ mod tests {
         assert_eq!(
             catalog.get("explorer").unwrap().description,
             "Read-only codebase exploration agent."
+        );
+    }
+
+    #[test]
+    fn oversized_local_role_override_reports_effective_fallback_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".tandrio/agents");
+        fs::create_dir_all(&dir).unwrap();
+
+        let body = "a".repeat(MAX_ROLE_FILE_BYTES + 128);
+        let default_path = dir.join("default.md");
+        fs::write(
+            &default_path,
+            format!("---\nname: default\ndescription: oversized override\n---\n{body}"),
+        )
+        .unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (catalog, outcome) = discover_roles_with_precedence(&[], &roots).unwrap();
+        assert!(
+            outcome.user_notices.iter().any(|n| {
+                n.contains("default.md")
+                    && n.contains("default")
+                    && n.contains(&MAX_ROLE_FILE_BYTES.to_string())
+                    && n.contains("falling back to built-in")
+            }),
+            "expected oversized default.md notice to name fallback layer: {:?}",
+            outcome.user_notices
+        );
+        assert_eq!(
+            catalog.get("default").unwrap().description,
+            "Full-capability general coding agent."
         );
     }
 }

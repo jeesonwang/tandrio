@@ -8635,3 +8635,197 @@ async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() 
         assert!(close_resp.get("result").is_some(), "{close_resp}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_fallback_history_only_grandchild_replay_attaches_tandrio_meta() {
+    let (mut origin, factory, root, cwd) = completed_child_history(ProtocolFlavor::V1, false).await;
+    let history = factory.handles.lock().unwrap()[0].session_path();
+    let root_store = shell::SubagentStore::open(&history).unwrap();
+    let meta = std::fs::read_dir(root_store.directory())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.to_string_lossy().ends_with(".meta.json")
+                && !p.to_string_lossy().ends_with(".jsonl.meta.json")
+        })
+        .unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+    let parent_path =
+        std::path::PathBuf::from(record["snapshot"]["session_path"].as_str().unwrap());
+    let leaf_store = shell::SubagentStore::open(&parent_path).unwrap();
+    let (_, leaf_path) = chat::create_session_file(leaf_store.directory()).unwrap();
+    let leaf_chat = chat::ChatStateHandle::spawn(leaf_path.clone(), "leaf history".into())
+        .await
+        .unwrap();
+    leaf_chat
+        .push_user_message("leaf input".into())
+        .await
+        .unwrap();
+    leaf_chat
+        .push_item(protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "leaf-call-1".into(),
+                name: "custom_probe".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+    leaf_chat
+        .push_item(protocol::ConversationItem::tool_result(
+            "leaf-call-1".to_string(),
+            "leaf-call-output".to_string(),
+        ))
+        .await
+        .unwrap();
+    leaf_chat
+        .push_item(protocol::ConversationItem::assistant(
+            "leaf final summary",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    leaf_chat.shutdown_history().await.unwrap();
+
+    let leaf_id = "cccccccccccccccccccccccccccccccc";
+    let parent_sid = parent_path.file_stem().unwrap().to_str().unwrap();
+    let canonical = format!(
+        "{}/leaf",
+        record["canonical_path"].as_str().unwrap_or("/root/child")
+    );
+    record["session_id"] = json!(leaf_id);
+    record["parent_session_id"] = json!(parent_sid);
+    record["canonical_path"] = json!(canonical);
+    record["task_name"] = json!("leaf");
+    record["depth"] = json!(2);
+    record["history_only"] = json!(true);
+    record["resumable"] = json!(false);
+    record["snapshot"]["session_id"] = json!(leaf_id);
+    record["snapshot"]["parent_session_id"] = json!(parent_sid);
+    record["snapshot"]["canonical_path"] = json!(canonical);
+    record["snapshot"]["task_name"] = json!("leaf");
+    record["snapshot"]["session_path"] = json!(leaf_path);
+    record["snapshot"]["task_line"] = json!("history-only leaf");
+    record["snapshot"]["resident"] = json!(false);
+    record["snapshot"]["resumable"] = json!(false);
+    std::fs::write(
+        leaf_store.directory().join(format!("{leaf_id}.meta.json")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    // 1. V1 fallback client WITH `_meta.tandrio.agentEvents`: both declaration AND every
+    //    history-only grandchild transcript frame must carry `_meta.tandrio`.
+    let mut restored = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory.clone(),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    restored.set_client_capabilities(json!({"_meta":{"tandrio":{"version":1,"agentEvents":{}}}}));
+    restored.initialize().await;
+    let load_start = restored.trace().frames.len();
+    let load_resp = restored
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(load_resp.get("result").is_some(), "{load_resp}");
+
+    let replay_updates: Vec<&serde_json::Value> = restored.trace().frames[load_start..]
+        .iter()
+        .filter_map(|f| f.pointer("/params/update"))
+        .collect();
+    let leaf_decl = replay_updates
+        .iter()
+        .copied()
+        .find(|u| u["sessionUpdate"] == "tool_call" && u["title"] == "history-only leaf")
+        .expect("history-only leaf declaration frame");
+    let leaf_wire = leaf_decl["toolCallId"].as_str().unwrap();
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["version"], 1);
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["agentPath"], canonical);
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["rootSessionId"], root);
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["parentSessionId"], parent_sid);
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["sessionId"], leaf_id);
+    assert_eq!(leaf_decl["_meta"]["tandrio"]["toolCallId"], leaf_wire);
+
+    let history_prefix = format!("{leaf_wire}-history-tool-");
+    let leaf_tool_frames: Vec<&&serde_json::Value> = replay_updates
+        .iter()
+        .filter(|u| {
+            u["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&history_prefix))
+        })
+        .collect();
+    assert!(
+        leaf_tool_frames.len() >= 2,
+        "expected replayed tool_call and tool_call_update for history-only leaf: {replay_updates:#?}"
+    );
+    for frame in &leaf_tool_frames {
+        let tandrio = &frame["_meta"]["tandrio"];
+        assert_eq!(tandrio["version"], 1, "missing version on {frame}");
+        assert_eq!(
+            tandrio["agentPath"], canonical,
+            "missing agentPath on {frame}"
+        );
+        assert_eq!(
+            tandrio["rootSessionId"], root,
+            "missing rootSessionId on {frame}"
+        );
+        assert_eq!(
+            tandrio["parentSessionId"], parent_sid,
+            "missing parentSessionId on {frame}"
+        );
+        assert_eq!(
+            tandrio["sessionId"], leaf_id,
+            "missing sessionId on {frame}"
+        );
+        assert_eq!(
+            tandrio["toolCallId"], frame["toolCallId"],
+            "mismatched toolCallId on {frame}"
+        );
+    }
+    let leaf_text_update = replay_updates
+        .iter()
+        .copied()
+        .find(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == leaf_wire
+                && u.to_string().contains("leaf final summary")
+        })
+        .expect("history-only leaf assistant text update");
+    assert_eq!(leaf_text_update["_meta"]["tandrio"]["agentPath"], canonical);
+    assert_eq!(leaf_text_update["_meta"]["tandrio"]["sessionId"], leaf_id);
+    assert_eq!(
+        leaf_text_update["_meta"]["tandrio"]["toolCallId"],
+        leaf_wire
+    );
+    assert!(restored
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+
+    // 2. V1 fallback client WITHOUT `agentEvents`: `_meta.tandrio` must be omitted.
+    let no_events_start = origin.trace().frames.len();
+    let reload_plain = origin
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(reload_plain.get("result").is_some(), "{reload_plain}");
+    assert!(origin.trace().frames[no_events_start..]
+        .iter()
+        .all(|f| f.pointer("/params/update/_meta/tandrio").is_none()));
+    assert!(origin
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+}

@@ -3452,6 +3452,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             role_catalog: agent::RoleCatalog::builtin(),
+            shared_role_catalog: None,
             default_thinking_level: protocol::ThinkingLevel::Medium,
             live_root_policy: None,
             caller_taint: None,

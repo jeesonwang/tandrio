@@ -56,6 +56,15 @@ pub fn resolve_deferred_tool_call(
     raw_envelope: &serde_json::Value,
 ) -> Result<ResolvedDeferredCall, DeferredCallRefusal> {
     if !snapshot.contains("tool_call") {
+        if !snapshot.scope().allows("tool_call")
+            && (snapshot.is_registered_anywhere("tool_call")
+                || snapshot.is_declared_anywhere("tool_call"))
+        {
+            return Err(bridge_refusal(
+                InvocationOutcome::Denied,
+                "tool_call is not allowed in this agent session (restricted by role tool scope).",
+            ));
+        }
         return Err(bridge_refusal(
             InvocationOutcome::Failed,
             "tool_call is not registered in this session.",
@@ -244,5 +253,49 @@ impl Tool for ToolCallTool {
             "Error: tool_call must be dispatched through the session tool scheduler so the underlying tool keeps its permissions, locks, and approvals.",
             "tool_call requires scheduler dispatch",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use protocol::InvocationOutcome;
+
+    use super::*;
+    use crate::bridge::ToolBridge;
+    use crate::deferred::ReviewedDeclarations;
+    use crate::ToolScope;
+
+    #[test]
+    fn declared_but_disallowed_tool_call_returns_denied_and_missing_returns_failed() {
+        let disallowed_snap = ToolBridge::mvp()
+            .with_tool_scope(ToolScope::AllowSet(BTreeSet::from([
+                "read_file".to_string()
+            ])))
+            .with_inherited_declared_names(Some(BTreeSet::from([
+                "read_file".to_string(),
+                "tool_call".to_string(),
+            ])))
+            .snapshot();
+        let reviewed = ReviewedDeclarations::default();
+        let args = serde_json::json!({"name": "bash", "arguments": {}});
+
+        let err = resolve_deferred_tool_call(&disallowed_snap, &reviewed, &args)
+            .err()
+            .expect("disallowed tool_call must error");
+        assert_eq!(err.outcome, InvocationOutcome::Denied);
+        assert!(
+            err.message.contains("role tool scope"),
+            "unexpected message: {}",
+            err.message
+        );
+
+        let missing_snap = ToolBridge::new().snapshot();
+        let missing_err = resolve_deferred_tool_call(&missing_snap, &reviewed, &args)
+            .err()
+            .expect("missing tool_call must error");
+        assert_eq!(missing_err.outcome, InvocationOutcome::Failed);
+        assert!(missing_err.message.contains("not registered"));
     }
 }

@@ -229,16 +229,23 @@ impl SubagentStore {
         let lock = self.session_lock(agent_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.verify_store_dirs_no_symlinks_if_present()?;
-        if let Err(err) = std::fs::remove_file(surface_path) {
+        if let Err(err) = std::fs::remove_file(&surface_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 return Err(SubagentError::Persistence(err.to_string()));
             }
         }
-        match std::fs::remove_file(path) {
+        let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        };
+        let lock_path = fork_surface_publish_lock_path(&surface_path);
+        if std::fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            let _ = std::fs::remove_file(&lock_path);
         }
+        res
     }
 
     pub fn fork_surface_path(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
@@ -319,11 +326,18 @@ impl SubagentStore {
                 )));
             }
         }
-        match std::fs::remove_file(path) {
+        let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(SubagentError::Persistence(err.to_string())),
+        };
+        let lock_path = fork_surface_publish_lock_path(&path);
+        if std::fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            let _ = std::fs::remove_file(&lock_path);
         }
+        res
     }
 
     pub fn checked_transcript_path(
@@ -706,6 +720,103 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+fn fork_surface_publish_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".publish.lock");
+    path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::Unsupported
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EXDEV)
+        )
+}
+
+#[cfg(not(unix))]
+fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::Unsupported
+}
+
+#[cfg(unix)]
+fn flock_exclusive_blocking(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Fallback exclusive publish when `hard_link` is unsupported: serialize on a private sibling
+/// lock file, check target absence (`symlink_metadata`), then atomically `rename` staged `tmp`.
+fn publish_create_new_via_locked_rename(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let _lock_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock_path = fork_surface_publish_lock_path(path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let lock_file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = std::fs::remove_file(tmp);
+                return Err(err);
+            }
+        };
+        if let Err(err) = flock_exclusive_blocking(&lock_file) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err);
+        }
+        lock_file
+    };
+    #[cfg(not(unix))]
+    let _guard = {
+        static FALLBACK_LOCKS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+            std::sync::OnceLock::new();
+        let map = FALLBACK_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mutex = map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        mutex.lock().unwrap_or_else(|p| p.into_inner())
+    };
+
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "fork surface target already exists",
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(rename_err) = std::fs::rename(tmp, path) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(rename_err);
+            }
+            sync_parent_dir(path)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(err)
+        }
+    }
+}
+
 /// Write-once `0o600` publish: fails with `AlreadyExists` without overwriting if `path` exists.
 fn write_private_create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -737,36 +848,19 @@ fn write_private_create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
 
-    let link_res = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
-    match link_res {
+    match std::fs::hard_link(&tmp, path) {
         Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
             sync_parent_dir(path)?;
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            let mut direct_opts = std::fs::OpenOptions::new();
-            direct_opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                direct_opts.mode(0o600);
-            }
-            let mut file = direct_opts.open(path)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = file.metadata()?.permissions();
-                perms.set_mode(0o600);
-                file.set_permissions(perms)?;
-            }
-            sync_parent_dir(path)?;
-            Ok(())
+        Err(err) if is_hardlink_unsupported(&err) => {
+            publish_create_new_via_locked_rename(&tmp, path)
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
     }
 }
 
@@ -1166,5 +1260,81 @@ mod tests {
         assert!(verifier
             .write_fork_surface(sid, &make_surface(winners[0].clone()))
             .is_ok());
+    }
+
+    #[test]
+    fn locked_rename_fallback_prevents_partial_reads_and_concurrent_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir
+            .path()
+            .join("0193a2b4-1234-7000-8000-000000000104.fork_surface.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let stop_reader = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let reader_target = target.clone();
+        let reader_barrier = std::sync::Arc::clone(&barrier);
+        let reader_stop = std::sync::Arc::clone(&stop_reader);
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+                match std::fs::read(&reader_target) {
+                    Ok(bytes) => {
+                        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                            .expect("concurrent reader must never observe partial/empty JSON");
+                        assert!(parsed["writer"].is_u64());
+                        assert_eq!(parsed["pad"].as_str().map(str::len), Some(4096));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => panic!("unexpected reader error: {err}"),
+                }
+            }
+        });
+
+        let writers: Vec<_> = (0..8u64)
+            .map(|i| {
+                let target = target.clone();
+                let dir = dir.path().to_path_buf();
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let payload = serde_json::json!({
+                        "writer": i,
+                        "pad": "x".repeat(4096),
+                    });
+                    let bytes = serde_json::to_vec(&payload).unwrap();
+                    let tmp = dir.join(format!("staged-{i}.tmp"));
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut f = opts.open(&tmp).unwrap();
+                    f.write_all(&bytes).unwrap();
+                    f.flush().unwrap();
+                    f.sync_all().unwrap();
+                    b.wait();
+                    publish_create_new_via_locked_rename(&tmp, &target).map(|()| i)
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut already_exists = 0usize;
+        for w in writers {
+            match w.join().unwrap() {
+                Ok(id) => winners.push(id),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => already_exists += 1,
+                Err(err) => panic!("unexpected fallback publish error: {err}"),
+            }
+        }
+        stop_reader.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().unwrap();
+
+        assert_eq!(winners.len(), 1, "expected single winner: {winners:?}");
+        assert_eq!(already_exists, 7);
+        let final_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(final_json["writer"], serde_json::json!(winners[0]));
     }
 }

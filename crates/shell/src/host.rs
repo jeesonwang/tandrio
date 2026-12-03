@@ -1208,6 +1208,7 @@ pub(crate) struct ChildSessionWiring {
     pub disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
     pub small_model: crate::aux_model::SmallModelRoute,
     pub aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
+    pub role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
 }
 
 pub(crate) fn finish_child_session(
@@ -1421,7 +1422,7 @@ fn finish_child_session_inner(
         effort_auto: TurnCtx::idle_effort_auto(),
         agents_md_enabled: child_agents_md_enabled,
         discovery_files: child_discovery_files,
-        role_catalog: TurnCtx::idle_role_catalog(),
+        role_catalog: child_wiring.role_catalog,
         system_prompt_spec: None,
         agents_md_dirty: TurnCtx::idle_agents_md_dirty(),
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),

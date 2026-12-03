@@ -2937,27 +2937,7 @@ impl AgentTreeManager {
             return Err(SubagentError::Cancelled);
         }
 
-        let role_catalog_snapshot = self
-            .shared
-            .role_catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let role = fork::resolve_role(&role_catalog_snapshot, agent_type)?;
-        let effective_fork_turns = fork_turns.or(role.fork_turns).unwrap_or(ForkTurns::All);
-        let normalized_model = match (effective_fork_turns, model) {
-            (ForkTurns::All, Some(_)) => {
-                return Err(SubagentError::InvalidArguments(
-                    "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
-                        .into(),
-                ));
-            }
-            (ForkTurns::None, Some(raw)) => {
-                let trimmed = raw.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
-            }
-            (_, None) => None,
-        };
+        let raw_model = model.map(str::trim).filter(|s| !s.is_empty());
 
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
         let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
@@ -2966,8 +2946,8 @@ impl AgentTreeManager {
             task_name,
             &message,
             agent_type,
-            effective_fork_turns,
-            normalized_model,
+            fork_turns,
+            raw_model,
             reasoning_effort,
         );
         match TreeState::check_accepted_op(&self.shared.tree, &op_key, &op_fp)? {
@@ -3016,7 +2996,7 @@ impl AgentTreeManager {
             )
         };
 
-        let fork_snap = tokio::select! {
+        let mut fork_snap = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
             _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
@@ -3026,6 +3006,38 @@ impl AgentTreeManager {
                 Err(msg) => return Err(SubagentError::Runtime(msg)),
             }
         };
+
+        let captured_ctx = fork_snap.request_surfaces.as_ref().and_then(|slot| {
+            slot.lock()
+                .ok()
+                .and_then(|guard| guard.get(caller_turn_id, caller_call_id))
+        });
+        let role_catalog_snapshot = captured_ctx
+            .as_ref()
+            .map(|ctx| (*ctx.role_catalog).clone())
+            .unwrap_or_else(|| {
+                self.shared
+                    .role_catalog
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            });
+        let role = fork::resolve_role(&role_catalog_snapshot, agent_type)?;
+        let effective_fork_turns = fork_turns.or(role.fork_turns).unwrap_or(ForkTurns::All);
+        let normalized_model = match (effective_fork_turns, raw_model) {
+            (ForkTurns::All, _) if model.is_some() => {
+                return Err(SubagentError::InvalidArguments(
+                    "explicit `model` (including \"inherit\" or empty) is not allowed when `fork_turns` is \"all\""
+                        .into(),
+                ));
+            }
+            (ForkTurns::None, Some(trimmed)) => Some(trimmed),
+            (_, None) => None,
+            (ForkTurns::All, Some(_)) => unreachable!(),
+        };
+        if let Some(captured) = captured_ctx.as_ref() {
+            fork_snap.child_config.thinking_level = captured.surface.effective_thinking_level;
+        }
 
         fork::resolve_child_route_and_effort(
             &fork_snap.child_config.route,
@@ -3198,12 +3210,7 @@ impl AgentTreeManager {
         });
 
         let captured_fork_surface = if effective_fork_turns == ForkTurns::All {
-            fork_snap.request_surfaces.as_ref().and_then(|slot| {
-                slot.lock()
-                    .ok()
-                    .and_then(|guard| guard.get(caller_turn_id, caller_call_id))
-                    .map(|surface| (*surface).clone())
-            })
+            captured_ctx.map(|ctx| (*ctx.surface).clone())
         } else {
             None
         };
@@ -3225,6 +3232,7 @@ impl AgentTreeManager {
             model: normalized_model.map(ToString::to_string),
             reasoning_effort: reasoning_effort.map(ToString::to_string),
             role_catalog: role_catalog_snapshot,
+            shared_role_catalog: Some(Arc::clone(&self.shared.role_catalog)),
             default_thinking_level: self.shared.default_thinking_level,
             live_root_policy,
             caller_taint: None,
@@ -4692,6 +4700,7 @@ impl AgentTreeManager {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
+            shared_role_catalog: Some(Arc::clone(&self.shared.role_catalog)),
             live_root_policy,
             caller_taint: Some(Arc::clone(&caller_taint)),
             inbox_drainer: Some(node_drainer),

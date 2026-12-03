@@ -322,7 +322,7 @@ pub enum OpFingerprint {
         task_name: String,
         message_sha256: String,
         agent_type: Option<String>,
-        fork_turns: ForkTurns,
+        fork_turns: Option<ForkTurns>,
         model: Option<String>,
         reasoning_effort: Option<String>,
     },
@@ -344,7 +344,7 @@ impl OpFingerprint {
         task_name: impl Into<String>,
         message: &str,
         agent_type: Option<&str>,
-        fork_turns: ForkTurns,
+        fork_turns: Option<ForkTurns>,
         model: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> Self {
@@ -2662,7 +2662,7 @@ mod tests {
             "build",
             "build the project",
             None,
-            ForkTurns::All,
+            Some(ForkTurns::All),
             None,
             None,
         );

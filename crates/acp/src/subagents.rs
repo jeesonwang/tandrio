@@ -2354,7 +2354,8 @@ impl SubagentProjection {
                     }
                     _ => {}
                 }
-                for update in updates {
+                for mut update in updates {
+                    self.attach_tandrio_meta(&mut update, child, &root.session_id(), None);
                     self.replay_send(json!({"sessionId":if self.native{child.wire.clone()}else{root.session_id()},"update":update})).await?;
                     count += 1;
                 }
