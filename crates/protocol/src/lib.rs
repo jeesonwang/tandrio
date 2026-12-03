@@ -25,8 +25,8 @@ pub use error::*;
 pub use image::*;
 pub use prompt_cache::{
     normalize_prompt_cache_key, resolve_openai_options, OpenAiPromptCacheOptions,
-    PromptCacheBreakpoint, PromptCacheMode, PromptCachePolicy, PromptCacheTtl,
-    PromptCacheWireOptions,
+    PromptCacheBreakpoint, PromptCacheMode, PromptCacheOverrides, PromptCachePolicy,
+    PromptCacheTtl, PromptCacheWireOptions,
 };
 pub use thinking::*;
 pub use types::*;

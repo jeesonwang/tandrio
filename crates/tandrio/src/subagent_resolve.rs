@@ -90,7 +90,10 @@ impl AppConfig {
     pub fn child_config_resolver(&self) -> Arc<dyn ChildConfigResolver> {
         let (_, catalog_routes) = crate::route_snapshots(self);
         Arc::new(SourceChildConfigResolver {
-            catalog_routes: std::sync::Mutex::new(catalog_routes),
+            catalog_routes: std::sync::Mutex::new((
+                self.catalog.prompt_cache_enabled,
+                catalog_routes,
+            )),
             catalog_provider_origins: std::sync::Mutex::new(Some(
                 self.subagent_origins.providers.clone(),
             )),
@@ -118,17 +121,24 @@ pub async fn resolve_child_config_with_live_policy(
 }
 
 struct SourceChildConfigResolver {
-    catalog_routes: std::sync::Mutex<Vec<RouteSnapshot>>,
+    catalog_routes: std::sync::Mutex<(bool, Vec<RouteSnapshot>)>,
     catalog_provider_origins: std::sync::Mutex<Option<BTreeMap<String, ProviderOrigin>>>,
 }
 
 #[async_trait]
 impl ChildConfigResolver for SourceChildConfigResolver {
     fn sync_catalog_routes(&self, routes: &[RouteSnapshot]) {
+        self.catalog_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .1 = routes.to_vec();
+    }
+
+    fn sync_catalog_with_prompt_cache(&self, routes: &[RouteSnapshot], global: bool) {
         *self
             .catalog_routes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = routes.to_vec();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (global, routes.to_vec());
     }
 
     fn sync_catalog_provider_origins(&self, providers: &BTreeMap<String, ProviderOrigin>) {
@@ -209,7 +219,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             .policy
             .to_policy()
             .map_err(|_| ReloadConfigError::ConfigChanged)?;
-        let route = route_from_parts(
+        let mut route = route_from_parts(
             &saved.route,
             base_url,
             api_key,
@@ -218,11 +228,27 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             models_url,
             models_inherit_request_config,
         );
-        let mut routes = self
+        let (global, mut routes) = self
             .catalog_routes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let local = match &saved.route.prompt_cache_overrides {
+            Some(local) => local.clone(),
+            None => crate::config::cache_source(Some(&provider_loaded.text))
+                .map_err(|_| ReloadConfigError::ConfigChanged)?
+                .local(&provider_id, &route.model_id),
+        };
+        route.endpoint.prompt_cache = crate::config::resolve_prompt_cache(
+            global,
+            &local,
+            route.endpoint.api_backend,
+            &route.endpoint.base_url,
+            &route.model_id,
+            &mut Vec::new(),
+        )
+        .map_err(|_| ReloadConfigError::ConfigChanged)?;
+        route.endpoint.prompt_cache_overrides = local;
         if let Some(existing) = routes
             .iter_mut()
             .find(|r| r.route_name == route.route_name && r.model_id == route.model_id)
@@ -280,6 +306,14 @@ struct LoadedFile {
 
 /// Top-level keys that build the implicit `default` provider.
 const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
+    "supports_prompt_cache_key",
+    "shared_prompt_cache",
+    "supports_prompt_cache_breakpoints",
+    "prompt_cache_key",
+    "prompt_cache_session_header",
+    "prompt_cache_mode",
+    "prompt_cache_ttl",
+    "prompt_cache_breakpoint",
     "api",
     "base_url",
     "api_key",
@@ -941,6 +975,8 @@ fn route_from_parts(
             model_discovery: route.model_discovery,
             models_url,
             models_inherit_request_config,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: route.include_stream_options,
             accepts_images: route.accepts_images,
         },
@@ -974,6 +1010,7 @@ mod tests {
             thinking_level: None,
             thinking_map: Default::default(),
             model_discovery: false,
+            prompt_cache_overrides: None,
             include_stream_options: false,
         };
 

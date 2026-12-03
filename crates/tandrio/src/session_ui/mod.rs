@@ -1136,6 +1136,8 @@ mod tests {
         max_completion_tokens: Option<u32>,
     ) -> ModelCapabilities {
         ModelCapabilities {
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             context_window,
@@ -1150,7 +1152,9 @@ mod tests {
 
     fn provider_catalog(models: Vec<ModelCapabilities>) -> ProviderCatalog {
         ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: vec![ProviderDefinition {
+                prompt_cache_overrides: Default::default(),
                 route_name: "default".into(),
                 api: ApiBackend::ChatCompletions,
                 base_url: "https://api.openai.com/v1".into(),
@@ -2792,6 +2796,8 @@ id = "gpt-5-mini"
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,

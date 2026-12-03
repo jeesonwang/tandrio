@@ -34,6 +34,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,

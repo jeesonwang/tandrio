@@ -728,6 +728,8 @@ fn unused_sampler_config() -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
@@ -1174,6 +1176,7 @@ fn saved_route(
         thinking_level: None,
         thinking_map: std::collections::BTreeMap::new(),
         model_discovery: true,
+        prompt_cache_overrides: None,
         include_stream_options: true,
     }
 }
@@ -2648,4 +2651,289 @@ thinking_level = "low"
             .default_reasoning_effort,
         Some(protocol::ThinkingLevel::Low)
     );
+}
+
+#[test]
+fn pc_route_final_chat_validates_retention_after_api_override() {
+    let file =
+        "api = 'responses'\nauth_scheme = 'none'\nmodel = 'gpt-5.6'\nprompt_cache_ttl = '12h'";
+    let cli = Cli::try_parse_from(["tandrio", "--api", "chat_completions"]).unwrap();
+    assert!(load_config(&cli, &EnvSnapshot::default(), Some(file)).is_err());
+    let file = file.replace("'responses'", "'chat_completions'");
+    let cli = Cli::try_parse_from(["tandrio", "--api", "responses"]).unwrap();
+    assert!(load_config(&cli, &EnvSnapshot::default(), Some(&file)).is_ok());
+}
+
+#[test]
+fn pc_route_messages_ignored_options() {
+    for (fields, names) in [
+        ("prompt_cache_mode='explicit'", vec!["prompt_cache_mode"]),
+        ("prompt_cache_ttl='12h'", vec!["prompt_cache_ttl"]),
+        (
+            "prompt_cache_breakpoint='auto'",
+            vec!["prompt_cache_breakpoint"],
+        ),
+        (
+            "prompt_cache_mode='explicit'\nprompt_cache_ttl='12h'\nprompt_cache_breakpoint='auto'",
+            vec![
+                "prompt_cache_mode",
+                "prompt_cache_ttl",
+                "prompt_cache_breakpoint",
+            ],
+        ),
+    ] {
+        for (file_api, cli) in [
+            ("messages", empty_cli()),
+            (
+                "responses",
+                Cli::try_parse_from(["tandrio", "--api", "messages"]).unwrap(),
+            ),
+        ] {
+            let file = format!(
+                "api='{file_api}'\nauth_scheme='none'\nmodel='m'\nprompt_cache=false\n{fields}"
+            );
+            let cfg = load_config(&cli, &EnvSnapshot::default(), Some(&file)).unwrap();
+            let warnings = &cfg.catalog.warnings;
+            assert_eq!(warnings.len(), 1, "{file}: {warnings:?}");
+            assert!(warnings[0].contains("default/m"));
+            for name in &names {
+                assert!(warnings[0].contains(name));
+            }
+            assert!(!warnings[0].contains("12h"));
+            assert!(!warnings[0].contains("explicit"));
+        }
+    }
+}
+
+#[test]
+fn pc_route_defaults() {
+    for (host, official, router, xai) in [
+        ("API.OPENAI.COM.:8443", true, false, false),
+        ("east.openai.azure.com", true, false, false),
+        ("east.cognitiveservices.azure.com", true, false, false),
+        ("east.services.ai.azure.com", true, false, false),
+        ("evilopenai.azure.com", false, false, false),
+        ("api.openai.com.evil.example", false, false, false),
+        ("api.x.ai", false, false, true),
+        ("openrouter.ai", false, true, false),
+        ("sub.openrouter.ai", false, true, false),
+        ("gateway.example", false, false, false),
+    ] {
+        for api in ["responses", "chat_completions", "messages"] {
+            for (model, supported) in [
+                ("gpt-5.5", false),
+                ("GPT-5.6-preview", true),
+                ("gpt-6", true),
+                ("gpt-6beta", false),
+                ("deployment", false),
+            ] {
+                let file = format!("api='{api}'\nbase_url='https://{host}/proxy/v1'\nauth_scheme='none'\nmodel='{model}'\nprompt_cache_ttl='30m'");
+                let c = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap();
+                let policy = &c.prompt_cache;
+                assert!(policy.enabled);
+                assert!(!policy.shared_prompt_cache);
+                assert_eq!(
+                    policy.supports_prompt_cache_key,
+                    api != "messages" && (official || xai || (!router && api == "responses")),
+                    "{api} {host}"
+                );
+                assert_eq!(
+                    policy.session_header.as_deref(),
+                    (api != "messages" && xai).then_some("x-grok-conv-id")
+                );
+                assert_eq!(
+                    policy.openai_breakpoints.is_some(),
+                    api != "messages" && official && supported,
+                    "{file}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pc_route_final_endpoint() {
+    for api in ["responses", "chat_completions"] {
+        let file = format!("auth_scheme='none'\napi='{api}'\nbase_url='https://openrouter.ai/v1'\nsupports_prompt_cache_key=true");
+        assert!(
+            load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file))
+                .unwrap()
+                .prompt_cache
+                .supports_prompt_cache_key
+        );
+        let file = format!("auth_scheme='none'\napi='{api}'\nbase_url='https://api.x.ai/v1'\nsupports_prompt_cache_key=false\nprompt_cache_session_header=''");
+        let policy = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file))
+            .unwrap()
+            .prompt_cache;
+        assert!(!policy.supports_prompt_cache_key);
+        assert!(policy.session_header.is_none());
+    }
+    for via_env in [false, true] {
+        for (before, after, xai) in [
+            ("api.x.ai", "gateway.invalid", false),
+            ("gateway.invalid", "api.x.ai", true),
+        ] {
+            let file = format!(
+                "auth_scheme='none'\napi='chat_completions'\nbase_url='https://{before}/v1'"
+            );
+            let mut cli = empty_cli();
+            let mut env = EnvSnapshot::default();
+            let url = format!("https://{after}/v1");
+            if via_env {
+                env.base_url = Some(url);
+            } else {
+                cli.base_url = Some(url);
+            }
+            let c = load_config(&cli, &env, Some(&file)).unwrap();
+            assert_eq!(c.prompt_cache.supports_prompt_cache_key, xai);
+            assert_eq!(
+                c.prompt_cache.session_header.as_deref(),
+                xai.then_some("x-grok-conv-id")
+            );
+            assert_eq!(
+                c.catalog.providers[0].models[0].prompt_cache,
+                c.prompt_cache
+            );
+        }
+    }
+}
+
+#[test]
+fn pc_route_provider_model_inheritance_and_invalid_entry() {
+    let file = r#"
+prompt_cache = false
+[small_model]
+provider = "r"
+model = "child"
+[[providers]]
+id = "r"
+api = "responses"
+auth_scheme = "none"
+base_url = "https://openrouter.ai/v1"
+supports_prompt_cache_key = true
+shared_prompt_cache = true
+prompt_cache_key = "parent"
+prompt_cache_session_header = "x-session"
+supports_prompt_cache_breakpoints = true
+prompt_cache_mode = "implicit"
+models = [
+    {id = "child", prompt_cache = true, shared_prompt_cache = false, prompt_cache_key = "  ", prompt_cache_session_header = "", prompt_cache_mode = "explicit"},
+    {id = "parent"},
+    {id = "bad", prompt_cache_session_header = "invalid secret"},
+]
+"#;
+    let c = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(c.catalog.providers.len(), 1);
+    let models = &c.catalog.providers[0].models;
+    assert_eq!(models.len(), 2);
+    let p = &models[0].prompt_cache;
+    assert!(!p.enabled);
+    assert!(p.supports_prompt_cache_key);
+    assert!(!p.shared_prompt_cache);
+    assert!(p.pinned_key.is_none() && p.session_header.is_none());
+    assert_eq!(
+        p.openai_breakpoints.unwrap().mode,
+        protocol::PromptCacheMode::Explicit
+    );
+    assert_eq!(&c.small_model.unwrap().endpoint.prompt_cache, p);
+    let parent = &models[1].prompt_cache;
+    assert!(parent.shared_prompt_cache);
+    assert_eq!(parent.pinned_key.as_deref(), Some("parent"));
+    assert_eq!(parent.session_header.as_deref(), Some("x-session"));
+    assert!(c
+        .catalog
+        .warnings
+        .iter()
+        .any(|w| w.contains("r/bad") && w.contains("prompt_cache_session_header")));
+    assert!(!c
+        .catalog
+        .warnings
+        .iter()
+        .any(|w| w.contains("invalid secret")));
+    let cli = Cli::try_parse_from(["tandrio", "--model", "r/bad"]).unwrap();
+    assert!(load_config(&cli, &EnvSnapshot::default(), Some(file)).is_err());
+}
+
+#[test]
+fn pc_route_messages_provider_model_diagnostics_are_local_and_repeatable() {
+    let file = r#"
+[[providers]]
+id = "msg"
+api = "messages"
+base_url = "https://api.x.ai/v1"
+auth_scheme = "none"
+prompt_cache_mode = "implicit"
+supports_prompt_cache_key = true
+prompt_cache_session_header = "x-session"
+models = [{ id = "a" }, { id = "b", prompt_cache_mode = "explicit", prompt_cache_ttl = "12h", prompt_cache_breakpoint = "none" }]
+[[providers]]
+id = "plain"
+api = "messages"
+base_url = "https://example.invalid/v1"
+auth_scheme = "none"
+models = [{ id = "c" }]
+"#;
+    let catalog = tandrio::load_provider_catalog(Some(file), "a").unwrap();
+    assert_eq!(
+        catalog,
+        tandrio::load_provider_catalog(Some(file), "a").unwrap()
+    );
+    assert_eq!(catalog.warnings.len(), 2);
+    assert_eq!(
+        catalog.warnings,
+        [
+            "msg/a: Messages ignores prompt_cache_mode",
+            "msg/b: Messages ignores prompt_cache_mode, prompt_cache_ttl, prompt_cache_breakpoint",
+        ]
+    );
+    for m in &catalog.providers[0].models {
+        assert!(!m.prompt_cache.supports_prompt_cache_key);
+        assert!(m.prompt_cache.openai_breakpoints.is_none());
+        assert_eq!(m.prompt_cache.session_header.as_deref(), Some("x-session"));
+    }
+    let file = file
+        .replace("api = \"messages\"", "api = \"responses\"")
+        .replace(
+            "prompt_cache_mode = \"explicit\"",
+            "prompt_cache_mode = \"implicit\"",
+        );
+    assert!(tandrio::load_provider_catalog(Some(&file), "a")
+        .unwrap()
+        .warnings
+        .is_empty());
+}
+
+#[test]
+fn pc_route_final_endpoint_preserves_unselected_model_and_validates_disabled() {
+    let file = r#"
+prompt_cache = false
+api = "chat_completions"
+base_url = "https://off.example/v1"
+auth_scheme = "none"
+models = [{id = "m"}, {id = "gpt-5.6", prompt_cache_mode = "explicit"}]
+"#;
+    let cli = Cli::try_parse_from([
+        "tandrio",
+        "--model",
+        "m",
+        "--base-url",
+        "https://api.openai.com/v1",
+    ])
+    .unwrap();
+    let cfg = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.catalog.providers[0].models.len(), 2);
+    assert!(cfg.catalog.warnings.is_empty());
+    let file = file.replace("off.example", "api.openai.com").replace(
+        "prompt_cache_mode = \"explicit\"",
+        "prompt_cache_ttl = \"12h\"",
+    );
+    let cfg = load_config(&cli, &EnvSnapshot::default(), Some(&file)).unwrap();
+    assert_eq!(cfg.catalog.providers[0].models.len(), 1);
+    assert!(cfg
+        .catalog
+        .warnings
+        .iter()
+        .any(|w| w.contains("default/gpt-5.6") && w.contains("prompt_cache_ttl")));
+    let cli = Cli::try_parse_from(["tandrio", "--model", "default/gpt-5.6"]).unwrap();
+    assert!(load_config(&cli, &EnvSnapshot::default(), Some(&file)).is_err());
 }

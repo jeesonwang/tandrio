@@ -51,6 +51,8 @@ pub struct EndpointUpdate {
     pub model_discovery: bool,
     pub models_url: Option<String>,
     pub models_inherit_request_config: bool,
+    pub prompt_cache: protocol::PromptCachePolicy,
+    pub prompt_cache_overrides: protocol::PromptCacheOverrides,
     pub include_stream_options: bool,
     pub accepts_images: bool,
 }
@@ -62,6 +64,33 @@ impl std::fmt::Debug for EndpointUpdate {
 }
 
 impl EndpointUpdate {
+    /// If a local cache preference contains credentials, resolve it again from
+    /// the verified configuration source on recovery instead of writing it to disk.
+    pub fn persistable_prompt_cache_overrides(&self) -> Option<protocol::PromptCacheOverrides> {
+        let local = &self.prompt_cache_overrides;
+        if local.prompt_cache_key.is_some() || local.prompt_cache_session_header.is_some() {
+            let redactor = crate::redact::ErrorRedactor::from_endpoint_parts(
+                self.api_key.as_deref(),
+                &self.headers,
+                &self.query_params,
+                &self.base_url,
+                self.api_backend,
+                self.models_url.as_deref(),
+            );
+            if [
+                local.prompt_cache_key.as_deref(),
+                local.prompt_cache_session_header.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| redactor.text(value) != value)
+            {
+                return None;
+            }
+        }
+        Some(local.clone())
+    }
+
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
         self.parallel_tool_calls = parallel;
         self.parallel_tool_calls_overridden = parallel.is_some();
@@ -86,6 +115,8 @@ impl EndpointUpdate {
             model_discovery: config.model_discovery,
             models_url: config.models_url.clone(),
             models_inherit_request_config: config.models_inherit_request_config,
+            prompt_cache: config.prompt_cache.clone(),
+            prompt_cache_overrides: config.prompt_cache_overrides.clone(),
             include_stream_options: config.include_stream_options,
             accepts_images: config.accepts_images,
         }
@@ -1270,6 +1301,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,

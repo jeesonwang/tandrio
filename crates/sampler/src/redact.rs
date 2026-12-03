@@ -20,14 +20,32 @@ impl std::fmt::Debug for ErrorRedactor {
 
 impl ErrorRedactor {
     pub(crate) fn from_config(config: &SamplerConfig) -> Self {
+        Self::from_endpoint_parts(
+            config.api_key.as_deref(),
+            &config.headers,
+            &config.query_params,
+            &config.base_url,
+            config.api_backend,
+            config.models_url.as_deref(),
+        )
+    }
+
+    pub(crate) fn from_endpoint_parts(
+        api_key: Option<&str>,
+        headers: &[(String, String)],
+        query_params: &[(String, String)],
+        base_url: &str,
+        api_backend: protocol::ApiBackend,
+        models_url: Option<&str>,
+    ) -> Self {
         let mut redactor = Self {
             needles: Vec::new(),
         };
-        if let Some(key) = &config.api_key {
+        if let Some(key) = api_key {
             redactor.add(key);
             redactor.add(key.trim());
         }
-        for (name, value) in &config.headers {
+        for (name, value) in headers {
             redactor.add(value);
             // Auth echoes often omit the scheme. Do not require a minimum
             // secret length: even a one-character credential is confidential.
@@ -41,19 +59,15 @@ impl ErrorRedactor {
                 }
             }
         }
-        for (_, value) in &config.query_params {
+        for (_, value) in query_params {
             redactor.add(value);
         }
-        redactor.add_url(&config.base_url);
-        if let Ok(url) = crate::client::endpoint_url(
-            &config.base_url,
-            config.api_backend.path(),
-            &config.query_params,
-        ) {
+        redactor.add_url(base_url);
+        if let Ok(url) = crate::client::endpoint_url(base_url, api_backend.path(), query_params) {
             redactor.add_url(&url);
         }
         // The same snapshot can be inspected while discovery is running.
-        if let Some(url) = &config.models_url {
+        if let Some(url) = models_url {
             redactor.add_url(url);
         }
         redactor.needles.sort_unstable_by(|left, right| {

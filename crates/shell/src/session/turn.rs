@@ -989,6 +989,7 @@ fn capture_fork_request_surface(
             thinking_level: effective_thinking_level,
             thinking_map: ctx.thinking_map.clone(),
             model_discovery: false,
+            prompt_cache_overrides: None,
             include_stream_options: false,
         },
     };

@@ -29,6 +29,30 @@ impl AppCredentialSource {
     }
 }
 impl CredentialSource for AppCredentialSource {
+    fn configure_discovered_cache(
+        &self,
+        provider: &str,
+        mut state: CredentialState,
+    ) -> Result<CredentialState, AuthError> {
+        let text = read_source(self.path.as_deref())?;
+        let source = crate::config::cache_source(text.as_deref()).map_err(config_error)?;
+        let mut warnings = Vec::new();
+        state.update_discovered_cache(|api, url, model| {
+            let local = source.local(provider, model);
+            let policy = acp_cache_policy(
+                provider,
+                model,
+                api,
+                url,
+                source.cache_enabled(),
+                &local,
+                &mut warnings,
+            )?;
+            Ok((local, policy))
+        })?;
+        Ok(state.with_warnings(warnings))
+    }
+
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
         let text = read_source(self.path.as_deref())?;
         let env = (self.env)();
@@ -37,6 +61,7 @@ impl CredentialSource for AppCredentialSource {
             &self.cli,
             &env,
             crate::config::CredentialPolicy::AllowMissingCredentials,
+            None,
         )
         .map_err(config_error)?;
         Ok(catalog
@@ -56,7 +81,7 @@ impl CredentialSource for AppCredentialSource {
         if provider.is_empty() || provider.trim() != provider {
             return Err(AuthError::InvalidProvider);
         }
-        // Neither parser diagnostics nor warnings cross this secret-bearing boundary.
+        // Only sanitized cache diagnostics cross this secret-bearing boundary.
         let mut text = read_source(self.path.as_deref())?;
         let mut env = (self.env)();
         let mut startup = self.cli.clone();
@@ -83,8 +108,14 @@ impl CredentialSource for AppCredentialSource {
                 startup.base_url = None;
             }
         }
-        let catalog = crate::config::load_process_catalog(text.as_deref(), &startup, &env)
-            .map_err(config_error)?;
+        let catalog = crate::config::load_process_catalog_with_policy(
+            text.as_deref(),
+            &startup,
+            &env,
+            crate::config::CredentialPolicy::RequireCredentials,
+            Some(provider),
+        )
+        .map_err(config_error)?;
         let definition = catalog
             .providers
             .iter()
@@ -101,6 +132,7 @@ impl CredentialSource for AppCredentialSource {
             }
         }
         let mut configs = Vec::new();
+        let mut warnings = Vec::new();
         for model in &definition.models {
             let mut cli = startup.clone();
             cli.model = Some(format!("{provider}/{}", model.id));
@@ -133,6 +165,8 @@ impl CredentialSource for AppCredentialSource {
                 model_discovery: cfg.model_discovery,
                 models_url: cfg.models_url,
                 models_inherit_request_config: cfg.models_inherit_request_config,
+                prompt_cache: cfg.prompt_cache.clone(),
+                prompt_cache_overrides: cfg.prompt_cache_overrides.clone(),
                 include_stream_options: cfg.include_stream_options,
                 accepts_images: cfg.accepts_images,
                 generation: 0,
@@ -154,10 +188,40 @@ impl CredentialSource for AppCredentialSource {
                 config.models_url = None;
                 config.models_inherit_request_config = false;
             }
+            config.prompt_cache = acp_cache_policy(
+                provider,
+                &config.model,
+                config.api_backend,
+                &config.base_url,
+                cfg.catalog.prompt_cache_enabled,
+                &config.prompt_cache_overrides,
+                &mut warnings,
+            )?;
             configs.push(config);
         }
-        CredentialState::new(provider, configs)
+        Ok(CredentialState::new(provider, configs)?.with_warnings(warnings))
     }
+}
+
+fn acp_cache_policy(
+    provider: &str,
+    model: &str,
+    api: protocol::ApiBackend,
+    base_url: &str,
+    global: bool,
+    local: &protocol::PromptCacheOverrides,
+    warnings: &mut Vec<String>,
+) -> Result<protocol::PromptCachePolicy, AuthError> {
+    let mut diagnostics = Vec::new();
+    let policy =
+        crate::config::resolve_prompt_cache(global, local, api, base_url, model, &mut diagnostics)
+            .map_err(config_error)?;
+    for diagnostic in diagnostics {
+        let warning = crate::config::route_cache_diagnostic(provider, model, &diagnostic);
+        tracing::warn!("{warning}");
+        warnings.push(warning);
+    }
+    Ok(policy)
 }
 
 // A TOML Value represents both inline provider arrays and [[providers]] without

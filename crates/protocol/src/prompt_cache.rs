@@ -37,8 +37,37 @@ pub struct OpenAiPromptCacheOptions {
     pub breakpoint: PromptCacheBreakpoint,
 }
 
+/// Provider and model preferences before applying the global switch and endpoint defaults.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCacheOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_cache_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_prompt_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_cache_breakpoints: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_session_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_mode: Option<PromptCacheMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<PromptCacheTtl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
+}
+
+impl std::fmt::Debug for PromptCacheOverrides {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PromptCacheOverrides(<redacted>)")
+    }
+}
+
 /// The effective prompt cache policy for a model route.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PromptCachePolicy {
     pub enabled: bool,
     pub supports_prompt_cache_key: bool,
@@ -46,6 +75,25 @@ pub struct PromptCachePolicy {
     pub pinned_key: Option<String>,
     pub session_header: Option<String>,
     pub openai_breakpoints: Option<OpenAiPromptCacheOptions>,
+}
+
+impl std::fmt::Debug for PromptCachePolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PromptCachePolicy(<redacted>)")
+    }
+}
+
+impl Default for PromptCachePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            supports_prompt_cache_key: false,
+            shared_prompt_cache: false,
+            pinned_key: None,
+            session_header: None,
+            openai_breakpoints: None,
+        }
+    }
 }
 
 /// The cache controls carried by an individual provider request.

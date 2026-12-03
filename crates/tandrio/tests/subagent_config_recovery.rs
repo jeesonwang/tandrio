@@ -1705,3 +1705,94 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
     assert_eq!(resolved_same.route.route_name, "a");
     assert_eq!(resolved_same.route.model_id, "a-fast");
 }
+
+#[tokio::test]
+async fn pc_route_cold_reload() {
+    for (api, host, options) in [
+        ("chat_completions", "api.x.ai", ""),
+        (
+            "responses",
+            "api.openai.com",
+            ", supports_prompt_cache_breakpoints = true, prompt_cache_ttl = '12h'",
+        ),
+        ("messages", "messages.example", ""),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let provider = format!("providers = [{{id='a', api='{api}', base_url='https://{host}/v1', auth_scheme='none', prompt_cache=true, models=[{{id='a-model', shared_prompt_cache=true{options}}}]}}]");
+        std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
+        let old = load_wiring(&path, dir.path());
+        let saved = disk_snapshot(&old, dir.path());
+        assert!(saved.route.prompt_cache_overrides.is_some());
+        std::fs::write(&path, format!("prompt_cache=false\n{provider}")).unwrap();
+        let fresh = load_wiring(&path, dir.path());
+        let resolver = fresh.child_config_resolver().unwrap();
+        for legacy in [false, true] {
+            let mut json = serde_json::to_value(&saved).unwrap();
+            if legacy {
+                json["route"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompt_cache_overrides");
+            }
+            let saved = serde_json::from_value(json).unwrap();
+            let restored = resolver.resolve(&saved).await.unwrap();
+            let sampler = shell::sampler_config_from_route(&restored.route, 60).unwrap();
+            assert!(!sampler.prompt_cache.enabled);
+            assert!(sampler.prompt_cache.shared_prompt_cache);
+            assert_eq!(
+                sampler.prompt_cache,
+                fresh.active_route.as_ref().unwrap().endpoint.prompt_cache
+            );
+        }
+        let resolver = old.child_config_resolver().unwrap();
+        resolver.sync_catalog_with_prompt_cache(&[], false);
+        assert!(
+            !resolver
+                .resolve(&saved)
+                .await
+                .unwrap()
+                .route
+                .endpoint
+                .prompt_cache
+                .enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn pc_route_cold_reload_recovers_secret_collisions_only_from_verified_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let provider = PROVIDER.replace(
+        "auth_scheme = \"none\"",
+        "api_key = 'AUTH_CANARY', prompt_cache_key = 'AUTH_CANARY'",
+    );
+    std::fs::write(&path, &provider).unwrap();
+    let wiring = load_wiring(&path, dir.path());
+    let saved = disk_snapshot(&wiring, dir.path());
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("AUTH_CANARY"));
+    let restored = wiring
+        .child_config_resolver()
+        .unwrap()
+        .resolve(&saved)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.route.endpoint.prompt_cache.pinned_key.as_deref(),
+        Some("AUTH_CANARY")
+    );
+    std::fs::write(&path, provider.replace("AUTH_CANARY", "CHANGED")).unwrap();
+    assert_eq!(
+        wiring
+            .child_config_resolver()
+            .unwrap()
+            .resolve(&saved)
+            .await
+            .err()
+            .unwrap(),
+        ReloadConfigError::ConfigChanged
+    );
+}

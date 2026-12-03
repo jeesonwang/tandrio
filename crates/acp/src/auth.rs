@@ -36,6 +36,7 @@ pub enum AuthError {
 pub struct CredentialState {
     pub(crate) provider_id: String,
     pub(crate) models: BTreeMap<String, SamplerConfig>,
+    warnings: Vec<String>,
 }
 impl fmt::Debug for CredentialState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,9 +58,39 @@ impl CredentialState {
         }
         Ok(Self {
             provider_id: provider.into(),
+            warnings: Vec::new(),
             models,
         })
     }
+    /// Sanitized route diagnostics retained by the credential source.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Visit only the cache preferences and endpoint identity of discovered models.
+    pub fn update_discovered_cache<F>(&mut self, mut resolve: F) -> Result<(), AuthError>
+    where
+        F: FnMut(
+            protocol::ApiBackend,
+            &str,
+            &str,
+        ) -> Result<
+            (protocol::PromptCacheOverrides, protocol::PromptCachePolicy),
+            AuthError,
+        >,
+    {
+        for config in self.models.values_mut() {
+            (config.prompt_cache_overrides, config.prompt_cache) =
+                resolve(config.api_backend, &config.base_url, &config.model)?;
+        }
+        Ok(())
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
+    }
+
     /// Explicit trusted boundary: returned sampler configuration contains secrets.
     pub fn sampler_config(&self, scope: &ProviderScope) -> Result<SamplerConfig, AuthError> {
         self.models
@@ -71,6 +102,16 @@ impl CredentialState {
 }
 pub trait CredentialSource: Send + Sync {
     fn reload(&self, provider: &str) -> Result<CredentialState, AuthError>;
+    /// Apply local cache preferences to a batch of models discovered at an overlay.
+    /// Sources without application configuration keep the supplied defaults.
+    fn configure_discovered_cache(
+        &self,
+        _provider: &str,
+        state: CredentialState,
+    ) -> Result<CredentialState, AuthError> {
+        Ok(state)
+    }
+
     /// Public provider ids only. Default is empty; loaders override with real ids.
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
         Ok(Vec::new())
@@ -319,7 +360,7 @@ impl ConnectionAuth {
         })
         .await
         .map_err(|_| AuthError::AuthRequired)?;
-        let credentials = discovered_credentials(provider, &overlay, models)?;
+        let credentials = discovered_credentials(self.source.as_ref(), provider, &overlay, models)?;
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
         if state.generation != generation {
             return Err(AuthError::AuthRequired);
@@ -362,12 +403,16 @@ impl ConnectionAuth {
                 .discovered
                 .get(provider)
                 .cloned()
-                .ok_or(AuthError::InvalidProvider),
+                .ok_or(AuthError::InvalidProvider)
+                .and_then(|state| self.source.configure_discovered_cache(provider, state)),
             // A file provider that is missing its key stays AuthRequired.
             // An id that is not in the file may use a discovery result that
             // still matches this overlay's URL, headers, and API.
             Err(AuthError::AuthRequired) if self.absent_from_source(provider)? => {
-                published_discovery(state, provider, snapshot)
+                self.source.configure_discovered_cache(
+                    provider,
+                    published_discovery(state, provider, snapshot)?,
+                )
             }
             Err(error) => Err(error),
         }
@@ -557,6 +602,7 @@ impl ConnectionAuth {
         };
         let model_ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
         let credentials = discovered_credentials(
+            self.source.as_ref(),
             id,
             self.catalog
                 .snapshot()
@@ -872,6 +918,7 @@ fn pending_candidate(
     }
 }
 fn discovered_credentials(
+    source: &dyn CredentialSource,
     provider: &str,
     overlay: &ProviderEndpointOverride,
     models: Vec<sampler::DiscoveredModel>,
@@ -904,6 +951,8 @@ fn discovered_credentials(
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: false,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -912,7 +961,7 @@ fn discovered_credentials(
             provider_scope: protocol::ProviderScope::new(api_backend, provider, model.id),
         });
     }
-    CredentialState::new(provider, configs)
+    source.configure_discovered_cache(provider, CredentialState::new(provider, configs)?)
 }
 fn advance(state: &mut ConnectionState) {
     // Never recycle a generation even after a source failure or logout.
@@ -987,25 +1036,27 @@ fn same_config(a: &SamplerConfig, b: &SamplerConfig) -> bool {
         b.context_window_overridden,
         b.max_completion_tokens,
         b.max_completion_tokens_overridden,
-    ) && (
-        a.auto_compact_threshold_percent,
-        a.model_discovery,
-        &a.models_url,
-        a.models_inherit_request_config,
-        a.include_stream_options,
-        a.accepts_images,
-        a.generation,
-        &a.provider_scope,
-    ) == (
-        b.auto_compact_threshold_percent,
-        b.model_discovery,
-        &b.models_url,
-        b.models_inherit_request_config,
-        b.include_stream_options,
-        b.accepts_images,
-        b.generation,
-        &b.provider_scope,
-    )
+    ) && a.prompt_cache == b.prompt_cache
+        && a.prompt_cache_overrides == b.prompt_cache_overrides
+        && (
+            a.auto_compact_threshold_percent,
+            a.model_discovery,
+            &a.models_url,
+            a.models_inherit_request_config,
+            a.include_stream_options,
+            a.accepts_images,
+            a.generation,
+            &a.provider_scope,
+        ) == (
+            b.auto_compact_threshold_percent,
+            b.model_discovery,
+            &b.models_url,
+            b.models_inherit_request_config,
+            b.include_stream_options,
+            b.accepts_images,
+            b.generation,
+            &b.provider_scope,
+        )
 }
 fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthError> {
     if config.provider_scope.provider_id != provider

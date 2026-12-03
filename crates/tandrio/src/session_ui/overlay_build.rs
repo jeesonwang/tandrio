@@ -317,8 +317,10 @@ pub(crate) fn handle_status_command(
 }
 
 pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
-    ProviderCatalog {
+    let mut catalog = ProviderCatalog {
+        prompt_cache_enabled: true,
         providers: vec![ProviderDefinition {
+            prompt_cache_overrides: Default::default(),
             route_name: "default".into(),
             api: ApiBackend::ChatCompletions,
             base_url: DEFAULT_BASE_URL.into(),
@@ -331,6 +333,8 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
             models_inherit_request_config: false,
             include_stream_options: true,
             models: vec![ModelCapabilities {
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 id: current_model.to_string(),
                 name: current_model.to_string(),
                 context_window: None,
@@ -346,7 +350,9 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
         default_thinking_level: ThinkingLevel::Medium,
         implicit_context_window: None,
         implicit_max_completion_tokens: None,
-    }
+    };
+    crate::config::resolve_catalog_cache(&mut catalog);
+    catalog
 }
 
 pub(crate) fn thinking_status_label(
@@ -616,7 +622,12 @@ pub(crate) async fn handle_model_command(
                     model_notice(view, &format!("failed to update routes: {err}"));
                     return;
                 }
-                memory.set_catalog_with_provider_origins(routes, default_level, origins);
+                memory.set_catalog_with_provider_origins(
+                    routes,
+                    default_level,
+                    origins,
+                    catalog.prompt_cache_enabled,
+                );
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }
@@ -767,6 +778,8 @@ fn session_endpoint_changed(
         || live.model_discovery != target.model_discovery
         || live.models_url != target.models_url
         || live.models_inherit_request_config != target.models_inherit_request_config
+        || live.prompt_cache != target.prompt_cache
+        || live.prompt_cache_overrides != target.prompt_cache_overrides
         || live.include_stream_options != target.include_stream_options
         || live.accepts_images != target.accepts_images
         || live.context_window_overridden != target.context_window_overridden

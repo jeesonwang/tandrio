@@ -116,25 +116,52 @@ impl TandrioSessionFactory {
 
     fn projected_routes(&self, context: &FactoryContext) -> Vec<RouteSnapshot> {
         let (_startup, routes) = crate::route_snapshots(&self.cfg);
-        let routes = routes
+        restrict_models(routes, context, &self.cfg.catalog)
             .into_iter()
-            .map(|mut route| {
-                apply_overlay(&mut route, context);
-                redact_route(route)
-            })
-            .collect();
-        restrict_models(routes, context)
+            .filter_map(|route| self.project_route(route, context).ok())
+            .collect()
     }
 
-    fn startup_route(&self, context: &FactoryContext, routes: &[RouteSnapshot]) -> RouteSnapshot {
+    fn project_route(
+        &self,
+        mut route: RouteSnapshot,
+        context: &FactoryContext,
+    ) -> acp::AcpResult<RouteSnapshot> {
+        // A client overlay replaces credentials as well as the endpoint. Strip
+        // collisions with either credential set from the public route snapshot.
+        let was_sensitive = route
+            .endpoint
+            .persistable_prompt_cache_overrides()
+            .is_none();
+        apply_overlay(&mut route, context);
+        let endpoint = &mut route.endpoint;
+        endpoint.prompt_cache = crate::config::resolve_prompt_cache(
+            self.cfg.catalog.prompt_cache_enabled,
+            &endpoint.prompt_cache_overrides,
+            endpoint.api_backend,
+            &endpoint.base_url,
+            &route.model_id,
+            &mut Vec::new(),
+        )
+        .map_err(|_| ProtocolError::invalid_params("invalid prompt cache configuration"))?;
+        if was_sensitive {
+            redact_cache_strings(&mut route.endpoint);
+        }
+        Ok(redact_route(route))
+    }
+
+    fn startup_route(
+        &self,
+        context: &FactoryContext,
+        routes: &[RouteSnapshot],
+    ) -> acp::AcpResult<RouteSnapshot> {
         if let Some(route) = routes.iter().find(|route| {
             route.route_name == self.cfg.route_name && route.model_id == self.cfg.model
         }) {
-            return route.clone();
+            return Ok(route.clone());
         }
-        let (mut startup, _) = crate::route_snapshots(&self.cfg);
-        apply_overlay(&mut startup, context);
-        redact_route(startup)
+        let (startup, _) = crate::route_snapshots(&self.cfg);
+        self.project_route(startup, context)
     }
 
     fn projected_small_model(
@@ -289,7 +316,7 @@ impl SessionFactory for TandrioSessionFactory {
     ) -> acp::AcpResult<RuntimeSession> {
         let access = self.sampling_access()?;
         let mut routes = self.projected_routes(&start.context);
-        let startup = self.startup_route(&start.context, &routes);
+        let startup = self.startup_route(&start.context, &routes)?;
         let small_model = self.projected_small_model(&start.context, &routes, &startup);
         if !routes.iter().any(|route| {
             route.route_name == startup.route_name && route.model_id == startup.model_id
@@ -490,19 +517,44 @@ fn apply_overlay(route: &mut RouteSnapshot, context: &FactoryContext) {
         route.endpoint.api_backend = backend;
     }
     route.endpoint.base_url = overlay.base_url.clone();
+    route.endpoint.headers = overlay.headers.pairs().to_vec();
     route.endpoint.model_discovery = false;
     route.endpoint.models_url = None;
     route.endpoint.models_inherit_request_config = false;
 }
 
+fn redact_cache_strings(endpoint: &mut sampler::EndpointUpdate) {
+    endpoint.prompt_cache_overrides.prompt_cache_key = None;
+    endpoint.prompt_cache_overrides.prompt_cache_session_header = None;
+    endpoint.prompt_cache.pinned_key = None;
+    endpoint.prompt_cache.session_header = None;
+}
+
 fn redact_route(mut route: RouteSnapshot) -> RouteSnapshot {
+    if route
+        .endpoint
+        .persistable_prompt_cache_overrides()
+        .is_none()
+    {
+        route.endpoint.prompt_cache_overrides.prompt_cache_key = None;
+        route
+            .endpoint
+            .prompt_cache_overrides
+            .prompt_cache_session_header = None;
+        route.endpoint.prompt_cache.pinned_key = None;
+        route.endpoint.prompt_cache.session_header = None;
+    }
     route.endpoint.api_key = None;
     route.endpoint.headers.clear();
     route.endpoint.query_params.clear();
     route
 }
 
-fn restrict_models(routes: Vec<RouteSnapshot>, context: &FactoryContext) -> Vec<RouteSnapshot> {
+fn restrict_models(
+    routes: Vec<RouteSnapshot>,
+    context: &FactoryContext,
+    catalog: &crate::ProviderCatalog,
+) -> Vec<RouteSnapshot> {
     let mut grouped: BTreeMap<String, Vec<RouteSnapshot>> = BTreeMap::new();
     for route in routes {
         grouped
@@ -528,6 +580,12 @@ fn restrict_models(routes: Vec<RouteSnapshot>, context: &FactoryContext) -> Vec<
                     selected.push(found.clone());
                 } else {
                     let mut route = template.clone();
+                    route.endpoint.prompt_cache_overrides = catalog
+                        .providers
+                        .iter()
+                        .find(|p| p.route_name == name)
+                        .map(|p| p.prompt_cache_overrides.clone())
+                        .unwrap_or_default();
                     route.model_id = model.clone();
                     route.endpoint.model = model.clone();
                     selected.push(route);
@@ -575,6 +633,8 @@ fn sampler_placeholder(route: &RouteSnapshot, auto_compact: u8) -> SamplerConfig
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: route.endpoint.prompt_cache.clone(),
+        prompt_cache_overrides: route.endpoint.prompt_cache_overrides.clone(),
         include_stream_options: route.endpoint.include_stream_options,
         accepts_images: route.endpoint.accepts_images,
         generation: 0,
@@ -1533,7 +1593,7 @@ model = "alt-small"
             auth_generation: 1,
         };
         let routes = factory.projected_routes(&enabled_ctx);
-        let startup = factory.startup_route(&enabled_ctx, &routes);
+        let startup = factory.startup_route(&enabled_ctx, &routes).unwrap();
 
         // 1. Pre-session disabled alt provider -> UnavailableInConnection
         let mut disabled_overlay = ProviderOverlaySnapshot::default();
@@ -1924,7 +1984,9 @@ model = "qwen3:8b"
             auth_generation: 1,
         };
         let disabled_routes = factory_pre.projected_routes(&disabled_ctx);
-        let startup_pre = factory_pre.startup_route(&disabled_ctx, &disabled_routes);
+        let startup_pre = factory_pre
+            .startup_route(&disabled_ctx, &disabled_routes)
+            .unwrap();
         let pre_small =
             factory_pre.projected_small_model(&disabled_ctx, &disabled_routes, &startup_pre);
         assert!(matches!(
@@ -2082,7 +2144,9 @@ model = "qwen3:8b"
             auth_generation: 1,
         };
         let post_routes = factory_post.projected_routes(&enabled_ctx);
-        let post_startup = factory_post.startup_route(&enabled_ctx, &post_routes);
+        let post_startup = factory_post
+            .startup_route(&enabled_ctx, &post_routes)
+            .unwrap();
         assert!(!auth_post.has_grant("ollama"));
         let post_small =
             factory_post.projected_small_model(&enabled_ctx, &post_routes, &post_startup);
@@ -2308,7 +2372,7 @@ model = "alt-small"
             auth_generation: 1,
         };
         let routes = factory.projected_routes(&context);
-        let startup = factory.startup_route(&context, &routes);
+        let startup = factory.startup_route(&context, &routes).unwrap();
         let small = factory.projected_small_model(&context, &routes, &startup);
         assert!(
             matches!(small, SmallModelRoute::UnavailableInConnection { ref provider, ref model } if provider == "alt" && model == "alt-small"),

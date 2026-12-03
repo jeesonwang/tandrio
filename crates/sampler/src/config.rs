@@ -93,6 +93,8 @@ pub struct SamplerConfig {
     /// Allow a cross-origin `models_url` to receive inference auth, headers,
     /// and query params. Same-origin catalogs inherit them automatically.
     pub models_inherit_request_config: bool,
+    pub prompt_cache: protocol::PromptCachePolicy,
+    pub prompt_cache_overrides: protocol::PromptCacheOverrides,
     pub include_stream_options: bool,
     /// Image acceptance comes from configuration. Discovery must not write it.
     pub accepts_images: bool,
@@ -295,6 +297,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,

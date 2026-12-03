@@ -790,6 +790,8 @@ async fn sdk_fork_history_only_child_stays_non_resumable_even_when_route_availab
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: false,
             accepts_images: false,
             parallel_tool_calls: None,

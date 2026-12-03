@@ -125,6 +125,10 @@ impl SamplingPermit {
     pub fn replay_scope(&self) -> &ProviderScope {
         &self.snapshot.replay_scope
     }
+    pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
+        &self.snapshot.config.prompt_cache
+    }
+
     pub fn auth_generation(&self) -> u64 {
         self.snapshot.auth_generation
     }

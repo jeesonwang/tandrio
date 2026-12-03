@@ -192,6 +192,7 @@ impl RouteMemory {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
         providers: BTreeMap<String, ProviderOrigin>,
+        prompt_cache_enabled: bool,
     ) {
         let mut guard = self
             .catalog
@@ -202,7 +203,7 @@ impl RouteMemory {
         guard.default_thinking_level = default_thinking_level;
         guard.origins.providers = providers;
         if let Some(ref resolver) = guard.child_resolver {
-            resolver.sync_catalog_routes(&guard.routes);
+            resolver.sync_catalog_with_prompt_cache(&guard.routes, prompt_cache_enabled);
             resolver.sync_catalog_provider_origins(&guard.origins.providers);
         }
     }

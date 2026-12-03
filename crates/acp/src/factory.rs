@@ -386,6 +386,8 @@ impl SessionFactory for ShellSessionFactory {
             scope.model_discovery = endpoint.model_discovery;
             scope.models_url = endpoint.models_url.clone();
             scope.models_inherit_request_config = endpoint.models_inherit_request_config;
+            scope.prompt_cache = endpoint.prompt_cache.clone();
+            scope.prompt_cache_overrides = endpoint.prompt_cache_overrides.clone();
             scope.include_stream_options = endpoint.include_stream_options;
             scope.accepts_images = endpoint.accepts_images;
             scope.provider_scope = protocol::ProviderScope::new(
@@ -604,6 +606,8 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: false,
         accepts_images: false,
         parallel_tool_calls: None,
@@ -657,6 +661,8 @@ fn sampler_config_from_route_fallback(config: &ChildSessionConfig) -> SamplerCon
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: config.route.endpoint.prompt_cache.clone(),
+        prompt_cache_overrides: config.route.endpoint.prompt_cache_overrides.clone(),
         include_stream_options: false,
         accepts_images: false,
         parallel_tool_calls: None,
@@ -701,6 +707,8 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: false,
             accepts_images: false,
             parallel_tool_calls: None,
