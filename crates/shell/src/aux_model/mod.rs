@@ -35,6 +35,8 @@ pub enum AuxModelRole {
     ApprovalClassify,
 }
 
+// Keep the owned public route payload for configuration and existing callers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SmallModelRoute {
     Unconfigured,
@@ -255,8 +257,24 @@ impl AuxLlmClient for UnavailableAuxClient {
     }
 }
 
+/// Shared by one root and its native descendants. Before the first refresh,
+/// each endpoint already carries the effective policy from its startup source.
+#[derive(Clone, Default)]
+pub(crate) struct RootPromptCacheSwitch(Arc<std::sync::Mutex<Option<bool>>>);
+
+impl RootPromptCacheSwitch {
+    pub(crate) fn current(&self) -> Option<bool> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn publish(&self, enabled: bool) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+    }
+}
+
 #[derive(Clone)]
 pub struct AuxModelRouter {
+    pub(crate) root_cache_switch: RootPromptCacheSwitch,
     small_model: Arc<std::sync::RwLock<SmallModelRoute>>,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
@@ -277,6 +295,7 @@ impl AuxModelRouter {
         client: Arc<dyn AuxLlmClient>,
     ) -> Self {
         Self {
+            root_cache_switch: RootPromptCacheSwitch::default(),
             small_model: Arc::new(std::sync::RwLock::new(small_model)),
             main_route,
             live_slot: None,
@@ -489,6 +508,16 @@ impl AuxModelRouter {
                 route.route_name
             )));
         }
+        // Bind the gate when this call starts. A classifier may have selected
+        // its route earlier. Guarded calls take their policy from their permit.
+        let mut gated;
+        let route = if let Some(global) = self.root_cache_switch.current() {
+            gated = route.clone();
+            gated.endpoint.apply_prompt_cache_switch(global);
+            &gated
+        } else {
+            route
+        };
         let scope = provider_scope_for_route(route);
         let mut request = ConversationRequest::new(scope, items, Vec::new());
         stamp_aux_cache(

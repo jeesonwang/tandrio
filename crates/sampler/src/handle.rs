@@ -168,6 +168,20 @@ impl NativeTurnBinding {
         &self.config.prompt_cache
     }
 
+    /// Freeze the current root gate together with the selected native endpoint.
+    pub fn with_prompt_cache_switch(mut self, global: bool) -> Self {
+        let enabled = global
+            && self
+                .config
+                .prompt_cache_overrides
+                .prompt_cache
+                .unwrap_or(true);
+        if self.config.prompt_cache.enabled != enabled {
+            Arc::make_mut(&mut self.config).prompt_cache.enabled = enabled;
+        }
+        self
+    }
+
     /// Verify that the history was prepared for the selected execution endpoint.
     pub fn for_context(self, scope: &ProviderScope) -> Result<Self, SamplingAccessError> {
         #[cfg(feature = "test-util")]

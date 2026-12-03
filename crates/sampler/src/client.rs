@@ -13,7 +13,19 @@ const SAMPLING_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 // The final URL alone cannot detect a 303 back to the same URL as a GET.
 tokio::task_local! {
-    static REDIRECTED: Cell<bool>;
+    static REDIRECT: RedirectTracking;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedirectOutcome {
+    Direct,
+    Followed,
+    Blocked,
+}
+
+struct RedirectTracking {
+    same_origin_only: bool,
+    outcome: Cell<RedirectOutcome>,
 }
 
 /// Report redirects for this execution only. The policy runs while reqwest's
@@ -21,19 +33,43 @@ tokio::task_local! {
 pub(crate) async fn execute_tracked(
     client: &reqwest::Client,
     request: reqwest::Request,
-) -> Result<(reqwest::Response, bool), reqwest::Error> {
-    REDIRECTED
-        .scope(Cell::new(false), async {
-            let response = client.execute(request).await?;
-            Ok((response, REDIRECTED.with(Cell::get)))
-        })
+    same_origin_only: bool,
+) -> Result<(reqwest::Response, RedirectOutcome), reqwest::Error> {
+    REDIRECT
+        .scope(
+            RedirectTracking {
+                same_origin_only,
+                outcome: Cell::new(RedirectOutcome::Direct),
+            },
+            async {
+                let response = client.execute(request).await?;
+                Ok((response, REDIRECT.with(|state| state.outcome.get())))
+            },
+        )
         .await
 }
 
 pub(crate) fn sampling_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let _ = REDIRECTED.try_with(|flag| flag.set(true));
+            let blocked = REDIRECT
+                .try_with(|state| {
+                    let blocked = state.same_origin_only
+                        && attempt
+                            .previous()
+                            .last()
+                            .is_some_and(|from| from.origin() != attempt.url().origin());
+                    state.outcome.set(if blocked {
+                        RedirectOutcome::Blocked
+                    } else {
+                        RedirectOutcome::Followed
+                    });
+                    blocked
+                })
+                .unwrap_or(false);
+            if blocked {
+                return attempt.stop();
+            }
             reqwest::redirect::Policy::default().redirect(attempt)
         }))
         .connect_timeout(SAMPLING_CONNECT_TIMEOUT)

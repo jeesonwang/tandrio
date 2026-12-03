@@ -3367,7 +3367,7 @@ async fn pc_request_aux_gate() {
                     .and(body_string_contains(marker))
                     .respond_with(ResponseTemplate::new(200).set_body_string(messages_sse(replies)))
                     .expect(1)
-                    .mount(&server)
+                    .mount(server)
                     .await;
             }
             let dir = tempfile::tempdir().unwrap();
@@ -3428,7 +3428,7 @@ async fn pc_request_aux_gate() {
                     ResponseTemplate::new(400).set_body_string("unsupported cache_control"),
                 )
                 .expect(2)
-                .mount(&server)
+                .mount(server)
                 .await;
             assert!(generate_session_title(&router, &history, &cancel)
                 .await

@@ -707,6 +707,12 @@ pub(crate) async fn handle_model_command(
                     origins,
                     catalog.prompt_cache_enabled,
                 );
+                status.prompt_cache_enabled = memory
+                    .configuration_for_call(false)
+                    .chosen
+                    .endpoint
+                    .prompt_cache
+                    .enabled;
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }

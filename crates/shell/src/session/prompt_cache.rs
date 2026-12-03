@@ -21,12 +21,17 @@ impl<'a> SampleBinding<'a> {
     ) -> Result<Self, SamplingAccessError> {
         match permit {
             Some(permit) => Ok(Self::Guarded(permit)),
-            None => Ok(Self::Native(
-                ctx.sampler
+            None => {
+                let mut binding = ctx
+                    .sampler
                     .bind_native_turn()
                     .await?
-                    .for_context(&ctx.provider_scope)?,
-            )),
+                    .for_context(&ctx.provider_scope)?;
+                if let Some(global) = ctx.aux_model.root_cache_switch.current() {
+                    binding = binding.with_prompt_cache_switch(global);
+                }
+                Ok(Self::Native(binding))
+            }
         }
     }
 

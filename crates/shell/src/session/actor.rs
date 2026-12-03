@@ -4784,6 +4784,7 @@ impl SessionActor {
                 .sampler
                 .apply_prompt_cache_switch(global)
                 .await?;
+            self.turn_ctx.aux_model.root_cache_switch.publish(global);
             if let Some(startup) = &mut self.turn_ctx.startup_route {
                 startup.endpoint.apply_prompt_cache_switch(global);
             }

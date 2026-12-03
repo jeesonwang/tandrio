@@ -271,6 +271,7 @@ impl FactoryDelivery {
 
 #[derive(Clone)]
 pub struct ChildSessionFactory {
+    pub(crate) root_cache_switch: crate::aux_model::RootPromptCacheSwitch,
     turn_admission: Option<crate::session::ChildTurnAdmission>,
     resident_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
@@ -295,6 +296,7 @@ pub struct ChildSessionFactory {
 impl ChildSessionFactory {
     pub fn new(permission: Arc<dyn PermissionHandle>, sessions_dir: PathBuf) -> Self {
         Self {
+            root_cache_switch: Default::default(),
             resident_budget: None,
             turn_admission: None,
             permission,
@@ -1047,6 +1049,7 @@ impl ChildSessionFactory {
             permission,
             provider_scope,
             ChildSessionWiring {
+                root_cache_switch: self.root_cache_switch.clone(),
                 origins,
                 changes: self.changes.clone(),
                 inbox_drainer,

@@ -1202,6 +1202,7 @@ async fn send_encoded(
                 }))
             }
         };
+        let mut same_origin_only = body.get("prompt_cache_key").is_some();
         if config.prompt_cache.enabled {
             if let (Some(name), Some(id)) = (
                 config.prompt_cache.session_header.as_deref(),
@@ -1213,14 +1214,15 @@ async fn send_encoded(
                     }));
                 };
                 http.headers_mut().entry(name).or_insert_with(|| {
+                    same_origin_only = true;
                     reqwest::header::HeaderValue::from_str(&id)
                         .expect("normalized printable ASCII session id")
                 });
             }
         }
-        let (response, redirected) = tokio::select! {
+        let (response, redirect) = tokio::select! {
             _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
-            res = execute_tracked(client, http) => match res {
+            res = execute_tracked(client, http, same_origin_only) => match res {
                 Ok(r) => r,
                 Err(e) => {
                     let message = e.to_string();
@@ -1234,6 +1236,15 @@ async fn send_encoded(
         };
 
         let status = response.status().as_u16();
+        if redirect == crate::client::RedirectOutcome::Blocked {
+            return Err(AttemptOutcome::Fatal(SamplingError::Api {
+                status,
+                message: "cross-origin redirect blocked for an identified cache request".into(),
+                error_code: None,
+                should_retry: None,
+            }));
+        }
+        let redirected = redirect == crate::client::RedirectOutcome::Followed;
         if status == 200 {
             return Ok((response, redirected));
         }

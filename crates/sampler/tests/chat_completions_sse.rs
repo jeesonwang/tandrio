@@ -1719,3 +1719,128 @@ async fn pc_request_native_binding_owner_and_startup_switch() {
         .iter()
         .all(|r| r.method.as_str() != "POST"));
 }
+
+#[tokio::test]
+async fn pc_final_identified_redirect_stops_at_origin() {
+    // No HTTP service at the destination. A stopped redirect reports the
+    // original HTTP status immediately, independently of the network error.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let destination = format!("http://{}/final", unused.local_addr().unwrap());
+    drop(unused);
+    for (status, key, session) in [(307, true, false), (303, false, true)] {
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("location", destination.as_str()),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let mut config = cfg(&origin);
+        config.prompt_cache.session_header = Some("x-test-cache-session".into());
+        let mut request = req();
+        if key {
+            request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+                enabled: true,
+                send_prompt_cache_key: true,
+                apply_messages_cache_control: false,
+                openai_breakpoints: None,
+            });
+            config.prompt_cache.pinned_key = config.api_key.clone();
+            request.prompt_cache_key = config.prompt_cache.pinned_key.clone();
+        }
+        if session {
+            request.prompt_cache_session_id = Some("fixture-session".into());
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("redirect".into(), request);
+        let event = timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("redirect must terminate without a destination connection or retry")
+            .unwrap();
+        let SamplingEvent::Error { error, .. } = event else {
+            panic!("expected terminal redirect status {status}");
+        };
+        let message = error.to_string();
+        assert!(message.contains(&status.to_string()), "{message}");
+        assert!(!message.contains("test-key") && !message.contains("fixture-session"));
+        let requests = origin.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["prompt_cache_key"].as_str(),
+            key.then_some("test-key")
+        );
+        assert_eq!(
+            requests[0].headers.contains_key("x-test-cache-session"),
+            session
+        );
+    }
+}
+
+#[tokio::test]
+async fn pc_final_same_origin_and_unidentified_redirects_follow() {
+    for (same_origin, configured_header) in
+        [(true, None), (false, None), (false, Some("public-fixture"))]
+    {
+        let origin = MockServer::start().await;
+        let other = MockServer::start().await;
+        let destination = if same_origin { &origin } else { &other };
+        Mock::given(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/final", destination.uri()).as_str()),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(path("/final"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body(&[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            ])))
+            .expect(1)
+            .mount(destination)
+            .await;
+        let mut config = cfg(&origin);
+        config.prompt_cache.enabled = same_origin || configured_header.is_some();
+        if let Some(value) = configured_header {
+            config
+                .headers
+                .push(("x-test-cache-session".into(), value.into()));
+        }
+        config.prompt_cache.session_header = Some("x-test-cache-session".into());
+        let mut request = req();
+        request.prompt_cache_session_id = Some("fixture-session".into());
+        if same_origin {
+            request.prompt_cache_key = Some("fixture-key".into());
+            request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+                enabled: true,
+                send_prompt_cache_key: true,
+                apply_messages_cache_control: false,
+                openai_breakpoints: None,
+            });
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("follow".into(), request);
+        assert!(matches!(
+            collect_until_terminal(&mut events).await.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+        let requests = destination.received_requests().await.unwrap();
+        let final_request = requests
+            .iter()
+            .find(|request| request.url.path() == "/final")
+            .unwrap();
+        assert_eq!(
+            final_request
+                .headers
+                .get("x-test-cache-session")
+                .map(|value| value.to_str().unwrap()),
+            configured_header.or(same_origin.then_some("fixture-session"))
+        );
+        assert_eq!(
+            final_request.body_json::<serde_json::Value>().unwrap()["prompt_cache_key"].as_str(),
+            same_origin.then_some("fixture-key")
+        );
+    }
+}

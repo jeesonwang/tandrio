@@ -2099,6 +2099,24 @@ id = "gpt-5"
             .await;
             let after = handle.config_snapshot().await.unwrap();
             assert_eq!(after.revision, revision);
+            let assert_status = |status: &StatusSnapshot, expected| {
+                let mut output = ModelProbe::null();
+                let (permission, _) = InteractivePermission::pair();
+                overlay_build::handle_status_command(
+                    &handle,
+                    &permission,
+                    status,
+                    FollowUpBehavior::Queue,
+                    &mut output,
+                );
+                let line = if expected { "cache  —" } else { "cache  off" };
+                assert!(
+                    output.systems.iter().any(|value| value == line),
+                    "{:?}",
+                    output.systems
+                );
+            };
+            assert_status(&status, false);
             let active = after.route;
             assert_eq!(active.endpoint.base_url, "https://api.x.ai/v1");
             assert!(!active.endpoint.prompt_cache.enabled);
@@ -2172,6 +2190,7 @@ id = "gpt-5"
             let after = handle.config_snapshot().await.unwrap();
             assert_eq!(after.revision, revision);
             assert_eq!(after.route.endpoint.prompt_cache.enabled, local);
+            assert_status(&status, local);
             assert!(
                 after
                     .routes
