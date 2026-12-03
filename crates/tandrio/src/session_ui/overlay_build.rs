@@ -501,7 +501,7 @@ pub(crate) fn reload_model_catalog(
     inputs: &ProcessEndpointInputs,
     view: &mut dyn SessionView,
 ) -> bool {
-    reload_model_catalog_with_origins(path, current_model, catalog, inputs, view).is_some()
+    reload_model_catalog_with_origins(path, current_model, catalog, inputs, None, view).is_some()
 }
 
 fn reload_model_catalog_with_origins(
@@ -509,12 +509,51 @@ fn reload_model_catalog_with_origins(
     current_model: &str,
     catalog: &mut ProviderCatalog,
     inputs: &ProcessEndpointInputs,
+    active: Option<&shell::RouteSnapshot>,
     view: &mut dyn SessionView,
 ) -> Option<BTreeMap<String, ProviderOrigin>> {
     let cli = inputs.cli();
     let env = inputs.env();
     let current_only = || {
-        let catalog = current_only_catalog(current_model);
+        // Missing/deleted config keeps the one-model picker, using the running
+        // route's effective endpoint and credentials when one exists.
+        let mut cli = cli.clone();
+        cli.model = Some(current_model.to_owned());
+        let mut fallback = current_only_catalog(current_model);
+        if let Some(route) = active {
+            let e = &route.endpoint;
+            fallback.prompt_cache_enabled = catalog.prompt_cache_enabled;
+            let p = &mut fallback.providers[0];
+            p.route_name = route.route_name.clone();
+            if p.route_name.is_empty() {
+                p.route_name = "default".into();
+            }
+            p.api = e.api_backend;
+            p.base_url.clone_from(&e.base_url);
+            p.api_key.clone_from(&e.api_key);
+            p.auth = e.auth_scheme;
+            p.headers.clone_from(&e.headers);
+            p.query_params.clone_from(&e.query_params);
+            p.model_discovery = e.model_discovery;
+            p.models_url.clone_from(&e.models_url);
+            p.models_inherit_request_config = e.models_inherit_request_config;
+            p.include_stream_options = e.include_stream_options;
+            let m = &mut p.models[0];
+            m.prompt_cache_overrides = e.prompt_cache_overrides.clone();
+            m.prompt_cache = e.prompt_cache.clone();
+            m.accepts_images = e.accepts_images;
+            m.reasoning = route.reasoning;
+            m.startup_thinking = route.startup_thinking;
+            m.thinking_map.clone_from(&route.thinking_map);
+            m.context_window = e.context_window_overridden.then_some(e.context_window);
+            m.max_completion_tokens = e
+                .max_completion_tokens_overridden
+                .then_some(e.max_completion_tokens);
+            m.parallel_tool_calls = route.parallel_tool_calls;
+        } else if let Ok(loaded) = load_process_catalog(None, &cli, &env) {
+            fallback = loaded;
+        }
+        let catalog = fallback;
         let origins = provider_origins_from_catalog(None, None, &catalog, &env, &cli);
         (catalog, origins)
     };
@@ -605,6 +644,7 @@ pub(crate) async fn handle_model_command(
                 &status.model_id,
                 catalog,
                 &inputs,
+                Some(&memory.configuration_for_call(false).chosen),
                 view,
             );
             if let Some(origins) = origins {
@@ -615,7 +655,11 @@ pub(crate) async fn handle_model_command(
                     .replace_routes_with_provider_origins(
                         routes.clone(),
                         default_level,
-                        memory.route_catalog_origins(origins.clone(), None),
+                        memory.route_catalog_origins(
+                            origins.clone(),
+                            None,
+                            Some(catalog.prompt_cache_enabled),
+                        ),
                     )
                     .await
                 {

@@ -79,9 +79,31 @@ impl CredentialState {
             AuthError,
         >,
     {
+        self.update_discovered_cache_with_diagnostics(|scope, url, _| {
+            resolve(scope.backend, url, &scope.model)
+        })
+    }
+
+    /// Build the endpoint redactor on demand for a route diagnostic.
+    pub fn update_discovered_cache_with_diagnostics<F>(
+        &mut self,
+        mut resolve: F,
+    ) -> Result<(), AuthError>
+    where
+        F: FnMut(
+            &ProviderScope,
+            &str,
+            &dyn Fn() -> sampler::EndpointRedactor,
+        ) -> Result<
+            (protocol::PromptCacheOverrides, protocol::PromptCachePolicy),
+            AuthError,
+        >,
+    {
         for config in self.models.values_mut() {
             (config.prompt_cache_overrides, config.prompt_cache) =
-                resolve(config.api_backend, &config.base_url, &config.model)?;
+                resolve(&config.provider_scope, &config.base_url, &|| {
+                    sampler::EndpointRedactor::from_config(config)
+                })?;
         }
         Ok(())
     }
@@ -513,15 +535,11 @@ impl ConnectionAuth {
         url: &str,
         headers: Vec<(String, String)>,
     ) -> Result<(), AuthError> {
-        let bytes = crate::providers::measure_overlay(id, api, url, headers.clone())?;
+        let prepared = crate::providers::prepare_overlay(id, api, url, headers)?;
+        let bytes = crate::providers::overlay_bytes(id, &prepared);
         let hold = self.reserve(1, bytes)?;
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
-        if let Err(error) =
-            ProviderOverlay::new(self.catalog.clone()).replace(id, api, url, headers)
-        {
-            drop(hold);
-            return Err(error);
-        }
+        ProviderOverlay::new(self.catalog.clone()).replace_prepared(id, prepared);
         if let Some(hold) = hold {
             state.holds.insert(id.to_string(), vec![hold]);
         }
@@ -566,10 +584,28 @@ impl ConnectionAuth {
         url: &str,
         headers: Vec<(String, String)>,
     ) -> Result<Vec<String>, AuthError> {
-        let overlay_bytes = crate::providers::measure_overlay(id, api, url, headers.clone())?;
-        // Prove the overlay fits before any catalog write or discovery retain.
-        drop(self.reserve(1, overlay_bytes)?);
-        let before = self.generation();
+        Ok(self
+            .install_endpoint_routes(id, api, url, headers)
+            .await?
+            .into_iter()
+            .map(|r| r.model_id)
+            .collect())
+    }
+
+    pub(crate) async fn install_endpoint_routes(
+        &self,
+        id: &str,
+        api: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Vec<shell::RouteSnapshot>, AuthError> {
+        let overlay = crate::providers::prepare_overlay(id, api, url, headers)?;
+        let overlay_hold = self.reserve(1, crate::providers::overlay_bytes(id, &overlay))?;
+        let (before, extend_grant) = {
+            let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+            observe_catalog(&mut state, &self.catalog.snapshot());
+            (state.generation, !state.logged.is_empty())
+        };
         let body_holds = Arc::new(Mutex::new(Vec::new()));
         let budget = self.budget.lock().expect("content budget").clone();
         let captured = body_holds.clone();
@@ -584,51 +620,79 @@ impl ConnectionAuth {
         });
         let discovered = sampler::discover_standard_models(&sampler::DiscoveryRequest {
             base_url: url.to_string(),
-            headers: headers.clone(),
+            headers: overlay.headers.pairs().to_vec(),
             admit,
         })
         .await;
-        if self.generation() != before {
-            return Err(AuthError::AuthRequired);
-        }
         let models = match discovered {
             Err(error) if error == "content budget exceeded" => return Err(AuthError::Unavailable),
             Err(_) => None,
             Ok(models) => Some(models),
         };
-        self.replace_provider(id, api, url, headers.clone())?;
-        let Some(models) = models else {
-            return Ok(Vec::new());
+        let mut routes = Vec::new();
+        let mut staged_grant = None;
+        let mut ids = Vec::new();
+        let discovered = if let Some(models) = models {
+            ids = models.iter().map(|model| model.id.clone()).collect();
+            let credentials = discovered_credentials(self.source.as_ref(), id, &overlay, models)?;
+            if extend_grant {
+                staged_grant = Some(match self.source.reload_with_overlay(id, Some(&overlay)) {
+                    Ok(found) if found.provider_id == id => found,
+                    Ok(_) => return Err(AuthError::InvalidConfiguration),
+                    Err(AuthError::InvalidProvider) => credentials.clone(),
+                    Err(AuthError::AuthRequired) if self.absent_from_source(id)? => {
+                        credentials.clone()
+                    }
+                    Err(err) => return Err(err),
+                });
+            }
+            for model in &ids {
+                let config = staged_grant
+                    .as_ref()
+                    .and_then(|state| state.models.get(model))
+                    .or_else(|| credentials.models.get(model))
+                    .ok_or(AuthError::InvalidConfiguration)?;
+                let mut route = crate::factory::route_snapshot_for(id, &overlay, model)
+                    .map_err(|_| AuthError::InvalidConfiguration)?;
+                route.endpoint.prompt_cache = config.prompt_cache.clone();
+                route.endpoint.prompt_cache_overrides = config.prompt_cache_overrides.clone();
+                routes.push(route);
+            }
+            Some(credentials)
+        } else {
+            None
         };
-        let model_ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-        let credentials = discovered_credentials(
-            self.source.as_ref(),
-            id,
-            self.catalog
-                .snapshot()
-                .overrides
-                .get(id)
-                .ok_or(AuthError::AuthRequired)?,
-            models,
-        )?;
-        self.publish_discovery(id, credentials)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        observe_catalog(&mut state, &self.catalog.snapshot());
+        if state.generation != before {
+            return Err(AuthError::AuthRequired);
+        }
         self.catalog.update(|catalog| {
-            catalog.models.insert(id.to_string(), model_ids.clone());
+            catalog.overrides.insert(id.to_owned(), overlay);
+            catalog.disabled.remove(id);
+            if discovered.is_some() {
+                catalog.models.insert(id.to_owned(), ids);
+            } else {
+                catalog.models.remove(id);
+            }
         });
-        if let Ok(mut state) = self.state.lock() {
-            state
-                .holds
-                .entry(id.to_string())
-                .or_default()
-                .extend(std::mem::take(
-                    &mut *body_holds.lock().expect("discovery holds"),
-                ));
+        let mut holds = std::mem::take(&mut *body_holds.lock().expect("discovery holds"));
+        holds.extend(overlay_hold);
+        state.holds.insert(id.to_owned(), holds);
+        state.pending.insert(id.to_owned());
+        state.aux_scopes.retain(|(provider, _)| provider != id);
+        if let Some(credentials) = discovered {
+            state.discovered.insert(id.to_owned(), credentials);
+        } else {
+            state.discovered.remove(id);
         }
-        if self.has_any_grant() {
-            self.authorize_provider(id)?;
+        state.catalog = self.catalog.snapshot();
+        advance(&mut state);
+        if let Some(grant) = staged_grant {
+            remember(&mut state, id, grant);
+            state.logged.insert(id.to_owned());
         }
-        let _ = overlay_bytes;
-        Ok(model_ids)
+        Ok(routes)
     }
     fn reserve(
         &self,

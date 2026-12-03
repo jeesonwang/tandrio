@@ -150,11 +150,16 @@ pub(crate) fn resolve_prompt_cache(
     })
 }
 
-pub(crate) fn route_cache_diagnostic(provider: &str, model: &str, warning: &str) -> String {
+pub(crate) fn route_cache_diagnostic(
+    redactor: &sampler::EndpointRedactor,
+    provider: &str,
+    model: &str,
+    warning: &str,
+) -> String {
     format!(
         "{}/{}: {warning}",
-        sanitize_small_model_warning_ident(provider),
-        sanitize_small_model_warning_ident(model)
+        sanitize_small_model_warning_ident(redactor.safe_identifier(provider)),
+        sanitize_small_model_warning_ident(redactor.safe_identifier(model))
     )
 }
 
@@ -163,6 +168,7 @@ pub(crate) fn resolve_catalog_cache(
 ) -> BTreeMap<(String, String), ConfigError> {
     let mut rejected = BTreeMap::new();
     catalog.providers.retain_mut(|provider| {
+        let redactor = std::cell::OnceCell::new();
         provider.models.retain_mut(|model| {
             model.prompt_cache_overrides = merge_cache_overrides(
                 &provider.prompt_cache_overrides,
@@ -188,11 +194,23 @@ pub(crate) fn resolve_catalog_cache(
                     false
                 }
             };
-            catalog.warnings.extend(
-                diagnostics
-                    .iter()
-                    .map(|w| route_cache_diagnostic(&provider.route_name, &model.id, w)),
-            );
+            catalog.warnings.extend(diagnostics.iter().map(|w| {
+                route_cache_diagnostic(
+                    redactor.get_or_init(|| {
+                        sampler::EndpointRedactor::from_endpoint_parts(
+                            provider.api_key.as_deref(),
+                            &provider.headers,
+                            &provider.query_params,
+                            &provider.base_url,
+                            provider.api,
+                            provider.models_url.as_deref(),
+                        )
+                    }),
+                    &provider.route_name,
+                    &model.id,
+                    w,
+                )
+            }));
             valid
         });
         !provider.models.is_empty()

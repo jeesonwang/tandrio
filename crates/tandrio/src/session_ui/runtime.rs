@@ -68,6 +68,7 @@ struct SharedRouteCatalog {
 }
 
 struct SharedRouteCatalogInner {
+    prompt_cache_enabled: Option<bool>,
     routes: Vec<RouteSnapshot>,
     default_thinking_level: ThinkingLevel,
     origins: SubagentOrigins,
@@ -75,6 +76,8 @@ struct SharedRouteCatalogInner {
 }
 
 pub(crate) struct RootSessionConfig {
+    pub startup: RouteSnapshot,
+    pub prompt_cache_enabled: Option<bool>,
     pub chosen: RouteSnapshot,
     pub routes: Vec<RouteSnapshot>,
     pub default_thinking_level: ThinkingLevel,
@@ -115,6 +118,7 @@ impl RouteMemory {
         }
         let catalog = SharedRouteCatalog {
             inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
+                prompt_cache_enabled: None,
                 routes: wiring.routes.clone(),
                 default_thinking_level: wiring.default_thinking_level,
                 origins: wiring.subagent_origins().clone(),
@@ -201,6 +205,7 @@ impl RouteMemory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.routes = routes;
         guard.default_thinking_level = default_thinking_level;
+        guard.prompt_cache_enabled = Some(prompt_cache_enabled);
         guard.origins.providers = providers;
         if let Some(ref resolver) = guard.child_resolver {
             resolver.sync_catalog_with_prompt_cache(&guard.routes, prompt_cache_enabled);
@@ -215,6 +220,8 @@ impl RouteMemory {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut config = RootSessionConfig {
+            startup: self.startup.clone(),
+            prompt_cache_enabled: guard.prompt_cache_enabled,
             chosen: self.for_call(resume),
             routes: guard.routes.clone(),
             default_thinking_level: guard.default_thinking_level,
@@ -244,6 +251,10 @@ impl RouteMemory {
                 config.chosen = route;
             }
         }
+        if let Some(global) = config.prompt_cache_enabled {
+            config.startup.endpoint.apply_prompt_cache_switch(global);
+            config.chosen.endpoint.apply_prompt_cache_switch(global);
+        }
         config
     }
 
@@ -251,8 +262,10 @@ impl RouteMemory {
         &self,
         providers: BTreeMap<String, ProviderOrigin>,
         bind_active: Option<RouteOriginBinding>,
+        prompt_cache_enabled: Option<bool>,
     ) -> RouteCatalogOrigins {
         RouteCatalogOrigins {
+            prompt_cache_enabled,
             providers,
             startup: self.startup_origin.clone(),
             live: self.live_config.clone(),

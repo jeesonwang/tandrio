@@ -11,6 +11,7 @@ mod models;
 mod one_shot;
 mod provider_error;
 mod redact;
+pub use redact::ErrorRedactor as EndpointRedactor;
 mod retry;
 mod stream;
 

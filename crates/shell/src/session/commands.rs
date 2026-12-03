@@ -255,6 +255,7 @@ pub enum RouteOriginBinding {
 }
 
 pub struct RouteCatalogOrigins {
+    pub prompt_cache_enabled: Option<bool>,
     pub providers: BTreeMap<String, ProviderOrigin>,
     pub startup: Option<ProviderOrigin>,
     pub live: LiveRouteConfig,
@@ -427,7 +428,7 @@ pub enum SessionCommand {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
         origins: Option<RouteCatalogOrigins>,
-        respond_to: oneshot::Sender<()>,
+        respond_to: oneshot::Sender<Result<(), String>>,
     },
     SetAutoCompactThreshold {
         percent: u8,

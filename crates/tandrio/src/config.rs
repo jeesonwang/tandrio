@@ -1161,7 +1161,7 @@ fn model_catalog_from_file(
     Ok(ModelCatalogLoad { entries, warnings })
 }
 
-const CONNECTION_KEYS: &[&str] = &[
+pub(crate) const CONNECTION_KEYS: &[&str] = &[
     "api",
     "base_url",
     "api_key",
@@ -3116,7 +3116,19 @@ pub(crate) fn load_config_with_dir_with_policy(
             &mut warnings,
         )?;
         catalog.warnings.extend(warnings.iter().map(|warning| {
-            route_cache_diagnostic(&selection.route_name, &selection.model.id, warning)
+            route_cache_diagnostic(
+                &sampler::EndpointRedactor::from_endpoint_parts(
+                    provider.api_key.as_deref(),
+                    &provider.headers,
+                    &provider.query_params,
+                    &provider.base_url,
+                    provider.api,
+                    provider.models_url.as_deref(),
+                ),
+                &selection.route_name,
+                &selection.model.id,
+                warning,
+            )
         }));
     }
     let windows = startup_windows(

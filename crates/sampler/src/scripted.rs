@@ -267,6 +267,15 @@ async fn scripted_actor(
                 pending_cancels.remove(&request_id);
             }
             SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::GuardedReady { .. } => {}
+            SamplerCommand::PromptCacheSwitch {
+                global,
+                endpoint,
+                ack,
+            } => {
+                let mut endpoint = crate::handle::lock_endpoint(&endpoint);
+                Arc::make_mut(&mut endpoint).apply_prompt_cache_switch(global);
+                let _ = ack.send(Ok(()));
+            }
             SamplerCommand::UpdateEndpoint {
                 update,
                 endpoint,

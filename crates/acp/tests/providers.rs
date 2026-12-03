@@ -307,6 +307,26 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
                 .cloned()
                 .ok_or(acp::AuthError::AuthRequired)
         }
+        fn configure_discovered_cache(
+            &self,
+            _: &str,
+            mut state: acp::CredentialState,
+        ) -> Result<acp::CredentialState, acp::AuthError> {
+            state.update_discovered_cache(|_, _, _| {
+                Ok((
+                    protocol::PromptCacheOverrides {
+                        shared_prompt_cache: Some(true),
+                        ..Default::default()
+                    },
+                    protocol::PromptCachePolicy {
+                        enabled: false,
+                        shared_prompt_cache: true,
+                        ..Default::default()
+                    },
+                ))
+            })?;
+            Ok(state)
+        }
         fn known_providers(&self) -> Result<Vec<String>, acp::AuthError> {
             Ok(self.0.lock().unwrap().keys().cloned().collect())
         }
@@ -409,6 +429,28 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
         ))
         .is_ok(),
         "the discovered model is authorized without another login"
+    );
+    let config = rig.gateway().lifecycle().resident_cells()[0]
+        .handle()
+        .config_snapshot()
+        .await
+        .unwrap();
+    let route = config
+        .routes
+        .iter()
+        .find(|r| r.route_name == "fresh" && r.model_id == "real-model-id")
+        .unwrap();
+    let permit = auth
+        .begin_turn(&protocol::ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "fresh",
+            "real-model-id",
+        ))
+        .unwrap();
+    assert_eq!(&route.endpoint.prompt_cache, permit.prompt_cache_policy());
+    assert_eq!(
+        route.endpoint.prompt_cache_overrides.shared_prompt_cache,
+        Some(true)
     );
     let before_disable = rig.trace().frames.len();
     let disabled = rig

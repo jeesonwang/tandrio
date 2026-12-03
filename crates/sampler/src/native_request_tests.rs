@@ -33,6 +33,52 @@ async fn mailbox_barrier(tx: &mpsc::UnboundedSender<SamplerCommand>) {
     assert!(rx.await.unwrap().is_err());
 }
 #[tokio::test]
+async fn early_cache_switch_preserves_named_startup_discovery() {
+    let mut config = configuration();
+    config.model_discovery = false;
+    config.provider_scope.provider_id = "named".into();
+    let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&config))));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(8);
+    let (windows, published) = watch::channel((0, 0));
+    let actor = tokio::spawn(run(
+        rx,
+        tx.clone(),
+        crate::delivery::SamplingSink::new(events),
+        Arc::new(Mutex::new(SamplerRuntimeConfig::default())),
+        windows,
+        crate::client::sampling_client(),
+        None,
+    ));
+    let (ack, received) = oneshot::channel();
+    tx.send(SamplerCommand::PromptCacheSwitch {
+        global: false,
+        endpoint: endpoint.clone(),
+        ack,
+    })
+    .unwrap_or_else(|_| panic!("actor open"));
+    received.await.unwrap().unwrap();
+    assert!(!lock_endpoint(&endpoint).prompt_cache.enabled);
+    for window in [50_000, 60_000] {
+        config.context_window = window;
+        tx.send(SamplerCommand::DiscoveryFinished {
+            generation: config.generation,
+            backend: config.api_backend,
+            provider_id: config.provider_scope.provider_id.clone(),
+            model: config.model.clone(),
+            discovered: config.clone(),
+            permit: None,
+        })
+        .unwrap_or_else(|_| panic!("actor open"));
+    }
+    mailbox_barrier(&tx).await;
+    assert_eq!(published.borrow().0, 60_000);
+    tx.send(SamplerCommand::Stop)
+        .unwrap_or_else(|_| panic!("actor open"));
+    actor.await.unwrap();
+}
+
+#[tokio::test]
 async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_cancel_or_stop() {
     for cancel in [true, false] {
         let budget = ContentBudget::new(256, 1024 * 1024);

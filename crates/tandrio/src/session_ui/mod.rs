@@ -1873,7 +1873,7 @@ context_window = 9000
                 } = cmd
                 {
                     *captured.lock().expect("routes") = routes;
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });
@@ -1951,7 +1951,7 @@ id = "gpt-5"
                 } = cmd
                 {
                     *captured.lock().expect("routes") = routes;
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });
@@ -2003,6 +2003,196 @@ id = "gpt-5"
         assert!(!startup.endpoint.max_completion_tokens_overridden);
     }
 
+    #[test]
+    fn pc_review_missing_file_keeps_process_endpoint() {
+        for (host, via_env) in [("api.x.ai", true), ("gateway.example", false)] {
+            let mut inputs = crate::config::ProcessEndpointInputs {
+                env_api_key: Some("process-key".into()),
+                ..Default::default()
+            };
+            let url = format!("https://{host}/v1");
+            if via_env {
+                inputs.env_base_url = Some(url.clone());
+            } else {
+                inputs.base_url = Some(url.clone());
+            }
+            let mut catalog = fallback_catalog("m");
+            let mut view = ModelProbe::hosted();
+            assert!(reload_model_catalog(
+                None,
+                "m",
+                &mut catalog,
+                &inputs,
+                &mut view
+            ));
+            let route = &crate::route_snapshots_from_catalog(&catalog)[0];
+            assert_eq!(route.endpoint.base_url, url);
+            assert_eq!(route.endpoint.api_key.as_deref(), Some("process-key"));
+            assert_eq!(
+                route.endpoint.prompt_cache.supports_prompt_cache_key,
+                via_env
+            );
+            assert_eq!(
+                route.endpoint.prompt_cache.session_header.as_deref(),
+                via_env.then_some("x-grok-conv-id")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pc_review_reload_clamps_active_and_unrecorded_resume() {
+        for local in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let source = format!("models=[{{id='startup',prompt_cache={local}}}]\nauth_scheme='none'\nmodel='startup'\nbase_url='https://api.x.ai/v1'\n");
+            std::fs::write(&path, source).unwrap();
+            let cfg = crate::load_config_from_path(
+                &clap::Parser::try_parse_from(["tandrio"]).unwrap(),
+                &crate::EnvSnapshot::default(),
+                &path,
+            )
+            .unwrap();
+            let mut wiring = crate::session_wiring_from_app_config(
+                &cfg,
+                dir.path(),
+                ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+            )
+            .unwrap();
+            let sampler =
+                shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 85)
+                    .unwrap();
+            let mut memory = RouteMemory::install(&mut wiring, &sampler);
+            let (permission, _) = InteractivePermission::pair();
+            let factory = host_session_factory(
+                dir.path().into(),
+                agent::AgentDefinition::builtin(),
+                memory.clone(),
+                permission,
+                None,
+                wiring,
+                Arc::new(AtomicU8::new(85)),
+                vec![],
+            );
+            let mut opened = factory(Default::default()).await.unwrap();
+            let handle = opened.guard.take().unwrap();
+            let revision = handle.config_snapshot().await.unwrap().revision;
+            let mut catalog = cfg.catalog.clone();
+            let mut status = sample_status("startup");
+            let mut view = ModelProbe::hosted();
+            std::fs::write(&path,"prompt_cache=false\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            handle_model_command(
+                &handle,
+                None,
+                &PromptQueueView::default(),
+                &None,
+                &None,
+                &None,
+                &None,
+                Some(&path),
+                &mut catalog,
+                &mut memory,
+                &mut status,
+                &mut view,
+            )
+            .await;
+            let after = handle.config_snapshot().await.unwrap();
+            assert_eq!(after.revision, revision);
+            let active = after.route;
+            assert_eq!(active.endpoint.base_url, "https://api.x.ai/v1");
+            assert!(!active.endpoint.prompt_cache.enabled);
+            assert!(
+                !memory
+                    .configuration_for_call(false)
+                    .chosen
+                    .endpoint
+                    .prompt_cache
+                    .enabled
+            );
+            // Deleting the file leaves only the running model in the picker.
+            // Selecting it again must preserve the bound endpoint and its gate.
+            std::fs::remove_file(&path).unwrap();
+            for model in [None, Some("startup".to_owned())] {
+                handle_model_command(
+                    &handle,
+                    model,
+                    &PromptQueueView::default(),
+                    &None,
+                    &None,
+                    &None,
+                    &None,
+                    Some(&path),
+                    &mut catalog,
+                    &mut memory,
+                    &mut status,
+                    &mut view,
+                )
+                .await;
+            }
+            let rebound = handle.config_snapshot().await.unwrap();
+            assert_eq!(rebound.route.endpoint, active.endpoint);
+            assert_eq!(rebound.routes.len(), 1);
+            assert_eq!(
+                rebound.routes[0].endpoint.prompt_cache,
+                active.endpoint.prompt_cache
+            );
+            let history = chat::ChatStateHandle::spawn(dir.path().join("old.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let old = history.path();
+            history.shutdown_history().await.unwrap();
+            drop(history);
+            let mut resumed = factory(session_ops::SessionOpenTarget {
+                resume_path: Some(old),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let resumed = resumed.guard.take().unwrap();
+            let fallback = resumed.config_snapshot().await.unwrap().route;
+            assert_eq!(fallback.endpoint.base_url, active.endpoint.base_url);
+            assert!(!fallback.endpoint.prompt_cache.enabled);
+            std::fs::write(&path, "prompt_cache=true\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            handle_model_command(
+                &handle,
+                None,
+                &PromptQueueView::default(),
+                &None,
+                &None,
+                &None,
+                &None,
+                Some(&path),
+                &mut catalog,
+                &mut memory,
+                &mut status,
+                &mut view,
+            )
+            .await;
+            let after = handle.config_snapshot().await.unwrap();
+            assert_eq!(after.revision, revision);
+            assert_eq!(after.route.endpoint.prompt_cache.enabled, local);
+            assert!(
+                after
+                    .routes
+                    .iter()
+                    .find(|r| r.model_id == "replacement")
+                    .unwrap()
+                    .endpoint
+                    .prompt_cache
+                    .enabled
+            );
+            assert_eq!(
+                memory
+                    .configuration_for_call(true)
+                    .startup
+                    .endpoint
+                    .prompt_cache
+                    .enabled,
+                local
+            );
+            handle.send(SessionCommand::Shutdown);
+            resumed.send(SessionCommand::Shutdown);
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reloaded_catalog_reaches_new_and_resumed_sessions() {
         use protocol::{ConversationItem, RouteItem, ThinkingLevel};
@@ -2272,7 +2462,7 @@ id = "gpt-5-mini"
             let mut cmd_rx = cmd_rx;
             while let Some(cmd) = cmd_rx.recv().await {
                 if let SessionCommand::ReplaceRoutes { respond_to, .. } = cmd {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });

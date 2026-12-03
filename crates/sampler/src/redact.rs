@@ -8,7 +8,7 @@ use crate::config::SamplerConfig;
 use crate::events::SamplingError;
 use crate::provider_error::truncate_provider_error_body;
 
-pub(crate) struct ErrorRedactor {
+pub struct ErrorRedactor {
     needles: Vec<String>,
 }
 
@@ -19,7 +19,7 @@ impl std::fmt::Debug for ErrorRedactor {
 }
 
 impl ErrorRedactor {
-    pub(crate) fn from_config(config: &SamplerConfig) -> Self {
+    pub fn from_config(config: &SamplerConfig) -> Self {
         Self::from_endpoint_parts(
             config.api_key.as_deref(),
             &config.headers,
@@ -30,7 +30,7 @@ impl ErrorRedactor {
         )
     }
 
-    pub(crate) fn from_endpoint_parts(
+    pub fn from_endpoint_parts(
         api_key: Option<&str>,
         headers: &[(String, String)],
         query_params: &[(String, String)],
@@ -136,6 +136,15 @@ impl ErrorRedactor {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         self.add(url.as_str());
+    }
+
+    /// Replace the complete identifier when it contains endpoint credentials.
+    pub fn safe_identifier<'a>(&self, value: &'a str) -> &'a str {
+        if self.text(value) == value {
+            value
+        } else {
+            "[redacted]"
+        }
     }
 
     pub(crate) fn text(&self, value: &str) -> String {

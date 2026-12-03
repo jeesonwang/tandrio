@@ -514,7 +514,7 @@ pub(crate) fn host_session_factory(
             retarget_wiring_policy(&mut wiring, &default_cwd, &target_cwd, &raw_writable_roots)?;
             wiring.routes = config.routes.clone();
             wiring.default_thinking_level = config.default_thinking_level;
-            wiring.startup_route = Some(memory.startup.clone());
+            wiring.startup_route = Some(config.startup);
             wiring.live_route = Some(memory.live.clone());
             wiring.active_route = Some(config.chosen);
             wiring = wiring.with_subagent_origins(config.origins);
@@ -553,7 +553,11 @@ pub(crate) fn host_session_factory(
                 .replace_routes_with_provider_origins(
                     config.routes,
                     config.default_thinking_level,
-                    memory.route_catalog_origins(config.catalog_provider_origins, bind_active),
+                    memory.route_catalog_origins(
+                        config.catalog_provider_origins,
+                        bind_active,
+                        config.prompt_cache_enabled,
+                    ),
                 )
                 .await?;
             Ok(prepared)

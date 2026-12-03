@@ -46,6 +46,7 @@ pub async fn run(
         Some((access, config)) => (Some(access), Some(config)),
         None => (None, None),
     };
+    let mut startup_cache_switch = None;
     let mut pending_requests = VecDeque::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
@@ -54,6 +55,30 @@ pub async fn run(
         match cmd.resolve_model_update() {
             SamplerCommand::UpdateModel { .. } => {
                 unreachable!("model update is resolved before dispatch")
+            }
+            SamplerCommand::PromptCacheSwitch {
+                global,
+                endpoint,
+                ack,
+            } => {
+                let mut update = lock_endpoint(&endpoint).as_ref().clone();
+                if update.apply_prompt_cache_switch(global) {
+                    if let Some(current) = config.as_mut() {
+                        let Some(generation) = current.generation.checked_add(1) else {
+                            let _ = ack.send(Err("sampler endpoint generation exhausted".into()));
+                            continue;
+                        };
+                        current.generation = generation;
+                        current.prompt_cache.enabled = update.prompt_cache.enabled;
+                        maybe_spawn_rediscovery(current, &client, &cmd_tx, access.clone());
+                    } else {
+                        // Native startup still owns its first discovery and its original scope.
+                        // Apply the latest gate when that configuration arrives.
+                        startup_cache_switch = Some(global);
+                    }
+                    *lock_endpoint(&endpoint) = Arc::new(update);
+                }
+                let _ = ack.send(Ok(()));
             }
             SamplerCommand::Submit {
                 request_id,
@@ -272,6 +297,14 @@ pub async fn run(
                         sync_runtime(&runtime, &windows_tx, current);
                     }
                     continue;
+                }
+                let mut discovered = discovered;
+                if let Some(global) = startup_cache_switch.take() {
+                    discovered.prompt_cache.enabled = global
+                        && discovered
+                            .prompt_cache_overrides
+                            .prompt_cache
+                            .unwrap_or(true);
                 }
                 sync_runtime(&runtime, &windows_tx, &discovered);
                 flush_pending(

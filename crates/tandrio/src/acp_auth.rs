@@ -35,14 +35,19 @@ impl CredentialSource for AppCredentialSource {
         mut state: CredentialState,
     ) -> Result<CredentialState, AuthError> {
         let text = read_source(self.path.as_deref())?;
+        // Discovery can introduce a new provider. If a definition exists,
+        // validate its original fields before the lenient catalog drops it.
+        match SelectedSource::parse(text.as_deref(), provider, false) {
+            Ok(_) | Err(AuthError::AuthRequired | AuthError::InvalidProvider) => {}
+            Err(err) => return Err(err),
+        }
         let source = crate::config::cache_source(text.as_deref()).map_err(config_error)?;
         let mut warnings = Vec::new();
-        state.update_discovered_cache(|api, url, model| {
-            let local = source.local(provider, model);
+        state.update_discovered_cache_with_diagnostics(|scope, url, redactor| {
+            let local = source.local(provider, &scope.model);
             let policy = acp_cache_policy(
-                provider,
-                model,
-                api,
+                redactor,
+                scope,
                 url,
                 source.cache_enabled(),
                 &local,
@@ -56,19 +61,31 @@ impl CredentialSource for AppCredentialSource {
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
         let text = read_source(self.path.as_deref())?;
         let env = (self.env)();
+        let mut invalid = invalid_cache_provider_ids(text.as_deref())?;
         let catalog = crate::config::load_process_catalog_with_policy(
             text.as_deref(),
             &self.cli,
             &env,
             crate::config::CredentialPolicy::AllowMissingCredentials,
             None,
-        )
-        .map_err(config_error)?;
-        Ok(catalog
-            .providers
-            .iter()
-            .map(|provider| provider.route_name.clone())
-            .collect())
+        );
+        let mut ids: Vec<String> = match catalog {
+            Ok(catalog) => catalog
+                .providers
+                .into_iter()
+                .map(|p| p.route_name)
+                .collect(),
+            // A typed error in the implicit root prevents the lenient catalog
+            // from loading at all. An invalid sole named provider leaves it empty.
+            Err(crate::config::ConfigError::InvalidToml) if invalid.contains("default") => {
+                Vec::new()
+            }
+            Err(crate::config::ConfigError::StartupFailed(_)) if !invalid.is_empty() => Vec::new(),
+            Err(err) => return Err(config_error(err)),
+        };
+        invalid.retain(|id| !ids.contains(id));
+        ids.extend(invalid);
+        Ok(ids)
     }
     fn reload(&self, provider: &str) -> Result<CredentialState, AuthError> {
         self.reload_with_overlay(provider, None)
@@ -189,9 +206,8 @@ impl CredentialSource for AppCredentialSource {
                 config.models_inherit_request_config = false;
             }
             config.prompt_cache = acp_cache_policy(
-                provider,
-                &config.model,
-                config.api_backend,
+                &|| sampler::EndpointRedactor::from_config(&config),
+                &config.provider_scope,
                 &config.base_url,
                 cfg.catalog.prompt_cache_enabled,
                 &config.prompt_cache_overrides,
@@ -204,20 +220,34 @@ impl CredentialSource for AppCredentialSource {
 }
 
 fn acp_cache_policy(
-    provider: &str,
-    model: &str,
-    api: protocol::ApiBackend,
+    redactor: &dyn Fn() -> sampler::EndpointRedactor,
+    scope: &protocol::ProviderScope,
     base_url: &str,
     global: bool,
     local: &protocol::PromptCacheOverrides,
     warnings: &mut Vec<String>,
 ) -> Result<protocol::PromptCachePolicy, AuthError> {
     let mut diagnostics = Vec::new();
-    let policy =
-        crate::config::resolve_prompt_cache(global, local, api, base_url, model, &mut diagnostics)
-            .map_err(config_error)?;
+    let policy = crate::config::resolve_prompt_cache(
+        global,
+        local,
+        scope.backend,
+        base_url,
+        &scope.model,
+        &mut diagnostics,
+    )
+    .map_err(config_error)?;
+    if diagnostics.is_empty() {
+        return Ok(policy);
+    }
+    let redactor = redactor();
     for diagnostic in diagnostics {
-        let warning = crate::config::route_cache_diagnostic(provider, model, &diagnostic);
+        let warning = crate::config::route_cache_diagnostic(
+            &redactor,
+            &scope.provider_id,
+            &scope.model,
+            &diagnostic,
+        );
         tracing::warn!("{warning}");
         warnings.push(warning);
     }
@@ -226,6 +256,59 @@ fn acp_cache_policy(
 
 // A TOML Value represents both inline provider arrays and [[providers]] without
 // imposing a syntax-shape restriction beyond the existing application parser.
+fn invalid_cache_provider_ids(text: Option<&str>) -> Result<BTreeSet<String>, AuthError> {
+    let root: toml::Table =
+        toml::from_str(text.unwrap_or("")).map_err(|_| AuthError::InvalidConfiguration)?;
+    let mut ids = BTreeSet::new();
+    let invalid = |table: &toml::Table| {
+        check_cache_fields(table).is_err()
+            || table
+                .get("models")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_table)
+                .any(|m| check_cache_fields(m).is_err())
+    };
+    if invalid(&root)
+        && (root.get("providers").is_none()
+            || crate::config::CONNECTION_KEYS
+                .iter()
+                .any(|k| root.contains_key(*k)))
+    {
+        ids.insert("default".to_owned());
+    }
+    if let Some(providers) = root.get("providers").and_then(toml::Value::as_array) {
+        for table in providers
+            .iter()
+            .filter_map(toml::Value::as_table)
+            .filter(|p| invalid(p))
+        {
+            if let Some(id) = table.get("id").and_then(toml::Value::as_str).filter(|id| {
+                !id.is_empty()
+                    && *id != "default"
+                    && !id.contains('/')
+                    && !id.chars().any(char::is_whitespace)
+            }) {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn check_cache_fields(table: &toml::Table) -> Result<(), AuthError> {
+    use serde::Deserialize;
+    let cache = table
+        .iter()
+        .filter(|(name, _)| name.contains("prompt_cache"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    protocol::PromptCacheOverrides::deserialize(toml::Value::Table(cache))
+        .map(|_| ())
+        .map_err(|_| AuthError::InvalidConfiguration)
+}
+
 struct SelectedSource {
     document: toml::Value,
     provider_index: Option<usize>,
@@ -239,25 +322,11 @@ impl SelectedSource {
         let provider_index = if provider == "default" {
             // Match config::has_connection_key and process endpoint synthesis.
             // Named providers may coexist with the implicit top-level default.
-            let connection_keys = [
-                "api",
-                "base_url",
-                "api_key",
-                "auth_scheme",
-                "extra_headers",
-                "query_params",
-                "env_http_headers",
-                "model_discovery",
-                "models_url",
-                "models_inherit_request_config",
-                "include_stream_options",
-                "models",
-                "context_window",
-                "max_completion_tokens",
-            ];
             if root.contains_key("providers")
                 && !process_default
-                && !connection_keys.iter().any(|key| root.contains_key(*key))
+                && !crate::config::CONNECTION_KEYS
+                    .iter()
+                    .any(|key| root.contains_key(*key))
             {
                 return Err(AuthError::InvalidProvider);
             }
@@ -287,12 +356,14 @@ impl SelectedSource {
                 .ok_or(AuthError::InvalidConfiguration)?,
             None => root,
         };
+        check_cache_fields(table)?;
         let explicit_models = match table.get("models") {
             None => None,
             Some(value) => {
                 let models = value.as_array().ok_or(AuthError::InvalidConfiguration)?;
                 let mut ids = BTreeSet::new();
                 for model in models {
+                    check_cache_fields(model.as_table().ok_or(AuthError::InvalidConfiguration)?)?;
                     // model_from_entry normalizes with str::trim. Preserve this
                     // exact equivalence when detecting raw duplicates and empties.
                     let id = model

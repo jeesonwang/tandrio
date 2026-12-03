@@ -64,6 +64,14 @@ impl std::fmt::Debug for EndpointUpdate {
 }
 
 impl EndpointUpdate {
+    /// Apply only the independent root gate, retaining the bound route's local preferences.
+    pub fn apply_prompt_cache_switch(&mut self, global: bool) -> bool {
+        let enabled = global && self.prompt_cache_overrides.prompt_cache.unwrap_or(true);
+        let changed = enabled != self.prompt_cache.enabled;
+        self.prompt_cache.enabled = enabled;
+        changed
+    }
+
     /// If a local cache preference contains credentials, resolve it again from
     /// the verified configuration source on recovery instead of writing it to disk.
     pub fn persistable_prompt_cache_overrides(&self) -> Option<protocol::PromptCacheOverrides> {
@@ -151,6 +159,11 @@ pub(crate) enum SamplerCommand {
         model: String,
         discovered: SamplerConfig,
         permit: Option<SamplingPermit>,
+    },
+    PromptCacheSwitch {
+        global: bool,
+        endpoint: Arc<Mutex<Arc<EndpointUpdate>>>,
+        ack: oneshot::Sender<Result<(), String>>,
     },
     UpdateEndpoint {
         update: EndpointUpdate,
@@ -596,6 +609,21 @@ impl SamplerHandle {
         let _ = self.cmd_tx.send(SamplerCommand::Cancel {
             request_id: request_id.to_string(),
         });
+    }
+
+    /// Wait until the sampler has applied the root cache switch to its bound route.
+    pub async fn apply_prompt_cache_switch(&self, global: bool) -> Result<(), String> {
+        let (ack, response) = oneshot::channel();
+        self.cmd_tx
+            .send(SamplerCommand::PromptCacheSwitch {
+                global,
+                endpoint: self.endpoint.clone(),
+                ack,
+            })
+            .map_err(|_| "sampler channel closed".to_string())?;
+        response
+            .await
+            .map_err(|_| "sampler channel closed".to_string())?
     }
 
     /// Replaces the live endpoint and waits until the actor has applied it.
