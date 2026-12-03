@@ -13597,3 +13597,567 @@ async fn spawn_agent_retry_after_role_reload_returns_cached_receipt() {
         .expect("idempotent retry after role reload must return cached receipt");
     assert_eq!(retry, first);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_agents_md_uses_live_bridge() {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn assert_nested_and_startup_reminders(
+        label: &str,
+        items: &[ConversationItem],
+        expected_nested_path: &Path,
+        expected_startup_path: &Path,
+        forbidden_texts: &[&str],
+    ) {
+        let mut nested_count = 0usize;
+        let mut startup_count = 0usize;
+        for item in items {
+            if let ConversationItem::SystemReminder(rem) = item {
+                for forbidden in forbidden_texts {
+                    assert!(
+                        !rem.content.contains(forbidden),
+                        "{label} reminder leaked forbidden text {forbidden:?}: {}",
+                        rem.content
+                    );
+                }
+                if let Some(paths) = tools::parse_agents_md_discovery_reminder(&rem.content) {
+                    for p in paths {
+                        let norm = protocol::workspace::normalize_lexically(&p);
+                        if norm == protocol::workspace::normalize_lexically(expected_nested_path) {
+                            nested_count += 1;
+                        }
+                        if norm == protocol::workspace::normalize_lexically(expected_startup_path) {
+                            startup_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            nested_count, 1,
+            "{label} expected exactly 1 nested AGENTS.md reminder, got {nested_count} in {items:?}"
+        );
+        assert_eq!(
+            startup_count, 0,
+            "{label} expected 0 startup AGENTS.md reminders, got {startup_count} in {items:?}"
+        );
+    }
+
+    // 1. Local repo: root + live child, consecutive double-read of same nested file.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root_dir.join("local_ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("nested")).unwrap();
+        let startup_agents = ws.join("AGENTS.md");
+        let nested_agents = ws.join("nested/AGENTS.md");
+        let target_file = ws.join("nested/target.rs");
+        std::fs::write(&startup_agents, "LOCAL-STARTUP-RULE\n").unwrap();
+        std::fs::write(&nested_agents, "LOCAL-NESTED-RULE\n").unwrap();
+        std::fs::write(&target_file, "pub fn local_target() {}\n").unwrap();
+
+        let route = test_route("gpt-5");
+        let sampler_cfg = crate::sampler_config_from_route(&route, 85).unwrap();
+        let resolver = ScriptedTestResolver::ok();
+
+        let (root_sampler, root_probe) = scripted_handle(vec![
+            calls_response(vec![make_tool_call(
+                "r1",
+                "read_file",
+                serde_json::json!({ "target_file": target_file.display().to_string() }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "r2",
+                "read_file",
+                serde_json::json!({ "target_file": target_file.display().to_string() }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "sp",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "local_child",
+                    "fork_turns": "none",
+                    "message": "read nested twice"
+                }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "w",
+                "wait_agent",
+                serde_json::json!({}),
+            )]),
+            completed_text_response("local root done"),
+        ]);
+
+        let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+        let child_probes_obs = Arc::clone(&child_probes);
+        let child_bridges: Arc<Mutex<Vec<Option<Arc<tools::ToolBridge>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_bridges_obs = Arc::clone(&child_bridges);
+        let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child_refs_obs = Arc::clone(&child_refs);
+
+        let child_target_str = target_file.display().to_string();
+        let wiring = SessionWiring::new(sampler_cfg.provider_scope.clone())
+            .with_active_route(route.clone())
+            .with_route_catalog(vec![route], ThinkingLevel::Medium)
+            .with_storage(chat::SessionStorageLayout {
+                root: root_dir.join("local_sessions"),
+            })
+            .with_skill_roots(None, None, None)
+            .with_sampler_override(root_sampler)
+            .with_file_op_lock(FileOpLock::new())
+            .with_child_config_resolver(resolver)
+            .with_child_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![
+                    calls_response(vec![make_tool_call(
+                        "cr1",
+                        "read_file",
+                        serde_json::json!({ "target_file": child_target_str }),
+                    )]),
+                    calls_response(vec![make_tool_call(
+                        "cr2",
+                        "read_file",
+                        serde_json::json!({ "target_file": child_target_str }),
+                    )]),
+                    completed_text_response("local child done"),
+                ]);
+                child_probes_obs.lock().unwrap().push(p);
+                s
+            })
+            .with_child_observer(move |h| {
+                child_bridges_obs.lock().unwrap().push(h.tool_bridge());
+                child_refs_obs
+                    .lock()
+                    .unwrap()
+                    .insert(h.session_id(), h.session_ref());
+            });
+
+        let root_handle = AgentHost::new_session_with_max_turns(
+            ws.clone(),
+            AgentDefinition::builtin(),
+            sampler_cfg,
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+
+        let outcome = prompt_outcome(&root_handle, "p-local", "run local nested read").await;
+        assert!(matches!(outcome, crate::TurnOutcome::Completed { .. }));
+
+        let mgr = root_handle.cleanup_coordinator().manager().unwrap();
+        let child_sid = mgr
+            .resolve_target(&root_handle.session_id(), "/root/local_child")
+            .unwrap();
+        wait_for_status(
+            &mgr,
+            &root_handle.session_id(),
+            "/root/local_child",
+            AgentStatus::Completed,
+        )
+        .await;
+
+        assert_eq!(
+            root_handle.tool_bridge().unwrap().initial_agents_md_paths(),
+            Some(HashSet::from([startup_agents.clone()]))
+        );
+        {
+            let captured_child_bridges = child_bridges.lock().unwrap();
+            assert_eq!(captured_child_bridges.len(), 1);
+            assert_eq!(
+                captured_child_bridges[0]
+                    .as_ref()
+                    .unwrap()
+                    .initial_agents_md_paths(),
+                Some(HashSet::from([startup_agents.clone()]))
+            );
+        }
+
+        let root_reqs = root_probe.captured_requests();
+        let root_sys = match root_reqs[0].items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("missing local root system: {other:?}"),
+        };
+        assert!(root_sys.contains("LOCAL-STARTUP-RULE"), "{root_sys}");
+        let root_items = root_handle.items().await.unwrap();
+        assert_nested_and_startup_reminders(
+            "local root",
+            &root_items,
+            &nested_agents,
+            &startup_agents,
+            &["LOCAL-NESTED-RULE", "LOCAL-STARTUP-RULE"],
+        );
+
+        let child_probe_reqs = child_probes.lock().unwrap()[0].captured_requests();
+        let child_sys = match child_probe_reqs[0].items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("missing local child system: {other:?}"),
+        };
+        assert!(child_sys.contains("LOCAL-STARTUP-RULE"), "{child_sys}");
+        let child_ref = child_refs.lock().unwrap()[&child_sid].clone();
+        let child_snap = child_ref.snapshot_for_fork().await.unwrap();
+        assert_nested_and_startup_reminders(
+            "local child",
+            &child_snap.items,
+            &nested_agents,
+            &startup_agents,
+            &["LOCAL-NESTED-RULE", "LOCAL-STARTUP-RULE"],
+        );
+
+        root_handle.shutdown().await.unwrap();
+        root_handle.shutdown_history().await.unwrap();
+    }
+
+    // 2. Simulated remote workspace: host same-path decoys must be ignored by root & live child.
+    {
+        struct RemoteMemFiles {
+            authority: String,
+            files: Mutex<BTreeMap<PathBuf, String>>,
+        }
+
+        impl RemoteMemFiles {
+            fn new(authority: &str) -> Arc<Self> {
+                Arc::new(Self {
+                    authority: authority.to_string(),
+                    files: Mutex::new(BTreeMap::new()),
+                })
+            }
+
+            fn insert(self: &Arc<Self>, path: PathBuf, text: &str) -> Arc<Self> {
+                self.files.lock().unwrap().insert(
+                    protocol::workspace::normalize_lexically(&path),
+                    text.to_string(),
+                );
+                Arc::clone(self)
+            }
+        }
+
+        #[async_trait]
+        impl tools::FileBackend for RemoteMemFiles {
+            fn authority(&self) -> String {
+                self.authority.clone()
+            }
+
+            async fn resolve(
+                &self,
+                path: &Path,
+                _intent: tools::FileIntent,
+                _op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::PathIdentity> {
+                let logical = protocol::workspace::normalize_lexically(path);
+                Ok(tools::PathIdentity {
+                    authority: self.authority.clone(),
+                    namespace: self.authority.clone(),
+                    logical_path: logical.clone(),
+                    verified: logical.to_string_lossy().into_owned(),
+                })
+            }
+
+            async fn read_text(
+                &self,
+                path: &tools::PathIdentity,
+                _op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::TextSnapshot> {
+                let key = protocol::workspace::normalize_lexically(&path.logical_path);
+                match self.files.lock().unwrap().get(&key).cloned() {
+                    Some(text) => Ok(tools::TextSnapshot::Present {
+                        text,
+                        revision: tools::TextRevision {
+                            token: "rev-1".into(),
+                        },
+                    }),
+                    None => Ok(tools::TextSnapshot::Missing),
+                }
+            }
+
+            async fn read_binary(
+                &self,
+                path: &tools::PathIdentity,
+                op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<u8>> {
+                match self.read_text(path, op).await? {
+                    tools::TextSnapshot::Present { text, .. } => Ok(text.into_bytes()),
+                    tools::TextSnapshot::Missing => Err(tools::BackendError::not_found("missing")),
+                }
+            }
+
+            async fn list_dir(
+                &self,
+                path: &tools::PathIdentity,
+                _op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+                let dir = protocol::workspace::normalize_lexically(&path.logical_path);
+                let mut names: BTreeMap<String, tools::DirectoryEntryKind> = BTreeMap::new();
+                for stored in self.files.lock().unwrap().keys() {
+                    let Ok(rest) = stored.strip_prefix(&dir) else {
+                        continue;
+                    };
+                    let mut parts = rest.components();
+                    let Some(std::path::Component::Normal(name)) = parts.next() else {
+                        continue;
+                    };
+                    let kind = if parts.next().is_some() {
+                        tools::DirectoryEntryKind::Directory
+                    } else {
+                        tools::DirectoryEntryKind::File
+                    };
+                    names
+                        .entry(name.to_string_lossy().into_owned())
+                        .or_insert(kind);
+                }
+                Ok(names
+                    .into_iter()
+                    .map(|(name, kind)| tools::DirectoryEntry {
+                        path: dir.join(name),
+                        kind,
+                    })
+                    .collect())
+            }
+
+            async fn write_text(
+                &self,
+                _path: &tools::PathIdentity,
+                _text: &str,
+                _precondition: tools::WritePrecondition,
+                _op: &tools::BackendOperationContext,
+            ) -> tools::BackendResult<tools::WriteReceipt> {
+                Err(tools::BackendError::unsupported("read-only test backend"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root_dir.join("remote_ws");
+        std::fs::create_dir_all(ws.join("nested")).unwrap();
+        let startup_agents = ws.join("AGENTS.md");
+        let nested_agents = ws.join("nested/AGENTS.md");
+        let target_file = ws.join("nested/target.rs");
+
+        // Host disk decoys at exact same paths.
+        std::fs::write(&startup_agents, "HOST-DECOY-STARTUP-TEXT\n").unwrap();
+        std::fs::write(&nested_agents, "HOST-DECOY-NESTED-TEXT\n").unwrap();
+        std::fs::write(&target_file, "pub fn host_decoy() {}\n").unwrap();
+
+        let remote_backend = RemoteMemFiles::new("container")
+            .insert(ws.join(".git/HEAD"), "ref: refs/heads/remote-main\n")
+            .insert(startup_agents.clone(), "REMOTE-STARTUP-RULE\n")
+            .insert(nested_agents.clone(), "REMOTE-NESTED-RULE\n")
+            .insert(target_file.clone(), "pub fn remote_target() {}\n");
+
+        let workspace =
+            protocol::WorkspaceIdentity::new("container".into(), ws.clone(), vec![]).unwrap();
+        let backends = crate::ToolBackends {
+            files: Arc::clone(&remote_backend) as Arc<dyn tools::FileBackend>,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+            discovery_files: Arc::clone(&remote_backend) as Arc<dyn tools::FileBackend>,
+        };
+
+        let route = test_route("gpt-5");
+        let sampler_cfg = crate::sampler_config_from_route(&route, 85).unwrap();
+        let resolver = ScriptedTestResolver::ok();
+
+        let (root_sampler, root_probe) = scripted_handle(vec![
+            calls_response(vec![make_tool_call(
+                "r1",
+                "read_file",
+                serde_json::json!({ "target_file": target_file.display().to_string() }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "r2",
+                "read_file",
+                serde_json::json!({ "target_file": target_file.display().to_string() }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "sp",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "remote_child",
+                    "fork_turns": "none",
+                    "message": "read remote nested twice"
+                }),
+            )]),
+            calls_response(vec![make_tool_call(
+                "w",
+                "wait_agent",
+                serde_json::json!({}),
+            )]),
+            completed_text_response("remote root done"),
+        ]);
+
+        let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+        let child_probes_obs = Arc::clone(&child_probes);
+        let child_bridges: Arc<Mutex<Vec<Option<Arc<tools::ToolBridge>>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_bridges_obs = Arc::clone(&child_bridges);
+        let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child_refs_obs = Arc::clone(&child_refs);
+
+        let child_target_str = target_file.display().to_string();
+        let wiring = SessionWiring::new(sampler_cfg.provider_scope.clone())
+            .with_active_route(route.clone())
+            .with_route_catalog(vec![route], ThinkingLevel::Medium)
+            .with_storage(chat::SessionStorageLayout {
+                root: root_dir.join("remote_sessions"),
+            })
+            .with_skill_roots(None, None, None)
+            .with_backends(workspace.clone(), backends)
+            .with_sampler_override(root_sampler)
+            .with_file_op_lock(FileOpLock::new())
+            .with_child_config_resolver(resolver)
+            .with_child_sampler_factory(move |_| {
+                let (s, p) = scripted_handle(vec![
+                    calls_response(vec![make_tool_call(
+                        "cr1",
+                        "read_file",
+                        serde_json::json!({ "target_file": child_target_str }),
+                    )]),
+                    calls_response(vec![make_tool_call(
+                        "cr2",
+                        "read_file",
+                        serde_json::json!({ "target_file": child_target_str }),
+                    )]),
+                    completed_text_response("remote child done"),
+                ]);
+                child_probes_obs.lock().unwrap().push(p);
+                s
+            })
+            .with_child_observer(move |h| {
+                child_bridges_obs.lock().unwrap().push(h.tool_bridge());
+                child_refs_obs
+                    .lock()
+                    .unwrap()
+                    .insert(h.session_id(), h.session_ref());
+            });
+
+        let root_handle = AgentHost::new_session_in_workspace(
+            workspace,
+            AgentDefinition::builtin(),
+            sampler_cfg,
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+
+        let outcome = prompt_outcome(&root_handle, "p-remote", "run remote nested read").await;
+        assert!(matches!(outcome, crate::TurnOutcome::Completed { .. }));
+
+        let mgr = root_handle.cleanup_coordinator().manager().unwrap();
+        let child_sid = mgr
+            .resolve_target(&root_handle.session_id(), "/root/remote_child")
+            .unwrap();
+        wait_for_status(
+            &mgr,
+            &root_handle.session_id(),
+            "/root/remote_child",
+            AgentStatus::Completed,
+        )
+        .await;
+
+        assert_eq!(
+            root_handle.tool_bridge().unwrap().initial_agents_md_paths(),
+            Some(HashSet::from([startup_agents.clone()]))
+        );
+        {
+            let captured_child_bridges = child_bridges.lock().unwrap();
+            assert_eq!(captured_child_bridges.len(), 1);
+            assert_eq!(
+                captured_child_bridges[0]
+                    .as_ref()
+                    .unwrap()
+                    .initial_agents_md_paths(),
+                Some(HashSet::from([startup_agents.clone()]))
+            );
+        }
+
+        let root_reqs = root_probe.captured_requests();
+        let root_sys = match root_reqs[0].items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("missing remote root system: {other:?}"),
+        };
+        assert!(root_sys.contains("REMOTE-STARTUP-RULE"), "{root_sys}");
+        assert!(
+            !root_sys.contains("HOST-DECOY-STARTUP-TEXT"),
+            "remote root prompt must ignore host decoy: {root_sys}"
+        );
+        let root_env = root_reqs[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::User(u) if item.is_environment_context() => {
+                    Some(u.content.as_str())
+                }
+                _ => None,
+            })
+            .expect("remote root environment context");
+        assert!(root_env.contains("<shell>unknown</shell>"), "{root_env}");
+        assert!(root_env.contains("<os>unknown</os>"), "{root_env}");
+
+        let root_items = root_handle.items().await.unwrap();
+        assert_nested_and_startup_reminders(
+            "remote root",
+            &root_items,
+            &nested_agents,
+            &startup_agents,
+            &[
+                "HOST-DECOY-STARTUP-TEXT",
+                "HOST-DECOY-NESTED-TEXT",
+                "REMOTE-NESTED-RULE",
+                "REMOTE-STARTUP-RULE",
+            ],
+        );
+
+        let child_probe_reqs = child_probes.lock().unwrap()[0].captured_requests();
+        let child_sys = match child_probe_reqs[0].items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("missing remote child system: {other:?}"),
+        };
+        assert!(child_sys.contains("REMOTE-STARTUP-RULE"), "{child_sys}");
+        assert!(
+            !child_sys.contains("HOST-DECOY-STARTUP-TEXT"),
+            "remote child prompt must ignore host decoy: {child_sys}"
+        );
+        let child_env = child_probe_reqs[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::User(u) if item.is_environment_context() => {
+                    Some(u.content.as_str())
+                }
+                _ => None,
+            })
+            .expect("remote child environment context");
+        assert!(child_env.contains("<shell>unknown</shell>"), "{child_env}");
+        assert!(child_env.contains("<os>unknown</os>"), "{child_env}");
+
+        let child_ref = child_refs.lock().unwrap()[&child_sid].clone();
+        let child_snap = child_ref.snapshot_for_fork().await.unwrap();
+        assert_nested_and_startup_reminders(
+            "remote child",
+            &child_snap.items,
+            &nested_agents,
+            &startup_agents,
+            &[
+                "HOST-DECOY-STARTUP-TEXT",
+                "HOST-DECOY-NESTED-TEXT",
+                "REMOTE-NESTED-RULE",
+                "REMOTE-STARTUP-RULE",
+            ],
+        );
+        assert!(
+            !format!("{:?}", child_snap.items).contains("host_decoy"),
+            "remote child must not read host decoy target"
+        );
+
+        root_handle.shutdown().await.unwrap();
+        root_handle.shutdown_history().await.unwrap();
+    }
+}

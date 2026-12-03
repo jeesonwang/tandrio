@@ -10,7 +10,10 @@ use crate::session::{
     ExtensionOps, PermissionMode, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
     SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
-use agent::{Agent, AgentBuilder, AgentCapabilities, AgentDefinition, RoleCatalog};
+use agent::{
+    Agent, AgentCapabilities, AgentDefinition, PromptBundle, PromptCompiler, PromptEnvironment,
+    PromptProfile, RoleCatalog,
+};
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
@@ -497,6 +500,185 @@ struct AgentBuildExtras {
     remote_workspace: bool,
 }
 
+pub(crate) struct StartupAgentsInit<'a> {
+    pub cwd: &'a Path,
+    pub profile: &'a PromptProfile,
+    pub user_dir: Option<&'a Path>,
+    pub session_home: Option<&'a Path>,
+    pub agents_text: Option<String>,
+    pub agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    pub workspace_git_root: Option<Option<PathBuf>>,
+    pub remote_workspace: bool,
+}
+
+pub(crate) struct PreparedStartupAgents {
+    pub effective_agents_text: Option<String>,
+    pub git_root: Option<PathBuf>,
+    pub is_git_repo: bool,
+}
+
+pub(crate) fn environment_shell_for_bridge(
+    bridge: &ToolBridge,
+    remote_workspace: bool,
+) -> tools::BackendShell {
+    if remote_workspace && bridge.commands().is_native() {
+        tools::BackendShell::Unknown
+    } else {
+        bridge.commands().shell_capability()
+    }
+}
+
+fn local_dir_chain_from_root(cwd: &Path, root: &Path) -> Vec<PathBuf> {
+    if !cwd.starts_with(root) {
+        return vec![cwd.to_path_buf()];
+    }
+    let mut dirs = Vec::new();
+    let mut cur = cwd.to_path_buf();
+    loop {
+        let at_root = cur == root;
+        dirs.push(cur.clone());
+        if at_root {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    dirs.reverse();
+    dirs
+}
+
+fn collect_local_startup_agents_for_chain(
+    cwd: &Path,
+    user_dir: Option<&Path>,
+    session_home: Option<&Path>,
+    chain: &[PathBuf],
+) -> tools::FormattedStartupAgentsMd {
+    let mut entries = Vec::new();
+    let mut push_if_readable = |path: PathBuf| {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            entries.push((path, content));
+        }
+    };
+    if let Some(dir) = user_dir {
+        push_if_readable(dir.join(tools::AGENTS_MD_FILENAME));
+    }
+    for dir in chain {
+        push_if_readable(dir.join(tools::AGENTS_MD_FILENAME));
+    }
+    tools::format_startup_agents_md(
+        cwd,
+        session_home,
+        &entries,
+        tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
+    )
+}
+
+pub(crate) fn prepare_startup_agents_on_bridge(
+    bridge: &ToolBridge,
+    init: StartupAgentsInit<'_>,
+) -> PreparedStartupAgents {
+    bridge.set_agents_md_remote_paths(init.remote_workspace);
+
+    let explicit_git_root = init.workspace_git_root;
+    let resolve_non_scan_git_root =
+        |agent_paths_root: Option<Option<PathBuf>>| match &explicit_git_root {
+            Some(root) => root.clone(),
+            None => match agent_paths_root {
+                Some(git_root) => git_root,
+                None if init.remote_workspace => None,
+                None => tools::git_root(init.cwd),
+            },
+        };
+
+    let (effective_agents_text, resolved_git_root) = if !init.profile.include_agents_md {
+        let git_root = resolve_non_scan_git_root(init.agent_paths.map(|(_, root, _)| root));
+        (None, git_root)
+    } else if let Some((paths, git_root, chain)) = init.agent_paths {
+        let seed_git_root = resolve_non_scan_git_root(Some(git_root));
+        bridge.seed_agents_md(paths, seed_git_root.clone(), chain, None);
+        (Some(init.agents_text.unwrap_or_default()), seed_git_root)
+    } else if let Some(text) = init.agents_text {
+        (Some(text), resolve_non_scan_git_root(None))
+    } else if init.remote_workspace {
+        (Some(String::new()), resolve_non_scan_git_root(None))
+    } else {
+        let (formatted, git_root, chain) = match explicit_git_root {
+            Some(None) => {
+                let chain = vec![init.cwd.to_path_buf()];
+                let formatted = collect_local_startup_agents_for_chain(
+                    init.cwd,
+                    init.user_dir,
+                    init.session_home,
+                    &chain,
+                );
+                (formatted, None, chain)
+            }
+            Some(Some(explicit_root)) => {
+                let chain = local_dir_chain_from_root(init.cwd, &explicit_root);
+                let formatted = collect_local_startup_agents_for_chain(
+                    init.cwd,
+                    init.user_dir,
+                    init.session_home,
+                    &chain,
+                );
+                (formatted, Some(explicit_root), chain)
+            }
+            None => {
+                let formatted = agent::collect_startup_agents_md_with_roots(
+                    init.cwd,
+                    init.user_dir,
+                    init.session_home,
+                );
+                let (git_root, chain) = tools::startup_dir_chain(init.cwd);
+                (formatted, git_root, chain)
+            }
+        };
+        let mut initial_paths = formatted.inlined_paths;
+        initial_paths.extend(formatted.overflow_paths);
+        let gitignore = git_root.as_deref().and_then(tools::build_gitignore);
+        bridge.seed_agents_md(initial_paths, git_root.clone(), chain, gitignore);
+        (Some(formatted.rendered), git_root)
+    };
+
+    let is_git_repo = resolved_git_root.is_some();
+    PreparedStartupAgents {
+        effective_agents_text,
+        git_root: resolved_git_root,
+        is_git_repo,
+    }
+}
+
+pub(crate) fn compile_prompt_with_prepared_bridge(
+    cwd: &Path,
+    profile: &PromptProfile,
+    bridge: &ToolBridge,
+    caps: AgentCapabilities,
+    effective_agents_text: Option<String>,
+    is_git_repo: bool,
+    remote_workspace: bool,
+) -> PromptBundle {
+    let env_shell = environment_shell_for_bridge(bridge, remote_workspace);
+    let now = chrono::Local::now().date_naive();
+    let mut compiler = PromptCompiler::new(
+        profile,
+        PromptEnvironment {
+            cwd,
+            date: now,
+            shell: &env_shell,
+            remote_workspace,
+            is_git_repo,
+        },
+    )
+    .with_tools(bridge)
+    .with_capabilities(caps);
+    if let Some(text) = effective_agents_text {
+        compiler = compiler.with_agents_text(text);
+    }
+    compiler.compile()
+}
+
 fn build_agent_and_bridge(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -504,7 +686,8 @@ fn build_agent_and_bridge(
     agent_slot: Option<Arc<AgentControlSlot>>,
     extras: Option<AgentBuildExtras>,
 ) -> BuiltTools {
-    let base_scope = if definition.interaction_mode == agent::InteractionMode::Headless {
+    let profile = definition.to_prompt_profile();
+    let base_scope = if profile.interaction_mode == agent::InteractionMode::Headless {
         wiring.tool_scope.without_tool("ask_user")
     } else {
         wiring.tool_scope.clone()
@@ -552,8 +735,23 @@ fn build_agent_and_bridge(
         }
     }
     let bridge = Arc::new(bridge);
-    let remote_workspace = extras.as_ref().is_some_and(|extra| extra.remote_workspace);
-    bridge.set_agents_md_remote_paths(remote_workspace);
+    let (remote_workspace, agents_text, agent_paths) = match extras {
+        Some(extra) => (extra.remote_workspace, extra.agents_text, extra.agent_paths),
+        None => (false, None, None),
+    };
+    let prepared_agents = prepare_startup_agents_on_bridge(
+        bridge.as_ref(),
+        StartupAgentsInit {
+            cwd: &cwd,
+            profile: &profile,
+            user_dir: wiring.skill_user_dir.as_deref(),
+            session_home: wiring.skill_home.as_deref(),
+            agents_text,
+            agent_paths,
+            workspace_git_root: None,
+            remote_workspace,
+        },
+    );
     let dropped_without_bridge = bridge.dropped_without_bridge();
     if !dropped_without_bridge.is_empty() {
         tracing::warn!(
@@ -596,42 +794,27 @@ fn build_agent_and_bridge(
         ..Default::default()
     };
     let base_capabilities = caps.clone();
-    let remote_ws = extras.as_ref().is_some_and(|e| e.remote_workspace);
-    let workspace_git_root = extras
-        .as_ref()
-        .and_then(|e| e.agent_paths.as_ref().and_then(|(_, root, _)| root.clone()))
-        .or_else(|| {
-            if remote_ws {
-                None
-            } else {
-                tools::git_root(&cwd)
-            }
-        });
-    let mut builder = AgentBuilder::new(cwd, definition)
-        .tools(Arc::clone(&bridge))
-        .with_session_home(wiring.skill_home.clone())
-        .with_user_dir(wiring.skill_user_dir.clone())
-        .with_capabilities(caps);
-    if let Some(extras) = extras {
-        if extras.remote_workspace {
-            builder = builder.with_remote_workspace();
-        }
-        if let Some(text) = extras.agents_text {
-            builder = builder.with_agents_text(text);
-        }
-        if let Some((paths, git_root, chain)) = extras.agent_paths {
-            builder = builder
-                .with_workspace_git_root(git_root.clone())
-                .with_agent_paths(paths, git_root, chain);
-        }
-    }
-    let (agent, initial_agents_text) = builder.build_with_agents_text();
+    let bundle = compile_prompt_with_prepared_bridge(
+        &cwd,
+        &profile,
+        bridge.as_ref(),
+        caps,
+        prepared_agents.effective_agents_text,
+        prepared_agents.is_git_repo,
+        remote_workspace,
+    );
+    let agent = Agent {
+        definition,
+        system_prompt: bundle.system_prompt,
+        environment_context: bundle.environment_context,
+        tools: Arc::clone(&bridge),
+    };
     BuiltTools {
         agent,
         bridge,
         base_capabilities,
-        workspace_git_root,
-        initial_agents_text,
+        workspace_git_root: prepared_agents.git_root,
+        initial_agents_text: bundle.initial_agents_text,
     }
 }
 
@@ -2488,5 +2671,267 @@ mod tests {
         assert!(sys.contains("# Multi-Agent Coordination"), "{sys}");
         assert!(sys.contains("`send_agent_message`:"), "{sys}");
         assert!(sys.contains("`list_agents`:"), "{sys}");
+    }
+
+    #[test]
+    fn startup_agents_helper_disabled_sets_path_mode_skips_seed_and_omits_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "SHOULD-NOT-BE-READ").unwrap();
+
+        let profile = agent::PromptProfile::default().with_agents_md(false);
+
+        let local_bridge = ToolBridge::mvp();
+        let local_prep = prepare_startup_agents_on_bridge(
+            &local_bridge,
+            StartupAgentsInit {
+                cwd: &root,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: None,
+                agent_paths: None,
+                workspace_git_root: None,
+                remote_workspace: false,
+            },
+        );
+        assert_eq!(local_prep.effective_agents_text, None);
+        assert_eq!(local_prep.git_root.as_deref(), Some(root.as_path()));
+        assert!(local_prep.is_git_repo);
+        assert_eq!(local_bridge.initial_agents_md_paths(), None);
+
+        let remote_bridge = ToolBridge::mvp();
+        let remote_prep = prepare_startup_agents_on_bridge(
+            &remote_bridge,
+            StartupAgentsInit {
+                cwd: &root,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: Some("IGNORED".to_string()),
+                agent_paths: Some((vec![root.join("AGENTS.md")], None, vec![root.clone()])),
+                workspace_git_root: None,
+                remote_workspace: true,
+            },
+        );
+        assert_eq!(remote_prep.effective_agents_text, None);
+        assert_eq!(remote_prep.git_root, None);
+        assert!(!remote_prep.is_git_repo);
+        assert_eq!(remote_bridge.initial_agents_md_paths(), None);
+        // Remote path mode must still be enabled even when agents_md is false.
+        remote_bridge.restore_agents_md_reminded([root.join("sub/../AGENTS.md")]);
+        assert_eq!(
+            remote_bridge.reminded_agents_md_paths(),
+            vec![root.join("AGENTS.md")]
+        );
+    }
+
+    #[test]
+    fn startup_agents_helper_preread_text_only_keeps_unseeded_and_honors_explicit_no_git_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "DISK-CONTENT-IGNORED").unwrap();
+
+        let profile = agent::PromptProfile::default();
+        let bridge = ToolBridge::mvp();
+        let prep = prepare_startup_agents_on_bridge(
+            &bridge,
+            StartupAgentsInit {
+                cwd: &root,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: Some("PREREAD-ONLY-BODY".to_string()),
+                agent_paths: None,
+                workspace_git_root: Some(None),
+                remote_workspace: false,
+            },
+        );
+        assert_eq!(
+            prep.effective_agents_text.as_deref(),
+            Some("PREREAD-ONLY-BODY")
+        );
+        assert_eq!(prep.git_root, None);
+        assert!(!prep.is_git_repo);
+        assert_eq!(bridge.initial_agents_md_paths(), None);
+    }
+
+    #[test]
+    fn startup_agents_helper_local_scan_seeds_inlined_overflow_gitignore_and_preserves_none_roots()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("repo");
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(ws.join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::create_dir_all(ws.join("ignored_dir")).unwrap();
+        std::fs::write(ws.join("ignored_dir/AGENTS.md"), "IGNORED-RULE").unwrap();
+
+        let user_dir = root.join("user_dir");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let user_agents = user_dir.join("AGENTS.md");
+        std::fs::write(&user_agents, "USER-DIR-RULE\n").unwrap();
+
+        let ws_agents = ws.join("AGENTS.md");
+        std::fs::write(&ws_agents, "REPO-SMALL-RULE\n").unwrap();
+
+        // > 32 KiB pushes sub/AGENTS.md into overflow_paths; it must still be seeded.
+        let sub_agents = sub.join("AGENTS.md");
+        std::fs::write(&sub_agents, format!("{}\n", "B".repeat(40 * 1024))).unwrap();
+
+        let profile = agent::PromptProfile::default();
+        let bridge_with_user = ToolBridge::mvp();
+        let prep = prepare_startup_agents_on_bridge(
+            &bridge_with_user,
+            StartupAgentsInit {
+                cwd: &sub,
+                profile: &profile,
+                user_dir: Some(&user_dir),
+                session_home: None,
+                agents_text: None,
+                agent_paths: None,
+                workspace_git_root: None,
+                remote_workspace: false,
+            },
+        );
+        let text = prep.effective_agents_text.expect("scanned text");
+        assert!(text.contains("USER-DIR-RULE"), "{text}");
+        assert!(text.contains("REPO-SMALL-RULE"), "{text}");
+        assert!(
+            text.contains("exceeded the startup inline budget"),
+            "{text}"
+        );
+        assert_eq!(prep.git_root.as_deref(), Some(ws.as_path()));
+        assert!(prep.is_git_repo);
+        assert_eq!(
+            bridge_with_user.initial_agents_md_paths(),
+            Some(std::collections::HashSet::from([
+                user_agents.clone(),
+                ws_agents.clone(),
+                sub_agents.clone(),
+            ]))
+        );
+        assert!(bridge_with_user.is_agents_md_ignored(&ws.join("ignored_dir/AGENTS.md")));
+
+        // Explicit None user_dir must not read user_dir or host ~/.tandrio.
+        let bridge_no_user = ToolBridge::mvp();
+        let prep_no_user = prepare_startup_agents_on_bridge(
+            &bridge_no_user,
+            StartupAgentsInit {
+                cwd: &sub,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: None,
+                agent_paths: None,
+                workspace_git_root: None,
+                remote_workspace: false,
+            },
+        );
+        assert!(!prep_no_user
+            .effective_agents_text
+            .as_deref()
+            .unwrap()
+            .contains("USER-DIR-RULE"));
+        assert!(!bridge_no_user
+            .initial_agents_md_paths()
+            .unwrap()
+            .contains(&user_agents));
+    }
+
+    #[test]
+    fn startup_agents_helper_remote_empty_discovery_and_missing_discovery_avoid_host_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(host.join(".git")).unwrap();
+        std::fs::write(host.join("AGENTS.md"), "HOST-DECOY-RULE").unwrap();
+
+        let profile = agent::PromptProfile::default();
+
+        // Explicit empty discovery result from backend (seeded with empty paths, git_root = None).
+        let remote_empty_bridge = ToolBridge::mvp();
+        let prep_empty = prepare_startup_agents_on_bridge(
+            &remote_empty_bridge,
+            StartupAgentsInit {
+                cwd: &host,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: Some(String::new()),
+                agent_paths: Some((Vec::new(), None, vec![host.clone()])),
+                workspace_git_root: None,
+                remote_workspace: true,
+            },
+        );
+        assert_eq!(prep_empty.effective_agents_text.as_deref(), Some(""));
+        assert_eq!(prep_empty.git_root, None);
+        assert!(!prep_empty.is_git_repo);
+        assert_eq!(
+            remote_empty_bridge.initial_agents_md_paths(),
+            Some(std::collections::HashSet::new())
+        );
+
+        // Remote without discovery result returns Some("") and keeps unseeded state.
+        let remote_no_discovery_bridge = ToolBridge::mvp();
+        let prep_missing = prepare_startup_agents_on_bridge(
+            &remote_no_discovery_bridge,
+            StartupAgentsInit {
+                cwd: &host,
+                profile: &profile,
+                user_dir: None,
+                session_home: None,
+                agents_text: None,
+                agent_paths: None,
+                workspace_git_root: None,
+                remote_workspace: true,
+            },
+        );
+        assert_eq!(prep_missing.effective_agents_text.as_deref(), Some(""));
+        assert_eq!(prep_missing.git_root, None);
+        assert!(!prep_missing.is_git_repo);
+        assert_eq!(remote_no_discovery_bridge.initial_agents_md_paths(), None);
+    }
+
+    #[test]
+    fn environment_shell_for_bridge_respects_remote_and_backend_capability() {
+        struct RemoteBashBackend;
+        #[async_trait::async_trait]
+        impl tools::CommandBackend for RemoteBashBackend {
+            fn shell_capability(&self) -> tools::BackendShell {
+                tools::BackendShell::Bash {
+                    program: "/opt/remote/bash".into(),
+                }
+            }
+            async fn spawn(
+                &self,
+                _spec: tools::CommandSpec,
+                _cancel: CancellationToken,
+            ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+                Ok(Arc::new(tools::IdleCommandHandle))
+            }
+        }
+
+        let native_bridge = ToolBridge::mvp();
+        assert_eq!(
+            environment_shell_for_bridge(&native_bridge, true),
+            tools::BackendShell::Unknown
+        );
+        assert_eq!(
+            environment_shell_for_bridge(&native_bridge, false),
+            tools::resolve_posix_shell().clone()
+        );
+
+        let remote_bash_bridge =
+            ToolBridge::mvp_with(None, Arc::new(RemoteBashBackend), tools::FileOpLock::new());
+        assert_eq!(
+            environment_shell_for_bridge(&remote_bash_bridge, true),
+            tools::BackendShell::Bash {
+                program: "/opt/remote/bash".into(),
+            }
+        );
     }
 }

@@ -1952,3 +1952,130 @@ async fn reload_local_with_none_user_dir_never_falls_back_to_host_user_agents() 
     );
     let _ = handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_commit_updates_system_roles_and_same_bridge_seed_and_failure_preserves_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let repo = root.join("repo");
+    let ws = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let sub_agents = ws.join("AGENTS.md");
+    let parent_agents = repo.join("AGENTS.md");
+    let parent_file = repo.join("parent_note.rs");
+    write(&sub_agents, "SUB-RULE-V1\n");
+    write(&parent_file, "pub fn parent() {}\n");
+    write(
+        &ws.join(".tandrio/agents/alpha_role.md"),
+        "---\nname: alpha_role\ndescription: Alpha role\n---\nAlpha\n",
+    );
+
+    let (sampler, _probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "r1",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, parent_file.display()),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "r2",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, parent_file.display()),
+            )],
+        ),
+        completed_text("done reading parent"),
+    ]);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_subagents(true)
+            .with_skill_roots(None, None, None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    let bridge_before = handle.tool_bridge().unwrap();
+    let sys_before = system_text(&handle).await;
+    assert!(sys_before.contains("SUB-RULE-V1"));
+    assert!(sys_before.contains("alpha_role"));
+    assert_eq!(
+        bridge_before.initial_agents_md_paths(),
+        Some(HashSet::from([sub_agents.clone()]))
+    );
+
+    // Stage changes to both AGENTS.md (new parent + updated sub) and roles, then inject write failure.
+    let session_dir = handle.session_path().parent().unwrap().to_path_buf();
+    write(&parent_agents, "PARENT-RULE-V2\n");
+    write(&sub_agents, "SUB-RULE-V2\n");
+    write(
+        &ws.join(".tandrio/agents/beta_role.md"),
+        "---\nname: beta_role\ndescription: Beta role\n---\nBeta\n",
+    );
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let fail_err = reload_resources(&handle).await.unwrap_err();
+    assert!(!fail_err.is_empty());
+
+    // Failure must leave system message, roles, and the same bridge's seed unchanged.
+    let bridge_after_fail = handle.tool_bridge().unwrap();
+    assert!(Arc::ptr_eq(&bridge_before, &bridge_after_fail));
+    assert_eq!(system_text(&handle).await, sys_before);
+    {
+        let catalog = handle.role_catalog();
+        let roles = catalog.read().unwrap();
+        assert!(roles.get("alpha_role").is_some());
+        assert!(roles.get("beta_role").is_none());
+    }
+    assert_eq!(
+        bridge_after_fail.initial_agents_md_paths(),
+        Some(HashSet::from([sub_agents.clone()]))
+    );
+
+    // Restore permissions and commit /reload -> updates system message, roles, and the SAME bridge seed.
+    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = reload_resources(&handle).await.unwrap();
+    assert!(summary.contains("AGENTS.md (2)"), "{summary}");
+    assert!(summary.contains("roles"), "{summary}");
+
+    let bridge_after_commit = handle.tool_bridge().unwrap();
+    assert!(Arc::ptr_eq(&bridge_before, &bridge_after_commit));
+    let sys_after = system_text(&handle).await;
+    assert!(sys_after.contains("PARENT-RULE-V2"), "{sys_after}");
+    assert!(sys_after.contains("SUB-RULE-V2"), "{sys_after}");
+    assert!(!sys_after.contains("SUB-RULE-V1"), "{sys_after}");
+    assert!(sys_after.contains("beta_role"), "{sys_after}");
+    {
+        let catalog = handle.role_catalog();
+        let roles = catalog.read().unwrap();
+        assert!(roles.get("alpha_role").is_some());
+        assert!(roles.get("beta_role").is_some());
+    }
+    assert_eq!(
+        bridge_after_commit.initial_agents_md_paths(),
+        Some(HashSet::from([parent_agents.clone(), sub_agents.clone()]))
+    );
+
+    // Reading parent_note.rs on the live session must not re-remind newly seeded parent AGENTS.md.
+    assert_eq!(
+        run_prompt(&handle, "p1", "read parent file").await,
+        TurnOutcome::Completed {
+            final_text: "done reading parent".into()
+        }
+    );
+    let reminders = reminder_texts(&handle).await;
+    assert!(
+        !reminders.iter().any(|r| r.contains("AGENTS.md")),
+        "newly reloaded startup parent AGENTS.md must not emit duplicate reminder: {reminders:?}"
+    );
+    let _ = handle.shutdown().await;
+}

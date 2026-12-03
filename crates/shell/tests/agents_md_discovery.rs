@@ -503,3 +503,321 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
     );
     h.send(SessionCommand::Shutdown);
 }
+
+#[tokio::test]
+async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_reminders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(&ws.join("AGENTS.md"), "STARTUP-DISABLED-SECRET\n");
+    write(&ws.join("pkg/AGENTS.md"), "PKG-DISABLED-SECRET\n");
+    write(&ws.join("pkg/foo.rs"), "fn foo() {}\n");
+
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+            )],
+        ),
+        completed_text("done"),
+    ]);
+    let mut def = AgentDefinition::builtin();
+    def.agents_md = false;
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: root.join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(false)
+        .with_sampler_override(sampler);
+
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        def,
+        sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "gpt-5".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
+            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
+        },
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let outcome = prompt_and_wait(&handle, "read disabled").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        handle.tool_bridge().unwrap().initial_agents_md_paths(),
+        None
+    );
+
+    let reqs = probe.captured_requests();
+    let sys = match reqs[0].items.first() {
+        Some(ConversationItem::System(s)) => s.content.as_str(),
+        other => panic!("expected system item, got {other:?}"),
+    };
+    assert!(!sys.contains("# AGENTS.md"), "{sys}");
+    assert!(!sys.contains("STARTUP-DISABLED-SECRET"), "{sys}");
+
+    let reminders = reminder_texts(&handle.items().await.unwrap());
+    assert!(
+        !reminders.iter().any(|r| r.contains("AGENTS.md")),
+        "disabled agents_md must suppress all AGENTS.md reminders: {reminders:?}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    let sub = ws.join("sub");
+    let deep = sub.join("deep");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::create_dir_all(&deep).unwrap();
+    let root_agents = ws.join("AGENTS.md");
+    let sub_agents = sub.join("AGENTS.md");
+    let deep_agents = deep.join("AGENTS.md");
+    write(&root_agents, "SMALL-ROOT-RULE\n");
+    write(
+        &sub_agents,
+        &format!("{}OVERFLOW-TAIL\n", "X".repeat(40 * 1024)),
+    );
+    write(&deep_agents, "DEEP-SECRET-RULE\n");
+    write(&sub.join("file.rs"), "pub fn sub_fn() {}\n");
+    write(&deep.join("leaf.rs"), "pub fn leaf_fn() {}\n");
+
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, sub.join("file.rs").display()),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, deep.join("leaf.rs").display()),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c3",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, deep.join("leaf.rs").display()),
+            )],
+        ),
+        completed_text("done"),
+    ]);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: root.join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(false)
+        .with_sampler_override(sampler);
+
+    let handle = AgentHost::new_session(
+        sub.clone(),
+        AgentDefinition::builtin(),
+        sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "gpt-5".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
+            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
+        },
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let outcome = prompt_and_wait(&handle, "read overflow and deep").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+    assert_eq!(
+        handle.tool_bridge().unwrap().initial_agents_md_paths(),
+        Some(std::collections::HashSet::from([
+            root_agents.clone(),
+            sub_agents.clone(),
+        ]))
+    );
+
+    let reqs = probe.captured_requests();
+    let sys = match reqs[0].items.first() {
+        Some(ConversationItem::System(s)) => s.content.as_str(),
+        other => panic!("expected system item, got {other:?}"),
+    };
+    assert!(sys.contains("SMALL-ROOT-RULE"), "{sys}");
+    assert!(!sys.contains("OVERFLOW-TAIL"), "{sys}");
+    assert!(
+        sys.contains("exceeded the startup inline budget"),
+        "expected overflow listing in system prompt: {sys}"
+    );
+
+    let items = handle.items().await.unwrap();
+    let mut deep_count = 0usize;
+    let mut startup_count = 0usize;
+    for item in &items {
+        if let ConversationItem::SystemReminder(r) = item {
+            assert!(!r.content.contains("DEEP-SECRET-RULE"));
+            if let Some(paths) = tools::parse_agents_md_discovery_reminder(&r.content) {
+                for p in paths {
+                    if p == deep_agents {
+                        deep_count += 1;
+                    }
+                    if p == root_agents || p == sub_agents {
+                        startup_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(deep_count, 1);
+    assert_eq!(startup_count, 0);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_local_scan_seeds_empty_startup_set_and_discovers_nested_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    let nested_agents = ws.join("pkg/AGENTS.md");
+    write(&nested_agents, "PKG-ONLY-RULE\n");
+    write(&ws.join("pkg/foo.rs"), "fn foo() {}\n");
+
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "read_file",
+                &format!(r#"{{"target_file":"{}"}}"#, ws.join("pkg/foo.rs").display()),
+            )],
+        ),
+        completed_text("done"),
+    ]);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: root.join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(false)
+        .with_sampler_override(sampler);
+
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        AgentDefinition::builtin(),
+        sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            model: "gpt-5".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 256_000,
+            context_window_overridden: true,
+            max_completion_tokens: 8_192,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
+            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
+        },
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        handle.tool_bridge().unwrap().initial_agents_md_paths(),
+        Some(std::collections::HashSet::new())
+    );
+    let outcome = prompt_and_wait(&handle, "read nested").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+    let reminders = reminder_texts(&handle.items().await.unwrap());
+    let nested_hits = reminders
+        .iter()
+        .filter_map(|r| tools::parse_agents_md_discovery_reminder(r))
+        .flatten()
+        .filter(|p| p == &nested_agents)
+        .count();
+    assert_eq!(nested_hits, 1, "{reminders:?}");
+    handle.shutdown().await.unwrap();
+}

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent::{Agent, AgentBuilder, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
+use agent::{Agent, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
 use protocol::{
     AgentMessageItem, AgentMessageKind, ApiBackend, ConversationItem, ConversationRequest,
     ImageRef, ReasoningRequest, ThinkingLevel, ToolSpec, TurnAbortedItem,
@@ -640,7 +640,14 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
             o.agent_paths,
             o.interaction,
         ),
-        None => (None, None, false, None, None, None),
+        None => (
+            None,
+            None,
+            config.policy.policy.uses_remote_paths(),
+            None,
+            None,
+            None,
+        ),
     };
     let mut bridge = if files.is_some() || commands.is_some() {
         let commands = commands.unwrap_or_else(|| {
@@ -680,25 +687,37 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
             "dropped over-budget tools in subagent because tool_search/tool_call bridge is unavailable"
         );
     }
+    let profile = config.definition.to_prompt_profile();
+    let prepared_agents = crate::host::prepare_startup_agents_on_bridge(
+        bridge.as_ref(),
+        crate::host::StartupAgentsInit {
+            cwd: &config.cwd,
+            profile: &profile,
+            user_dir: config.discovery_roots.user_dir.as_deref(),
+            session_home: config.discovery_roots.home.as_deref(),
+            agents_text,
+            agent_paths,
+            workspace_git_root: None,
+            remote_workspace,
+        },
+    );
     let mut caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
-    let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
-        .with_session_home(config.discovery_roots.home.clone())
-        .with_user_dir(config.discovery_roots.user_dir.clone())
-        .tools(Arc::clone(&bridge))
-        .with_capabilities(caps);
-    if remote_workspace {
-        builder = builder.with_remote_workspace();
-    }
-    if let Some(text) = agents_text {
-        builder = builder.with_agents_text(text);
-    }
-    if let Some((paths, git_root, chain)) = agent_paths {
-        builder = builder
-            .with_workspace_git_root(git_root.clone())
-            .with_agent_paths(paths, git_root, chain);
-    }
-    let agent = builder.build();
+    let bundle = crate::host::compile_prompt_with_prepared_bridge(
+        &config.cwd,
+        &profile,
+        bridge.as_ref(),
+        caps,
+        prepared_agents.effective_agents_text,
+        prepared_agents.is_git_repo,
+        remote_workspace,
+    );
+    let agent = Agent {
+        definition: config.definition.clone(),
+        system_prompt: bundle.system_prompt,
+        environment_context: bundle.environment_context,
+        tools: Arc::clone(&bridge),
+    };
     (agent, bridge)
 }
 
