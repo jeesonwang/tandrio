@@ -2619,3 +2619,33 @@ description = "Reserved"
     assert!(!role.description.contains('\n'));
     assert!(role.description.len() <= agent::MAX_ROLE_DESCRIPTION_BYTES);
 }
+
+#[test]
+fn custom_role_toml_accepts_thinking_level_aliases() {
+    let toml = r#"
+api_key = "test-key"
+
+[subagents.roles.kebab_role]
+description = "Kebab thinking-level role"
+"thinking-level" = "high"
+
+[subagents.roles.snake_role]
+description = "Snake thinking_level role"
+thinking_level = "low"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(toml)).unwrap();
+    assert_eq!(
+        cfg.role_catalog
+            .get("kebab_role")
+            .unwrap()
+            .default_reasoning_effort,
+        Some(protocol::ThinkingLevel::High)
+    );
+    assert_eq!(
+        cfg.role_catalog
+            .get("snake_role")
+            .unwrap()
+            .default_reasoning_effort,
+        Some(protocol::ThinkingLevel::Low)
+    );
+}

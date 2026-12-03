@@ -757,8 +757,12 @@ fn optional_u32_aliases(mapping: &Mapping, aliases: &[&str]) -> Result<Option<u3
 }
 
 fn validate_known_tool_entry(tool: String) -> Result<String, String> {
-    if tool.contains("__") || KNOWN_BUILTIN_TOOL_NAMES.contains(&tool.as_str()) {
+    if KNOWN_BUILTIN_TOOL_NAMES.contains(&tool.as_str())
+        || tools::is_valid_mcp_qualified_tool_name(&tool)
+    {
         Ok(tool)
+    } else if tool.contains("__") {
+        Err(format!("invalid MCP qualified tool name '{tool}'"))
     } else {
         Err(format!("unknown built-in tool '{tool}'"))
     }
@@ -1296,5 +1300,69 @@ mod tests {
         assert!(catalog.get("long_model").is_none());
         assert!(catalog.get("pipe").is_none());
         assert!(!outcome.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn mcp_tool_validation_rejects_malformed_names_and_warns_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".tandrio/agents");
+        fs::create_dir_all(&dir).unwrap();
+
+        let long_mcp = format!("srv__{}", "x".repeat(65));
+        for (idx, bad_tool) in [
+            "srv__",
+            "__tool",
+            "a__b__c",
+            "srv__bad space",
+            long_mcp.as_str(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let fname = format!("bad_mcp_{idx}");
+            let content =
+                format!("---\nname: {fname}\ndescription: bad\ntools: [\"{bad_tool}\"]\n---\n");
+            let err =
+                parse_agent_role_markdown(&dir.join(format!("{fname}.md")), &content).unwrap_err();
+            assert!(
+                err.contains("invalid MCP qualified tool name")
+                    || err.contains("unknown built-in tool"),
+                "expected rejection for {bad_tool:?}: {err}"
+            );
+        }
+
+        // Valid unconnected MCP qualified name (both `mcp__` and direct `server__tool`) passes.
+        let valid = "---\nname: good_mcp\ndescription: ok\ntools: [mcp__github__list_prs, docs__search]\n---\nbody";
+        let role = parse_agent_role_markdown(&dir.join("good_mcp.md"), valid).unwrap();
+        assert_eq!(
+            role.allowed_tools,
+            Some(vec![
+                "github__list_prs".to_string(),
+                "docs__search".to_string(),
+            ])
+        );
+
+        // Higher-layer invalid `explorer.md` (`tools: [srv__]`) warn-skips with path, role name, and fallback layer.
+        fs::write(
+            dir.join("explorer.md"),
+            "---\nname: explorer\ndescription: broken override\ntools: [srv__]\n---\nbad\n",
+        )
+        .unwrap();
+        let roots = DiscoveryRoots {
+            cwd: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (catalog, outcome) = discover_roles_with_precedence(&[], &roots).unwrap();
+        assert!(
+            outcome.diagnostics.iter().any(|d| {
+                d.contains("explorer.md") && d.contains("explorer") && d.contains("built-in")
+            }),
+            "{:?}",
+            outcome.diagnostics
+        );
+        assert_eq!(
+            catalog.get("explorer").unwrap().description,
+            "Read-only codebase exploration agent."
+        );
     }
 }

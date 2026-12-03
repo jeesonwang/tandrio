@@ -43,10 +43,10 @@ use super::taint::{
     SessionCheckpointTaint, TurnEffectKind,
 };
 use super::tree::{
-    agent_status_from_turn_outcome, task_line_from, AdmissionMode, CachedOpResult, ExecutionPermit,
-    FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint, OpGuard, PathEntry,
-    PathReservationGuard, PendingInitialTurn, ResidencySlotGuard, ResidentRuntime, TeardownGuard,
-    TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
+    agent_status_from_turn_outcome, task_line_from, AbandonedTeardownCollector, AdmissionMode,
+    CachedOpResult, ExecutionPermit, FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint,
+    OpGuard, PathEntry, PathReservationGuard, PendingInitialTurn, ResidencySlotGuard,
+    ResidentRuntime, TeardownGuard, TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
 };
 use crate::session::rewind_state::RewindAdmission;
 use crate::session::{
@@ -109,6 +109,32 @@ fn cap_notice(text: &str) -> (String, bool) {
         end -= 1;
     }
     (text[..end].to_string(), true)
+}
+
+fn cap_structured_output_notice(role_name: &str, err_msg: &str, raw_text: &str) -> (String, bool) {
+    const MAX_STRUCTURED_PREFIX_BYTES: usize = 1024;
+    let header = format!("Structured output validation failed for role '{role_name}': ");
+    let raw_label = "\nRaw output:\n";
+    let err_budget = MAX_STRUCTURED_PREFIX_BYTES
+        .saturating_sub(header.len() + raw_label.len() + 3)
+        .max(64);
+    let (bounded_err, err_capped) = if err_msg.len() <= err_budget {
+        (std::borrow::Cow::Borrowed(err_msg), false)
+    } else {
+        let end = tools::floor_char_boundary(err_msg, err_budget);
+        (
+            std::borrow::Cow::Owned(format!("{}...", &err_msg[..end])),
+            true,
+        )
+    };
+    let prefix = format!("{header}{bounded_err}{raw_label}");
+    let remaining_raw = MAX_NOTICE_BYTES.saturating_sub(prefix.len());
+    if raw_text.len() <= remaining_raw {
+        (format!("{prefix}{raw_text}"), err_capped)
+    } else {
+        let end = tools::floor_char_boundary(raw_text, remaining_raw);
+        (format!("{prefix}{}", &raw_text[..end]), true)
+    }
 }
 
 const NOTICE_JSON_FIXED_BYTES: usize = b"{\"type\":\"subagent_notice\",\"notice_seq\":18446744073709551615,\"agent_id\":\"\",\"status\":\"cancelled\",\"submission_id\":\"\",\"message\":\"\",\"result_truncated\":false}\n".len();
@@ -472,6 +498,7 @@ struct SharedTree {
     test_gate: Mutex<Option<SpawnTestGate>>,
     drain_gate: Mutex<Option<(Option<String>, SpawnTestGate)>>,
     terminal_route_gate: Mutex<Option<SpawnTestGate>>,
+    abandoned_teardowns: AbandonedTeardownCollector,
     #[cfg(test)]
     pending_check_gate: Mutex<Option<SpawnTestGate>>,
     #[cfg(test)]
@@ -536,8 +563,14 @@ impl PendingSpawnGuard {
         child_handle_slot: Arc<Mutex<Option<SessionHandle>>>,
         staged_slot: Arc<Mutex<Option<StagedChildArtifacts>>>,
     ) -> Self {
+        let canonical_path = path_guard.canonical_path().to_string();
         Self {
-            fence_guard: Some(TeardownGuard::new(fence_token, "pending_spawn_guard")),
+            fence_guard: Some(TeardownGuard::with_collector(
+                fence_token,
+                "pending_spawn_guard",
+                canonical_path,
+                Arc::clone(&shared.abandoned_teardowns),
+            )),
             shared: Arc::downgrade(shared),
             op_guard: Some(op_guard),
             path_guard: Some(path_guard),
@@ -746,7 +779,6 @@ impl PendingSpawnCleanup {
         if let Some(taint) = self.taint_guard.take() {
             let _ = taint.rollback_pre_accept().await;
         }
-
         drop(self.exec_permit.take());
         drop(self.slot_guard.take());
         drop(self.path_guard.take());
@@ -2097,6 +2129,7 @@ impl AgentTreeManager {
             test_gate: Mutex::new(None),
             drain_gate: Mutex::new(None),
             terminal_route_gate: Mutex::new(None),
+            abandoned_teardowns: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             pending_check_gate: Mutex::new(None),
             #[cfg(test)]
@@ -2937,35 +2970,17 @@ impl AgentTreeManager {
             normalized_model,
             reasoning_effort,
         );
-        let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
-            OpAdmission::Accepted(CachedOpResult::Spawn(res)) => return Ok(res),
-            OpAdmission::Accepted(_) => {
+        match TreeState::check_accepted_op(&self.shared.tree, &op_key, &op_fp)? {
+            Some(CachedOpResult::Spawn(res)) => return Ok(res),
+            Some(_) => {
                 return Err(SubagentError::InvalidArguments(
                     "idempotency key reused with mismatched operation kind".into(),
                 ))
             }
-            OpAdmission::Waiter(mut waiter) => {
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
-                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                    _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                    res = waiter.wait() => res?,
-                };
-                return match result {
-                    CachedOpResult::Spawn(res) => Ok(res),
-                    _ => Err(SubagentError::InvalidArguments(
-                        "idempotency key reused with mismatched operation kind".into(),
-                    )),
-                };
-            }
-            OpAdmission::Owner(guard) => guard,
-        };
+            None => {}
+        }
 
-        let caller_res: Result<
-            (SessionRef, String, Option<Arc<CallerTaintSession>>),
-            SubagentError,
-        > = (|| {
+        let (caller_ref, caller_path, caller_taint_session) = {
             let caller_path = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 let caller_path = validate_committed_open_caller(&state, caller_session_id)?;
@@ -2994,20 +3009,68 @@ impl AgentTreeManager {
             let live = handles
                 .get(caller_session_id)
                 .ok_or_else(|| SubagentError::Runtime("caller session is not resident".into()))?;
-            Ok((
+            (
                 live.session_ref.clone(),
                 caller_path,
                 live.caller_taint.clone(),
-            ))
-        })();
+            )
+        };
 
-        let (caller_ref, caller_path, caller_taint_session) = match caller_res {
-            Ok(v) => v,
-            Err(err) => {
+        let fork_snap = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+            _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+            _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+            res = caller_ref.snapshot_for_fork() => match res {
+                Ok(snap) => snap,
+                Err(msg) => return Err(SubagentError::Runtime(msg)),
+            }
+        };
+
+        fork::resolve_child_route_and_effort(
+            &fork_snap.child_config.route,
+            fork_snap.child_config.thinking_level,
+            &fork_snap.child_config.routes,
+            &role,
+            effective_fork_turns,
+            normalized_model,
+            reasoning_effort,
+            self.shared.default_thinking_level,
+        )?;
+
+        let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
+            OpAdmission::Accepted(CachedOpResult::Spawn(res)) => return Ok(res),
+            OpAdmission::Accepted(_) => {
+                return Err(SubagentError::InvalidArguments(
+                    "idempotency key reused with mismatched operation kind".into(),
+                ))
+            }
+            OpAdmission::Waiter(mut waiter) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                    _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                    res = waiter.wait() => res?,
+                };
+                return match result {
+                    CachedOpResult::Spawn(res) => Ok(res),
+                    _ => Err(SubagentError::InvalidArguments(
+                        "idempotency key reused with mismatched operation kind".into(),
+                    )),
+                };
+            }
+            OpAdmission::Owner(guard) => guard,
+        };
+
+        {
+            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(err) = validate_committed_open_caller(&state, caller_session_id) {
+                drop(state);
                 op_guard.rollback(err.clone());
                 return Err(err);
             }
-        };
+        }
 
         let path_guard =
             match TreeState::reserve_path(&self.shared.tree, caller_session_id, task_name) {
@@ -3018,49 +3081,6 @@ impl AgentTreeManager {
                 }
             };
         let canonical_path = path_guard.canonical_path().to_string();
-
-        let fork_snap = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                drop(path_guard);
-                op_guard.rollback(SubagentError::Cancelled);
-                return Err(SubagentError::Cancelled);
-            }
-            _ = barrier_cancel.cancelled() => {
-                drop(path_guard);
-                op_guard.rollback(SubagentError::ShuttingDown);
-                return Err(SubagentError::ShuttingDown);
-            }
-            _ = self.shared.shutdown_cancel.cancelled() => {
-                drop(path_guard);
-                op_guard.rollback(SubagentError::ShuttingDown);
-                return Err(SubagentError::ShuttingDown);
-            }
-            res = caller_ref.snapshot_for_fork() => match res {
-                Ok(snap) => snap,
-                Err(msg) => {
-                    let err = SubagentError::Runtime(msg);
-                    drop(path_guard);
-                    op_guard.rollback(err.clone());
-                    return Err(err);
-                }
-            }
-        };
-
-        if let Err(err) = fork::resolve_child_route_and_effort(
-            &fork_snap.child_config.route,
-            fork_snap.child_config.thinking_level,
-            &fork_snap.child_config.routes,
-            &role,
-            effective_fork_turns,
-            normalized_model,
-            reasoning_effort,
-            self.shared.default_thinking_level,
-        ) {
-            drop(path_guard);
-            op_guard.rollback(err.clone());
-            return Err(err);
-        }
 
         let spawn_excluded = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -4576,7 +4596,6 @@ impl AgentTreeManager {
                             .map_err(|_| ReloadConfigError::MissingForkSurface)
                     }) {
                         Ok(surface) => {
-                            cfg.thinking_level = surface.effective_thinking_level;
                             cfg.fork_surface = Some(surface);
                             Ok(())
                         }
@@ -4898,10 +4917,11 @@ impl AgentTreeManager {
                 if is_root && parent_input.is_pending() {
                     WaitLoopOutcome::Interrupted
                 } else {
-                    let peeked = peek_wait_activity(
+                    let peeked = peek_wait_activity_bounded(
                         &self.shared,
                         caller_session_id,
                         hooks.before_claim.as_ref(),
+                        None,
                         cancel,
                         &barrier_cancel,
                     )
@@ -4957,10 +4977,11 @@ impl AgentTreeManager {
                                 if is_root && parent_input.is_pending() {
                                     WaitLoopOutcome::Interrupted
                                 } else {
-                                    let peeked = peek_wait_activity(
+                                    let peeked = peek_wait_activity_bounded(
                                         &self.shared,
                                         caller_session_id,
                                         hooks.before_claim.as_ref(),
+                                        None,
                                         cancel,
                                         &barrier_cancel,
                                     )
@@ -5016,27 +5037,31 @@ impl AgentTreeManager {
                     hooks,
                     ..
                 } => {
-                    let (should_coalesce, coalesce_ms) = {
+                    let (initial_max_seq, should_coalesce, coalesce_ms) = {
                         let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        let node = state
-                            .nodes_by_session
-                            .get(caller_session_id)
-                            .ok_or(SubagentError::NotFound)?;
-                        let evs = node.activity_log.peek_unobserved();
-                        let all_direct_turn_results = !evs.is_empty()
-                            && evs.iter().all(|ev| {
-                                ev.kind == AgentMessageKind::TurnResult
-                                    && state
-                                        .is_direct_child_path(caller_session_id, &ev.sender_path)
-                            });
-                        let has_running = state.has_running_direct_child(caller_session_id);
-                        (
-                            all_direct_turn_results
-                                && !(is_root && parent_input.is_pending())
-                                && has_running
-                                && tokio::time::Instant::now() < deadline,
-                            hooks.coalesce_ms.unwrap_or(DEFAULT_WAIT_COALESCE_MS),
-                        )
+                        let initial_batch = select_wait_batch(&state, caller_session_id, None)?;
+                        if initial_batch.is_empty() {
+                            (None, false, 0)
+                        } else {
+                            let first_is_direct_turn = is_direct_child_turn_result(
+                                &state,
+                                caller_session_id,
+                                &initial_batch[0],
+                            );
+                            let max_seq = initial_batch.last().map_or(0, |ev| ev.activity_seq);
+                            let has_running = state.has_running_direct_child(caller_session_id);
+                            (
+                                Some(max_seq),
+                                first_is_direct_turn
+                                    && !(is_root && parent_input.is_pending())
+                                    && has_running
+                                    && tokio::time::Instant::now() < deadline,
+                                hooks.coalesce_ms.unwrap_or(DEFAULT_WAIT_COALESCE_MS),
+                            )
+                        }
+                    };
+                    let Some(initial_max_seq) = initial_max_seq else {
+                        continue;
                     };
 
                     if should_coalesce {
@@ -5067,11 +5092,7 @@ impl AgentTreeManager {
                                     .ok_or(SubagentError::NotFound)?;
                                 let evs = node.activity_log.peek_unobserved();
                                 let non_direct_turn = evs.iter().any(|ev| {
-                                    ev.kind != AgentMessageKind::TurnResult
-                                        || !state.is_direct_child_path(
-                                            caller_session_id,
-                                            &ev.sender_path,
-                                        )
+                                    !is_direct_child_turn_result(&state, caller_session_id, ev)
                                 });
                                 non_direct_turn
                                     || !state.has_running_direct_child(caller_session_id)
@@ -5099,10 +5120,11 @@ impl AgentTreeManager {
                         }
                     }
 
-                    // Photo-finish: check parent input, peek, construct summary, drop listeners, commit cursor.
+                    // Photo-finish: check parent input, peek bounded winner batch, drop listeners, commit cursor.
                     if is_root && parent_input.is_pending() {
                         return Ok(interrupted_result());
                     }
+                    let seq_cap = (!should_coalesce).then_some(initial_max_seq);
                     let final_delivery = {
                         let c_act = activity_notify.notified();
                         tokio::pin!(c_act);
@@ -5112,10 +5134,11 @@ impl AgentTreeManager {
                         if is_root {
                             c_parent.as_mut().enable();
                         }
-                        let peeked = peek_wait_activity(
+                        let peeked = peek_wait_activity_bounded(
                             &self.shared,
                             caller_session_id,
                             hooks.before_claim.as_ref(),
+                            seq_cap,
                             cancel,
                             &barrier_cancel,
                         )
@@ -5927,6 +5950,21 @@ impl AgentTreeManager {
         };
 
         let mut report = TreeCleanupReport::default();
+        {
+            let abandoned = std::mem::take(
+                &mut *self
+                    .shared
+                    .abandoned_teardowns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+            for (path, reason) in abandoned {
+                if !report.unconfirmed_agent_paths.contains(&path) {
+                    report.unconfirmed_agent_paths.push(path.clone());
+                }
+                report.errors.push((path, reason));
+            }
+        }
         if !top_subtrees.is_empty() {
             let mut join_set = JoinSet::new();
             for plan in top_subtrees {
@@ -7514,7 +7552,20 @@ async fn try_evict_one_resident(
         let (tx, rx) = oneshot::channel();
         let shared_task = Arc::clone(shared);
         let victim_sid_task = victim_sid.clone();
-        let fence_guard = TeardownGuard::new(fence_token, "eviction_cleanup");
+        let victim_path = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .nodes_by_session
+                .get(&victim_sid)
+                .map(|n| n.canonical_path.clone())
+                .unwrap_or_else(|| format!("/unknown/{victim_sid}"))
+        };
+        let fence_guard = TeardownGuard::with_collector(
+            fence_token,
+            "eviction_cleanup",
+            victim_path,
+            Arc::clone(&shared.abandoned_teardowns),
+        );
         // Detached task holds fence_guard + reload_guard + write_guard so caller cancellation
         // never leaves a half-stopped victim or allows replacement before shutdown confirms!
         tokio::spawn(async move {
@@ -7648,17 +7699,18 @@ async fn route_turn_terminal_shared(
     } else {
         None
     };
-    let (status, effective_raw_text) = match output_check {
-        Some((role_name, err_msg)) => (
-            AgentTurnStatus::Errored,
-            format!(
-                "Structured output validation failed for role '{role_name}': {err_msg}\nRaw output:\n{raw_text}"
-            ),
-        ),
-        None => (status, raw_text),
+    let (status, bounded_body, capped) = match output_check {
+        Some((role_name, err_msg)) => {
+            let (formatted, err_capped) =
+                cap_structured_output_notice(&role_name, &err_msg, &raw_text);
+            (AgentTurnStatus::Errored, formatted, truncated || err_capped)
+        }
+        None => {
+            let (bounded, notice_capped) = cap_notice(&raw_text);
+            (status, bounded, truncated || notice_capped)
+        }
     };
-    let (bounded_body, capped) = cap_notice(&effective_raw_text);
-    let final_truncated = truncated || capped;
+    let final_truncated = capped;
 
     let (sender_record, parent_session_id, parent_pin, parent_gen, parent_idle_flush) = {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -8944,10 +8996,50 @@ fn mark_reload_failed(shared: &Arc<SharedTree>, session_id: &str, reload_err: Re
     emit_subagent_updated(shared, session_id);
 }
 
-async fn peek_wait_activity(
+fn is_direct_child_turn_result(
+    state: &TreeState,
+    caller_session_id: &str,
+    ev: &ActivityEvent,
+) -> bool {
+    ev.kind == AgentMessageKind::TurnResult
+        && state.is_direct_child_path(caller_session_id, &ev.sender_path)
+}
+
+fn select_wait_batch(
+    state: &TreeState,
+    caller_session_id: &str,
+    max_seq_cap: Option<u64>,
+) -> Result<Vec<ActivityEvent>, SubagentError> {
+    let node = state
+        .nodes_by_session
+        .get(caller_session_id)
+        .ok_or(SubagentError::NotFound)?;
+    let mut selected = Vec::new();
+    let mut winner_is_direct_turn: Option<bool> = None;
+    for ev in node.activity_log.peek_unobserved() {
+        if let Some(cap) = max_seq_cap {
+            if ev.activity_seq > cap {
+                break;
+            }
+        }
+        let is_direct_turn = is_direct_child_turn_result(state, caller_session_id, &ev);
+        match winner_is_direct_turn {
+            None => {
+                winner_is_direct_turn = Some(is_direct_turn);
+                selected.push(ev);
+            }
+            Some(flag) if flag == is_direct_turn => selected.push(ev),
+            Some(_) => break,
+        }
+    }
+    Ok(selected)
+}
+
+async fn peek_wait_activity_bounded(
     shared: &Arc<SharedTree>,
     caller_session_id: &str,
     before_claim: Option<&SpawnTestGate>,
+    max_seq_cap: Option<u64>,
     cancel: &CancellationToken,
     barrier_cancel: &CancellationToken,
 ) -> Result<Vec<ActivityEvent>, SubagentError> {
@@ -8965,10 +9057,7 @@ async fn peek_wait_activity(
         park_wait_gate(gate, cancel, barrier_cancel).await?;
     }
     let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(node) = state.nodes_by_session.get(caller_session_id) else {
-        return Err(SubagentError::NotFound);
-    };
-    Ok(node.activity_log.peek_unobserved())
+    select_wait_batch(&state, caller_session_id, max_seq_cap)
 }
 
 fn commit_wait_activity_up_to(shared: &Arc<SharedTree>, caller_session_id: &str, max_seq: u64) {

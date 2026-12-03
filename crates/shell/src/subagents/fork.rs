@@ -459,6 +459,7 @@ pub(crate) fn build_child_config_for_spawn(
         live_root_policy,
         false,
         None,
+        false,
     )
 }
 
@@ -473,6 +474,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
     route_from_catalog: bool,
     fork_surface: Option<ForkRequestSurface>,
+    explicit_reasoning_effort: bool,
 ) -> ChildSessionConfig {
     let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role)
         .without_tool("ask_user");
@@ -512,10 +514,16 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     };
 
     let (effective_thinking, persisted_route) = match fork_surface.as_ref() {
-        Some(surface) => (
-            surface.effective_thinking_level,
-            surface.effective_route.clone(),
-        ),
+        Some(surface) => {
+            let chosen_thinking = if explicit_reasoning_effort {
+                thinking_level
+            } else {
+                surface.effective_thinking_level
+            };
+            let mut persisted = surface.effective_route.clone();
+            persisted.thinking_level = chosen_thinking;
+            (chosen_thinking, persisted)
+        }
         None => (
             thinking_level,
             PersistedRouteSettings::from_route(&route, thinking_level),
@@ -728,7 +736,7 @@ pub(crate) fn preview_child_agent_surface(
     preview_child_agent_surface_with(config, agent_path, role_catalog, child_control_slot, None)
 }
 
-/// Builds the child's immutable execution restrictions & role guidance summary for `<fork_context>`.
+/// Builds the child's immutable execution restrictions & output schema summary for `<fork_context>`.
 pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Option<String> {
     let mut parts = Vec::new();
     match &config.effective_tool_scope {
@@ -759,14 +767,6 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
         if let Ok(schema_json) = serde_json::to_string(output) {
             parts.push(format!("required JSON output schema: {schema_json}"));
         }
-    }
-    if config.reload_spec.fork_turns == ForkTurns::All
-        && !config.role.instructions.trim().is_empty()
-    {
-        parts.push(format!(
-            "role instructions: {}",
-            config.role.instructions.trim()
-        ));
     }
     if parts.is_empty() {
         None
@@ -2075,6 +2075,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
             );
             assert_eq!(cfg.max_turns, expected, "cap={cap:?}");
             assert_eq!(cfg.reload_spec.max_turns, expected, "cap={cap:?}");
@@ -2095,6 +2096,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         assert_eq!(cfg.max_turns, 1);
     }
@@ -2683,6 +2685,7 @@ mod tests {
             None,
             from_catalog,
             None,
+            false,
         );
         assert_eq!(child_cfg.reload_spec.provider.revision, "rev-v2");
 
@@ -2709,6 +2712,7 @@ mod tests {
             None,
             inherited_from_catalog,
             None,
+            false,
         );
         assert_eq!(inherited_cfg.reload_spec.provider.revision, "rev-v1");
     }

@@ -11541,7 +11541,8 @@ async fn custom_role_explicitly_disallowing_tool_call_never_re_adds_bridge_under
                 "arguments": {
                     "task_name": "nb",
                     "message": "init",
-                    "agent_type": "no_bridge"
+                    "agent_type": "no_bridge",
+                    "fork_turns": "none"
                 }
             }),
         )]),
@@ -12774,14 +12775,30 @@ async fn wait_agent_coalescing_photo_finish_and_early_exits() {
     assert!(res.message.contains("/root/c2"));
     assert!(!res.message.contains("FIRST_BODY_SECRET"));
     assert!(!res.message.contains("SECOND_BODY_SECRET"));
-    // Inbox keeps both TurnResult bodies intact and separate.
-    {
+    // Pending inbox + persisted transcript together preserve both TurnResult bodies intact once.
+    let root_items = h.root_handle.items().await.unwrap();
+    let count_secret = |msg_id: &str, secret: &str| -> usize {
         let state = h.manager.shared.tree.lock().unwrap();
-        let pending = state.nodes_by_session[&h.root_id].inbox.pending_envelopes();
-        let bodies: Vec<&str> = pending.iter().map(|e| e.draft.body.as_str()).collect();
-        assert!(bodies.contains(&"FIRST_BODY_SECRET"));
-        assert!(bodies.contains(&"SECOND_BODY_SECRET"));
-    }
+        let pending_count = state.nodes_by_session[&h.root_id]
+            .inbox
+            .pending_envelopes()
+            .iter()
+            .filter(|e| e.draft.message_id == msg_id && e.draft.body == secret)
+            .count();
+        let persisted_count = root_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ConversationItem::AgentMessage(m)
+                        if m.message_id == msg_id && m.body == secret
+                )
+            })
+            .count();
+        pending_count + persisted_count
+    };
+    assert_eq!(count_secret("turn-c1", "FIRST_BODY_SECRET"), 1);
+    assert_eq!(count_secret("turn-c2", "SECOND_BODY_SECRET"), 1);
 
     // 2. Remaining timeout_ms caps coalescing and still returns timed_out: false.
     {
@@ -12961,4 +12978,486 @@ async fn pin_residency_rechecks_gen_and_teardown_guard_abandons_cleanly() {
     tokio::time::timeout(Duration::from_millis(500), h.manager.shared.fence.wait())
         .await
         .expect("abandoned TeardownGuard must release its TaskTrackerToken");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_agent_photo_finish_preserves_winner_class_boundary() {
+    let h = TreeHarness::new(4, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    for (name, call_id) in [("c1", "sc-pf-1"), ("c2", "sc-pf-2")] {
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                name,
+                "hi".into(),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("t1"),
+                call_id,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
+    }
+    let _ = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
+
+    let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
+    let c2_sid = h.manager.resolve_target(&h.root_id, "/root/c2").unwrap();
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+        state.nodes_by_session.get_mut(&c2_sid).unwrap().status = AgentStatus::Running;
+    }
+
+    // 1. Note wins first; TurnResult pushed during before_claim stays queued for next wait.
+    let parked1 = Arc::new(Notify::new());
+    let claim_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked1)),
+        before_claim: Some(claim_gate.clone()),
+        ..Default::default()
+    });
+    let mgr1 = h.manager.clone();
+    let root1 = h.root_id.clone();
+    let cancel1 = cancel.clone();
+    let wait1 = tokio::spawn(async move { mgr1.wait_agent(&root1, Some(5_000), &cancel1).await });
+    parked1.notified().await;
+
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("note-win".into()),
+                "/root/c1",
+                AgentMessageKind::Message,
+                None,
+                "note from /root/c1",
+            );
+    }
+    claim_gate.entered.notified().await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("turn-lose".into()),
+                "/root/c2",
+                AgentMessageKind::TurnResult,
+                Some("t-lose".into()),
+                "turn t-lose (completed)",
+            );
+    }
+    claim_gate.release.notify_waiters();
+
+    let res1 = wait1.await.unwrap().unwrap();
+    assert!(!res1.timed_out);
+    assert!(res1.message.contains("note from /root/c1"));
+    assert!(
+        !res1.message.contains("/root/c2"),
+        "losing TurnResult must not merge into Note winner: {res1:?}"
+    );
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+
+    let res2 = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
+    assert!(!res2.timed_out);
+    assert!(res2.message.contains("turn t-lose"));
+
+    // 2. Direct-child TurnResult enters 1.5s coalescing; later Note interrupts early without merging.
+    let parked2 = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked2)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    let mgr2 = h.manager.clone();
+    let root2 = h.root_id.clone();
+    let cancel2 = cancel.clone();
+    let started = tokio::time::Instant::now();
+    let wait2 = tokio::spawn(async move { mgr2.wait_agent(&root2, Some(5_000), &cancel2).await });
+    parked2.notified().await;
+
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("turn-first".into()),
+                "/root/c1",
+                AgentMessageKind::TurnResult,
+                Some("t-first".into()),
+                "turn t-first (completed)",
+            );
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("note-second".into()),
+                "/root/c2",
+                AgentMessageKind::Message,
+                None,
+                "note from /root/c2",
+            );
+    }
+
+    let res3 = wait2.await.unwrap().unwrap();
+    assert!(!res3.timed_out);
+    assert!(started.elapsed() < Duration::from_millis(1_000));
+    assert!(res3.message.contains("turn t-first"));
+    assert!(
+        !res3.message.contains("note from /root/c2"),
+        "Note interrupting coalescing must stay deferred to next wait: {res3:?}"
+    );
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+
+    let res4 = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
+    assert!(!res4.timed_out);
+    assert!(res4.message.contains("note from /root/c2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_rejects_invalid_route_and_effort_before_reserving_name() {
+    let h = TreeHarness::new(4, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    let bad_model = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "task".into(),
+            None,
+            Some(ForkTurns::All),
+            Some("no-such-model"),
+            None,
+            Some("t1"),
+            "sc-bad-model",
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(bad_model, Err(SubagentError::InvalidArguments(_))),
+        "expected InvalidArguments for bad model, got {bad_model:?}"
+    );
+
+    let bad_effort = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "task".into(),
+            None,
+            Some(ForkTurns::All),
+            None,
+            Some("ultra-bogus"),
+            Some("t1"),
+            "sc-bad-effort",
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(bad_effort, Err(SubagentError::InvalidArguments(_))),
+        "expected InvalidArguments for bad effort, got {bad_effort:?}"
+    );
+
+    {
+        let state = h.manager.shared.tree.lock().unwrap();
+        assert!(!state.path_to_session.contains_key("/root/worker"));
+    }
+
+    // Reusing the same idempotency keys with valid args succeeds, proving ops_table was untouched.
+    let ok_spawn = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "valid task".into(),
+            None,
+            Some(ForkTurns::All),
+            None,
+            None,
+            Some("t1"),
+            "sc-bad-model",
+            &cancel,
+        )
+        .await;
+    assert!(
+        ok_spawn.is_ok(),
+        "valid spawn with same name and call_id must succeed: {ok_spawn:?}"
+    );
+    let ok_spawn2 = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "worker2",
+            "valid task 2".into(),
+            None,
+            Some(ForkTurns::All),
+            None,
+            None,
+            Some("t1"),
+            "sc-bad-effort",
+            &cancel,
+        )
+        .await;
+    assert!(
+        ok_spawn2.is_ok(),
+        "valid spawn reusing sc-bad-effort must succeed: {ok_spawn2:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_agent_coalescing_covers_pending_init_commit_and_rollback() {
+    let h = TreeHarness::new(4, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "c1",
+            "hi".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t1"),
+            "sc-pi-c1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/c1", AgentStatus::Completed).await;
+    let _ = h
+        .manager
+        .wait_agent(&h.root_id, Some(20), &cancel)
+        .await
+        .unwrap();
+
+    // 1. Sibling in ReservedPlaceholder/PendingInit commits and completes inside 1.5s window -> coalesced.
+    let c1_sid = h.manager.resolve_target(&h.root_id, "/root/c1").unwrap();
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+    }
+
+    let init_gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+    h.factory.set_return_gate(Some(init_gate.clone()));
+    let mgr_c2 = h.manager.clone();
+    let root_c2 = h.root_id.clone();
+    let cancel_c2 = cancel.clone();
+    let c2_task = tokio::spawn(async move {
+        mgr_c2
+            .spawn_agent(
+                &root_c2,
+                "c2",
+                "hi".into(),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("t1"),
+                "sc-pi-c2",
+                &cancel_c2,
+            )
+            .await
+    });
+    init_gate.entered.notified().await;
+
+    let parked1 = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked1)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    let mgr_w1 = h.manager.clone();
+    let root_w1 = h.root_id.clone();
+    let cancel_w1 = cancel.clone();
+    let wait1 =
+        tokio::spawn(async move { mgr_w1.wait_agent(&root_w1, Some(5_000), &cancel_w1).await });
+    parked1.notified().await;
+
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("turn-pi-c1".into()),
+                "/root/c1",
+                AgentMessageKind::TurnResult,
+                Some("t-pi-c1".into()),
+                "turn t-pi-c1 (completed)",
+            );
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !wait1.is_finished(),
+        "PendingInit sibling c2 must trigger 1.5s coalescing window"
+    );
+
+    h.factory.set_return_gate(None);
+    init_gate.release.notify_waiters();
+    c2_task.await.unwrap().unwrap();
+    let res1 = wait1.await.unwrap().unwrap();
+    assert!(!res1.timed_out);
+    assert!(res1.message.contains("/root/c1"));
+    assert!(res1.message.contains("/root/c2"));
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+
+    // 2. Sibling in PendingInit rolls back on cancellation -> coalescing wakes early (<1s).
+    wait_for_status(&h.manager, &h.root_id, "/root/c2", AgentStatus::Completed).await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Running;
+    }
+    let rollback_gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+    h.factory.set_return_gate(Some(rollback_gate.clone()));
+    let mgr_c3 = h.manager.clone();
+    let root_c3 = h.root_id.clone();
+    let cancel_c3 = CancellationToken::new();
+    let cancel_c3_trigger = cancel_c3.clone();
+    let c3_task = tokio::spawn(async move {
+        mgr_c3
+            .spawn_agent(
+                &root_c3,
+                "c3",
+                "hi".into(),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("t1"),
+                "sc-pi-c3",
+                &cancel_c3,
+            )
+            .await
+    });
+    rollback_gate.entered.notified().await;
+
+    let parked2 = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked2)),
+        coalesce_ms: Some(1_500),
+        ..Default::default()
+    });
+    let mgr_w2 = h.manager.clone();
+    let root_w2 = h.root_id.clone();
+    let cancel_w2 = cancel.clone();
+    let started2 = tokio::time::Instant::now();
+    let wait2 =
+        tokio::spawn(async move { mgr_w2.wait_agent(&root_w2, Some(5_000), &cancel_w2).await });
+    parked2.notified().await;
+
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state.nodes_by_session.get_mut(&c1_sid).unwrap().status = AgentStatus::Completed;
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .activity_log
+            .push(
+                None,
+                Some("turn-pi-c1-2".into()),
+                "/root/c1",
+                AgentMessageKind::TurnResult,
+                Some("t-pi-c1-2".into()),
+                "turn t-pi-c1-2 (completed)",
+            );
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!wait2.is_finished());
+
+    cancel_c3_trigger.cancel();
+    h.factory.set_return_gate(None);
+    rollback_gate.release.notify_waiters();
+    assert!(matches!(
+        c3_task.await.unwrap(),
+        Err(SubagentError::Cancelled)
+    ));
+
+    let res2 = wait2.await.unwrap().unwrap();
+    assert!(!res2.timed_out);
+    assert!(
+        started2.elapsed() < Duration::from_millis(1_000),
+        "rolling back PendingInit sibling must wake coalescing early, elapsed={:?}",
+        started2.elapsed()
+    );
+    assert!(res2.message.contains("turn t-pi-c1-2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_teardown_guard_surfaces_in_cleanup_report() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let token = h.manager.shared.fence.admit_start().unwrap();
+    let guard = super::super::tree::TeardownGuard::with_collector(
+        token,
+        "test_abandon_report",
+        "/root/abandoned-child".to_string(),
+        Arc::clone(&h.manager.shared.abandoned_teardowns),
+    );
+    drop(guard);
+
+    let report = h.manager.on_host_shutdown_flush().await.unwrap();
+    assert!(
+        report
+            .unconfirmed_agent_paths
+            .contains(&"/root/abandoned-child".to_string()),
+        "abandoned TeardownGuard path must surface in unconfirmed_agent_paths: {report:?}"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|(path, msg)| path == "/root/abandoned-child" && msg.contains("GuardAbandoned")),
+        "abandoned TeardownGuard reason must surface in report.errors: {report:?}"
+    );
 }

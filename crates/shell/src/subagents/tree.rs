@@ -576,6 +576,23 @@ impl Drop for PathReservationGuard {
                 Some(PathEntry::ReservedPlaceholder)
             ) {
                 guard.path_to_session.remove(&self.canonical_path);
+                if let Some((parent_path, _)) = self.canonical_path.rsplit_once('/') {
+                    let parent_path = if parent_path.is_empty() {
+                        "/root"
+                    } else {
+                        parent_path
+                    };
+                    let parent_sid = guard
+                        .nodes_by_session
+                        .values()
+                        .find(|n| n.canonical_path == parent_path)
+                        .map(|n| n.session_id.clone());
+                    if let Some(parent_sid) = parent_sid {
+                        if let Some(parent_node) = guard.nodes_by_session.get(&parent_sid) {
+                            parent_node.activity_log.notify_wake();
+                        }
+                    }
+                }
             }
         }
     }
@@ -791,21 +808,44 @@ pub enum TeardownGuardState {
     GuardAbandoned,
 }
 
+pub type AbandonedTeardownCollector = Arc<Mutex<Vec<(String, String)>>>;
+
 /// RAII guard for detached teardown tasks holding a [`TaskTrackerToken`].
-/// Dropping before [`Self::complete`] logs `GuardAbandoned` while releasing the token
-/// so shutdown fences cannot hang on cancelled or panicked tasks.
+/// Dropping before [`Self::complete`] logs `GuardAbandoned`, records `(agent_path, reason)`
+/// into `collector` (when attached), and then releases the token so shutdown fences
+/// cannot hang on cancelled or panicked tasks while callers still observe the failure.
 #[derive(Debug)]
 pub struct TeardownGuard {
     token: Option<TaskTrackerToken>,
     label: &'static str,
+    agent_path: String,
+    collector: Option<AbandonedTeardownCollector>,
     state: TeardownGuardState,
 }
 
 impl TeardownGuard {
+    #[cfg(test)]
     pub fn new(token: TaskTrackerToken, label: &'static str) -> Self {
         Self {
             token: Some(token),
             label,
+            agent_path: "/root".to_string(),
+            collector: None,
+            state: TeardownGuardState::Active,
+        }
+    }
+
+    pub fn with_collector(
+        token: TaskTrackerToken,
+        label: &'static str,
+        agent_path: String,
+        collector: AbandonedTeardownCollector,
+    ) -> Self {
+        Self {
+            token: Some(token),
+            label,
+            agent_path,
+            collector: Some(collector),
             state: TeardownGuardState::Active,
         }
     }
@@ -826,10 +866,17 @@ impl Drop for TeardownGuard {
     fn drop(&mut self) {
         if self.state == TeardownGuardState::Active {
             self.state = TeardownGuardState::GuardAbandoned;
-            tracing::warn!(
-                guard = self.label,
-                "teardown guard dropped without completion (GuardAbandoned)"
+            let detail = format!(
+                "teardown guard '{}' abandoned without completion (GuardAbandoned)",
+                self.label
             );
+            tracing::warn!(guard = self.label, path = %self.agent_path, "{detail}");
+            if let Some(ref collector) = self.collector {
+                collector
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((self.agent_path.clone(), detail));
+            }
             let _ = self.token.take();
         }
     }
@@ -1307,16 +1354,34 @@ impl TreeState {
             .map(|candidate| candidate.session_id)
     }
 
-    /// Returns true if `caller_session_id` has any committed direct child currently in `Running` status.
+    /// Returns true if `caller_session_id` has any direct child currently initializing (`PendingInit`)
+    /// or `Running` (either as a node in `nodes_by_session` or a `ReservedPlaceholder` under caller's path).
     pub fn has_running_direct_child(&self, caller_session_id: &str) -> bool {
-        self.nodes_by_session.values().any(|node| {
+        let has_node = self.nodes_by_session.values().any(|node| {
             !node.is_root()
                 && node.parent_session_id.as_deref() == Some(caller_session_id)
-                && node.status == AgentStatus::Running
+                && matches!(node.status, AgentStatus::Running | AgentStatus::PendingInit)
                 && matches!(
                     self.path_to_session.get(&node.canonical_path),
                     Some(PathEntry::Committed(sid)) if sid == &node.session_id
                 )
+        });
+        if has_node {
+            return true;
+        }
+        let Some(caller_path) = self
+            .nodes_by_session
+            .get(caller_session_id)
+            .map(|n| n.canonical_path.as_str())
+        else {
+            return false;
+        };
+        let prefix = format!("{caller_path}/");
+        self.path_to_session.iter().any(|(path, entry)| {
+            matches!(entry, PathEntry::ReservedPlaceholder)
+                && path
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
         })
     }
 
@@ -1869,6 +1934,28 @@ impl TreeState {
     pub fn has_admitted_turn(&self, session_id: &str, turn_id: &str) -> bool {
         self.admitted_turns
             .contains_key(&(session_id.to_string(), turn_id.to_string()))
+    }
+
+    pub fn check_accepted_op(
+        tree: &Arc<Mutex<Self>>,
+        key: &IdempotencyKey,
+        fingerprint: &OpFingerprint,
+    ) -> Result<Option<CachedOpResult>, SubagentError> {
+        let state = tree.lock().unwrap_or_else(|p| p.into_inner());
+        match state.ops_table.get(key) {
+            Some(OpEntry::Accepted {
+                fingerprint: existing_fp,
+                receipt,
+            }) => {
+                if existing_fp != fingerprint {
+                    return Err(SubagentError::InvalidArguments(
+                        "idempotency key reused with mismatched operation arguments".into(),
+                    ));
+                }
+                Ok(Some(receipt.clone()))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn begin_op(

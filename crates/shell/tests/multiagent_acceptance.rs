@@ -7416,3 +7416,395 @@ async fn v2_delta_six_layer_role_precedence_and_bad_md_warn_skip() {
     assert!(sys.contains("toml_fallback"), "{sys}");
     host.shutdown_tree_with_report().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_deferred_tool_call_spawn_binds_fork_surface_and_survives_cold_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let (root_sampler, root_probe) = scripted_handle_with_limits(
+        vec![
+            calls_response(vec![tool_call(
+                "root-search",
+                "tool_search",
+                json!({"query": "select:spawn_agent"}),
+            )]),
+            calls_response(vec![tool_call(
+                "root-spawn-via-bridge",
+                "tool_call",
+                json!({
+                    "name": "spawn_agent",
+                    "arguments": {
+                        "task_name": "ex",
+                        "message": "inspect deferred surface",
+                        "agent_type": "explorer",
+                        "fork_turns": "all"
+                    }
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "root-wait",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("root-done"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed("ex-first")],
+        vec![completed("evictor-ok")],
+        vec![completed("ex-reloaded")],
+    ])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_max_resident_subagents(1)
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_tools_config(
+        tools::ToolsConfig::default()
+            .with_mode(tools::ToolsLoadMode::Auto)
+            .with_eager(["bash", "read_file"]),
+    )
+    .with_child_sampler_factory(move |cfg| {
+        let batch = child_batches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![completed("fallback")]);
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs.lock().unwrap().push(p);
+        s
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let out = prompt_outcome(&root_handle, "p-bridge", "spawn explorer via tool_call").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = root_handle.agent_control().unwrap();
+    let ex_snap = wait_for_status(ctrl.as_ref(), "/root/ex", AgentStatus::Completed).await;
+
+    let root_reqs = root_probe.captured_requests();
+    let root_tool_names: BTreeSet<String> = root_reqs[1]
+        .tools
+        .iter()
+        .map(|spec| spec.name.clone())
+        .collect();
+    assert_eq!(
+        root_tool_names,
+        BTreeSet::from([
+            "bash".to_string(),
+            "read_file".to_string(),
+            "tool_call".to_string(),
+            "tool_search".to_string(),
+        ])
+    );
+
+    let first_probe = child_probes.lock().unwrap()[0].clone();
+    let ex_reqs = first_probe.captured_requests();
+    assert_eq!(
+        ex_reqs[0].tools, root_reqs[1].tools,
+        "spawn_agent via tool_call must bind parent's exact ForkRequestSurface tools (including bash)"
+    );
+    assert_eq!(ex_reqs[0].items.first(), root_reqs[1].items.first());
+    assert_eq!(ex_reqs[0].items.get(1), root_reqs[1].items.get(1));
+
+    // Evict and cold-reload `/root/ex`; sidecar `.fork_surface.json` must preserve the exact same surface.
+    root_handle.begin_idle_checkpoint_for_test(2);
+    ctrl.spawn_agent(
+        "evictor",
+        "evict ex".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "c-evict-bridge",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/evictor", AgentStatus::Completed).await;
+    wait_for_resident(ctrl.as_ref(), "/root/ex", false).await;
+
+    ctrl.send_agent_message(
+        "/root/ex",
+        "after cold reload".into(),
+        AgentMessageMode::Queue,
+        None,
+        "c-msg-ex-reload",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/ex",
+        AgentStatus::Completed,
+        "ex-reloaded",
+    )
+    .await;
+    assert_ne!(ex_snap.session_id, "");
+
+    let reloaded_probe = child_probes.lock().unwrap()[2].clone();
+    let reloaded_reqs = reloaded_probe.captured_requests();
+    assert_eq!(reloaded_reqs[0].tools, root_reqs[1].tools);
+    assert_eq!(reloaded_reqs[0].items.first(), root_reqs[1].items.first());
+    assert_eq!(reloaded_reqs[0].items.get(1), root_reqs[1].items.get(1));
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured_output_raw_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let sessions_dir = cwd.join("sessions");
+    let route = plain_route("startup", "startup-model", 64_000, true);
+    let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
+    let resolver = ConfigurableResolver::ok();
+
+    let huge_enum_raw = format!(
+        r#"{{"overall_correctness":"{}","explanation":"bad","confidence":0.5}}"#,
+        "X".repeat(9_000)
+    );
+
+    let (root_sampler, _root_probe) = scripted_handle_with_limits(
+        vec![
+            calls_response(vec![tool_call(
+                "sp-ex-high",
+                "spawn_agent",
+                json!({
+                    "task_name": "ex_high",
+                    "message": "check effort & fork_context",
+                    "agent_type": "explorer",
+                    "fork_turns": "all",
+                    "reasoning_effort": "high"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-ex-high",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
+            completed("done-ex"),
+        ],
+        64_000,
+        512,
+    );
+
+    let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let probes_obs = Arc::clone(&child_probes);
+    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed("ex-high-1")],
+        vec![completed("evictor-1")],
+        vec![completed("ex-high-reloaded")],
+        vec![completed(&huge_enum_raw)],
+    ])));
+
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route.clone())
+    .with_route_catalog(vec![route], ThinkingLevel::Medium)
+    .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_max_resident_subagents(1)
+    .with_sampler_override(root_sampler)
+    .with_policy(marker_policy(cwd.clone()))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+    .with_child_sampler_factory(move |cfg| {
+        let batch = child_batches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![completed("fallback")]);
+        let (s, p) = scripted_handle_with_limits(
+            batch,
+            cfg.route.endpoint.context_window,
+            cfg.route.endpoint.max_completion_tokens,
+        );
+        probes_obs.lock().unwrap().push(p);
+        s
+    });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        agent_def(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let out = prompt_outcome(&root_handle, "p-eff", "run explorer high").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let ctrl = root_handle.agent_control().unwrap();
+    let ex_snap = wait_for_status(ctrl.as_ref(), "/root/ex_high", AgentStatus::Completed).await;
+
+    // [P2 #1]: explicit reasoning_effort="high" overrides parent Medium on first sample.
+    let first_probe = child_probes.lock().unwrap()[0].clone();
+    assert_eq!(
+        first_probe.captured_requests()[0].reasoning,
+        protocol::ReasoningRequest::Effort("high".into())
+    );
+
+    // [P2 #2]: <fork_context> under fork_turns="all" omits role body/instructions.
+    let explorer_instructions = RoleCatalog::builtin()
+        .get("explorer")
+        .unwrap()
+        .instructions
+        .clone();
+    assert!(!explorer_instructions.is_empty());
+    let child_history = read_jsonl_items(Path::new(ex_snap.session_path.as_deref().unwrap()));
+    let fork_ctx = child_history
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
+                Some(r.content.as_str())
+            }
+            _ => None,
+        })
+        .expect("missing <fork_context> reminder");
+    assert!(
+        !fork_ctx.contains("role instructions:") && !fork_ctx.contains(&explorer_instructions),
+        "fork_turns=all <fork_context> must not embed role instructions: {fork_ctx}"
+    );
+
+    // [P2 #1] cold reload: evict ex_high and wake it up -> reloaded sample STILL sends high!
+    root_handle.begin_idle_checkpoint_for_test(2);
+    ctrl.spawn_agent(
+        "evictor",
+        "evict ex_high".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "c-evict-eff",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/evictor", AgentStatus::Completed).await;
+    wait_for_resident(ctrl.as_ref(), "/root/ex_high", false).await;
+
+    ctrl.send_agent_message(
+        "/root/ex_high",
+        "second turn after reload".into(),
+        AgentMessageMode::Queue,
+        None,
+        "c-msg-eff-reload",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/ex_high",
+        AgentStatus::Completed,
+        "ex-high-reloaded",
+    )
+    .await;
+    let reloaded_probe = child_probes.lock().unwrap()[2].clone();
+    assert_eq!(
+        reloaded_probe.captured_requests()[0].reasoning,
+        protocol::ReasoningRequest::Effort("high".into()),
+        "cold-reloaded sample must preserve explicit high effort"
+    );
+
+    // [P2 #4]: 9000-byte invalid enum value still leaves room for Raw output: + start of JSON within NOTICE_CAP.
+    root_handle.begin_idle_checkpoint_for_test(3);
+    ctrl.spawn_agent(
+        "rev",
+        "review with oversized enum".into(),
+        Some("reviewer"),
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "c-rev-enum",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/rev", AgentStatus::Errored).await;
+
+    wait_until_async("root persisted rev TurnResult", || async {
+        root_handle.items().await.unwrap().iter().any(|i| {
+            matches!(
+                i,
+                ConversationItem::AgentMessage(m)
+                    if m.sender_path == "/root/rev" && m.kind == AgentMessageKind::TurnResult
+            )
+        })
+    })
+    .await;
+
+    let rev_notice = root_handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|i| match i {
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/rev" && m.kind == AgentMessageKind::TurnResult =>
+            {
+                Some(m.body.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        rev_notice.len() <= NOTICE_CAP,
+        "notice exceeded NOTICE_CAP: {}",
+        rev_notice.len()
+    );
+    assert!(rev_notice.contains("Structured output validation failed"));
+    assert!(
+        rev_notice.contains("Raw output:\n{\"overall_correctness\":\"XXXX"),
+        "bounded validation error must preserve Raw output start of JSON: {rev_notice}"
+    );
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}

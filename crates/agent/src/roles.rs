@@ -50,53 +50,80 @@ impl RoleOutputSchema {
     }
 }
 
+const MAX_DIAGNOSTIC_FRAGMENT_BYTES: usize = 128;
+const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 256;
+
+fn truncate_diagnostic_fragment(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let limit = max_bytes.saturating_sub(3);
+    let end = tools::floor_char_boundary(text, limit);
+    format!("{}...", &text[..end])
+}
+
 /// Validate a child agent's final response against a flat key-value [`RoleOutputSchema`].
 pub fn validate_role_output_json(schema: &RoleOutputSchema, raw_text: &str) -> Result<(), String> {
     if schema.fields.is_empty() {
         return Err("role output schema declares no fields".to_string());
     }
     let trimmed = raw_text.trim();
-    let parsed: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|err| format!("final output is not valid JSON: {err}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+        format!(
+            "final output is not valid JSON: {}",
+            truncate_diagnostic_fragment(&err.to_string(), MAX_DIAGNOSTIC_DETAIL_BYTES)
+        )
+    })?;
     let Some(obj) = parsed.as_object() else {
         return Err("final output must be a JSON object".to_string());
     };
     for key in obj.keys() {
         if !schema.fields.contains_key(key) {
-            return Err(format!("unexpected output field '{key}'"));
+            return Err(format!(
+                "unexpected output field '{}'",
+                truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES)
+            ));
         }
     }
     for (key, expected) in &schema.fields {
         let Some(value) = obj.get(key) else {
-            return Err(format!("missing required output field '{key}'"));
+            return Err(format!(
+                "missing required output field '{}'",
+                truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES)
+            ));
         };
+        let bounded_key = truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES);
         match expected {
             RoleOutputFieldType::String => {
                 if !value.is_string() {
-                    return Err(format!("output field '{key}' must be a string"));
+                    return Err(format!("output field '{bounded_key}' must be a string"));
                 }
             }
             RoleOutputFieldType::Number => {
                 if !value.as_f64().is_some_and(f64::is_finite) {
-                    return Err(format!("output field '{key}' must be a finite number"));
+                    return Err(format!(
+                        "output field '{bounded_key}' must be a finite number"
+                    ));
                 }
             }
             RoleOutputFieldType::Boolean => {
                 if !value.is_boolean() {
-                    return Err(format!("output field '{key}' must be a boolean"));
+                    return Err(format!("output field '{bounded_key}' must be a boolean"));
                 }
             }
             RoleOutputFieldType::Enum(variants) => {
+                let bounded_variants =
+                    truncate_diagnostic_fragment(&variants.join(", "), MAX_DIAGNOSTIC_DETAIL_BYTES);
                 let Some(s) = value.as_str() else {
                     return Err(format!(
-                        "output field '{key}' must be one of [{}]",
-                        variants.join(", ")
+                        "output field '{bounded_key}' must be one of [{bounded_variants}]"
                     ));
                 };
                 if !variants.iter().any(|v| v == s) {
+                    let bounded_val =
+                        truncate_diagnostic_fragment(s, MAX_DIAGNOSTIC_FRAGMENT_BYTES);
                     return Err(format!(
-                        "output field '{key}' has value '{s}', expected one of [{}]",
-                        variants.join(", ")
+                        "output field '{bounded_key}' has value '{bounded_val}', expected one of [{bounded_variants}]"
                     ));
                 }
             }
@@ -650,5 +677,16 @@ mod tests {
             r#"{"overall_correctness":"correct","explanation":"x","confidence":0.5,"extra":1}"#
         )
         .is_err());
+
+        let huge_enum = format!(
+            r#"{{"overall_correctness":"{}","explanation":"x","confidence":0.5}}"#,
+            "E".repeat(9_000)
+        );
+        let err = validate_role_output_json(schema, &huge_enum).unwrap_err();
+        assert!(
+            err.len() <= 512,
+            "diagnostic must stay bounded: {}",
+            err.len()
+        );
     }
 }

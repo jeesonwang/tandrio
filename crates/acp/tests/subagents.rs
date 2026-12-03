@@ -8217,3 +8217,421 @@ async fn agent_events_extension_gates_tandrio_meta_across_v1_v2_native_and_fallb
         r.gateway().lifecycle().close(&root).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_events_preserves_turn_id_for_late_background_output_and_replay() {
+    use base64::Engine as _;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V2, true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let root_started = Arc::new(tokio::sync::Notify::new());
+        let root_release = Arc::new(tokio::sync::Notify::new());
+        let turn1_started = Arc::new(tokio::sync::Notify::new());
+        let turn1_release = Arc::new(tokio::sync::Notify::new());
+        let turn2_started = Arc::new(tokio::sync::Notify::new());
+        let turn2_release = Arc::new(tokio::sync::Notify::new());
+
+        let rs = root_started.clone();
+        let rr = root_release.clone();
+        let t1s = turn1_started.clone();
+        let t1r = turn1_release.clone();
+        let t2s = turn2_started.clone();
+        let t2r = turn2_release.clone();
+
+        let count = AtomicUsize::new(0);
+        let factory = Arc::new(Factory {
+            catalogs: Mutex::new(vec![]),
+            inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+                root: home.path().into(),
+            })
+            .with_subagents()
+            .with_route(test_route())
+            .with_sampler_factory(move || {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                        started: rs.clone(),
+                        release: rr.clone(),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant(
+                                "ROOT ONLY",
+                                vec![],
+                            ),
+                        }],
+                    }])
+                    .0;
+                }
+                sampler::scripted_handle(vec![
+                    // Turn 1: launch background bash that waits for acp-release-turn1-bg
+                    sampler::ScriptedResponse::Gated {
+                        started: t1s.clone(),
+                        release: t1r.clone(),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant(
+                                "",
+                                vec![protocol::ToolCall {
+                                    id: "call-turn1-bg".into(),
+                                    name: "bash".into(),
+                                    arguments: json!({
+                                        "command": "while [ ! -f acp-release-turn1-bg ]; do sleep 0.02; done; printf 'TURN1_BG_WITNESS\\n'",
+                                        "block_until_ms": 0,
+                                        "timeout_ms": 30_000,
+                                    })
+                                    .to_string(),
+                                }],
+                            ),
+                        }],
+                    },
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("turn1 done", vec![]),
+                    }]),
+                    // Turn 2: gated before issuing a foreground bash tool call
+                    sampler::ScriptedResponse::Gated {
+                        started: t2s.clone(),
+                        release: t2r.clone(),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant(
+                                "",
+                                vec![protocol::ToolCall {
+                                    id: "call-turn2-fg".into(),
+                                    name: "bash".into(),
+                                    arguments: json!({
+                                        "command": "printf 'TURN2_FG_WITNESS\\n'",
+                                        "timeout_ms": 30_000,
+                                    })
+                                    .to_string(),
+                                }],
+                            ),
+                        }],
+                    },
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("turn2 done", vec![]),
+                    }]),
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("bg wake done", vec![]),
+                    }]),
+                ])
+                .0
+            }),
+            handles: Mutex::new(vec![]),
+            started: root_started.clone(),
+            release: root_release.clone(),
+        });
+
+        let caps = if native {
+            json!({"subagents":{},"_meta":{"tandrio":{"version":1,"agentEvents":{}}}})
+        } else {
+            json!({"session":{"subagents":{}},"_meta":{"tandrio":{"version":1,"agentEvents":{}}}})
+        };
+
+        let mut rig = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            factory.clone(),
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        rig.set_client_capabilities(caps.clone());
+        rig.initialize().await;
+
+        let root = rig.open_session().await;
+        let cwd = rig.cwd().to_path_buf();
+        let root_prompt = rig
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"root"}]}),
+            )
+            .await;
+        timeout(Duration::from_secs(10), factory.started.notified())
+            .await
+            .expect("root sample starts");
+        let h = factory.handles.lock().unwrap()[0].clone();
+        let control = h.subagent_control().unwrap();
+        let child = spawn_v2(&control, "turn 1 bg".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(10), turn1_started.notified())
+            .await
+            .expect("turn 1 starts");
+        turn1_release.notify_one();
+        let perm1 = permission_frame(&mut rig).await;
+        rig.reply(
+            perm1["id"].as_str().unwrap(),
+            json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+        )
+        .await;
+
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if control.snapshots().await.unwrap().iter().any(|s| {
+                    s.session_id == child.agent_id && s.status == tools::AgentStatus::Completed
+                }) {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("turn 1 finishes while background bash runs");
+
+        let (turn1_source, _, _) = child_turn_source(&h, &child.agent_id).await;
+        let turn1_id = turn1_source
+            .owner
+            .turn_id
+            .clone()
+            .expect("turn 1 prompt_id");
+
+        let turn1_call_id = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(id) = rig.trace().frames.iter().find_map(|frame| {
+                    let u = &frame["params"]["update"];
+                    (u["name"] == "bash"
+                        && matches!(
+                            u["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ))
+                    .then(|| u["toolCallId"].as_str().map(str::to_owned))
+                    .flatten()
+                }) {
+                    break id;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("turn 1 bash tool_call");
+
+        // Start turn 2 and park while turn 2 is active (child.turn = turn2_id).
+        send_v2(
+            &control,
+            &child.canonical_path,
+            "turn 2 fg".into(),
+            tools::AgentMessageMode::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(10), turn2_started.notified())
+            .await
+            .expect("turn 2 active");
+
+        let turn2_id = timeout(Duration::from_secs(10), async {
+            loop {
+                rig.collect().await;
+                let (src, _, _) = child_turn_source(&h, &child.agent_id).await;
+                if let Some(tid) = src.owner.turn_id {
+                    if tid != turn1_id {
+                        break tid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn 2 acpChildAssociation recorded before releasing turn 1 background bash");
+
+        // Release turn 1's background bash WHILE turn 2 is active!
+        let late_start = rig.trace().frames.len();
+        std::fs::write(cwd.join("acp-release-turn1-bg"), b"").unwrap();
+        let is_late_t1_bg = |frame: &serde_json::Value, is_v2: bool| {
+            let u = &frame["params"]["update"];
+            if is_v2 {
+                u["sessionUpdate"] == "terminal_output_chunk"
+                    && u["terminalId"] == format!("agent-owned:{turn1_call_id}")
+                    && u["data"].as_str().is_some_and(|d| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(d)
+                            .ok()
+                            .as_deref()
+                            == Some(b"TURN1_BG_WITNESS\n")
+                    })
+            } else {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"] == turn1_call_id
+                    && u["content"].as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["content"]["text"] == "TURN1_BG_WITNESS\n")
+                    })
+            }
+        };
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if rig.trace().frames[late_start..]
+                    .iter()
+                    .any(|frame| is_late_t1_bg(frame, flavor == ProtocolFlavor::V2))
+                {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("late background output arrives during turn 2");
+
+        // Now complete turn 2's foreground bash.
+        let turn2_start = rig.trace().frames.len();
+        turn2_release.notify_one();
+        let perm2 = timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = rig.collect().await;
+                if let Some(v) = rig.trace().frames[turn2_start..]
+                    .iter()
+                    .find(|v| v["method"] == "session/request_permission")
+                {
+                    break v.clone();
+                }
+            }
+        })
+        .await
+        .expect("turn 2 permission frame");
+        rig.reply(
+            perm2["id"].as_str().unwrap(),
+            json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+        )
+        .await;
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if control.snapshots().await.unwrap().iter().any(|s| {
+                    s.session_id == child.agent_id && s.status == tools::AgentStatus::Completed
+                }) {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("turn 2 finishes");
+
+        root_release.notify_one();
+        let root_resp = rig.wait_id(&root_prompt).await;
+        assert!(root_resp.get("result").is_some(), "{root_resp}");
+
+        let turn2_call_id = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(id) = rig.trace().frames[turn2_start..].iter().find_map(|frame| {
+                    let u = &frame["params"]["update"];
+                    (u["name"] == "bash"
+                        && matches!(
+                            u["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        )
+                        && u["toolCallId"]
+                            .as_str()
+                            .is_some_and(|id| id != turn1_call_id))
+                    .then(|| u["toolCallId"].as_str().map(str::to_owned))
+                    .flatten()
+                }) {
+                    break id;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("turn 2 tool_call observed");
+        assert_ne!(turn1_call_id, turn2_call_id);
+
+        let completed_frame_for = |frames: &[serde_json::Value], tool_call_id: &str| {
+            frames
+                .iter()
+                .find(|frame| {
+                    let u = &frame["params"]["update"];
+                    u["sessionUpdate"] == "tool_call_update"
+                        && u["toolCallId"] == tool_call_id
+                        && u["status"] == "completed"
+                })
+                .cloned()
+                .unwrap_or_else(|| panic!("missing completed tool_call_update for {tool_call_id}"))
+        };
+
+        // 1. Live wire assertions: turn 1 stays turn1_id (including late V1 output during turn 2),
+        //    and turn 2 uses turn2_id.
+        let live_t1_done = completed_frame_for(&rig.trace().frames[..late_start], &turn1_call_id);
+        assert_eq!(
+            live_t1_done["params"]["update"]["_meta"]["tandrio"]["turnId"], turn1_id,
+            "live turn 1 update must keep turn 1 turnId: {live_t1_done}"
+        );
+        if flavor == ProtocolFlavor::V1 {
+            let live_t1_late = rig.trace().frames[late_start..]
+                .iter()
+                .find(|frame| is_late_t1_bg(frame, false))
+                .cloned()
+                .expect("live late V1 background tool_call_update");
+            assert_eq!(
+                live_t1_late["params"]["update"]["_meta"]["tandrio"]["turnId"], turn1_id,
+                "live late background output arriving in turn 2 must keep turn 1 turnId: {live_t1_late}"
+            );
+        }
+        let live_t2_done = completed_frame_for(&rig.trace().frames[turn2_start..], &turn2_call_id);
+        assert_eq!(
+            live_t2_done["params"]["update"]["_meta"]["tandrio"]["turnId"], turn2_id,
+            "live turn 2 update must keep turn 2 turnId: {live_t2_done}"
+        );
+
+        h.shutdown_subagents().await.unwrap();
+        rig.gateway().lifecycle().close(&root).await.unwrap();
+
+        // 2. Journal replay assertions: session/load restores per-frame turnIds verbatim.
+        let mut restored = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            factory.clone(),
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        restored.set_client_capabilities(caps);
+        restored.initialize().await;
+        let load_start = restored.trace().frames.len();
+        let (replay_method, replay_params) = match flavor {
+            ProtocolFlavor::V1 => (
+                "session/load",
+                json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+            ),
+            ProtocolFlavor::V2 => (
+                "session/resume",
+                json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+            ),
+        };
+        let load_resp = restored.call(replay_method, replay_params).await;
+        assert!(load_resp.get("result").is_some(), "{load_resp}");
+        let replay_frames = &restored.trace().frames[load_start..];
+        let replay_t1_done = completed_frame_for(replay_frames, &turn1_call_id);
+        assert_eq!(
+            replay_t1_done["params"]["update"]["_meta"]["tandrio"]["turnId"], turn1_id,
+            "replayed turn 1 update must keep turn 1 turnId: {replay_t1_done}"
+        );
+        if flavor == ProtocolFlavor::V1 {
+            let replay_t1_late = replay_frames
+                .iter()
+                .find(|frame| is_late_t1_bg(frame, false))
+                .cloned()
+                .expect("replayed late V1 background tool_call_update");
+            assert_eq!(
+                replay_t1_late["params"]["update"]["_meta"]["tandrio"]["turnId"], turn1_id,
+                "replayed late V1 background update must keep turn 1 turnId: {replay_t1_late}"
+            );
+        }
+        let replay_t2_done = completed_frame_for(replay_frames, &turn2_call_id);
+        assert_eq!(
+            replay_t2_done["params"]["update"]["_meta"]["tandrio"]["turnId"], turn2_id,
+            "replayed turn 2 update must keep turn 2 turnId: {replay_t2_done}"
+        );
+        let close_resp = restored
+            .call("session/close", json!({"sessionId":root}))
+            .await;
+        assert!(close_resp.get("result").is_some(), "{close_resp}");
+    }
+}

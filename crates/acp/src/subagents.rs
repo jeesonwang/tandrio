@@ -915,7 +915,21 @@ impl SubagentProjection {
         );
         Ok(())
     }
-    fn attach_tandrio_meta(&self, update: &mut Value, child: &Child, root_session_id: &str) {
+    fn child_default_turn_id(child: &Child) -> Option<String> {
+        child
+            .turn
+            .clone()
+            .or_else(|| child.association.active_turn_id.clone())
+            .or_else(|| child.association.snapshot.last_turn_id.clone())
+    }
+
+    fn attach_tandrio_meta(
+        &self,
+        update: &mut Value,
+        child: &Child,
+        root_session_id: &str,
+        turn_id: Option<&str>,
+    ) {
         if !self.agent_events {
             return;
         }
@@ -939,11 +953,6 @@ impl SubagentProjection {
             "parentSessionId": snap.parent_session_id,
             "sessionId": snap.session_id,
         });
-        let turn_id = child
-            .turn
-            .as_deref()
-            .or(child.association.active_turn_id.as_deref())
-            .or(snap.last_turn_id.as_deref());
         if let Some(turn_id) = turn_id {
             tandrio["turnId"] = json!(turn_id);
         }
@@ -981,10 +990,11 @@ impl SubagentProjection {
         session: &str,
         child: &Child,
         update: Value,
+        turn_id: Option<&str>,
     ) -> AcpResult<WriteTicket> {
         let mut wire_update = update.clone();
         if self.agent_events {
-            self.attach_tandrio_meta(&mut wire_update, child, &root.session_id());
+            self.attach_tandrio_meta(&mut wire_update, child, &root.session_id(), turn_id);
         }
         let reserve_value = if self.agent_events {
             &wire_update
@@ -1012,9 +1022,18 @@ impl SubagentProjection {
             .expect("child journal")
             .clone()
             .ok_or_else(failure)?;
-        let hold = queue.reserve(&(&update, session, &child.wire))?;
-        let row = queue.prepare_child(&root.session_path(),
-            json!({"acpChild":1,"flavor":self.flavor.version(),"sessionId":session,"childSessionId":child.wire,"update":update.clone()}), hold)?;
+        let hold = queue.reserve(&(&update, session, &child.wire, turn_id))?;
+        let mut record_payload = json!({
+            "acpChild": 1,
+            "flavor": self.flavor.version(),
+            "sessionId": session,
+            "childSessionId": child.wire,
+            "update": update.clone(),
+        });
+        if let Some(tid) = turn_id {
+            record_payload["turnId"] = json!(tid);
+        }
+        let row = queue.prepare_child(&root.session_path(), record_payload, hold)?;
         if reject_child_notify(&root.session_path(), &update) {
             return Err(failure());
         }
@@ -1026,7 +1045,12 @@ impl SubagentProjection {
         queue.commit(row);
         Ok(ticket)
     }
-    fn announce(&self, root: &SessionHandle, child: &mut Child) -> AcpResult<Vec<WriteTicket>> {
+    fn announce(
+        &self,
+        root: &SessionHandle,
+        child: &mut Child,
+        turn_id_override: Option<&str>,
+    ) -> AcpResult<Vec<WriteTicket>> {
         let _prepared = self
             .budget
             .try_reserve(
@@ -1062,7 +1086,10 @@ impl SubagentProjection {
         } else {
             root.session_id()
         };
-        let ticket = self.send(root, &parent, child, update)?;
+        let effective_turn_id = turn_id_override
+            .map(str::to_owned)
+            .or_else(|| Self::child_default_turn_id(child));
+        let ticket = self.send(root, &parent, child, update, effective_turn_id.as_deref())?;
         child.announced = true;
         Ok(vec![ticket])
     }
@@ -1443,7 +1470,9 @@ impl SubagentProjection {
                 if (!child.announced || snapshot.is_some())
                     && !matches!(inner, Some(SessionEvent::SubagentStatusChanged { .. }))
                 {
-                    txn.tickets.extend(self.announce(&root, child)?);
+                    let announce_turn = txn.background_turn.clone().or_else(|| txn.turn.clone());
+                    txn.tickets
+                        .extend(self.announce(&root, child, announce_turn.as_deref())?);
                 }
                 txn.announcement_done = true;
             }
@@ -1572,6 +1601,11 @@ impl SubagentProjection {
                         }
                     }
                 }
+                let event_turn_id = txn
+                    .background_turn
+                    .clone()
+                    .or_else(|| txn.turn.clone())
+                    .or_else(|| Self::child_default_turn_id(child));
                 let updates = txn.updates.as_ref().expect("translated envelope");
                 while txn.next < updates.len() {
                     let update = &updates[txn.next];
@@ -1594,8 +1628,13 @@ impl SubagentProjection {
                     } else {
                         root.session_id()
                     };
-                    txn.tickets
-                        .push(self.send(&root, &session, child, update.clone())?);
+                    txn.tickets.push(self.send(
+                        &root,
+                        &session,
+                        child,
+                        update.clone(),
+                        event_turn_id.as_deref(),
+                    )?);
                     txn.next += 1;
                 }
                 if let SessionEvent::SubagentStatusChanged { patch } = event {
@@ -2062,7 +2101,13 @@ impl SubagentProjection {
             } else {
                 json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":child.association.snapshot.task_line.clone().unwrap_or_else(||"Subagent".into()),"kind":"other","status":"completed"})
             };
-            self.attach_tandrio_meta(&mut update, child, &root.session_id());
+            let initial_turn_id = Self::child_default_turn_id(child);
+            self.attach_tandrio_meta(
+                &mut update,
+                child,
+                &root.session_id(),
+                initial_turn_id.as_deref(),
+            );
             self.replay_send(json!({"sessionId":if self.native{child.parent_wire.clone()}else{root.session_id()},"update":update})).await?;
             count += 1;
             child.announced = true;
@@ -2151,7 +2196,13 @@ impl SubagentProjection {
                 text.push_str(&message_text(&update));
                 update = json!({"sessionUpdate":"tool_call_update","toolCallId":session,"status":"completed","content":[{"type":"content","content":{"type":"text","text":text}}]});
                 if let Some(ref child_key) = matched_child_key {
-                    self.attach_tandrio_meta(&mut update, &children[child_key], &root.session_id());
+                    let row_turn_id = row.payload.get("turnId").and_then(|v| v.as_str());
+                    self.attach_tandrio_meta(
+                        &mut update,
+                        &children[child_key],
+                        &root.session_id(),
+                        row_turn_id,
+                    );
                 }
                 self.replay_send(json!({"sessionId":root.session_id(),"update":update}))
                     .await?;
@@ -2170,12 +2221,14 @@ impl SubagentProjection {
                 } else {
                     vec![update]
                 };
+                let row_turn_id = row.payload.get("turnId").and_then(|v| v.as_str());
                 for mut update in updates {
                     if let Some(ref child_key) = matched_child_key {
                         self.attach_tandrio_meta(
                             &mut update,
                             &children[child_key],
                             &root.session_id(),
+                            row_turn_id,
                         );
                     }
                     self.replay_send(json!({"sessionId":if self.native{session.to_string()}else{root.session_id()},"update":update})).await?;
@@ -2362,7 +2415,7 @@ impl SubagentProjection {
                 // Sending a fresh target announcement also gives this request a
                 // physical write barrier when an earlier announcement is queued.
                 if !child.announced || child.wire == session {
-                    tickets.extend(self.announce(&root, child)?);
+                    tickets.extend(self.announce(&root, child, None)?);
                 }
             }
             (session, tickets)
@@ -2399,7 +2452,7 @@ impl SubagentProjection {
             return Err(failure());
         }
         if !child.announced {
-            self.announce(&root, child)?;
+            self.announce(&root, child, None)?;
         }
         Ok(if self.native {
             child.wire.clone()

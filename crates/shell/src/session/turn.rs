@@ -1894,16 +1894,15 @@ async fn process_conversation_turn_inner(
         };
 
         let bind_turn_id = active_turn_id(&ctx);
-        if tool_calls.iter().any(|call| call.name == "spawn_agent") {
-            if let Ok(mut slot) = ctx.request_surfaces.lock() {
-                for call in &tool_calls {
-                    if call.name == "spawn_agent" {
-                        slot.record(
-                            bind_turn_id.clone(),
-                            call.id.clone(),
-                            Arc::clone(&step_surface),
-                        );
-                    }
+        if let Ok(mut slot) = ctx.request_surfaces.lock() {
+            let reviewed = ctx.bridge.reviewed_declarations();
+            for call in &tool_calls {
+                if super::tool_calls::is_spawn_agent_invocation(call, &exec.tools, reviewed) {
+                    slot.record(
+                        bind_turn_id.clone(),
+                        call.id.clone(),
+                        Arc::clone(&step_surface),
+                    );
                 }
             }
         }
@@ -2130,7 +2129,11 @@ pub(crate) async fn drain_sample(
                             if let Some((ctx, exec, reads, ref mut dispatcher, step_surface)) =
                                 stream_dispatch
                             {
-                                if call.name == "spawn_agent" {
+                                if super::tool_calls::is_spawn_agent_invocation(
+                                    call,
+                                    &exec.tools,
+                                    ctx.bridge.reviewed_declarations(),
+                                ) {
                                     if let Ok(mut slot) = ctx.request_surfaces.lock() {
                                         slot.record(
                                             active_turn_id(ctx),

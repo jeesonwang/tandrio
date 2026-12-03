@@ -539,6 +539,7 @@ impl ChildSessionFactory {
             req.live_root_policy.as_ref(),
             route_from_catalog,
             req.fork_surface.clone(),
+            req.reasoning_effort.is_some(),
         );
         self.enforce_host_constraints(&mut config);
         prepare_child_discovery(&mut config, self.inherited.as_ref())

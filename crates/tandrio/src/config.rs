@@ -528,7 +528,11 @@ struct SubagentRoleFileConfig {
     disallowed_tools: Option<Vec<String>>,
     #[serde(alias = "model")]
     default_model: Option<String>,
-    #[serde(alias = "reasoning_effort")]
+    #[serde(
+        alias = "reasoning_effort",
+        alias = "thinking-level",
+        alias = "thinking_level"
+    )]
     default_reasoning_effort: Option<String>,
     #[serde(default)]
     can_delegate: bool,

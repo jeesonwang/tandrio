@@ -149,8 +149,9 @@ pub use process_group::{
 };
 pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
-    PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
-    RegistrationError, ToolLookupError, ToolOrigin, ToolSnapshot,
+    is_valid_mcp_qualified_tool_name, PrepareError, PreparedAccess, PreparedInvocation,
+    RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError, ToolOrigin,
+    ToolSnapshot,
 };
 pub use rules::{
     accesses_for, accesses_for_with_home, anchored_workspace_root, default_sensitive_rules,

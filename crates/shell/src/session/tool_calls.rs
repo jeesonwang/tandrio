@@ -653,6 +653,16 @@ fn peek_tool_call_target(
     ))
 }
 
+pub(crate) fn is_spawn_agent_invocation(
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    reviewed: &tools::ReviewedDeclarations,
+) -> bool {
+    call.name == "spawn_agent"
+        || peek_tool_call_target(call, tools, reviewed)
+            .is_some_and(|(target, _, _)| target == "spawn_agent")
+}
+
 impl Slot {
     #[cfg(test)]
     fn pending(call: &ToolCall, tools: &tools::ToolSnapshot, display_id: String) -> Self {

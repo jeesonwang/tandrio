@@ -583,6 +583,11 @@ fn split_qualified_name(name: &str) -> Option<(&str, &str)> {
     Some((server, tool))
 }
 
+/// Validates `<server>__<tool>` naming constraints (non-empty segments, `[A-Za-z0-9_-]`, max 64 bytes).
+pub fn is_valid_mcp_qualified_tool_name(name: &str) -> bool {
+    split_qualified_name(name).is_some()
+}
+
 fn validate_registered(registered: &RegisteredTool) -> Result<String, RegistrationError> {
     let name = registered.tool.id().to_string();
     if registered.tool.definition().name != name {

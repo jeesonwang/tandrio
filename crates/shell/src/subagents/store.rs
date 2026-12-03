@@ -267,25 +267,28 @@ impl SubagentStore {
         let path = self.fork_surface_path(session_id)?;
         let bytes = serde_json::to_vec(surface)
             .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(SubagentError::Persistence(format!(
-                    "fork surface path is a symlink or not a regular file: {}",
+        match write_private_create_new(&path, &bytes) {
+            Ok(()) => Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(SubagentError::Persistence(format!(
+                        "fork surface path is a symlink or not a regular file: {}",
+                        path.display()
+                    )));
+                }
+                let existing = read_file_nofollow(&self.directory, &path)?;
+                if existing == bytes {
+                    return Ok(path);
+                }
+                Err(SubagentError::Persistence(format!(
+                    "fork surface sidecar already exists (write-once): {}",
                     path.display()
-                )));
+                )))
             }
-            let existing = read_file_nofollow(&self.directory, &path)?;
-            if existing == bytes {
-                return Ok(path);
-            }
-            return Err(SubagentError::Persistence(format!(
-                "fork surface sidecar already exists (write-once): {}",
-                path.display()
-            )));
+            Err(err) => Err(SubagentError::Persistence(err.to_string())),
         }
-        write_private_atomic(&path, &bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        Ok(path)
     }
 
     pub fn read_fork_surface(
@@ -703,6 +706,70 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Write-once `0o600` publish: fails with `AlreadyExists` without overwriting if `path` exists.
+fn write_private_create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".exclusive-{}.tmp", uuid::Uuid::now_v7()));
+    let tmp = path.with_file_name(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let stage_result = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = file.metadata()?.permissions();
+            perms.set_mode(0o600);
+            file.set_permissions(perms)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    let link_res = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => {
+            sync_parent_dir(path)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let mut direct_opts = std::fs::OpenOptions::new();
+            direct_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                direct_opts.mode(0o600);
+            }
+            let mut file = direct_opts.open(path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = file.metadata()?.permissions();
+                perms.set_mode(0o600);
+                file.set_permissions(perms)?;
+            }
+            sync_parent_dir(path)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -1030,5 +1097,74 @@ mod tests {
         assert_eq!(persisted.persist_seq, 5);
         assert_eq!(persisted.status, AgentStatus::Completed);
         assert_eq!(persisted.snapshot.message.as_deref(), Some("newer-msg"));
+    }
+
+    #[test]
+    fn write_fork_surface_rejects_concurrent_multi_store_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("subagents/root");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000103";
+
+        let make_surface = |prompt: String| super::super::config::ForkRequestSurface {
+            effective_system_prompt: prompt,
+            tool_specs: Vec::new(),
+            inherited_environment_context: None,
+            effective_route: super::super::config::PersistedRouteSettings {
+                provider_id: "openai".into(),
+                model_id: "gpt-5".into(),
+                api_backend: protocol::ApiBackend::ChatCompletions,
+                auth_scheme: protocol::AuthScheme::None,
+                base_url: "https://test.example/v1".into(),
+                context_window: 64_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                accepts_images: false,
+                reasoning: false,
+                thinking_level: Some(protocol::ThinkingLevel::Medium),
+                thinking_map: BTreeMap::new(),
+                model_discovery: false,
+                include_stream_options: false,
+            },
+            effective_thinking_level: Some(protocol::ThinkingLevel::Medium),
+        };
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let d = store_dir.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                let surf = make_surface(format!("surface-{i}"));
+                std::thread::spawn(move || {
+                    let store = SubagentStore::open_directory(d).unwrap();
+                    b.wait();
+                    store
+                        .write_fork_surface(sid, &surf)
+                        .map(|_| format!("surface-{i}"))
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut errors = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(winner) => winners.push(winner),
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!(winners.len(), 1, "expected exactly 1 winner: {winners:?}");
+        assert_eq!(errors, 7, "all 7 competing stores must be rejected");
+
+        let verifier = SubagentStore::open_directory(store_dir).unwrap();
+        let on_disk = verifier.read_fork_surface(sid).unwrap();
+        assert_eq!(on_disk.effective_system_prompt, winners[0]);
+
+        // Idempotent retry with exact winner content succeeds.
+        assert!(verifier
+            .write_fork_surface(sid, &make_surface(winners[0].clone()))
+            .is_ok());
     }
 }
