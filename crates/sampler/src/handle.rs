@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::delivery::SamplingSink;
 use crate::events::SamplingEvent;
+use crate::messages_cache::CacheLimit;
 
 /// Per-turn sampling authority. Native and guarded are explicit; neither is `Option`.
 pub enum TurnSampling {
@@ -133,6 +134,7 @@ impl EndpointUpdate {
 pub struct NativeTurnBinding {
     owner: Arc<SamplerExternal>,
     pub(crate) config: Arc<SamplerConfig>,
+    cache_limit: CacheLimit,
     #[cfg(feature = "test-util")]
     scripted_default: bool,
 }
@@ -193,10 +195,16 @@ pub(crate) struct NativeBindingReply {
 }
 
 impl NativeBindingReply {
-    pub(crate) fn send(self, config: &SamplerConfig, _scripted_default: bool) {
+    pub(crate) fn send(
+        self,
+        config: &SamplerConfig,
+        cache_limit: CacheLimit,
+        _scripted_default: bool,
+    ) {
         let _ = self.reply.send(NativeTurnBinding {
             owner: self.owner,
             config: Arc::new(config.clone()),
+            cache_limit,
             #[cfg(feature = "test-util")]
             scripted_default: _scripted_default,
         });
@@ -207,6 +215,7 @@ pub(crate) enum SamplerCommand {
     BindNative(NativeBindingReply),
     SubmitBound {
         config: Arc<SamplerConfig>,
+        cache_limit: CacheLimit,
         request_id: String,
         request: RequestPayload,
         token_estimate: RequestTokenEstimate,
@@ -224,6 +233,7 @@ pub(crate) enum SamplerCommand {
         request_id: String,
     },
     GuardedReady {
+        cache_limit: CacheLimit,
         request_id: String,
         request: RequestPayload,
         token_estimate: RequestTokenEstimate,
@@ -649,6 +659,7 @@ impl SamplerHandle {
         self.cmd_tx
             .send(SamplerCommand::SubmitBound {
                 config: binding.config,
+                cache_limit: binding.cache_limit,
                 request_id,
                 request,
                 token_estimate,

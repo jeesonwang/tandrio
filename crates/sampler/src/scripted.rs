@@ -220,7 +220,9 @@ async fn scripted_actor(
             SamplerCommand::UpdateModel { .. } => {
                 unreachable!("model update is resolved before dispatch")
             }
-            SamplerCommand::BindNative(reply) => reply.send(&config, unconfigured),
+            SamplerCommand::BindNative(reply) => {
+                reply.send(&config, Default::default(), unconfigured)
+            }
             SamplerCommand::SubmitBound {
                 request_id,
                 request,

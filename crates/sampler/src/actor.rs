@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::messages_cache::{next_cache_format, CacheLimit, MessagesCacheFormat};
 use futures::StreamExt;
 use protocol::conversation::chat_completions::encode_chat_completions_with_options;
-use protocol::conversation::messages::encode_messages_with_options;
+use protocol::conversation::messages::encode_messages_with_cache_control;
 use protocol::conversation::responses::encode_responses_with_options;
 use protocol::{
     ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, RequestPayload,
@@ -46,6 +47,7 @@ pub async fn run(
         Some((access, config)) => (Some(access), Some(config)),
         None => (None, None),
     };
+    let mut cache_limit = CacheLimit::default();
     let mut startup_cache_switch = None;
     let mut pending_requests = VecDeque::new();
     let mut pending_bindings = Vec::new();
@@ -70,6 +72,7 @@ pub async fn run(
                             continue;
                         };
                         current.generation = generation;
+                        cache_limit = CacheLimit::default();
                         current.prompt_cache.enabled = update.prompt_cache.enabled;
                         maybe_spawn_rediscovery(current, &client, &cmd_tx, access.clone());
                     } else {
@@ -84,13 +87,14 @@ pub async fn run(
             SamplerCommand::BindNative(reply) => {
                 if access.is_none() {
                     if let Some(config) = &config {
-                        reply.send(config, false);
+                        reply.send(config, cache_limit.clone(), false);
                     } else {
                         pending_bindings.push(reply);
                     }
                 }
             }
             SamplerCommand::SubmitBound {
+                cache_limit,
                 config,
                 request_id,
                 request,
@@ -98,6 +102,7 @@ pub async fn run(
             } => {
                 spawn_request(
                     &config,
+                    cache_limit.clone(),
                     &client,
                     request_id,
                     request,
@@ -142,6 +147,7 @@ pub async fn run(
                 if let Some(config) = config.as_ref() {
                     spawn_request(
                         config,
+                        cache_limit.clone(),
                         &client,
                         request_id,
                         request,
@@ -158,6 +164,7 @@ pub async fn run(
                 }
             }
             SamplerCommand::GuardedReady {
+                cache_limit,
                 request_id,
                 request,
                 token_estimate,
@@ -189,6 +196,7 @@ pub async fn run(
                     execution_config.provider_scope = permit.replay_scope.clone();
                     spawn_request(
                         &execution_config,
+                        cache_limit.clone(),
                         &client,
                         request_id,
                         request,
@@ -258,14 +266,16 @@ pub async fn run(
                     scope.model = built.model.clone();
                     built.provider_scope = scope.clone();
                 }
+                cache_limit = CacheLimit::default();
                 let installing_first = config.is_none();
                 sync_runtime(&runtime, &windows_tx, &built);
                 if installing_first {
                     for reply in pending_bindings.drain(..) {
-                        reply.send(&built, false);
+                        reply.send(&built, cache_limit.clone(), false);
                     }
                     flush_pending(
                         &built,
+                        &cache_limit,
                         &client,
                         &mut pending_requests,
                         &mut tokens,
@@ -340,6 +350,7 @@ pub async fn run(
                 sync_runtime(&runtime, &windows_tx, &discovered);
                 flush_pending(
                     &discovered,
+                    &cache_limit,
                     &client,
                     &mut pending_requests,
                     &mut tokens,
@@ -348,7 +359,7 @@ pub async fn run(
                     &event_tx,
                 );
                 for reply in pending_bindings.drain(..) {
-                    reply.send(&discovered, false);
+                    reply.send(&discovered, cache_limit.clone(), false);
                 }
                 config = Some(discovered);
             }
@@ -392,6 +403,7 @@ fn spawn_guarded_resolution(
     let client = client.clone();
     let cmd_tx = cmd_tx.clone();
     let event_tx = event_tx.clone();
+    let cache_limit = permit.cache_limit(endpoint_generation);
     tokio::spawn(async move {
         let resolved = tokio::select! {
             biased;
@@ -401,6 +413,7 @@ fn spawn_guarded_resolution(
         };
         if let Some(config) = resolved {
             let _ = cmd_tx.send(SamplerCommand::GuardedReady {
+                cache_limit,
                 request_id,
                 request,
                 token_estimate,
@@ -518,8 +531,10 @@ fn maybe_spawn_rediscovery(
     spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone(), access);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_pending(
     config: &SamplerConfig,
+    cache_limit: &CacheLimit,
     client: &reqwest::Client,
     pending_requests: &mut VecDeque<(String, RequestPayload, RequestTokenEstimate)>,
     tokens: &mut HashMap<String, CancellationToken>,
@@ -530,6 +545,7 @@ fn flush_pending(
     while let Some((request_id, request, token_estimate)) = pending_requests.pop_front() {
         spawn_request(
             config,
+            cache_limit.clone(),
             client,
             request_id,
             request,
@@ -552,6 +568,7 @@ fn emit_cancelled(event_tx: &crate::delivery::SamplingSink, request_id: String) 
 #[allow(clippy::too_many_arguments)]
 fn spawn_request(
     config: &SamplerConfig,
+    cache_limit: CacheLimit,
     client: &reqwest::Client,
     request_id: String,
     request: RequestPayload,
@@ -593,7 +610,16 @@ fn spawn_request(
     let cmd_tx = cmd_tx.clone();
     let finished_id = request_id.clone();
     tokio::spawn(async move {
-        run_request(config, client, request_id, request, cancel, event_tx).await;
+        run_request(
+            config,
+            cache_limit,
+            client,
+            request_id,
+            request,
+            cancel,
+            event_tx,
+        )
+        .await;
         let _ = cmd_tx.send(SamplerCommand::RequestFinished {
             request_id: finished_id,
         });
@@ -746,6 +772,7 @@ pub(crate) fn encode_body(
     request: &RequestPayload,
     max_completion_tokens: u32,
     include_stream_options: bool,
+    allow_messages_cache: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 ) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), SamplingError> {
     protocol::enter_encode_budget(budget);
@@ -762,6 +789,7 @@ pub(crate) fn encode_body(
             &prepared,
             max_completion_tokens,
             include_stream_options,
+            allow_messages_cache,
         )
     })();
     let charges = protocol::take_encode_charges().unwrap_or_default();
@@ -782,6 +810,7 @@ pub(crate) async fn encode_body_off_runtime(
     request: RequestPayload,
     max_completion_tokens: u32,
     include_stream_options: bool,
+    allow_messages_cache: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 ) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), AttemptOutcome> {
     select_blocking(cancel, move || {
@@ -790,6 +819,7 @@ pub(crate) async fn encode_body_off_runtime(
             &request,
             max_completion_tokens,
             include_stream_options,
+            allow_messages_cache,
             budget,
         )
     })
@@ -820,6 +850,7 @@ pub(crate) fn encode_prepared_body(
     prepared: &ConversationRequest,
     max_completion_tokens: u32,
     include_stream_options: bool,
+    allow_messages_cache: bool,
 ) -> Result<serde_json::Value, SamplingError> {
     let body = match backend {
         ApiBackend::ChatCompletions => encode_chat_completions_with_options(
@@ -830,7 +861,11 @@ pub(crate) fn encode_prepared_body(
         ApiBackend::Responses => {
             encode_responses_with_options(prepared, Some(max_completion_tokens))
         }
-        ApiBackend::Messages => encode_messages_with_options(prepared, Some(max_completion_tokens)),
+        ApiBackend::Messages => encode_messages_with_cache_control(
+            prepared,
+            Some(max_completion_tokens),
+            allow_messages_cache,
+        ),
     }
     .map_err(|error| match error {
         budget_error @ protocol::ProviderStateError::BudgetExceeded { .. } => {
@@ -882,6 +917,7 @@ pub(crate) fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> O
 
 async fn run_request(
     config: SamplerConfig,
+    cache_limit: CacheLimit,
     client: reqwest::Client,
     request_id: String,
     mut request: RequestPayload,
@@ -929,11 +965,28 @@ async fn run_request(
     }
 
     let redactor = ErrorRedactor::from_config(&config);
+    let initial = cache_limit.format();
+    let mut format = RequestCacheFormat {
+        initial,
+        current: initial,
+    };
     for attempt in 0..=MAX_RETRIES {
         // No provider error or retry text crosses the event boundary raw.
-        let outcome = do_attempt(&config, &client, &request_id, &request, &cancel, &event_tx).await;
+        let outcome = do_attempt(
+            &config,
+            &client,
+            &request_id,
+            &request,
+            &cancel,
+            &event_tx,
+            &mut format,
+        )
+        .await;
         match outcome {
             AttemptOutcome::Success(response) => {
+                if format.current != format.initial {
+                    cache_limit.confirm(format.current);
+                }
                 terminal.complete(response);
                 return;
             }
@@ -975,6 +1028,13 @@ async fn run_request(
     }
 }
 
+// Keep the original block layout throughout the logical request. A later
+// request whose endpoint limit is already Disabled skips marker encoding.
+struct RequestCacheFormat {
+    initial: MessagesCacheFormat,
+    current: MessagesCacheFormat,
+}
+
 async fn do_attempt(
     config: &SamplerConfig,
     client: &reqwest::Client,
@@ -982,6 +1042,7 @@ async fn do_attempt(
     request: &RequestPayload,
     cancel: &CancellationToken,
     event_tx: &crate::delivery::SamplingSink,
+    format: &mut RequestCacheFormat,
 ) -> AttemptOutcome {
     let url = match endpoint_url(
         &config.base_url,
@@ -992,6 +1053,8 @@ async fn do_attempt(
         Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
     };
     let budget = event_tx.budget();
+    let allow_messages_cache =
+        config.prompt_cache.enabled && format.initial != MessagesCacheFormat::Disabled;
     let (body, _encode_charges) = if crate::image_prepare::request_has_images(request) {
         match encode_body_off_runtime(
             cancel,
@@ -999,6 +1062,7 @@ async fn do_attempt(
             request.clone(),
             config.max_completion_tokens,
             config.include_stream_options,
+            allow_messages_cache,
             budget,
         )
         .await
@@ -1012,116 +1076,27 @@ async fn do_attempt(
             request,
             config.max_completion_tokens,
             config.include_stream_options,
+            allow_messages_cache,
             budget,
         ) {
             Ok(body) => body,
             Err(error) => return AttemptOutcome::Fatal(error),
         }
     };
-    let builder = client.post(&url).json(&body);
-    let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
-        Ok(builder) => builder,
-        Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
+    let response = match send_encoded(
+        config,
+        client,
+        &url,
+        request.prompt_cache_session_id.as_deref(),
+        cancel,
+        &mut format.current,
+        body,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(outcome) => return outcome,
     };
-    let builder = match apply_headers(builder, &config.headers) {
-        Ok(builder) => builder,
-        Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
-    };
-
-    let mut http = match builder.build() {
-        Ok(http) => http,
-        Err(error) => {
-            return AttemptOutcome::Fatal(SamplingError::Config {
-                message: error.to_string(),
-            })
-        }
-    };
-    if config.prompt_cache.enabled {
-        if let (Some(name), Some(id)) = (
-            config.prompt_cache.session_header.as_deref(),
-            request
-                .prompt_cache_session_id
-                .as_deref()
-                .and_then(protocol::normalize_prompt_cache_key),
-        ) {
-            let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
-                return AttemptOutcome::Fatal(SamplingError::Config {
-                    message: "invalid prompt cache session header".into(),
-                });
-            };
-            http.headers_mut().entry(name).or_insert_with(|| {
-                reqwest::header::HeaderValue::from_str(&id)
-                    .expect("normalized printable ASCII session id")
-            });
-        }
-    }
-    let response = tokio::select! {
-        _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
-        res = client.execute(http) => match res {
-            Ok(r) => r,
-            Err(e) => {
-                let message = e.to_string();
-                return AttemptOutcome::Retry {
-                    reason: message.clone(),
-                    retry_after_ms: None,
-                    final_error: SamplingError::Transport { message },
-                };
-            }
-        },
-    };
-
-    let status = response.status().as_u16();
-    if status != 200 {
-        let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
-        let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
-        let should_retry = header_bool(response.headers(), "x-should-retry");
-        let body = tokio::select! {
-            _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
-            text = response.text() => text.unwrap_or_default(),
-        };
-        let normalized = normalize_provider_error(&body);
-        let error_code = normalized.code;
-        let hint_message = match normalized.message.as_deref() {
-            Some(message) if !message.is_empty() => format!("{message}\n{body}"),
-            _ => body.clone(),
-        };
-        let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
-        let class = classify_with_retry_hint(
-            status,
-            &hint_message,
-            error_code.as_deref(),
-            retry_after_ms_header.as_deref(),
-            retry_after.as_deref(),
-            should_retry,
-        );
-        // Classify the full raw body, then redact before the display cap at
-        // the request's event boundary. These values never leave the attempt.
-        let diagnostic =
-            diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
-        let error = || {
-            let error = to_error(class, status, &diagnostic, error_code.clone(), should_retry);
-            if context_overflow && !error.is_context_overflow_hint() {
-                SamplingError::ContextOverflow(Box::new(error))
-            } else {
-                error
-            }
-        };
-        return match class {
-            RetryClass::FatalAuth
-            | RetryClass::FatalHttp
-            | RetryClass::RetryDelayRejected { .. } => AttemptOutcome::Fatal(error()),
-            RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
-                reason: format!("http {status}"),
-                retry_after_ms: Some(retry_after_ms),
-                final_error: error(),
-            },
-            RetryClass::RetryTransient => AttemptOutcome::Retry {
-                reason: format!("http {status}"),
-                retry_after_ms: None,
-                final_error: error(),
-            },
-        };
-    }
 
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
@@ -1186,6 +1161,133 @@ async fn do_attempt(
             retry_after_ms: None,
             final_error: SamplingError::Transport { message },
         }
+    }
+}
+
+// A matching 400 retries the same encoded payload, changing only cache
+// metadata. The caller retains its encode reservations through the stream.
+async fn send_encoded(
+    config: &SamplerConfig,
+    client: &reqwest::Client,
+    url: &str,
+    session_id: Option<&str>,
+    cancel: &CancellationToken,
+    format: &mut MessagesCacheFormat,
+    mut body: serde_json::Value,
+) -> Result<reqwest::Response, AttemptOutcome> {
+    loop {
+        let sent = if config.api_backend == ApiBackend::Messages {
+            format.apply(&mut body)
+        } else {
+            MessagesCacheFormat::Disabled
+        };
+        let builder = client.post(url).json(&body);
+        let builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
+            Ok(builder) => builder,
+            Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
+        };
+        let builder = match apply_headers(builder, &config.headers) {
+            Ok(builder) => builder,
+            Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
+        };
+
+        let mut http = match builder.build() {
+            Ok(http) => http,
+            Err(error) => {
+                return Err(AttemptOutcome::Fatal(SamplingError::Config {
+                    message: error.to_string(),
+                }))
+            }
+        };
+        if config.prompt_cache.enabled {
+            if let (Some(name), Some(id)) = (
+                config.prompt_cache.session_header.as_deref(),
+                session_id.and_then(protocol::normalize_prompt_cache_key),
+            ) {
+                let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+                    return Err(AttemptOutcome::Fatal(SamplingError::Config {
+                        message: "invalid prompt cache session header".into(),
+                    }));
+                };
+                http.headers_mut().entry(name).or_insert_with(|| {
+                    reqwest::header::HeaderValue::from_str(&id)
+                        .expect("normalized printable ASCII session id")
+                });
+            }
+        }
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
+            res = client.execute(http) => match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let message = e.to_string();
+                    return Err(AttemptOutcome::Retry {
+                        reason: message.clone(),
+                        retry_after_ms: None,
+                        final_error: SamplingError::Transport { message },
+                    });
+                }
+            },
+        };
+
+        let status = response.status().as_u16();
+        if status == 200 {
+            return Ok(response);
+        }
+        let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
+        let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
+        let should_retry = header_bool(response.headers(), "x-should-retry");
+        let body = tokio::select! {
+            _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
+            text = response.text() => text.unwrap_or_default(),
+        };
+        if let Some(next) = next_cache_format(sent, status, &body) {
+            tracing::warn!(?sent, ?next, "provider rejected Messages cache controls");
+            *format = next;
+            continue;
+        }
+        let normalized = normalize_provider_error(&body);
+        let error_code = normalized.code;
+        let hint_message = match normalized.message.as_deref() {
+            Some(message) if !message.is_empty() => format!("{message}\n{body}"),
+            _ => body.clone(),
+        };
+        let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
+        let class = classify_with_retry_hint(
+            status,
+            &hint_message,
+            error_code.as_deref(),
+            retry_after_ms_header.as_deref(),
+            retry_after.as_deref(),
+            should_retry,
+        );
+        // Classify the full raw body, then redact before the display cap at
+        // the request's event boundary. These values never leave the attempt.
+        let diagnostic =
+            diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+        let error = || {
+            let error = to_error(class, status, &diagnostic, error_code.clone(), should_retry);
+            if context_overflow && !error.is_context_overflow_hint() {
+                SamplingError::ContextOverflow(Box::new(error))
+            } else {
+                error
+            }
+        };
+        return Err(match class {
+            RetryClass::FatalAuth
+            | RetryClass::FatalHttp
+            | RetryClass::RetryDelayRejected { .. } => AttemptOutcome::Fatal(error()),
+            RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
+                reason: format!("http {status}"),
+                retry_after_ms: Some(retry_after_ms),
+                final_error: error(),
+            },
+            RetryClass::RetryTransient => AttemptOutcome::Retry {
+                reason: format!("http {status}"),
+                retry_after_ms: None,
+                final_error: error(),
+            },
+        });
     }
 }
 

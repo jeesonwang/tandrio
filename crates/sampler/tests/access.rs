@@ -907,3 +907,122 @@ async fn fix2_cancelled_leader_preserves_next_turn_and_wakes_existing_waiter() {
         .unwrap();
     }
 }
+
+fn fallback_config(server: &MockServer) -> SamplerConfig {
+    let mut cfg = config(server);
+    cfg.api_backend = ApiBackend::Messages;
+    cfg.provider_scope.backend = ApiBackend::Messages;
+    cfg
+}
+
+async fn fallback_endpoint(reject_first: bool) -> MockServer {
+    let server = MockServer::start().await;
+    let reject = std::sync::atomic::AtomicBool::new(reject_first);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            if reject.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                ResponseTemplate::new(400).set_body_string("cache_control unsupported")
+            } else {
+                ResponseTemplate::new(200).set_body_string("event: message_stop\ndata: {}\n\n")
+            }
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn fallback_sent(server: &MockServer) -> Vec<bool> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| {
+            r.body_json::<serde_json::Value>()
+                .unwrap()
+                .pointer("/messages/0/content/0/cache_control")
+                .is_some()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_fallback_guarded_delayed_ready_keeps_submission_epoch() {
+    let server = fallback_endpoint(true).await;
+    let (url, entered, release, gate) = gated_models(serde_json::json!({"data":[]})).await;
+    let mut cfg = fallback_config(&server);
+    cfg.model_discovery = true;
+    cfg.models_url = Some(url);
+    cfg.context_window_overridden = false;
+    let handle = SamplerHandle::spawn_with_access(cfg.clone(), Source::new(cfg));
+    let permit = handle.begin_turn().unwrap();
+    let mut events = handle.subscribe();
+    handle
+        .submit_with_permit("waiting".into(), request(permit.scope().clone()), &permit)
+        .unwrap();
+    timeout(Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut endpoint = handle.current_endpoint();
+    endpoint.model_discovery = false;
+    handle
+        .update_endpoint_scoped(endpoint, permit.scope().clone())
+        .unwrap();
+    release.send(()).unwrap();
+    gate.await.unwrap();
+    terminal(&mut events).await;
+    completed(&handle, &permit, "after-update").await;
+    assert_eq!(fallback_sent(&server).await, [true, false, true]);
+}
+
+struct EndpointSource(Arc<Source>);
+impl SamplingAccess for EndpointSource {
+    fn owner(&self) -> SamplingOwner {
+        self.0.owner()
+    }
+    fn is_current(&self, permit: &SamplingPermit) -> bool {
+        self.0.is_current(permit)
+    }
+    fn begin_turn(&self, _: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+        let state = self.0.state.lock().unwrap();
+        let (generation, cfg) = state.as_ref().unwrap();
+        self.0
+            .authority
+            .issue_for_endpoint(*generation, cfg.clone())
+    }
+}
+
+#[tokio::test]
+async fn pc_fallback_guarded_auth_and_replay_scope() {
+    let first = fallback_endpoint(true).await;
+    let second = fallback_endpoint(true).await;
+    let cfg = fallback_config(&first);
+    let source = Source::new(cfg.clone());
+    let handle = SamplerHandle::spawn_with_access(cfg, Arc::new(EndpointSource(source.clone())));
+    let mut events = handle.subscribe();
+    for (i, (generation, server)) in [
+        (1, &first),
+        (1, &first),
+        (1, &second),
+        (1, &second),
+        (2, &second),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *source.state.lock().unwrap() = Some((generation, fallback_config(server)));
+        let permit = handle.begin_turn().unwrap();
+        handle
+            .submit_with_permit(
+                format!("guard-{i}"),
+                request(permit.replay_scope().clone()),
+                &permit,
+            )
+            .unwrap();
+        terminal(&mut events).await;
+    }
+    assert_eq!(fallback_sent(&first).await, [true, false, false]);
+    assert_eq!(fallback_sent(&second).await, [true, false, false, true]);
+}

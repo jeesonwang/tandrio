@@ -428,7 +428,7 @@ fn native_request_encoded_value_keeps_copy_guards_until_both_are_dropped() {
         };
         let original = budget.snapshot();
         let (body, charges) =
-            encode_body(backend, &request, 32, false, Some(budget.clone())).unwrap();
+            encode_body(backend, &request, 32, false, true, Some(budget.clone())).unwrap();
         assert!(!charges.is_empty());
         assert!(charges.iter().all(|charge| charge.belongs_to(&budget)));
         assert!(budget.snapshot().bytes > original.bytes);
@@ -475,7 +475,7 @@ fn native_request_encoding_budget_rejection_preserves_request_and_allows_retry()
             .unwrap();
         let full = budget.snapshot();
         assert!(matches!(
-            encode_body(backend, &request, 32, false, Some(budget.clone())),
+            encode_body(backend, &request, 32, false, true, Some(budget.clone())),
             Err(SamplingError::BudgetExceeded { .. })
         ));
         assert_eq!(budget.snapshot(), full);
@@ -485,7 +485,7 @@ fn native_request_encoding_budget_rejection_preserves_request_and_allows_retry()
         drop(pressure);
         assert_eq!(budget.snapshot(), original);
         let (body, charges) =
-            encode_body(backend, &request, 32, false, Some(budget.clone())).unwrap();
+            encode_body(backend, &request, 32, false, true, Some(budget.clone())).unwrap();
         assert!(!charges.is_empty());
         drop(body);
         drop(charges);
@@ -493,5 +493,89 @@ fn native_request_encoding_budget_rejection_preserves_request_and_allows_retry()
         drop(request);
         assert_eq!(budget.snapshot().bytes, 0);
         assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[test]
+fn pc_fallback_disabled_fits_budget_before_markers_are_charged() {
+    let backend = ApiBackend::Messages;
+    let request: RequestPayload = ConversationRequest::new(
+        ProviderScope::new(backend, "test", "ordinary-model"),
+        vec![ConversationItem::user("prefix")],
+        vec![],
+    )
+    .into();
+    let (plain, _) = encode_body(backend, &request, 32, false, false, None).unwrap();
+    let budget = ContentBudget::new(32, serde_json::to_vec(&plain).unwrap().len());
+    assert!(matches!(
+        encode_body(backend, &request, 32, false, true, Some(budget.clone())),
+        Err(SamplingError::BudgetExceeded { .. })
+    ));
+    let (body, _charges) = encode_body(backend, &request, 32, false, false, Some(budget)).unwrap();
+    assert_eq!(body, plain);
+}
+
+#[tokio::test]
+async fn pc_fallback_options_then_basic() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use MessagesCacheFormat::*;
+    let marker = serde_json::json!({"type":"ephemeral","ttl":"1h","scope":"org"});
+    let nested = serde_json::json!({"cache_control": marker});
+    let original = serde_json::json!({
+        "tools":[{"input_schema":{"properties": nested}, "cache_control":marker}],
+        "system":[{"type":"text","cache_control":marker}],
+        "messages":[{"content":[{"type":"tool_use","input": nested,"cache_control":marker}]}]
+    });
+    for (statuses, expected) in [
+        (vec![400, 200], vec![Full, Basic]),
+        (vec![400, 400, 200], vec![Full, Basic, Disabled]),
+        (vec![400, 400, 400], vec![Full, Basic, Disabled]),
+    ] {
+        let success = statuses.last() == Some(&200);
+        let server = MockServer::start().await;
+        let sequence = Mutex::new(VecDeque::from(statuses));
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let status = sequence.lock().unwrap().pop_front().expect("bounded sends");
+                ResponseTemplate::new(status).set_body_string("cache_control not_supported")
+            })
+            .mount(&server)
+            .await;
+        let mut config = configuration();
+        config.api_backend = ApiBackend::Messages;
+        config.auth_scheme = protocol::AuthScheme::None;
+        let mut format = Full;
+        let result = send_encoded(
+            &config,
+            &crate::client::sampling_client(),
+            &server.uri(),
+            None,
+            &CancellationToken::new(),
+            &mut format,
+            original.clone(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), success);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), expected.len());
+        for (request, actual) in requests.iter().zip(expected) {
+            let body: serde_json::Value = request.body_json().unwrap();
+            assert_eq!(body["tools"][0]["input_schema"]["properties"], nested);
+            assert_eq!(body["messages"][0]["content"][0]["input"], nested);
+            for path in [
+                "/tools/0/cache_control",
+                "/system/0/cache_control",
+                "/messages/0/content/0/cache_control",
+            ] {
+                match actual {
+                    Full => assert_eq!(body.pointer(path), Some(&marker)),
+                    Basic => assert_eq!(
+                        body.pointer(path),
+                        Some(&serde_json::json!({"type":"ephemeral"}))
+                    ),
+                    Disabled => assert!(body.pointer(path).is_none()),
+                }
+            }
+        }
     }
 }

@@ -161,6 +161,28 @@ pub(crate) struct PermitSnapshot {
     pub(crate) replay_scope: ProviderScope,
     windows: Option<Arc<WindowResolution>>,
 }
+impl PermitSnapshot {
+    /// Called in actor submission order, before asynchronous resolution starts.
+    pub(crate) fn cache_limit(
+        &self,
+        endpoint_generation: u64,
+    ) -> crate::messages_cache::CacheLimit {
+        let state = self
+            .windows
+            .as_ref()
+            .expect("a handle-bound permit carries resolution state");
+        let mut slot = state.cache_limit.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((epoch, limit)) = slot.as_ref() {
+            if *epoch == endpoint_generation {
+                return limit.clone();
+            }
+        }
+        let limit = crate::messages_cache::CacheLimit::default();
+        *slot = Some((endpoint_generation, limit.clone()));
+        limit
+    }
+}
+
 pub(crate) struct GuardedAccess {
     pub(crate) source: Arc<dyn SamplingAccess>,
     pub(crate) identity: Arc<()>,
@@ -170,11 +192,13 @@ pub(crate) struct GuardedAccess {
     pub(crate) stop: CancellationToken,
 }
 struct ResolutionSlot {
+    replay_scope: ProviderScope,
     auth_generation: u64,
     scope: ProviderScope,
     state: Arc<WindowResolution>,
 }
 struct WindowResolution {
+    cache_limit: std::sync::Mutex<Option<(u64, crate::messages_cache::CacheLimit)>>,
     started: AtomicBool,
     ready: tokio::sync::watch::Sender<Option<ResolvedWindows>>,
 }
@@ -198,6 +222,7 @@ impl ResolvedWindows {
 impl WindowResolution {
     fn new() -> Self {
         Self {
+            cache_limit: Default::default(),
             started: AtomicBool::new(false),
             ready: tokio::sync::watch::channel(None).0,
         }
@@ -266,9 +291,12 @@ impl GuardedAccess {
         }
         let mut slot = self.resolution.lock().unwrap_or_else(|p| p.into_inner());
         if !slot.as_ref().is_some_and(|slot| {
-            slot.auth_generation == permit.auth_generation() && &slot.scope == scope
+            slot.auth_generation == permit.auth_generation()
+                && &slot.scope == scope
+                && slot.replay_scope == *permit.replay_scope()
         }) {
             *slot = Some(ResolutionSlot {
+                replay_scope: permit.replay_scope().clone(),
                 auth_generation: permit.auth_generation(),
                 scope: scope.clone(),
                 state: Arc::new(WindowResolution::new()),

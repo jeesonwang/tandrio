@@ -333,6 +333,7 @@ async fn run_single_attempt(
                 request.clone(),
                 output_tokens,
                 config.include_stream_options,
+                true,
                 budget.clone(),
             ) => res,
         };
@@ -343,6 +344,7 @@ async fn run_single_attempt(
             request,
             output_tokens,
             config.include_stream_options,
+            true,
             budget.clone(),
         )
         .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?

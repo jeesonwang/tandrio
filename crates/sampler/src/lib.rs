@@ -7,6 +7,7 @@ mod delivery;
 mod events;
 mod handle;
 mod image_prepare;
+mod messages_cache;
 mod models;
 mod one_shot;
 mod provider_error;
