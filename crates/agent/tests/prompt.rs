@@ -1139,3 +1139,630 @@ fn structured_output_prompt_and_fork_boundary_restrictions_render() {
         "{restricted_boundary}"
     );
 }
+
+#[test]
+fn prompt_v1_render_matrix() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    struct TandrioHomeGuard {
+        previous: Option<OsString>,
+    }
+
+    impl TandrioHomeGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("TANDRIO_HOME");
+            std::env::set_var("TANDRIO_HOME", path);
+            Self { previous }
+        }
+    }
+
+    impl Drop for TandrioHomeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var("TANDRIO_HOME", val),
+                None => std::env::remove_var("TANDRIO_HOME"),
+            }
+        }
+    }
+
+    struct EnvVars<'a> {
+        cwd: &'a str,
+        os: &'a str,
+        shell: &'a str,
+        local_date: &'a str,
+    }
+
+    fn expand_expected(template: &str, vars: &EnvVars<'_>) -> String {
+        template
+            .replace("{{CWD}}", vars.cwd)
+            .replace("{{OS}}", vars.os)
+            .replace("{{SHELL}}", vars.shell)
+            .replace("{{LOCAL_DATE}}", vars.local_date)
+    }
+
+    fn build_with_stable_date(build_fn: impl Fn() -> agent::Agent) -> (agent::Agent, String) {
+        loop {
+            let before = chrono::Local::now().date_naive();
+            let built = build_fn();
+            let after = chrono::Local::now().date_naive();
+            if before == after {
+                return (built, before.format("%Y-%m-%d").to_string());
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+
+    let isolated_tandrio_home = base.join("isolated_tandrio_home");
+    fs::create_dir_all(&isolated_tandrio_home).unwrap();
+    let _tandrio_home_guard = TandrioHomeGuard::set(&isolated_tandrio_home);
+
+    let isolated_home = base.join("isolated_home");
+    let isolated_user_dir = isolated_home.join(".tandrio");
+    fs::create_dir_all(&isolated_user_dir).unwrap();
+    write(&isolated_user_dir.join("AGENTS.md"), "Home user rule.\n");
+
+    let home_repo = isolated_home.join("repo");
+    let home_repo_pkg = home_repo.join("pkg");
+    fs::create_dir_all(home_repo.join(".git")).unwrap();
+    fs::create_dir_all(&home_repo_pkg).unwrap();
+    write(
+        &home_repo.join(".git").join("HEAD"),
+        "ref: refs/heads/feat/v1-matrix\n",
+    );
+    write(&home_repo.join("AGENTS.md"), "Repo root rule.\n");
+    write(&home_repo_pkg.join("AGENTS.md"), "Pkg leaf rule.\n");
+
+    let direct_repo = base.join("direct_repo");
+    let direct_repo_pkg = direct_repo.join("pkg");
+    fs::create_dir_all(direct_repo.join(".git")).unwrap();
+    fs::create_dir_all(&direct_repo_pkg).unwrap();
+    write(
+        &direct_repo.join(".git").join("HEAD"),
+        "ref: refs/heads/feat/v1-matrix\n",
+    );
+    write(&direct_repo_pkg.join("AGENTS.md"), "Pkg direct rule.\n");
+
+    let empty_home = base.join("empty_home");
+    let empty_user_dir = base.join("empty_user_dir");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&empty_user_dir).unwrap();
+
+    let git_empty = base.join("git_empty");
+    fs::create_dir_all(git_empty.join(".git")).unwrap();
+    write(
+        &git_empty.join(".git").join("HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    );
+
+    let non_git = base.join("non_git");
+    fs::create_dir_all(&non_git).unwrap();
+
+    let fixed_date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let catalog = agent::RoleCatalog::builtin();
+    let reviewer_schema = catalog
+        .get("reviewer")
+        .unwrap()
+        .output
+        .clone()
+        .expect("reviewer output schema");
+    let primary_roles: Vec<agent::AgentRole> = catalog.roles().into_iter().cloned().collect();
+    let models = vec![agent::ModelOptionInfo {
+        token: "v1-model".to_string(),
+        reasoning_efforts: vec![protocol::ThinkingLevel::Low, protocol::ThinkingLevel::High],
+    }];
+
+    let bash_shell = tools::BackendShell::Bash {
+        program: "/bin/bash".to_string(),
+    };
+    let sh_shell = tools::BackendShell::PosixSh {
+        program: "/bin/sh".to_string(),
+    };
+    let unknown_shell = tools::BackendShell::Unknown;
+    let native_shell = tools::resolve_posix_shell().binary_path();
+    let os_name = std::env::consts::OS;
+
+    struct MatrixCase {
+        name: &'static str,
+        system: String,
+        env: String,
+        cwd_display: String,
+        local_date: String,
+    }
+
+    let mut cases: Vec<MatrixCase> = Vec::new();
+
+    // 01: direct 9-tool fallback, Interactive, local Git, local AGENTS.md
+    {
+        let def = AgentDefinition::builtin();
+        let system = render_system_prompt(&direct_repo_pkg, &def, fixed_date);
+        let env =
+            agent::render_environment_context_with_shell(&direct_repo_pkg, fixed_date, &bash_shell);
+        cases.push(MatrixCase {
+            name: "01_direct_nine_tool_primary_interactive_git",
+            system,
+            env,
+            cwd_display: direct_repo_pkg.display().to_string(),
+            local_date: "2026-08-18".to_string(),
+        });
+    }
+
+    // 02: direct 9-tool fallback, Headless, non-Git, agents_md = false
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Headless;
+        def.agents_md = false;
+        let system = render_system_prompt(&non_git, &def, fixed_date);
+        let env = agent::render_environment_context_with_shell(&non_git, fixed_date, &sh_shell);
+        cases.push(MatrixCase {
+            name: "02_direct_nine_tool_primary_headless_non_git_no_agents",
+            system,
+            env,
+            cwd_display: non_git.display().to_string(),
+            local_date: "2026-08-18".to_string(),
+        });
+    }
+
+    // 03: direct 9-tool fallback, ACP, remote logical cwd, empty AGENTS.md, non-Git
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Acp;
+        let remote_cwd = Path::new("/remote/proj");
+        let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+            remote_cwd,
+            &def,
+            fixed_date,
+            None,
+            Some(""),
+            false,
+        );
+        let env = agent::render_remote_environment_context_with_shell(
+            remote_cwd,
+            fixed_date,
+            &unknown_shell,
+        );
+        cases.push(MatrixCase {
+            name: "03_direct_nine_tool_primary_acp_remote_empty_agents",
+            system,
+            env,
+            cwd_display: "/remote/proj".to_string(),
+            local_date: "2026-08-18".to_string(),
+        });
+    }
+
+    // 04: direct capabilities with deferred spawn_agent, bridge, roles & models
+    {
+        let def = AgentDefinition::builtin();
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: BTreeSet::from([
+                "read_file".to_string(),
+                "bash".to_string(),
+                "tool_search".to_string(),
+                "tool_call".to_string(),
+                "spawn_agent".to_string(),
+                "send_agent_message".to_string(),
+                "wait_agent".to_string(),
+            ]),
+            deferred_tools: BTreeSet::from(["spawn_agent".to_string()]),
+            can_background_bash: true,
+            max_resident_subagents: 4,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: primary_roles.clone(),
+            available_models: models.clone(),
+            ..Default::default()
+        };
+        let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+            &direct_repo_pkg,
+            &def,
+            fixed_date,
+            Some(&caps),
+            Some("<project_instructions path=\"AGENTS.md\">\nDirect caps rule.\n</project_instructions>"),
+            true,
+        );
+        let env =
+            agent::render_environment_context_with_shell(&direct_repo_pkg, fixed_date, &bash_shell);
+        cases.push(MatrixCase {
+            name: "04_direct_caps_primary_deferred_and_roles",
+            system,
+            env,
+            cwd_display: direct_repo_pkg.display().to_string(),
+            local_date: "2026-08-18".to_string(),
+        });
+    }
+
+    // 05: builder primary Interactive, explicit bridge + caps, Git + user/root/leaf AGENTS.md
+    {
+        let bridge = Arc::new(ToolBridge::mvp());
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: bridge.callable_tool_names(),
+            deferred_tools: bridge.hidden_deferred_names(),
+            can_background_bash: true,
+            max_resident_subagents: 4,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: primary_roles.clone(),
+            available_models: models.clone(),
+            ..Default::default()
+        };
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(home_repo_pkg.clone(), AgentDefinition::builtin())
+                .with_session_home(Some(isolated_home.clone()))
+                .with_user_dir(Some(isolated_user_dir.clone()))
+                .tools(Arc::clone(&bridge))
+                .with_capabilities(caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "05_builder_primary_interactive_explicit_bridge_git_with_agents",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: home_repo_pkg.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 06: builder primary 9-tool fallback (no .tools, no .with_capabilities), detached HEAD, empty AGENTS.md
+    {
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(git_empty.clone(), AgentDefinition::builtin())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "06_builder_primary_default_nine_tool_fallback_git",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: git_empty.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 07: builder primary Headless, explicit bridge WITHOUT capabilities
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Headless;
+        let bridge = Arc::new(
+            ToolBridge::mvp()
+                .with_can_background_bash(false)
+                .with_tools_config(
+                    tools::ToolsConfig::default()
+                        .with_mode(tools::ToolsLoadMode::Catalog)
+                        .with_eager(["read_file"]),
+                ),
+        );
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(non_git.clone(), def.clone())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .tools(Arc::clone(&bridge))
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "07_builder_primary_headless_explicit_bridge_only_no_caps",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: non_git.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 08: builder primary ACP, capabilities ONLY (default MVP bridge intersection), agents_md = false
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Acp;
+        def.agents_md = false;
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: BTreeSet::from([
+                "read_file".to_string(),
+                "write_file".to_string(),
+                "bash".to_string(),
+                "spawn_agent".to_string(),
+            ]),
+            deferred_tools: BTreeSet::new(),
+            can_background_bash: false,
+            max_resident_subagents: 2,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: primary_roles.clone(),
+            available_models: models.clone(),
+            ..Default::default()
+        };
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(git_empty.clone(), def.clone())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .with_capabilities(caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "08_builder_primary_acp_caps_only_default_bridge_intersection",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: git_empty.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 09: builder primary Interactive, explicit deferred bridge + caps
+    {
+        let bridge = Arc::new(
+            ToolBridge::mvp().with_tools_config(
+                tools::ToolsConfig::default()
+                    .with_mode(tools::ToolsLoadMode::Catalog)
+                    .with_eager(["read_file"]),
+            ),
+        );
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: bridge.callable_tool_names(),
+            deferred_tools: bridge.hidden_deferred_names(),
+            can_background_bash: true,
+            max_resident_subagents: 2,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: primary_roles.clone(),
+            available_models: Vec::new(),
+            ..Default::default()
+        };
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(git_empty.clone(), AgentDefinition::builtin())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .tools(Arc::clone(&bridge))
+                .with_capabilities(caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "09_builder_primary_deferred_tools_hidden_and_bridge",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: git_empty.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 10: builder remote primary ACP, explicit git root override, agents_md = false
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Acp;
+        def.agents_md = false;
+        let bridge = Arc::new(ToolBridge::mvp());
+        let caps = agent::AgentCapabilities {
+            self_path: "/root".to_string(),
+            role_name: "default".to_string(),
+            role_instructions: String::new(),
+            registered_tools: bridge.callable_tool_names(),
+            deferred_tools: bridge.hidden_deferred_names(),
+            can_background_bash: true,
+            max_resident_subagents: 0,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: Vec::new(),
+            available_models: Vec::new(),
+            ..Default::default()
+        };
+        let remote_cwd = PathBuf::from("/remote/workspace/app");
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(remote_cwd.clone(), def.clone())
+                .with_remote_workspace()
+                .with_workspace_git_root(Some(PathBuf::from("/remote/workspace")))
+                .tools(Arc::clone(&bridge))
+                .with_capabilities(caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "10_builder_remote_primary_acp_git_override_no_agents",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: "/remote/workspace/app".to_string(),
+            local_date,
+        });
+    }
+
+    // 11: builder remote primary Interactive, non-Git, empty AGENTS.md
+    {
+        let remote_cwd = PathBuf::from("/remote/non_git");
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(remote_cwd.clone(), AgentDefinition::builtin())
+                .with_remote_workspace()
+                .with_workspace_git_root(None)
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "11_builder_remote_primary_interactive_non_git_empty_agents",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: "/remote/non_git".to_string(),
+            local_date,
+        });
+    }
+
+    let subagent_bridge = Arc::new(ToolBridge::mvp().with_can_background_bash(false));
+    let base_subagent_caps = agent::AgentCapabilities {
+        self_path: "/root/worker".to_string(),
+        role_name: "custom_sub".to_string(),
+        role_instructions: "Follow strict audit checklist.".to_string(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "grep".to_string(),
+            "bash".to_string(),
+        ]),
+        deferred_tools: BTreeSet::new(),
+        can_background_bash: false,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+        ..Default::default()
+    };
+
+    // 12: subagent Extend, Interactive, role_instructions, empty AGENTS.md
+    {
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(non_git.clone(), AgentDefinition::builtin())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .tools(Arc::clone(&subagent_bridge))
+                .with_capabilities(base_subagent_caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "12_builder_subagent_extend_interactive_with_role_instructions",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: non_git.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 13: subagent Extend ignores custom_system_prompt
+    {
+        let mut def = AgentDefinition::builtin();
+        def.prompt_mode = agent::PromptMode::Extend;
+        def.custom_system_prompt = Some("Ignored custom prompt in extend mode.".to_string());
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(non_git.clone(), def.clone())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .tools(Arc::clone(&subagent_bridge))
+                .with_capabilities(base_subagent_caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "13_builder_subagent_extend_ignores_custom_prompt",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: non_git.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 14: subagent Extend, Headless, delegating with output schema, agents_md = false
+    {
+        let mut def = AgentDefinition::builtin();
+        def.interaction_mode = agent::InteractionMode::Headless;
+        def.agents_md = false;
+        let caps = agent::AgentCapabilities {
+            self_path: "/root/lead".to_string(),
+            role_name: "lead".to_string(),
+            role_instructions: "Lead subagents.".to_string(),
+            role_output: Some(reviewer_schema),
+            registered_tools: BTreeSet::from([
+                "read_file".to_string(),
+                "bash".to_string(),
+                "spawn_agent".to_string(),
+                "send_agent_message".to_string(),
+                "wait_agent".to_string(),
+            ]),
+            deferred_tools: BTreeSet::new(),
+            can_background_bash: false,
+            max_resident_subagents: 3,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: primary_roles,
+            available_models: models,
+        };
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(non_git.clone(), def.clone())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .with_capabilities(caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name: "14_builder_subagent_extend_headless_delegating",
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: non_git.display().to_string(),
+            local_date,
+        });
+    }
+
+    // 15..19: subagent Full body variants with non-empty role_instructions
+    for (name, custom_prompt) in [
+        ("15_builder_subagent_full_missing_custom_prompt", None),
+        (
+            "16_builder_subagent_full_empty_custom_prompt",
+            Some(String::new()),
+        ),
+        (
+            "17_builder_subagent_full_whitespace_custom_prompt",
+            Some("   \n\t  ".to_string()),
+        ),
+        (
+            "18_builder_subagent_full_matching_role_instructions",
+            Some("  Follow strict audit checklist.\n".to_string()),
+        ),
+        (
+            "19_builder_subagent_full_different_role_instructions",
+            Some("  Custom full subagent prompt.\n".to_string()),
+        ),
+    ] {
+        let mut def = AgentDefinition::builtin();
+        def.prompt_mode = agent::PromptMode::Full;
+        def.custom_system_prompt = custom_prompt;
+        let (built, local_date) = build_with_stable_date(|| {
+            AgentBuilder::new(non_git.clone(), def.clone())
+                .with_session_home(Some(empty_home.clone()))
+                .with_user_dir(Some(empty_user_dir.clone()))
+                .tools(Arc::clone(&subagent_bridge))
+                .with_capabilities(base_subagent_caps.clone())
+                .build()
+        });
+        cases.push(MatrixCase {
+            name,
+            system: built.system_prompt,
+            env: built.environment_context,
+            cwd_display: non_git.display().to_string(),
+            local_date,
+        });
+    }
+
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("prompt_v1");
+
+    for case in &cases {
+        let expected_system =
+            fs::read_to_string(fixture_dir.join(format!("{}.system.txt", case.name)))
+                .unwrap_or_else(|err| panic!("missing system fixture for {}: {err}", case.name));
+        let raw_env = fs::read_to_string(fixture_dir.join(format!("{}.env.txt", case.name)))
+            .unwrap_or_else(|err| panic!("missing env fixture for {}: {err}", case.name));
+        let expected_env = expand_expected(
+            &raw_env,
+            &EnvVars {
+                cwd: &case.cwd_display,
+                os: os_name,
+                shell: native_shell,
+                local_date: &case.local_date,
+            },
+        );
+        assert_eq!(
+            case.system.as_bytes(),
+            expected_system.as_bytes(),
+            "system prompt mismatch for {}\nactual:\n{}\nexpected:\n{}",
+            case.name,
+            case.system,
+            expected_system
+        );
+        assert_eq!(
+            case.env.as_bytes(),
+            expected_env.as_bytes(),
+            "environment_context mismatch for {}\nactual:\n{}\nexpected:\n{}",
+            case.name,
+            case.env,
+            expected_env
+        );
+    }
+}

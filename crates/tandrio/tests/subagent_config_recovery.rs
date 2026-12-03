@@ -1705,3 +1705,1018 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
     assert_eq!(resolved_same.route.route_name, "a");
     assert_eq!(resolved_same.route.model_id, "a-fast");
 }
+
+mod prompt_v1_probe_support {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use shell::SubagentBoot;
+
+    const PROBE_CONFIG_TOML: &str = r#"providers = [
+  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+]
+
+[subagents]
+max_resident = 16
+
+[subagents.roles.probe_extend_none]
+description = "Probe extend none role"
+instructions = "Role instructions for probe_extend_none."
+allowed_tools = ["read_file", "grep"]
+can_delegate = false
+can_background_bash = false
+prompt_mode = "extend"
+fork_turns = "none"
+
+[subagents.roles.probe_full_none]
+description = "Probe full none role"
+instructions = "Role instructions for probe_full_none."
+allowed_tools = ["read_file", "grep", "bash"]
+can_delegate = false
+can_background_bash = false
+prompt_mode = "full"
+fork_turns = "none"
+
+[subagents.roles.probe_full_all]
+description = "Probe full all role"
+instructions = "Role instructions for probe_full_all."
+allowed_tools = ["read_file", "grep"]
+can_delegate = false
+can_background_bash = false
+prompt_mode = "full"
+fork_turns = "all"
+"#;
+
+    const ROLE_INSTRUCTIONS_FULL_NONE: &str = "Role instructions for probe_full_none.";
+
+    #[derive(Serialize, Deserialize)]
+    struct ProbeState {
+        root_session_path: PathBuf,
+        root_session_id: String,
+        nodes: BTreeMap<String, String>,
+    }
+
+    enum HistPromptBody {
+        Missing,
+        Null,
+        Text(&'static str),
+    }
+
+    fn probe_dirs(
+        raw_dir: &Path,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        std::fs::create_dir_all(raw_dir).unwrap();
+        let base = raw_dir
+            .canonicalize()
+            .unwrap_or_else(|_| raw_dir.to_path_buf());
+        let ws = base.join("workspace");
+        let isolated_home = base.join("home");
+        let isolated_user_dir = isolated_home.join(".tandrio");
+        let isolated_config_dir = isolated_home.join(".config").join("tandrio");
+        let sessions_dir = base.join("sessions");
+        let config_path = base.join("config.toml");
+        let state_path = base.join("probe-state.json");
+        (
+            ws,
+            isolated_home,
+            isolated_user_dir,
+            isolated_config_dir,
+            sessions_dir,
+            config_path,
+            state_path,
+        )
+    }
+
+    fn build_probe_wiring(
+        config_path: &Path,
+        ws: &Path,
+        sessions_dir: &Path,
+        isolated_user_dir: &Path,
+        isolated_home: &Path,
+        isolated_config_dir: &Path,
+    ) -> (SessionWiring, sampler::SamplerConfig) {
+        let wiring = load_wiring(config_path, ws)
+            .with_storage(chat::SessionStorageLayout {
+                root: sessions_dir.to_path_buf(),
+            })
+            .with_skill_roots(
+                Some(isolated_user_dir.to_path_buf()),
+                Some(isolated_home.to_path_buf()),
+                Some(isolated_config_dir.to_path_buf()),
+            );
+        let sampler_cfg =
+            shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 85).unwrap();
+        (wiring, sampler_cfg)
+    }
+
+    fn extract_surface(req: &protocol::ConversationRequest) -> (String, String, Vec<String>) {
+        let systems: Vec<String> = req
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::System(s) => Some(s.content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            systems.len(),
+            1,
+            "expected exactly 1 system message: {systems:?}"
+        );
+
+        let envs: Vec<String> = req
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) if item.is_environment_context() => {
+                    Some(u.content.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            envs.len(),
+            1,
+            "expected exactly 1 environment_context: {envs:?}"
+        );
+
+        let tools: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+        (
+            systems.into_iter().next().unwrap(),
+            envs.into_iter().next().unwrap(),
+            tools,
+        )
+    }
+
+    fn expand_expected_env(
+        raw_env: &str,
+        cwd_display: &str,
+        os_name: &str,
+        native_shell: &str,
+        local_date: &str,
+    ) -> String {
+        raw_env
+            .replace("{{CWD}}", cwd_display)
+            .replace("{{OS}}", os_name)
+            .replace("{{SHELL}}", native_shell)
+            .replace("{{LOCAL_DATE}}", local_date)
+    }
+
+    fn verify_v1_definition_fields(raw_json: &serde_json::Value, case_label: &str) {
+        let def = raw_json
+            .get("creation_config")
+            .and_then(|c| c.get("definition"))
+            .and_then(|d| d.as_object())
+            .unwrap_or_else(|| panic!("{case_label}: missing creation_config.definition object"));
+        let allowed_keys = [
+            "name",
+            "description",
+            "prompt_mode",
+            "custom_system_prompt",
+            "permission_mode",
+            "tools",
+            "agents_md",
+            "model",
+        ];
+        for key in def.keys() {
+            assert!(
+                allowed_keys.contains(&key.as_str()),
+                "{case_label}: unexpected definition key '{key}' in {def:?}"
+            );
+        }
+        for req_key in [
+            "name",
+            "description",
+            "prompt_mode",
+            "permission_mode",
+            "tools",
+            "agents_md",
+            "model",
+        ] {
+            assert!(
+                def.contains_key(req_key),
+                "{case_label}: missing required v1 key '{req_key}' in {def:?}"
+            );
+        }
+    }
+
+    pub async fn run_seed(raw_dir: &Path) {
+        let (
+            ws,
+            isolated_home,
+            isolated_user_dir,
+            isolated_config_dir,
+            sessions_dir,
+            config_path,
+            state_path,
+        ) = probe_dirs(raw_dir);
+
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/probe-v1\n").unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "Probe workspace rule.\n").unwrap();
+        std::fs::create_dir_all(&isolated_user_dir).unwrap();
+        std::fs::create_dir_all(&isolated_config_dir).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(&config_path, PROBE_CONFIG_TOML).unwrap();
+
+        let (wiring, sampler_cfg) = build_probe_wiring(
+            &config_path,
+            &ws,
+            &sessions_dir,
+            &isolated_user_dir,
+            &isolated_home,
+            &isolated_config_dir,
+        );
+
+        let (root_sampler, _root_probe) = scripted_handle(vec![
+            completed_tool_response(
+                "sp-1",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "live_none_extend",
+                    "agent_type": "probe_extend_none",
+                    "message": "seed live_none_extend"
+                }),
+            ),
+            completed_tool_response("w-1", "wait_agent", serde_json::json!({})),
+            completed_tool_response(
+                "sp-2",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "live_none_full",
+                    "agent_type": "probe_full_none",
+                    "message": "seed live_none_full"
+                }),
+            ),
+            completed_tool_response("w-2", "wait_agent", serde_json::json!({})),
+            completed_tool_response(
+                "sp-3",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "live_all_full",
+                    "agent_type": "probe_full_all",
+                    "message": "seed live_all_full"
+                }),
+            ),
+            completed_tool_response("w-3", "wait_agent", serde_json::json!({})),
+            completed_text_response("seed root done"),
+        ]);
+
+        let child_batches = Arc::new(Mutex::new(VecDeque::from([
+            vec![completed_text_response("seed live_none_extend ok")],
+            vec![completed_text_response("seed live_none_full ok")],
+            vec![completed_text_response("seed live_all_full ok")],
+        ])));
+        let wiring = wiring
+            .with_sampler_override(root_sampler)
+            .with_child_sampler_factory(move |_| {
+                let batch = child_batches.lock().unwrap().pop_front().unwrap();
+                scripted_handle(batch).0
+            });
+
+        let handle = timeout(
+            Duration::from_secs(10),
+            AgentHost::new_session(
+                ws.clone(),
+                AgentDefinition::builtin(),
+                sampler_cfg,
+                Arc::new(AtomicPermission::deny_by_default()),
+                None,
+                wiring,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let root_session_path = handle.session_path();
+        let root_session_id = root_session_path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let turn = handle.submit_prompt("seed root prompt".into()).unwrap();
+        let outcome = timeout(Duration::from_secs(10), turn.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, shell::TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snaps = handle.agent_snapshots().await.unwrap();
+                let children: Vec<_> = snaps
+                    .iter()
+                    .filter(|s| s.canonical_path != "/root")
+                    .collect();
+                if children.len() == 3
+                    && children.iter().all(|s| s.status == AgentStatus::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("3 seeded children should complete");
+
+        let mut nodes = BTreeMap::new();
+        for snap in handle.agent_snapshots().await.unwrap() {
+            if snap.canonical_path != "/root" {
+                nodes.insert(snap.canonical_path.clone(), snap.session_id.clone());
+            }
+        }
+        assert_eq!(nodes.len(), 3);
+
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+
+        // Seed 6 historical hist_full_* nodes directly via SubagentStore (do NOT call SubagentBoot::load in seed).
+        let store = SubagentStore::open(&root_session_path).unwrap();
+        let tmpl_sid = nodes.get("/root/live_none_full").unwrap().clone();
+        let tmpl_rec = store.read_record(&tmpl_sid).unwrap();
+
+        let hist_cases = [
+            (
+                "hist_full_missing",
+                "11111111-1111-4111-8111-111111111101",
+                HistPromptBody::Missing,
+            ),
+            (
+                "hist_full_null",
+                "11111111-1111-4111-8111-111111111102",
+                HistPromptBody::Null,
+            ),
+            (
+                "hist_full_empty",
+                "11111111-1111-4111-8111-111111111103",
+                HistPromptBody::Text(""),
+            ),
+            (
+                "hist_full_ws",
+                "11111111-1111-4111-8111-111111111104",
+                HistPromptBody::Text("   \n\t  "),
+            ),
+            (
+                "hist_full_same",
+                "11111111-1111-4111-8111-111111111105",
+                HistPromptBody::Text(ROLE_INSTRUCTIONS_FULL_NONE),
+            ),
+            (
+                "hist_full_diff",
+                "11111111-1111-4111-8111-111111111106",
+                HistPromptBody::Text("Historical distinct custom system prompt."),
+            ),
+        ];
+
+        for (name, sid, body) in hist_cases {
+            let child_path = store.directory().join(format!("{sid}.jsonl"));
+            std::fs::write(&child_path, "").unwrap();
+
+            let mut cfg = tmpl_rec.creation_config.clone();
+            cfg.role_name = "probe_full_none".into();
+            cfg.role_instructions = ROLE_INSTRUCTIONS_FULL_NONE.into();
+            cfg.fork_turns = ForkTurns::None;
+            cfg.fork_surface_path = None;
+            cfg.definition.name = "legacy-hist-name".into();
+            cfg.definition.description = "Legacy historical description".into();
+            cfg.definition.prompt_mode = "full".into();
+            cfg.definition.permission_mode = "bypass_permissions".into();
+            cfg.definition.tools = vec!["read_file".into()];
+            cfg.definition.agents_md = true;
+            cfg.definition.model = Some("legacy-hist-model".into());
+            cfg.definition.custom_system_prompt = match &body {
+                HistPromptBody::Missing | HistPromptBody::Null => None,
+                HistPromptBody::Text(s) => Some((*s).to_string()),
+            };
+
+            let canonical_path = format!("/root/{name}");
+            let record = AgentRecord {
+                history_only: false,
+                version: AGENT_RECORD_VERSION,
+                root_session_id: root_session_id.clone(),
+                session_id: sid.into(),
+                parent_session_id: root_session_id.clone(),
+                canonical_path: canonical_path.clone(),
+                task_name: name.into(),
+                role_name: "probe_full_none".into(),
+                fork_turns: ForkTurns::None,
+                last_turn_id: None,
+                turn_effects: Vec::new(),
+                status: AgentStatus::Completed,
+                resumable: true,
+                reload_failure: None,
+                creation_config: cfg,
+                snapshot: AgentSnapshot {
+                    root_session_id: root_session_id.clone(),
+                    session_id: sid.into(),
+                    parent_session_id: root_session_id.clone(),
+                    canonical_path: canonical_path.clone(),
+                    task_name: name.into(),
+                    role_name: "probe_full_none".into(),
+                    status: AgentStatus::Completed,
+                    resident: false,
+                    resumable: true,
+                    last_turn_id: None,
+                    message: None,
+                    result_truncated: false,
+                    session_path: Some(child_path.display().to_string()),
+                    reload_failure: None,
+                    task_line: None,
+                    activity_name: None,
+                    activity_summary: None,
+                    segment_started_at: None,
+                },
+                created_at: "2026-10-08T00:00:00Z".into(),
+                updated_at: "2026-10-08T00:00:00Z".into(),
+                last_used_seq: 0,
+                persist_seq: 0,
+                uninitialized_tombstone: false,
+                undelivered_result_reason: None,
+            };
+
+            let meta_path = store.directory().join(format!("{sid}.meta.json"));
+            match body {
+                HistPromptBody::Null => {
+                    let mut val = serde_json::to_value(&record).unwrap();
+                    val.get_mut("creation_config")
+                        .unwrap()
+                        .get_mut("definition")
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("custom_system_prompt".into(), serde_json::Value::Null);
+                    std::fs::write(&meta_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+                }
+                _ => {
+                    store.write_record(&record).unwrap();
+                }
+            }
+            nodes.insert(canonical_path, sid.into());
+        }
+
+        let state = ProbeState {
+            root_session_path,
+            root_session_id,
+            nodes,
+        };
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    }
+
+    pub async fn run_resume_update(raw_dir: &Path) {
+        let (
+            ws,
+            isolated_home,
+            isolated_user_dir,
+            isolated_config_dir,
+            sessions_dir,
+            config_path,
+            state_path,
+        ) = probe_dirs(raw_dir);
+
+        let mut state: ProbeState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let (wiring, sampler_cfg) = build_probe_wiring(
+            &config_path,
+            &ws,
+            &sessions_dir,
+            &isolated_user_dir,
+            &isolated_home,
+            &isolated_config_dir,
+        );
+
+        let wake_targets = [
+            "/root/live_none_extend",
+            "/root/live_all_full",
+            "/root/hist_full_missing",
+            "/root/hist_full_same",
+            "/root/hist_full_diff",
+        ];
+        let mut responses = Vec::new();
+        let mut child_batches_vec = Vec::new();
+
+        for (idx, target) in wake_targets.iter().enumerate() {
+            responses.push(completed_tool_response(
+                &format!("wake-{idx}"),
+                "send_agent_message",
+                serde_json::json!({
+                    "target": target,
+                    "mode": "steer",
+                    "message": format!("resume-update wake {target}")
+                }),
+            ));
+            responses.push(completed_tool_response(
+                &format!("wait-wake-{idx}"),
+                "wait_agent",
+                serde_json::json!({}),
+            ));
+            child_batches_vec.push(vec![completed_text_response(&format!("woken {target} ok"))]);
+        }
+
+        let new_spawns = [
+            ("updated_none_extend", "probe_extend_none"),
+            ("updated_none_full", "probe_full_none"),
+            ("updated_all_full", "probe_full_all"),
+        ];
+        for (idx, (task_name, agent_type)) in new_spawns.iter().enumerate() {
+            responses.push(completed_tool_response(
+                &format!("spawn-upd-{idx}"),
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": task_name,
+                    "agent_type": agent_type,
+                    "message": format!("spawn {task_name}")
+                }),
+            ));
+            responses.push(completed_tool_response(
+                &format!("wait-upd-{idx}"),
+                "wait_agent",
+                serde_json::json!({}),
+            ));
+            child_batches_vec.push(vec![completed_text_response(&format!(
+                "spawned {task_name} ok"
+            ))]);
+        }
+        responses.push(completed_text_response("resume-update root done"));
+
+        let (root_sampler, _root_probe) = scripted_handle(responses);
+        let child_batches = Arc::new(Mutex::new(VecDeque::from(child_batches_vec)));
+        let wiring = wiring
+            .with_sampler_override(root_sampler)
+            .with_child_sampler_factory(move |_| {
+                let batch = child_batches.lock().unwrap().pop_front().unwrap();
+                scripted_handle(batch).0
+            });
+
+        let handle = timeout(
+            Duration::from_secs(10),
+            AgentHost::new_session(
+                ws,
+                AgentDefinition::builtin(),
+                sampler_cfg,
+                Arc::new(AtomicPermission::deny_by_default()),
+                Some(state.root_session_path.clone()),
+                wiring,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let turn = handle
+            .submit_prompt("resume-update root prompt".into())
+            .unwrap();
+        let outcome = timeout(Duration::from_secs(15), turn.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, shell::TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snaps = handle.agent_snapshots().await.unwrap();
+                let children: Vec<_> = snaps
+                    .iter()
+                    .filter(|s| s.canonical_path != "/root")
+                    .collect();
+                if children.len() == 12
+                    && children.iter().all(|s| s.status == AgentStatus::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 12 children should be completed after resume-update");
+
+        for snap in handle.agent_snapshots().await.unwrap() {
+            if snap.canonical_path != "/root" {
+                state
+                    .nodes
+                    .insert(snap.canonical_path.clone(), snap.session_id.clone());
+            }
+        }
+        assert_eq!(state.nodes.len(), 12);
+
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    }
+
+    pub async fn run_verify(raw_dir: &Path) {
+        let (
+            ws,
+            isolated_home,
+            isolated_user_dir,
+            isolated_config_dir,
+            sessions_dir,
+            config_path,
+            state_path,
+        ) = probe_dirs(raw_dir);
+
+        let state: ProbeState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(
+            state.nodes.len() == 9 || state.nodes.len() == 12,
+            "unexpected probe node count: {}",
+            state.nodes.len()
+        );
+
+        let cli = Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap();
+        let app_cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &config_path).unwrap();
+        let resolver = app_cfg.child_config_resolver();
+
+        // 1. Verify persistence & recovery via SubagentBoot::load
+        let boot = SubagentBoot::load(state.root_session_path.clone(), resolver.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(boot.records.len(), state.nodes.len());
+
+        let store = SubagentStore::open(&state.root_session_path).unwrap();
+        for rec in &boot.records {
+            let expected_sid = state
+                .nodes
+                .get(&rec.canonical_path)
+                .unwrap_or_else(|| panic!("unexpected canonical_path {}", rec.canonical_path));
+            assert_eq!(&rec.session_id, expected_sid);
+            assert!(
+                rec.resumable,
+                "record {} should be resumable",
+                rec.canonical_path
+            );
+            assert!(
+                rec.reload_failure.is_none(),
+                "record {} reload_failure: {:?}",
+                rec.canonical_path,
+                rec.reload_failure
+            );
+            assert_eq!(rec.status, AgentStatus::Completed);
+
+            let meta_bytes = std::fs::read(
+                store
+                    .directory()
+                    .join(format!("{}.meta.json", rec.session_id)),
+            )
+            .unwrap();
+            let raw_json: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+            verify_v1_definition_fields(&raw_json, &rec.canonical_path);
+
+            let def = &rec.creation_config.definition;
+            match rec.canonical_path.as_str() {
+                "/root/live_none_extend" | "/root/updated_none_extend" => {
+                    assert_eq!(rec.role_name, "probe_extend_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(def.prompt_mode, "extend");
+                    assert_eq!(def.custom_system_prompt, None);
+                }
+                "/root/live_none_full" | "/root/updated_none_full" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(
+                        def.custom_system_prompt.as_deref(),
+                        Some(ROLE_INSTRUCTIONS_FULL_NONE)
+                    );
+                }
+                "/root/live_all_full" | "/root/updated_all_full" => {
+                    assert_eq!(rec.role_name, "probe_full_all");
+                    assert_eq!(rec.fork_turns, ForkTurns::All);
+                    assert_eq!(def.prompt_mode, "extend");
+                    assert_eq!(def.custom_system_prompt, None);
+                }
+                "/root/hist_full_missing" | "/root/hist_full_null" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(
+                        rec.creation_config.role_instructions,
+                        ROLE_INSTRUCTIONS_FULL_NONE
+                    );
+                    assert_eq!(def.name, "legacy-hist-name");
+                    assert_eq!(def.description, "Legacy historical description");
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(def.permission_mode, "bypass_permissions");
+                    assert_eq!(def.tools, vec!["read_file".to_string()]);
+                    assert_eq!(def.model.as_deref(), Some("legacy-hist-model"));
+                    assert_eq!(def.custom_system_prompt, None);
+                }
+                "/root/hist_full_empty" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(
+                        rec.creation_config.role_instructions,
+                        ROLE_INSTRUCTIONS_FULL_NONE
+                    );
+                    assert_eq!(def.permission_mode, "bypass_permissions");
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(def.custom_system_prompt.as_deref(), Some(""));
+                }
+                "/root/hist_full_ws" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(
+                        rec.creation_config.role_instructions,
+                        ROLE_INSTRUCTIONS_FULL_NONE
+                    );
+                    assert_eq!(def.permission_mode, "bypass_permissions");
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(def.custom_system_prompt.as_deref(), Some("   \n\t  "));
+                }
+                "/root/hist_full_same" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(
+                        rec.creation_config.role_instructions,
+                        ROLE_INSTRUCTIONS_FULL_NONE
+                    );
+                    assert_eq!(def.permission_mode, "bypass_permissions");
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(
+                        def.custom_system_prompt.as_deref(),
+                        Some(ROLE_INSTRUCTIONS_FULL_NONE)
+                    );
+                }
+                "/root/hist_full_diff" => {
+                    assert_eq!(rec.role_name, "probe_full_none");
+                    assert_eq!(rec.fork_turns, ForkTurns::None);
+                    assert_eq!(
+                        rec.creation_config.role_instructions,
+                        ROLE_INSTRUCTIONS_FULL_NONE
+                    );
+                    assert_eq!(def.permission_mode, "bypass_permissions");
+                    assert_eq!(def.prompt_mode, "full");
+                    assert_eq!(
+                        def.custom_system_prompt.as_deref(),
+                        Some("Historical distinct custom system prompt.")
+                    );
+                }
+                other => panic!("unexpected path in boot records: {other}"),
+            }
+        }
+
+        // 2. Wake root + all children via AgentHost::new_session under AtomicPermission::deny_by_default()
+        let ordered_paths: Vec<String> = state.nodes.keys().cloned().collect();
+        let mut root_responses = Vec::new();
+        let mut child_batches_vec = Vec::new();
+        for (idx, path) in ordered_paths.iter().enumerate() {
+            root_responses.push(completed_tool_response(
+                &format!("v-wake-{idx}"),
+                "send_agent_message",
+                serde_json::json!({
+                    "target": path,
+                    "mode": "steer",
+                    "message": format!("verify wake {path}")
+                }),
+            ));
+            root_responses.push(completed_tool_response(
+                &format!("v-wait-{idx}"),
+                "wait_agent",
+                serde_json::json!({}),
+            ));
+            child_batches_vec.push(vec![completed_text_response(&format!("verify {path} ok"))]);
+        }
+        root_responses.push(completed_text_response("verify root done"));
+
+        let (wiring, sampler_cfg) = build_probe_wiring(
+            &config_path,
+            &ws,
+            &sessions_dir,
+            &isolated_user_dir,
+            &isolated_home,
+            &isolated_config_dir,
+        );
+        let (root_sampler, root_probe) = scripted_handle(root_responses);
+        let child_batches = Arc::new(Mutex::new(VecDeque::from(child_batches_vec)));
+        let child_probes: Arc<Mutex<Vec<(String, ForkTurns, ScriptedProbe)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let child_probes_cb = Arc::clone(&child_probes);
+        let observed_children: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed_children);
+
+        let wiring = wiring
+            .with_sampler_override(root_sampler)
+            .with_child_observer(move |h| {
+                observed_cb
+                    .lock()
+                    .unwrap()
+                    .push((h.session_id(), h.permission().bypass()));
+            })
+            .with_child_sampler_factory(move |cfg| {
+                let batch = child_batches.lock().unwrap().pop_front().unwrap();
+                let (sampler, probe) = scripted_handle(batch);
+                child_probes_cb.lock().unwrap().push((
+                    cfg.role.name.clone(),
+                    cfg.reload_spec.fork_turns,
+                    probe,
+                ));
+                sampler
+            });
+
+        let date_before = chrono::Local::now().date_naive();
+        let handle = timeout(
+            Duration::from_secs(10),
+            AgentHost::new_session(
+                ws.clone(),
+                AgentDefinition::builtin(),
+                sampler_cfg,
+                Arc::new(AtomicPermission::deny_by_default()),
+                Some(state.root_session_path.clone()),
+                wiring,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let date_after = chrono::Local::now().date_naive();
+        assert_eq!(
+            date_before, date_after,
+            "midnight crossed during verify session boot; re-run"
+        );
+        assert!(
+            !handle.permission().bypass(),
+            "root permission must not bypass"
+        );
+
+        let turn = handle.submit_prompt("verify root prompt".into()).unwrap();
+        let outcome = timeout(Duration::from_secs(20), turn.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, shell::TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+
+        let observed = observed_children.lock().unwrap();
+        assert_eq!(observed.len(), ordered_paths.len());
+        for (idx, path) in ordered_paths.iter().enumerate() {
+            let expected_sid = &state.nodes[path];
+            assert_eq!(
+                &observed[idx].0, expected_sid,
+                "child observer order mismatch at {idx} ({path})"
+            );
+            assert!(
+                !observed[idx].1,
+                "woken child {path} must NOT bypass permission even if historical record said bypass_permissions"
+            );
+        }
+
+        let ws_display = ws.display().to_string();
+        let os_name = std::env::consts::OS;
+        let native_shell = tools::resolve_posix_shell().binary_path();
+        let local_date = date_before.format("%Y-%m-%d").to_string();
+
+        let root_reqs = root_probe.captured_requests();
+        assert!(!root_reqs.is_empty());
+        let root_surface = extract_surface(&root_reqs[0]);
+
+        let child_probes_guard = child_probes.lock().unwrap();
+        assert_eq!(child_probes_guard.len(), ordered_paths.len());
+
+        let mut surfaces: Vec<(String, (String, String, Vec<String>))> =
+            vec![("root".to_string(), root_surface)];
+        for (idx, path) in ordered_paths.iter().enumerate() {
+            let case_name = path.strip_prefix("/root/").unwrap().to_string();
+            let reqs = child_probes_guard[idx].2.captured_requests();
+            assert!(
+                !reqs.is_empty(),
+                "expected captured request for woken child {path}"
+            );
+            surfaces.push((case_name, extract_surface(&reqs[0])));
+        }
+
+        fn pinned_v1_fixture(name: &str) -> (&'static str, &'static str, &'static str) {
+            match name {
+                "root" => (
+                    include_str!("fixtures/prompt_v1/root.system.txt"),
+                    include_str!("fixtures/prompt_v1/root.env.txt"),
+                    include_str!("fixtures/prompt_v1/root.tools.txt"),
+                ),
+                "live_none_extend" => (
+                    include_str!("fixtures/prompt_v1/live_none_extend.system.txt"),
+                    include_str!("fixtures/prompt_v1/live_none_extend.env.txt"),
+                    include_str!("fixtures/prompt_v1/live_none_extend.tools.txt"),
+                ),
+                "live_none_full" => (
+                    include_str!("fixtures/prompt_v1/live_none_full.system.txt"),
+                    include_str!("fixtures/prompt_v1/live_none_full.env.txt"),
+                    include_str!("fixtures/prompt_v1/live_none_full.tools.txt"),
+                ),
+                "live_all_full" => (
+                    include_str!("fixtures/prompt_v1/live_all_full.system.txt"),
+                    include_str!("fixtures/prompt_v1/live_all_full.env.txt"),
+                    include_str!("fixtures/prompt_v1/live_all_full.tools.txt"),
+                ),
+                "updated_none_extend" => (
+                    include_str!("fixtures/prompt_v1/updated_none_extend.system.txt"),
+                    include_str!("fixtures/prompt_v1/updated_none_extend.env.txt"),
+                    include_str!("fixtures/prompt_v1/updated_none_extend.tools.txt"),
+                ),
+                "updated_none_full" => (
+                    include_str!("fixtures/prompt_v1/updated_none_full.system.txt"),
+                    include_str!("fixtures/prompt_v1/updated_none_full.env.txt"),
+                    include_str!("fixtures/prompt_v1/updated_none_full.tools.txt"),
+                ),
+                "updated_all_full" => (
+                    include_str!("fixtures/prompt_v1/updated_all_full.system.txt"),
+                    include_str!("fixtures/prompt_v1/updated_all_full.env.txt"),
+                    include_str!("fixtures/prompt_v1/updated_all_full.tools.txt"),
+                ),
+                "hist_full_missing" => (
+                    include_str!("fixtures/prompt_v1/hist_full_missing.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_missing.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_missing.tools.txt"),
+                ),
+                "hist_full_null" => (
+                    include_str!("fixtures/prompt_v1/hist_full_null.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_null.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_null.tools.txt"),
+                ),
+                "hist_full_empty" => (
+                    include_str!("fixtures/prompt_v1/hist_full_empty.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_empty.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_empty.tools.txt"),
+                ),
+                "hist_full_ws" => (
+                    include_str!("fixtures/prompt_v1/hist_full_ws.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_ws.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_ws.tools.txt"),
+                ),
+                "hist_full_same" => (
+                    include_str!("fixtures/prompt_v1/hist_full_same.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_same.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_same.tools.txt"),
+                ),
+                "hist_full_diff" => (
+                    include_str!("fixtures/prompt_v1/hist_full_diff.system.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_diff.env.txt"),
+                    include_str!("fixtures/prompt_v1/hist_full_diff.tools.txt"),
+                ),
+                other => panic!("unknown v1 probe fixture case: {other}"),
+            }
+        }
+
+        for (name, (actual_sys, actual_env, actual_tools)) in &surfaces {
+            let (expected_sys, raw_env, raw_tools) = pinned_v1_fixture(name);
+            let expected_env =
+                expand_expected_env(raw_env, &ws_display, os_name, native_shell, &local_date);
+            let expected_tools: Vec<String> = if raw_tools.is_empty() {
+                Vec::new()
+            } else {
+                raw_tools.lines().map(ToString::to_string).collect()
+            };
+            assert_eq!(
+                actual_sys.as_bytes(),
+                expected_sys.as_bytes(),
+                "system prompt mismatch for {name}"
+            );
+            assert_eq!(
+                actual_env.as_bytes(),
+                expected_env.as_bytes(),
+                "env mismatch for {name}"
+            );
+            assert_eq!(
+                actual_tools, &expected_tools,
+                "ordered tools mismatch for {name}"
+            );
+        }
+    }
+}
+
+#[ignore]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_v1_tree_probe() {
+    let dir =
+        std::env::var_os("TANDRIO_PROMPT_TEST_DIR").expect("TANDRIO_PROMPT_TEST_DIR must be set");
+    let action = std::env::var("TANDRIO_PROMPT_TEST_ACTION")
+        .expect("TANDRIO_PROMPT_TEST_ACTION must be set (seed | resume-update | verify)");
+    let dir_path = PathBuf::from(dir);
+
+    match action.as_str() {
+        "seed" => prompt_v1_probe_support::run_seed(&dir_path).await,
+        "resume-update" => prompt_v1_probe_support::run_resume_update(&dir_path).await,
+        "verify" => prompt_v1_probe_support::run_verify(&dir_path).await,
+        other => panic!(
+            "unsupported TANDRIO_PROMPT_TEST_ACTION '{other}'; expected seed | resume-update | verify"
+        ),
+    }
+}

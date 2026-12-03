@@ -1,0 +1,17 @@
+ask_user
+bash
+edit_file
+get_task_output
+grep
+interrupt_agent
+kill_task
+list_agents
+list_dir
+read_file
+send_agent_message
+spawn_agent
+todo_write
+tool_call
+tool_search
+wait_agent
+write_file

@@ -1,0 +1,12 @@
+ask_user
+bash
+edit_file
+get_task_output
+grep
+kill_task
+list_dir
+read_file
+todo_write
+tool_call
+tool_search
+write_file
