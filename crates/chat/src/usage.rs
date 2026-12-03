@@ -28,6 +28,7 @@ pub struct TokenLedger {
 }
 
 impl TokenLedger {
+    /// Record the usage of a committed sample and update its context baseline.
     /// completeness 由 provider adapter 给出；chat state 不从 0/缺字段猜测。
     pub fn record_usage(
         &mut self,
@@ -35,11 +36,7 @@ impl TokenLedger {
         current_estimate: u64,
         current_item_count: u64,
     ) {
-        self.last_usage_completeness = usage.completeness;
-        self.authoritative_total = usage.authoritative_context_total();
-        self.estimate_at_last_response = current_estimate;
-        self.estimated_since_model = 0;
-        self.usage_anchor_item_count = current_item_count;
+        self.update_context_baseline(usage, current_estimate, current_item_count);
         if let Some(input_tokens) = usage
             .input_tokens
             .filter(|_| usage.completeness != UsageCompleteness::Missing)
@@ -51,6 +48,19 @@ impl TokenLedger {
                 .total_cached_input_tokens
                 .saturating_add(usage.cached_input_tokens.unwrap_or(0));
         }
+    }
+
+    pub(crate) fn update_context_baseline(
+        &mut self,
+        usage: &TokenUsage,
+        current_estimate: u64,
+        current_item_count: u64,
+    ) {
+        self.last_usage_completeness = usage.completeness;
+        self.authoritative_total = usage.authoritative_context_total();
+        self.estimate_at_last_response = current_estimate;
+        self.estimated_since_model = 0;
+        self.usage_anchor_item_count = current_item_count;
     }
 
     pub fn effective_input_tokens(&self, full_estimate: u64) -> u64 {

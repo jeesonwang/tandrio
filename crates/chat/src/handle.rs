@@ -1267,6 +1267,7 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Update the context baseline for the current history.
     pub async fn record_usage(&self, usage: Option<TokenUsage>) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -2183,6 +2184,83 @@ mod tests {
             json["last_cached_input_tokens"],
             serde_json::json!(last.map(|pair| pair.1))
         );
+    }
+
+    #[tokio::test]
+    async fn pc_usage_commit_boundary_standalone_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        pc_usage_commit(&chat, 100, 40).await;
+        let sidecar = usage::meta_path_for(&path);
+        let before = std::fs::read(&sidecar).unwrap();
+        let count = chat.items().await.unwrap().len() as u64;
+
+        let fault = pc_lineage_meta_fault(&path);
+        let reported = pc_usage_sample(80, 20);
+        chat.record_usage(Some(reported.clone())).await.unwrap();
+        let failed_write = chat.usage_snapshot().await.unwrap();
+        assert_eq!(failed_write.authoritative_total, Some(82));
+        assert_eq!(failed_write.usage_anchor_item_count, count);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+
+        std::fs::remove_dir(fault).unwrap();
+        chat.record_usage(Some(reported)).await.unwrap();
+        let persisted = usage::read_meta(&sidecar).unwrap().unwrap().usage;
+        let retried = chat.usage_snapshot().await.unwrap();
+        assert_eq!(retried.authoritative_total, Some(82));
+        assert_eq!(persisted, retried);
+        pc_usage_assert_stats(&failed_write, (100, 40), Some((100, 40)));
+        pc_usage_assert_stats(&retried, (100, 40), Some((100, 40)));
+    }
+
+    #[tokio::test]
+    async fn pc_usage_commit_boundary_empty_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        pc_usage_commit(&chat, 100, 40).await;
+        let items = chat.items().await.unwrap();
+        let anchor = pc_usage_anchor(&chat).await;
+
+        for _ in 0..2 {
+            chat.commit_sample(anchor.clone(), vec![], pc_usage_sample(80, 20), "")
+                .await
+                .unwrap();
+        }
+        let empty_usage = chat.usage_snapshot().await.unwrap();
+        assert_eq!(empty_usage.authoritative_total, Some(82));
+        assert_eq!(empty_usage.usage_anchor_item_count, items.len() as u64);
+        assert_eq!(chat.items().await.unwrap(), items);
+        let sidecar = usage::meta_path_for(&path);
+        assert_eq!(
+            usage::read_meta(&sidecar).unwrap().unwrap().usage,
+            empty_usage
+        );
+
+        let response = vec![ConversationItem::assistant("committed", Vec::new())];
+        chat.commit_sample(
+            anchor.clone(),
+            response.clone(),
+            pc_usage_sample(30, 5),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            chat.commit_sample(anchor, response, pc_usage_sample(30, 5), "")
+                .await,
+            Err(crate::ChatError::ConcurrentMutation)
+        ));
+        let committed = chat.usage_snapshot().await.unwrap();
+        assert_eq!(committed.authoritative_total, Some(32));
+        pc_usage_assert_stats(&empty_usage, (100, 40), Some((100, 40)));
+        pc_usage_assert_stats(&committed, (130, 45), Some((30, 5)));
+        assert_eq!(usage::read_meta(&sidecar).unwrap().unwrap().usage, committed);
     }
 
     #[tokio::test]

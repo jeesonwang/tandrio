@@ -1517,7 +1517,7 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::RecordUsage { usage, reply } => {
-                let _ = reply.send(record_usage(
+                let _ = reply.send(update_usage_baseline(
                     &persistence,
                     &items,
                     &mut ledger,
@@ -2982,7 +2982,7 @@ fn extension_generation(context: &str) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_usage(
+fn update_usage_baseline(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
     ledger: &mut TokenLedger,
@@ -3000,7 +3000,7 @@ fn record_usage(
     snapshot(failed, || ())?;
     let indexes = boundary.applicable_indexes(items, history_epoch);
     let filtered = crate::model_context::omit_excluded_turns(items, &indexes);
-    ledger.record_usage(
+    ledger.update_context_baseline(
         &usage,
         estimate_items_tokens_with_extension_context(&filtered, extension_context),
         items.len() as u64,
@@ -4036,8 +4036,9 @@ async fn commit_sample(
         Some(crate::SampleToolBatch::ExistingV4(request)) if persistence.is_v4() => Some(request),
         _ => None,
     };
+    let has_response_items = !response_items.is_empty();
     let (planned_batch, candidate_watermark) = match request {
-        Some(request) if !response_items.is_empty() => {
+        Some(request) if has_response_items => {
             let existing_batches = items.tool_batches_vec();
             let existing_bindings = items.tool_result_bindings_vec();
             let (maybe_batch, wm) = crate::identity_batch::plan_tool_batch(
@@ -4064,7 +4065,7 @@ async fn commit_sample(
     let previous_items = items.try_clone()?;
     let previous_ledger = ledger.clone();
     let mut filtered_copy = None;
-    if !response_items.is_empty() {
+    if has_response_items {
         let batch =
             HistoryItems::adopt_stamped_with_batch(response_items, planned_batch, items.budget())?;
         let batch_batches = batch.tool_batches_vec();
@@ -4129,11 +4130,13 @@ async fn commit_sample(
             None => items.prepare_readonly_clone()?,
         };
         let filtered = items.filtered_prepaid(&indexes, permit)?;
-        ledger.record_usage(
-            &usage,
-            estimate_items_tokens_with_extension_context(&filtered, extension_context),
-            items.len() as u64,
-        );
+        let estimate = estimate_items_tokens_with_extension_context(&filtered, extension_context);
+        let item_count = items.len() as u64;
+        if has_response_items {
+            ledger.record_usage(&usage, estimate, item_count);
+        } else {
+            ledger.update_context_baseline(&usage, estimate, item_count);
+        }
         ledger.authoritative_notice_seq = anchor.notice_seq;
         ledger.estimated_since_model = delta;
         if let Err(error) = persist_meta(
