@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use mcp::{fixture_fault_bin, fixture_server_bin, McpServerConfig, McpServerStatus};
@@ -316,7 +316,7 @@ async fn spawn_session(
     }
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         permission,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::conversation::chat_completions::encode_chat_completions;
 use protocol::conversation::messages::encode_messages;
@@ -424,7 +424,7 @@ async fn compact_dropping_old_body_can_load_again() {
     let (sampler, _) = scripted_handle(vec![completed_compact_summary("summary")]);
     let handle = AgentHost::new_session_with_handles(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -487,7 +487,7 @@ async fn rewind_does_not_load_skill_files() {
     let (sampler, _) = scripted_handle(vec![completed_text("later")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),

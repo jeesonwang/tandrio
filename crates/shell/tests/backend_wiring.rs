@@ -559,7 +559,7 @@ async fn preview_commit_and_ledger_share_authority() {
     let budget = protocol::ContentBudget::new(32, 1024 * 1024);
     let handle = AgentHost::new_session_in_workspace(
         workspace,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -829,7 +829,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         thinking_map: BTreeMap::new(),
         parallel_tool_calls: None,
     };
-    let definition = agent::AgentDefinition::builtin();
+    let profile = agent::PromptProfile::default();
     let policy = SessionPolicy::default();
     let skills = SkillsConfig::default();
     let discovery_roots = DiscoveryRoots {
@@ -840,7 +840,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
     let reload_spec = PersistedChildConfig {
         version: 1,
         cwd: cwd.clone(),
-        definition: PersistedAgentDefinition::from_definition(&definition),
+        definition: PersistedAgentDefinition::from_prompt_profile(&profile),
         policy: PersistedSessionPolicy::from_policy(&policy),
         skills: skills.clone(),
         discovery_roots: discovery_roots.clone(),
@@ -868,7 +868,7 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
     };
     ChildSessionConfig {
         cwd,
-        definition,
+        prompt_profile: profile,
         routes: vec![route.clone()],
         route,
         thinking_level: None,
@@ -901,7 +901,7 @@ async fn overlapping_roots_share_one_authority_lock() {
     let right_ws = WorkspaceIdentity::new("native".into(), right, vec![shared]).unwrap();
     let first = AgentHost::new_session_in_workspace(
         left_ws,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -912,7 +912,7 @@ async fn overlapping_roots_share_one_authority_lock() {
     .unwrap();
     let second = AgentHost::new_session_in_workspace(
         right_ws,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1066,7 +1066,7 @@ async fn remote_discovery_session() -> (
     };
     let handle = AgentHost::new_session_in_workspace(
         workspace,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1411,7 +1411,7 @@ async fn agents_outside_workspace_do_not_enter_the_prompt() {
     };
     let handle = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1679,7 +1679,7 @@ async fn remote_root_session_does_not_borrow_host_git_root_or_skills() {
     };
     let handle = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1734,7 +1734,7 @@ async fn remote_environment_context_does_not_read_host_git_or_resolve_host_symli
     ])]);
     let handle = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1806,7 +1806,7 @@ async fn remote_workspace_without_bound_backends_is_rejected_before_native_fallb
     let workspace = WorkspaceIdentity::new("remote".into(), root, vec![]).unwrap();
     let result = AgentHost::new_session_in_workspace(
         workspace,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1848,7 +1848,7 @@ async fn remote_git_ancestor_discovery_stays_in_authorized_roots_and_keeps_order
     };
     let handle = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -1981,7 +1981,7 @@ async fn remote_skill_prompt_session(
     ])]);
     let handle = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -2166,7 +2166,7 @@ async fn remote_skill_discovery_refuses_resolved_path_redirect_before_read_or_li
         };
         let handle = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -2211,7 +2211,7 @@ async fn remote_agents_discovery_refuses_same_root_identity_redirect() {
         };
         let handle = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -2256,7 +2256,7 @@ async fn remote_git_discovery_refuses_ambiguous_resolved_identity() {
         };
         let handle = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -2304,7 +2304,7 @@ async fn workspace_scope_handles_session_retains_explicit_identity() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2390,7 +2390,7 @@ async fn workspace_scope_handles_session_preserves_distinct_child_discovery_back
     let (sampler, _) = scripted_handle(vec![]);
     let parent = AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2533,7 +2533,7 @@ async fn workspace_scope_reaches_root_child_and_reloaded_child_tools() {
     let (sampler, _) = scripted_handle(workspace_scope_probe_script());
     let parent = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -2704,7 +2704,7 @@ async fn workspace_scope_native_legacy_writable_roots_are_not_read_roots() {
     let (sampler, _) = scripted_handle(workspace_scope_probe_script());
     let handle = AgentHost::new_session(
         cwd.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -2795,7 +2795,7 @@ async fn workspace_scope_handles_reject_outside_cwd_without_backend_io() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         outside,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2867,7 +2867,7 @@ async fn workspace_scope_remote_cwd_uses_logical_not_host_symlink_membership() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         logical_cwd,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2911,7 +2911,7 @@ async fn workspace_scope_native_cwd_accepts_canonical_symlink_inside_root() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         alias,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2953,7 +2953,7 @@ async fn workspace_scope_handles_accept_cwd_in_additional_directory() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         additional,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -2993,7 +2993,7 @@ async fn workspace_scope_handles_use_declared_path_mode_for_permission_policy() 
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             cwd,
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat,
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -3062,7 +3062,7 @@ async fn workspace_scope_remote_policy_checks_logical_path_before_backend_read()
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         logical_cwd,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -3131,7 +3131,7 @@ async fn workspace_scope_rejection_respects_reliable_event_budget() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         outside,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -3226,7 +3226,7 @@ async fn remote_file_operations_do_not_use_host_paths() {
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             cwd.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -3362,7 +3362,7 @@ async fn logical_edit_ledger_is_stable_when_a_host_parent_becomes_a_symlink() {
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             cwd,
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat,
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -3449,7 +3449,7 @@ async fn cancelled_read_history_restore_is_retryable() {
     let ws = WorkspaceIdentity::new("editor".into(), cwd.clone(), vec![]).unwrap();
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -3534,7 +3534,7 @@ async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
     let ws = WorkspaceIdentity::new("editor".into(), cwd.clone(), vec![]).unwrap();
     let h = AgentHost::new_session_with_handles(
         cwd,
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -3621,7 +3621,7 @@ async fn acp_git_section_follows_remote_workspace_git_root_not_host_fs() {
             ])]);
         let root = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -3708,7 +3708,7 @@ async fn acp_git_section_follows_remote_workspace_git_root_not_host_fs() {
             ])]);
         let root = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -3845,7 +3845,7 @@ async fn acp_logical_workspace_rediscovers_trimmed_directory_via_discovery_files
 
     let session = AgentHost::new_session_in_workspace(
         workspace.clone(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler_config(),
         Arc::new(tools::AtomicPermission::allow_all()),
         None,
@@ -4071,7 +4071,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
         ]);
         let root = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,
@@ -4241,8 +4241,8 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
                 program: "/remote/bin/bash".into(),
             })),
         };
-        let mut def = agent::AgentDefinition::builtin();
-        def.agents_md = false;
+        let mut def = agent::PromptProfile::default();
+        def.include_agents_md = false;
         let (root_sampler, root_probe) = scripted_handle(vec![
             tool_call_item("r1", "read_file", &code_file),
             tool_call_item("r2", "read_file", &code_file),
@@ -4288,8 +4288,9 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
                 s
             });
         let mut ccfg = child_config(ws.clone());
-        ccfg.definition = def;
-        ccfg.reload_spec.definition = PersistedAgentDefinition::from_definition(&ccfg.definition);
+        ccfg.prompt_profile = def;
+        ccfg.reload_spec.definition =
+            PersistedAgentDefinition::from_prompt_profile(&ccfg.prompt_profile);
         let (child, _) = factory.create(child_spawn_req(ccfg)).await.unwrap();
         assert_eq!(child.tool_bridge().unwrap().initial_agents_md_paths(), None);
         let cp = child
@@ -4385,7 +4386,7 @@ async fn remote_agents_md_empty_disabled_overflow_and_shell_capability_across_ro
         ]);
         let root = AgentHost::new_session_in_workspace(
             workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler_config(),
             Arc::new(tools::AtomicPermission::allow_all()),
             None,

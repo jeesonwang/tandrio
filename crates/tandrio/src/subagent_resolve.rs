@@ -201,9 +201,9 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         let models_url = view_str(view, "models_url");
         let models_inherit_request_config =
             view_bool(view, "models_inherit_request_config").unwrap_or(false);
-        let definition = saved
+        let prompt_profile = saved
             .definition
-            .to_definition()
+            .to_prompt_profile()
             .map_err(|_| ReloadConfigError::ConfigChanged)?;
         let policy = saved
             .policy
@@ -233,10 +233,12 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         }
         let effective_tool_scope = saved.effective_tool_scope.clone();
         let mut reload_spec = saved.clone();
-        reload_spec.definition.sync_from_definition(&definition);
+        reload_spec
+            .definition
+            .sync_from_prompt_profile(&prompt_profile);
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition,
+            prompt_profile,
             route,
             routes,
             thinking_level: saved.route.thinking_level,

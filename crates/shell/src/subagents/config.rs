@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agent::{AgentDefinition, AgentRole, PromptMode};
+use agent::{AgentRole, InteractionMode, PromptMode, PromptProfile, SystemPromptBase};
 use async_trait::async_trait;
 use mcp::McpServerConfig;
 use protocol::{ApiBackend, AuthScheme, ConversationItem, ThinkingLevel};
@@ -115,37 +115,61 @@ pub struct PersistedAgentDefinition {
 }
 
 impl PersistedAgentDefinition {
-    pub fn to_definition(&self) -> Result<AgentDefinition, String> {
+    pub fn to_prompt_profile(&self) -> Result<PromptProfile, String> {
         let _validated_permission = parse_permission_mode(&self.permission_mode)?;
-        Ok(AgentDefinition {
-            prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
-            custom_system_prompt: self.custom_system_prompt.clone(),
-            interaction_mode: agent::InteractionMode::Interactive,
-            agents_md: self.agents_md,
+        let base = match parse_prompt_mode(&self.prompt_mode)? {
+            PromptMode::Extend => SystemPromptBase::Builtin,
+            PromptMode::Full => {
+                SystemPromptBase::Custom(self.custom_system_prompt.clone().unwrap_or_default())
+            }
+        };
+        Ok(PromptProfile {
+            base,
+            interaction_mode: InteractionMode::Interactive,
+            include_agents_md: self.agents_md,
         })
     }
 
-    pub fn from_definition(definition: &AgentDefinition) -> Self {
+    pub fn from_prompt_profile(profile: &PromptProfile) -> Self {
+        let (prompt_mode, custom_system_prompt) = match &profile.base {
+            SystemPromptBase::Builtin => ("extend".to_string(), None),
+            SystemPromptBase::Custom(body) => ("full".to_string(), Some(body.clone())),
+        };
         Self {
             name: "Tandrio".to_string(),
             description: "CLI coding assistant".to_string(),
-            prompt_mode: prompt_mode_name(definition.prompt_mode).to_string(),
-            custom_system_prompt: definition.custom_system_prompt.clone(),
+            prompt_mode,
+            custom_system_prompt,
             permission_mode: "default".to_string(),
             tools: agent::DEFAULT_MVP_PROMPT_TOOLS
                 .iter()
                 .map(|tool| (*tool).to_string())
                 .collect(),
-            agents_md: definition.agents_md,
+            agents_md: profile.include_agents_md,
             model: None,
         }
     }
 
     /// Update only runtime-owned prompt fields while preserving historical v1 metadata.
-    pub fn sync_from_definition(&mut self, definition: &AgentDefinition) {
-        self.prompt_mode = prompt_mode_name(definition.prompt_mode).to_string();
-        self.custom_system_prompt = definition.custom_system_prompt.clone();
-        self.agents_md = definition.agents_md;
+    pub fn sync_from_prompt_profile(&mut self, profile: &PromptProfile) {
+        match &profile.base {
+            SystemPromptBase::Builtin => {
+                if self.prompt_mode != "extend" {
+                    self.prompt_mode = "extend".to_string();
+                    self.custom_system_prompt = None;
+                }
+            }
+            SystemPromptBase::Custom(body) => {
+                let keep_legacy_none = self.prompt_mode == "full"
+                    && self.custom_system_prompt.is_none()
+                    && body.is_empty();
+                self.prompt_mode = "full".to_string();
+                if !keep_legacy_none {
+                    self.custom_system_prompt = Some(body.clone());
+                }
+            }
+        }
+        self.agents_md = profile.include_agents_md;
     }
 }
 
@@ -302,7 +326,7 @@ impl PersistedChildConfig {
 #[derive(Clone, Debug)]
 pub struct ChildSessionConfig {
     pub cwd: PathBuf,
-    pub definition: AgentDefinition,
+    pub prompt_profile: PromptProfile,
     pub route: RouteSnapshot,
     pub routes: Vec<RouteSnapshot>,
     pub thinking_level: Option<ThinkingLevel>,
@@ -395,13 +419,6 @@ fn parse_permission_mode(name: &str) -> Result<PermissionMode, String> {
         "auto" => Ok(PermissionMode::Auto),
         "bypass_permissions" => Ok(PermissionMode::Bypass),
         other => Err(format!("unknown permission mode: {other}")),
-    }
-}
-
-fn prompt_mode_name(mode: PromptMode) -> &'static str {
-    match mode {
-        PromptMode::Extend => "extend",
-        PromptMode::Full => "full",
     }
 }
 
@@ -528,7 +545,7 @@ mod tests {
             });
             let parsed: PersistedAgentDefinition = serde_json::from_value(raw).unwrap();
             assert!(
-                parsed.to_definition().is_ok(),
+                parsed.to_prompt_profile().is_ok(),
                 "expected valid v1 definition for permission_mode={mode_str}"
             );
         }
@@ -544,7 +561,7 @@ mod tests {
         });
         let parsed_bad_prompt: PersistedAgentDefinition =
             serde_json::from_value(bad_prompt).unwrap();
-        assert!(parsed_bad_prompt.to_definition().is_err());
+        assert!(parsed_bad_prompt.to_prompt_profile().is_err());
 
         let bad_perm = serde_json::json!({
             "name": "Tandrio",
@@ -556,7 +573,7 @@ mod tests {
             "model": null
         });
         let parsed_bad_perm: PersistedAgentDefinition = serde_json::from_value(bad_perm).unwrap();
-        assert!(parsed_bad_perm.to_definition().is_err());
+        assert!(parsed_bad_perm.to_prompt_profile().is_err());
 
         // Missing custom_system_prompt, null, empty, whitespace, distinct text, custom historical fields.
         let hist_missing_raw = r#"{
@@ -578,10 +595,16 @@ mod tests {
         );
         assert_eq!(hist_missing.model, None);
         assert_eq!(hist_missing.custom_system_prompt, None);
-        let hist_missing_def = hist_missing.to_definition().unwrap();
-        assert_eq!(hist_missing_def.prompt_mode, PromptMode::Full);
-        assert_eq!(hist_missing_def.custom_system_prompt, None);
-        assert!(!hist_missing_def.agents_md);
+        let hist_missing_profile = hist_missing.to_prompt_profile().unwrap();
+        assert_eq!(
+            hist_missing_profile.base,
+            SystemPromptBase::Custom(String::new())
+        );
+        assert_eq!(
+            hist_missing_profile.interaction_mode,
+            InteractionMode::Interactive
+        );
+        assert!(!hist_missing_profile.include_agents_md);
 
         let hist_null_raw = r#"{
             "name": "legacy-custom-agent",
@@ -596,7 +619,10 @@ mod tests {
         let hist_null: PersistedAgentDefinition = serde_json::from_str(hist_null_raw).unwrap();
         assert_eq!(hist_null.custom_system_prompt, None);
         assert_eq!(hist_null.model.as_deref(), Some("legacy-model-v1"));
-        assert!(hist_null.to_definition().is_ok());
+        assert_eq!(
+            hist_null.to_prompt_profile().unwrap().base,
+            SystemPromptBase::Custom(String::new())
+        );
 
         for (body, expected) in [
             ("", ""),
@@ -614,8 +640,8 @@ mod tests {
                 "model": null
             });
             let parsed: PersistedAgentDefinition = serde_json::from_value(raw).unwrap();
-            let def = parsed.to_definition().unwrap();
-            assert_eq!(def.custom_system_prompt.as_deref(), Some(expected));
+            let profile = parsed.to_prompt_profile().unwrap();
+            assert_eq!(profile.base, SystemPromptBase::Custom(expected.to_string()));
         }
 
         // 2. New record creation: must write fixed v1 defaults and permission_mode = "default"
@@ -636,9 +662,8 @@ mod tests {
             agent::InteractionMode::Headless,
             agent::InteractionMode::Acp,
         ] {
-            let mut parent_def = AgentDefinition::builtin();
-            parent_def.interaction_mode = interaction_mode;
-            let created = PersistedAgentDefinition::from_definition(&parent_def);
+            let parent_profile = PromptProfile::default().with_interaction_mode(interaction_mode);
+            let created = PersistedAgentDefinition::from_prompt_profile(&parent_profile);
             let value = serde_json::to_value(&created).unwrap();
             let obj = value.as_object().unwrap();
             let keys: std::collections::BTreeSet<&str> = obj.keys().map(String::as_str).collect();
@@ -676,11 +701,10 @@ mod tests {
             assert_eq!(obj["model"], serde_json::Value::Null);
         }
 
-        let mut custom_def = AgentDefinition::builtin();
-        custom_def.prompt_mode = PromptMode::Full;
-        custom_def.custom_system_prompt = Some(String::new());
-        custom_def.agents_md = false;
-        let created_custom = PersistedAgentDefinition::from_definition(&custom_def);
+        let custom_profile = PromptProfile::default()
+            .with_base(SystemPromptBase::Custom(String::new()))
+            .with_agents_md(false);
+        let created_custom = PersistedAgentDefinition::from_prompt_profile(&custom_profile);
         let custom_val = serde_json::to_value(&created_custom).unwrap();
         let custom_obj = custom_val.as_object().unwrap();
         assert_eq!(custom_obj["prompt_mode"], serde_json::json!("full"));
@@ -691,7 +715,7 @@ mod tests {
         //    historical v1 fields (name, description, tools, model, permission_mode).
         let legacy_persisted: PersistedAgentDefinition =
             serde_json::from_str(hist_null_raw).unwrap();
-        let legacy_def = legacy_persisted.to_definition().unwrap();
+        let legacy_profile = legacy_persisted.to_prompt_profile().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let route = RouteSnapshot {
             route_name: "openai".to_string(),
@@ -724,7 +748,7 @@ mod tests {
         let policy = SessionPolicy::default();
         let mut child_cfg = ChildSessionConfig {
             cwd: dir.path().to_path_buf(),
-            definition: legacy_def,
+            prompt_profile: legacy_profile,
             route: route.clone(),
             routes: vec![route.clone()],
             thinking_level: None,
@@ -776,7 +800,7 @@ mod tests {
         .with_host_interaction_mode(agent::InteractionMode::Headless);
         factory.enforce_host_constraints(&mut child_cfg);
         assert_eq!(
-            child_cfg.definition.interaction_mode,
+            child_cfg.prompt_profile.interaction_mode,
             agent::InteractionMode::Headless
         );
         assert_eq!(

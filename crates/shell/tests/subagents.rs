@@ -1660,7 +1660,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
     let reload_spec = PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
         cwd: cwd.clone(),
-        definition: PersistedAgentDefinition::from_definition(&definition),
+        definition: PersistedAgentDefinition::from_prompt_profile(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
         skills: skills.clone(),
         discovery_roots: discovery_roots.clone(),
@@ -1686,7 +1686,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
     };
     ChildSessionConfig {
         cwd,
-        definition,
+        prompt_profile: definition,
         route: route.clone(),
         routes: vec![route],
         thinking_level: Some(ThinkingLevel::High),
@@ -1724,7 +1724,7 @@ fn plain_child_config(
         ..DiscoveryRoots::default()
     };
     let role = shell::default_child_role();
-    let mut persisted_definition = PersistedAgentDefinition::from_definition(&definition);
+    let mut persisted_definition = PersistedAgentDefinition::from_prompt_profile(&definition);
     persisted_definition.permission_mode = permission_mode_str.to_string();
     let reload_spec = PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
@@ -1757,7 +1757,7 @@ fn plain_child_config(
     };
     ChildSessionConfig {
         cwd,
-        definition,
+        prompt_profile: definition,
         route: route.clone(),
         routes: vec![route],
         thinking_level: None,
@@ -1850,8 +1850,8 @@ fn marker_policy(root: PathBuf) -> tools::SessionPolicy {
     }
 }
 
-fn agent_definition() -> agent::AgentDefinition {
-    agent::AgentDefinition::builtin()
+fn agent_definition() -> agent::PromptProfile {
+    agent::PromptProfile::default()
 }
 
 fn endpoint(

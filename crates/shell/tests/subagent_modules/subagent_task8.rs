@@ -739,7 +739,7 @@ impl ChildConfigResolver for RebuildResolver {
         );
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition: super::agent_definition(),
+            prompt_profile: super::agent_definition(),
             route: route.clone(),
             routes: vec![route],
             thinking_level: saved.route.thinking_level,

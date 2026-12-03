@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use clap::Parser;
 use mcp::{fixture_server_bin, McpServerStatus};
@@ -161,7 +161,7 @@ async fn spawn_host(cwd: PathBuf, wiring: SessionWiring, resume: Option<PathBuf>
     if let Some(path) = resume {
         AgentHost::new_session_with_max_turns(
             cwd,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             unused_sampler_config(),
             Arc::new(HeadlessPermission::new(false)),
             Some(path),
@@ -176,7 +176,7 @@ async fn spawn_host(cwd: PathBuf, wiring: SessionWiring, resume: Option<PathBuf>
             .unwrap();
         AgentHost::new_session_with_handles(
             cwd,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(HeadlessPermission::new(false)),
@@ -396,7 +396,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let ui = tokio::spawn(run_session_ui_with_input_options(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         unused_sampler_config(),
         permission,
         asks,
@@ -445,7 +445,7 @@ async fn clear_factory_keeps_mcp_wiring_and_respawns() {
         move || {
             AgentHost::new_session_with_max_turns(
                 next_cwd,
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 unused_sampler_config(),
                 Arc::new(HeadlessPermission::new(false)),
                 Some(next_resume),
@@ -512,7 +512,7 @@ async fn ask_without_input_returns_error_and_does_not_call_tool() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(false)),

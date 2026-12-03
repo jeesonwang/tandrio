@@ -500,14 +500,14 @@ impl SessionFactory for ShellSessionFactory {
                 wiring.routes.push(route.clone());
             }
         }
-        let mut definition = agent::AgentDefinition::builtin();
-        definition.interaction_mode = agent::InteractionMode::Acp;
+        let mut profile = agent::PromptProfile::default();
+        profile.interaction_mode = agent::InteractionMode::Acp;
         wiring = wiring
             .with_interaction_mode(agent::InteractionMode::Acp)
             .with_permission_mode(self.permission_mode);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
-            definition,
+            profile,
             scope,
             bindings.permission,
             start.resume_path,

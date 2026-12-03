@@ -2056,7 +2056,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agent::AgentDefinition;
+    use agent::PromptProfile;
     use chat::ChatStateHandle;
     use protocol::{ApiBackend, ConversationResponse, ProviderScope, ToolCall};
     use sampler::{scripted_handle, SamplerConfig, SamplingEvent, ScriptedResponse};
@@ -3069,7 +3069,7 @@ mod tests {
         let (sampler, _) = scripted_handle(scripts);
         crate::AgentHost::new_session_with_handles(
             cwd.to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::allow_all()),
@@ -3101,7 +3101,7 @@ mod tests {
         let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "test");
         crate::AgentHost::new_session_with_max_turns(
             cwd.to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             SamplerConfig {
                 base_url: "https://example.invalid/v1".into(),
                 api_key: None,
@@ -3596,7 +3596,7 @@ mod tests {
         std::fs::write(chat::changes_path_for(&broken_session), b"{").unwrap();
         let failed = crate::AgentHost::new_session_with_max_turns(
             broken_cwd,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             SamplerConfig {
                 base_url: "https://example.invalid/v1".into(),
                 api_key: None,

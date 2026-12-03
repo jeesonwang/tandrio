@@ -866,7 +866,7 @@ pub(crate) fn render_system_prompt_with_capabilities_and_agents(
     capabilities: Option<&AgentCapabilities>,
     agents: Option<&str>,
 ) -> String {
-    render_system_prompt_with_profile_capabilities_and_agents_and_git(
+    render_system_prompt_with_capabilities_and_agents_and_git(
         cwd,
         profile,
         now,
@@ -877,25 +877,6 @@ pub(crate) fn render_system_prompt_with_capabilities_and_agents(
 }
 
 pub fn render_system_prompt_with_capabilities_and_agents_and_git(
-    cwd: &Path,
-    profile: impl Into<PromptProfile>,
-    now: NaiveDate,
-    capabilities: Option<&AgentCapabilities>,
-    agents: Option<&str>,
-    is_git_repo: bool,
-) -> String {
-    let profile = profile.into();
-    render_system_prompt_with_profile_capabilities_and_agents_and_git(
-        cwd,
-        &profile,
-        now,
-        capabilities,
-        agents,
-        is_git_repo,
-    )
-}
-
-pub(crate) fn render_system_prompt_with_profile_capabilities_and_agents_and_git(
     cwd: &Path,
     profile: &PromptProfile,
     now: NaiveDate,

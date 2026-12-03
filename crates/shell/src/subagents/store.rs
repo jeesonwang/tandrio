@@ -879,7 +879,7 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use agent::AgentDefinition;
+    use agent::PromptProfile;
     use protocol::{ApiBackend, AuthScheme};
     use sampler::EndpointUpdate;
     use skills::{DiscoveryRoots, SkillsConfig};
@@ -922,13 +922,13 @@ mod tests {
             startup_thinking: None,
             thinking_map: BTreeMap::new(),
         };
-        let definition = AgentDefinition::builtin();
+        let profile = PromptProfile::default();
         let policy = SessionPolicy::default();
         let role = default_child_role();
         let creation_config = PersistedChildConfig {
             version: AGENT_RECORD_VERSION,
             cwd: store_dir.to_path_buf(),
-            definition: PersistedAgentDefinition::from_definition(&definition),
+            definition: PersistedAgentDefinition::from_prompt_profile(&profile),
             policy: PersistedSessionPolicy::from_policy(&policy),
             skills: SkillsConfig::default(),
             discovery_roots: DiscoveryRoots::default(),

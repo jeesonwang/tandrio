@@ -435,6 +435,11 @@ pub enum SessionCommand {
     ReadAutoCompactThreshold {
         respond_to: oneshot::Sender<u8>,
     },
+    #[cfg(test)]
+    ScanAgentsAndRolesCandidateForTest {
+        reload_roles: bool,
+        respond_to: oneshot::Sender<Result<Option<super::reload::AgentsAndRolesCandidate>, String>>,
+    },
     SkillsReloadCompleted {
         operation_id: String,
         epoch: u64,

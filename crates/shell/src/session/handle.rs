@@ -770,6 +770,26 @@ impl SessionRef {
     }
 
     #[cfg(test)]
+    pub(crate) async fn scan_agents_and_roles_candidate_for_test(
+        &self,
+        reload_roles: bool,
+    ) -> Result<Option<super::reload::AgentsAndRolesCandidate>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                reload_roles,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return Err("session actor closed".to_string());
+        }
+        rx.await
+            .unwrap_or_else(|_| Err("session actor dropped response".to_string()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_chat_for_test(&mut self, chat: Option<ChatStateHandle>) {
         self.chat = chat;
     }
@@ -2295,6 +2315,26 @@ impl SessionHandle {
     #[cfg(test)]
     pub(crate) fn test_bridge(&self) -> Option<Arc<ToolBridge>> {
         self.bridge.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn scan_agents_and_roles_candidate_for_test(
+        &self,
+        reload_roles: bool,
+    ) -> Result<Option<super::reload::AgentsAndRolesCandidate>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                reload_roles,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return Err("session actor closed".to_string());
+        }
+        rx.await
+            .unwrap_or_else(|_| Err("session actor dropped response".to_string()))
     }
 
     pub fn submit_skill(

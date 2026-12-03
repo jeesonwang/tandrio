@@ -1772,7 +1772,7 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
     PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
-        definition: PersistedAgentDefinition::from_definition(&definition),
+        definition: PersistedAgentDefinition::from_prompt_profile(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
         skills: SkillsConfig::default(),
         discovery_roots: DiscoveryRoots {
@@ -1899,7 +1899,7 @@ impl ChildConfigResolver for SpecResolver {
         let definition = super::agent_definition();
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition,
+            prompt_profile: definition,
             route: route.clone(),
             routes: vec![route],
             thinking_level: saved.route.thinking_level,

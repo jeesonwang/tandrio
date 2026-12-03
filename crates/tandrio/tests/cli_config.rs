@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use clap::Parser;
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
@@ -779,7 +779,7 @@ async fn spawn_empty_config_host(cwd: PathBuf) -> shell::SessionHandle {
     let wiring = empty_config_wiring(&cwd);
     AgentHost::new_session_with_max_turns(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         unused_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(resume),
@@ -801,7 +801,7 @@ async fn empty_config_policy_survives_wiring_clone_used_by_clear() {
     let (new_handle, _events) = handle_clear(&handle, false, move || {
         AgentHost::new_session_with_max_turns(
             next_cwd,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             unused_sampler_config(),
             Arc::new(AtomicPermission::allow_all()),
             Some(next_resume),
@@ -941,7 +941,7 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
     ]);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1191,7 +1191,7 @@ fn saved_child(
     PersistedChildConfig {
         version: shell::AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
-        definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
+        definition: PersistedAgentDefinition::from_prompt_profile(&PromptProfile::default()),
         policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),
         skills,
         discovery_roots: skills::DiscoveryRoots {

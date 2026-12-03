@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use clap::Parser;
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
@@ -57,7 +57,7 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
     let saved = PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
-        definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
+        definition: PersistedAgentDefinition::from_prompt_profile(&PromptProfile::default()),
         policy: PersistedSessionPolicy::from_policy(&wiring.policy),
         skills: wiring.skills.clone(),
         discovery_roots: skills::DiscoveryRoots {
@@ -113,7 +113,7 @@ async fn root(
         Duration::from_secs(5),
         AgentHost::new_session(
             cwd.to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_config,
             Arc::new(AtomicPermission::deny_by_default()),
             Some(parent_path),
@@ -1124,7 +1124,7 @@ can_background_bash = false
         Duration::from_secs(5),
         AgentHost::new_session(
             tmp.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_config,
             perm,
             Some(parent_path.clone()),
@@ -1985,7 +1985,7 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws.clone(),
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 None,
@@ -2264,7 +2264,7 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws,
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 Some(state.root_session_path.clone()),
@@ -2533,7 +2533,7 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws.clone(),
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 Some(state.root_session_path.clone()),

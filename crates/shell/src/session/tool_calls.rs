@@ -11173,12 +11173,19 @@ pub(super) mod tests {
                 "unexpected bash description for {cap:?}: {}",
                 bash_def.description
             );
-            let built = agent::AgentBuilder::new(
-                PathBuf::from("/workspace"),
-                agent::AgentDefinition::builtin(),
+            let shell_cap = bridge.commands().shell_capability();
+            let built = agent::PromptCompiler::new(
+                &agent::PromptProfile::default(),
+                agent::PromptEnvironment {
+                    cwd: std::path::Path::new("/workspace"),
+                    date: chrono::Local::now().date_naive(),
+                    shell: &shell_cap,
+                    remote_workspace: false,
+                    is_git_repo: false,
+                },
             )
-            .tools(Arc::clone(&bridge))
-            .build();
+            .with_tools(&bridge)
+            .compile();
             assert!(
                 built.environment_context.contains(expected_env_word),
                 "unexpected environment context shell line for {cap:?}: {}",

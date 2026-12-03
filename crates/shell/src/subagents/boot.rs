@@ -432,7 +432,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use agent::AgentDefinition;
+    use agent::PromptProfile;
     use async_trait::async_trait;
     use protocol::{ApiBackend, AuthScheme};
     use sampler::EndpointUpdate;
@@ -531,13 +531,13 @@ mod tests {
 
     fn test_persisted_config(cwd: &Path, selector: &str) -> PersistedChildConfig {
         let route = test_route_snapshot(selector);
-        let definition = AgentDefinition::builtin();
+        let profile = PromptProfile::default();
         let policy = SessionPolicy::default();
         let role = default_child_role();
         PersistedChildConfig {
             version: AGENT_RECORD_VERSION,
             cwd: cwd.to_path_buf(),
-            definition: PersistedAgentDefinition::from_definition(&definition),
+            definition: PersistedAgentDefinition::from_prompt_profile(&profile),
             policy: PersistedSessionPolicy::from_policy(&policy),
             skills: SkillsConfig::default(),
             discovery_roots: DiscoveryRoots::default(),
@@ -584,7 +584,7 @@ mod tests {
         let route = test_route_snapshot(&saved.provider.selector);
         ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition: saved.definition.to_definition().unwrap(),
+            prompt_profile: saved.definition.to_prompt_profile().unwrap(),
             route: route.clone(),
             routes: vec![route],
             thinking_level: saved.route.thinking_level,

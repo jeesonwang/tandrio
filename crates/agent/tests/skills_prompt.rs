@@ -5,7 +5,7 @@ use chrono::NaiveDate;
 use tempfile::tempdir;
 
 use agent::{
-    render_skill_catalog, render_system_prompt, AgentBuilder, AgentDefinition, PromptProfile,
+    render_skill_catalog, render_system_prompt, PromptCompiler, PromptEnvironment, PromptProfile,
     SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
 };
 use skills::{discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS};
@@ -53,17 +53,29 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
     assert!(!rendered.contains("Review the current diff."));
     assert!(!rendered.contains("SECRET_BODY"));
 
-    let agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin()).build();
+    let profile = PromptProfile::default();
+    let shell = tools::BackendShell::Unknown;
+    let bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date: now,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .compile();
     assert!(
-        !agent
+        !bundle
             .system_prompt
             .contains(&format!("{SKILL_CATALOG_BEGIN}\n")),
-        "AgentBuilder must not append a catalog copy: {}",
-        agent.system_prompt
+        "PromptCompiler must not append a catalog copy: {}",
+        bundle.system_prompt
     );
-    assert!(!agent.system_prompt.contains(SKILL_CATALOG_END));
-    assert!(!agent.system_prompt.contains("Review the current diff."));
-    assert!(!agent.system_prompt.contains("SECRET_BODY"));
+    assert!(!bundle.system_prompt.contains(SKILL_CATALOG_END));
+    assert!(!bundle.system_prompt.contains("Review the current diff."));
+    assert!(!bundle.system_prompt.contains("SECRET_BODY"));
 }
 
 #[test]

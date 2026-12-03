@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
@@ -116,7 +116,7 @@ pub struct SessionUiOptions {
 
 pub async fn run_session_ui_with_options(
     cwd: PathBuf,
-    definition: AgentDefinition,
+    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
@@ -129,7 +129,7 @@ pub async fn run_session_ui_with_options(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_ui_with_input(
     cwd: PathBuf,
-    definition: AgentDefinition,
+    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
@@ -166,7 +166,7 @@ pub async fn run_session_ui_with_input(
 
 pub async fn run_session_ui_with_input_options(
     cwd: PathBuf,
-    definition: AgentDefinition,
+    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
@@ -2042,7 +2042,7 @@ id = "gpt-5"
         let (permission, _asks) = InteractivePermission::pair();
         let factory = host_session_factory(
             cwd.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             memory.clone(),
             permission,
             None,
@@ -2168,7 +2168,7 @@ thinking_level_map = { low = "low", high = "high" }
         ])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             scripted,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -2854,7 +2854,7 @@ id = "gpt-5-mini"
         let (permission, mut asks_rx) = InteractivePermission::pair();
         let mut handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             unused_sampler_config(),
             permission.clone(),
             Some(resume),
@@ -2872,7 +2872,7 @@ id = "gpt-5-mini"
         let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             handle.cwd(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             route_memory,
             permission.clone(),
             None,
@@ -2942,7 +2942,7 @@ id = "gpt-5-mini"
         let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             route_memory,
             permission,
             None,
@@ -3026,7 +3026,7 @@ id = "gpt-5-mini"
         input_tx.send(InputEvent::Line("/clear".into())).unwrap();
         let ui = tokio::spawn(run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             unused_sampler_config(),
             permission,
             asks_rx,
@@ -3186,7 +3186,7 @@ id = "gpt-5-mini"
             let (permission, asks_rx) = InteractivePermission::pair();
             let handle = AgentHost::new_session_with_max_turns(
                 cwd.clone(),
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler.clone(),
                 permission.scoped_for_session(),
                 None,
@@ -3213,7 +3213,7 @@ id = "gpt-5-mini"
             let events = handle.subscribe().unwrap();
             let inner_factory = host_session_factory(
                 cwd,
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 route_memory,
                 permission.clone(),
                 None,
@@ -3267,7 +3267,7 @@ id = "gpt-5-mini"
                     input_rx,
                     None,
                     None,
-                    AgentDefinition::builtin(),
+                    PromptProfile::default(),
                     sampler,
                     wiring,
                     spy_factory,

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::Agent;
+use agent::PromptProfile;
 use mcp::McpServerConfig;
 use protocol::{AuthScheme, ImageSpan, InvocationOutcome};
 use skills::SkillCatalog;
@@ -150,8 +150,8 @@ struct InFlightResourcesReload {
 }
 
 pub(crate) struct SessionActor {
-    // Agent definition and tool configuration owned by this session.
-    agent: Agent,
+    // Prompt profile owned by this session.
+    profile: PromptProfile,
     // Shared context used to execute conversation turns.
     turn_ctx: TurnCtx,
     // The turn currently running, if any.
@@ -245,7 +245,7 @@ pub(crate) struct SessionActor {
 impl SessionActor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        agent: Agent,
+        profile: PromptProfile,
         turn_ctx: TurnCtx,
         mailbox: mpsc::UnboundedReceiver<SessionCommand>,
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
@@ -268,7 +268,7 @@ impl SessionActor {
             .and_then(|route| origins.providers.get(&route.route_name).cloned());
         let coordinator = Arc::clone(&turn_ctx.tasks_coordinator);
         let mut actor = Self {
-            agent,
+            profile,
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
@@ -4601,7 +4601,7 @@ impl SessionActor {
         } else {
             self.turn_ctx.routes.clone()
         };
-        let definition = self.agent.definition.clone();
+        let prompt_profile = self.profile.clone();
         let policy = self.turn_ctx.effective_policy();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();
@@ -4619,7 +4619,9 @@ impl SessionActor {
         let can_background_bash = reload_spec.can_background_bash;
         reload_spec.version = crate::AGENT_RECORD_VERSION;
         reload_spec.cwd = self.turn_ctx.cwd.clone();
-        reload_spec.definition.sync_from_definition(&definition);
+        reload_spec
+            .definition
+            .sync_from_prompt_profile(&prompt_profile);
         reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
         reload_spec.skills = skills.clone();
         reload_spec.discovery_roots = discovery_roots.clone();
@@ -4629,7 +4631,7 @@ impl SessionActor {
         reload_spec.route = PersistedRouteSettings::from_route(&route, thinking);
         Ok(ChildSessionConfig {
             cwd: self.turn_ctx.cwd.clone(),
-            definition,
+            prompt_profile,
             route,
             routes,
             thinking_level: thinking,
@@ -4673,7 +4675,7 @@ impl SessionActor {
         let mut spec = PersistedChildConfig {
             version: crate::AGENT_RECORD_VERSION,
             cwd: self.turn_ctx.cwd.clone(),
-            definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
+            definition: PersistedAgentDefinition::from_prompt_profile(&self.profile),
             policy: PersistedSessionPolicy::from_policy(&effective_policy),
             skills: self.turn_ctx.extensions.skills_config(),
             discovery_roots: self.turn_ctx.extensions.discovery_roots(),
@@ -4886,6 +4888,10 @@ impl SessionActor {
             }
             SessionCommand::ReadAutoCompactThreshold { respond_to } => {
                 let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+            }
+            #[cfg(test)]
+            SessionCommand::ScanAgentsAndRolesCandidateForTest { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::QueueTake { respond_to, .. } => {
                 let _ = respond_to.send(None);
@@ -7091,6 +7097,22 @@ impl SessionActor {
                         let _ = respond_to
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
+                    #[cfg(test)]
+                    Some(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                        reload_roles,
+                        respond_to,
+                    }) => {
+                        let ctx = self.turn_ctx.clone();
+                        drop(tokio::spawn(async move {
+                            let res = super::reload::scan_agents_and_roles_candidate(
+                                &ctx,
+                                reload_roles,
+                                &CancellationToken::new(),
+                            )
+                            .await;
+                            let _ = respond_to.send(res);
+                        }));
+                    }
                     Some(SessionCommand::SkillsReloadCompleted { .. })
                     | Some(SessionCommand::ReloadResourcesCompleted { .. })
                     | Some(SessionCommand::SkillsDirtyRefreshCompleted { .. }) => {}
@@ -7530,6 +7552,22 @@ impl SessionActor {
                     Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
                         let _ = respond_to
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                    }
+                    #[cfg(test)]
+                    Some(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                        reload_roles,
+                        respond_to,
+                    }) => {
+                        let ctx = self.turn_ctx.clone();
+                        drop(tokio::spawn(async move {
+                            let res = super::reload::scan_agents_and_roles_candidate(
+                                &ctx,
+                                reload_roles,
+                                &CancellationToken::new(),
+                            )
+                            .await;
+                            let _ = respond_to.send(res);
+                        }));
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. })
                     | Some(SessionCommand::ReloadResourcesCompleted { .. })
@@ -8152,6 +8190,22 @@ impl SessionActor {
                 }
                 Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
                     let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                }
+                #[cfg(test)]
+                Some(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                    reload_roles,
+                    respond_to,
+                }) => {
+                    let ctx = self.turn_ctx.clone();
+                    drop(tokio::spawn(async move {
+                        let res = super::reload::scan_agents_and_roles_candidate(
+                            &ctx,
+                            reload_roles,
+                            &CancellationToken::new(),
+                        )
+                        .await;
+                        let _ = respond_to.send(res);
+                    }));
                 }
                 Some(SessionCommand::SkillsReloadCompleted {
                     operation_id,
@@ -9010,7 +9064,7 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9137,7 +9191,7 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9358,7 +9412,7 @@ mod tests {
         chat.push_item(question).await.unwrap();
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9487,7 +9541,7 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9676,7 +9730,7 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9833,12 +9887,8 @@ mod tests {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent =
-            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
-                .tools(bridge)
-                .build();
         let mut actor = SessionActor::new(
-            agent,
+            agent::PromptProfile::default(),
             turn_ctx,
             mailbox,
             cmd_tx,
@@ -10101,12 +10151,8 @@ mod tests {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent =
-            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
-                .tools(bridge)
-                .build();
         let mut actor = SessionActor::new(
-            agent,
+            agent::PromptProfile::default(),
             turn_ctx,
             mailbox,
             cmd_tx,
@@ -10245,12 +10291,8 @@ mod tests {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent =
-            agent::AgentBuilder::new(dir.path().to_path_buf(), agent::AgentDefinition::builtin())
-                .tools(bridge)
-                .build();
         let mut actor = SessionActor::new(
-            agent,
+            agent::PromptProfile::default(),
             turn_ctx,
             mailbox,
             cmd_tx.clone(),
@@ -10443,11 +10485,8 @@ mod tests {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
-            .tools(bridge)
-            .build();
         let actor = SessionActor::new(
-            agent,
+            agent::PromptProfile::default(),
             turn_ctx,
             mailbox,
             cmd_tx.clone(),

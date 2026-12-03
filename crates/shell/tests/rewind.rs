@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::rewind::{
     load_points, rewind_points_path, FileSnapshot, RewindPoint, MAX_SNAPSHOT_BYTES,
 };
@@ -63,7 +63,7 @@ async fn spawn_allowed(scripts: Vec<ScriptedResponse>) -> Spawned {
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -318,7 +318,7 @@ async fn denied_write_does_not_snapshot() {
     )]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1089,7 +1089,7 @@ async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_a
     let (sampler1, _) = scripted_handle(vec![completed_text("ok")]);
     let handle_shutdown = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler1,
         chat_shutdown.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1136,7 +1136,7 @@ async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_a
     let (sampler_del, _) = scripted_handle(vec![completed_text("ok")]);
     let handle_del_unconf = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_del,
         chat_del_unconf.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1191,7 +1191,7 @@ async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_a
     let (sampler2, _) = scripted_handle(vec![completed_text("ok")]);
     let handle_close = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler2,
         chat_close.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1229,7 +1229,7 @@ async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_a
     let (sampler3, _) = scripted_handle(vec![completed_text("ok")]);
     let handle_clean = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler3,
         chat_clean.clone(),
         Arc::new(AtomicPermission::allow_all()),

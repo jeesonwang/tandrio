@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use clap::Parser;
 use protocol::{ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
@@ -100,7 +100,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     let (permission, _asks) = InteractivePermission::pair();
     let factory = host_session_factory(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         memory.clone(),
         permission,
         None,
@@ -110,7 +110,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     );
     let handle = AgentHost::new_session(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         Arc::new(AtomicPermission::deny_by_default()),
         Some(parent_path),
@@ -345,7 +345,7 @@ async fn model_refresh_process_endpoint_override_remains_ephemeral() {
         let resolver = wiring.child_config_resolver().unwrap();
         let handle = AgentHost::new_session(
             tmp.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             Arc::new(AtomicPermission::deny_by_default()),
             Some(parent_path),
@@ -425,7 +425,7 @@ command = "/original-mcp-command"
     let (permission, _) = InteractivePermission::pair();
     let factory = host_session_factory(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         memory.clone(),
         permission,
         None,
@@ -435,7 +435,7 @@ command = "/original-mcp-command"
     );
     let handle = AgentHost::new_session(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         Arc::new(AtomicPermission::deny_by_default()),
         Some(parent_path),
@@ -779,7 +779,7 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
 
     let handle = AgentHost::new_session(
         tmp.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         Arc::new(AtomicPermission::allow_all()),
         Some(parent_path.clone()),

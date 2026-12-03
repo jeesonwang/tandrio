@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use shell::{
@@ -491,7 +491,7 @@ pub(crate) fn retarget_wiring_policy(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn host_session_factory(
     cwd: PathBuf,
-    definition: AgentDefinition,
+    definition: PromptProfile,
     memory: RouteMemory,
     permission: Arc<InteractivePermission>,
     max_turns: Option<u32>,

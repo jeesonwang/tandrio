@@ -9,12 +9,12 @@ use super::{
     SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
 };
 use crate::subagents::{PersistedChildConfig, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS};
-use agent::Agent;
+use agent::PromptProfile;
 use mcp::McpServerConfig;
 use tokio::sync::mpsc;
 
 pub(crate) struct PreparedSession {
-    agent: Agent,
+    profile: PromptProfile,
     turn_ctx: TurnCtx,
     mailbox: mpsc::UnboundedReceiver<SessionCommand>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
@@ -51,7 +51,7 @@ impl PreparedSession {
 }
 
 pub(crate) fn prepare_session(
-    agent: Agent,
+    profile: PromptProfile,
     turn_ctx: TurnCtx,
     event_rx: SessionEventReceiver,
     mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -59,7 +59,6 @@ pub(crate) fn prepare_session(
     subagents_enabled: bool,
     origins: SubagentOrigins,
 ) -> PreparedSession {
-    debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
     let mut turn_ctx = turn_ctx;
     turn_ctx.cmd_tx = cmd_tx.clone();
@@ -131,7 +130,7 @@ pub(crate) fn prepare_session(
     turn_ctx.bridge.tasks.set_event_sink(task_sink.clone());
     turn_ctx.bridge.bash.set_event_sink(task_sink);
     PreparedSession {
-        agent,
+        profile,
         turn_ctx,
         mailbox,
         cmd_tx,
@@ -155,7 +154,7 @@ pub(crate) fn prepare_session(
 
 pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
     let PreparedSession {
-        agent,
+        profile,
         turn_ctx,
         mailbox,
         cmd_tx,
@@ -176,7 +175,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         handle,
     } = prepared;
     let actor = SessionActor::new(
-        agent,
+        profile,
         turn_ctx,
         mailbox,
         cmd_tx,
@@ -200,7 +199,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
 
 #[cfg(test)]
 pub(crate) fn spawn(
-    agent: Agent,
+    profile: PromptProfile,
     turn_ctx: TurnCtx,
     event_rx: SessionEventReceiver,
     mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -208,7 +207,7 @@ pub(crate) fn spawn(
     subagents_enabled: bool,
 ) -> SessionHandle {
     start_prepared(prepare_session(
-        agent,
+        profile,
         turn_ctx,
         event_rx,
         mcp_servers,

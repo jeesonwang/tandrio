@@ -1,14 +1,12 @@
-mod agent;
 mod builder;
 mod config;
 mod prompt;
 mod roles;
 mod roles_md;
 
-pub use agent::Agent;
-pub use builder::{AgentBuilder, PromptBundle, PromptCompiler, PromptEnvironment};
+pub use builder::{PromptBundle, PromptCompiler, PromptEnvironment};
 pub use config::{
-    AgentDefinition, InteractionMode, PromptAudience, PromptMode, PromptProfile, SystemPromptBase,
+    InteractionMode, PromptAudience, PromptMode, PromptProfile, SystemPromptBase,
     DEFAULT_MVP_PROMPT_TOOLS,
 };
 pub use prompt::{

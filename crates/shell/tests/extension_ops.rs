@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
 use protocol::{ApiBackend, ConversationResponse, ProviderScope};
@@ -51,7 +51,7 @@ async fn spawn_with_ops(
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -121,7 +121,7 @@ async fn spawn_mcp(configs: impl IntoIterator<Item = McpServerConfig>) -> Spawne
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),

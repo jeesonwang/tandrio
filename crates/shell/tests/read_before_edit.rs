@@ -1,4 +1,4 @@
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
@@ -93,7 +93,7 @@ async fn file_mentions_only_authorize_requests_that_include_the_attachment() {
     }
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         dir.path().into(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -152,7 +152,7 @@ fn scripted_session_mode(
     }
     AgentHost::new_session_with_handles_and_max_turns(
         cwd.into(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         scripted_handle(scripts).0,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -1047,7 +1047,7 @@ async fn permissioned_session(
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let agent = AgentDefinition::builtin();
+    let agent = PromptProfile::default();
     let permission = Arc::new(FilePermissionProbe {
         inner: AtomicPermission::deny_by_default(),
         requests: std::sync::Mutex::default(),

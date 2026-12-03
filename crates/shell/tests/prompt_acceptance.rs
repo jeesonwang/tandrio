@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::client_insert_fault::InsertPoint;
 use chat::{ChatStateHandle, ClientContentStore};
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
@@ -58,7 +58,7 @@ async fn spawn_session(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -195,7 +195,7 @@ async fn accepted_only_after_durable_user() {
         .unwrap();
     let resumed = AgentHost::new_session_with_handles(
         _dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -455,7 +455,7 @@ async fn prompt_v1_request_surface() {
             let route = test_route(&saved.route.model_id);
             Ok(ChildSessionConfig {
                 cwd: saved.cwd.clone(),
-                definition: saved.definition.to_definition().unwrap(),
+                prompt_profile: saved.definition.to_prompt_profile().unwrap(),
                 route: route.clone(),
                 routes: vec![route],
                 thinking_level: saved.route.thinking_level,
@@ -811,7 +811,7 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session(
             ws.clone(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -952,9 +952,9 @@ async fn prompt_v1_request_surface() {
     {
         let ws = base.join("ws_headless");
         std::fs::create_dir_all(&ws).unwrap();
-        let mut def = AgentDefinition::builtin();
+        let mut def = PromptProfile::default();
         def.interaction_mode = InteractionMode::Headless;
-        def.agents_md = false;
+        def.include_agents_md = false;
 
         let route = test_route("a-model");
         let sampler_cfg = test_sampler_config("a-model");
@@ -1019,7 +1019,7 @@ async fn prompt_v1_request_surface() {
     {
         let ws = base.join("ws_acp");
         std::fs::create_dir_all(&ws).unwrap();
-        let mut def = AgentDefinition::builtin();
+        let mut def = PromptProfile::default();
         def.interaction_mode = InteractionMode::Acp;
 
         let route = test_route("a-model");
@@ -1106,7 +1106,7 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session_in_workspace(
             workspace,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,

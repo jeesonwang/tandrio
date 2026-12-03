@@ -368,7 +368,7 @@ pub(crate) async fn scan_agents_and_roles_candidate(
         Some(
             agent::render_system_prompt_with_capabilities_and_agents_and_git(
                 &ctx.cwd,
-                &spec.definition,
+                &spec.profile,
                 Local::now().date_naive(),
                 Some(&caps),
                 agents_override,

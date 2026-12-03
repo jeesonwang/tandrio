@@ -22,7 +22,7 @@ use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind, 
 use crate::ui::{
     ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
 };
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::ChatStateHandle;
 use crossterm::event::{KeyCode, KeyModifiers};
 use mcp::{McpServerInfo, McpServerStatus};
@@ -502,7 +502,7 @@ fn live_host_factory(
             let result = async {
                 let handle = AgentHost::new_session_with_max_turns(
                     cwd,
-                    AgentDefinition::builtin(),
+                    PromptProfile::default(),
                     test_sampler_config(),
                     permission,
                     resume_path,
@@ -1042,7 +1042,7 @@ async fn spawn_scripted(
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         permission,
@@ -1529,7 +1529,7 @@ async fn spawn_recording_ui_tracked(
             input_rx,
             None,
             first_prompt,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -2437,7 +2437,7 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -2614,7 +2614,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -2813,7 +2813,7 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -3466,7 +3466,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
         asks_rx,
         input_rx,
         Some("write it".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3518,7 +3518,7 @@ async fn permission_a_grants_path_and_allows() {
         asks_rx,
         input_rx,
         Some("write it".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3593,7 +3593,7 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
         asks_rx,
         input_rx,
         Some("write it".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3642,7 +3642,7 @@ async fn slash_clear_during_turn_does_not_block_second_ctrl_c() {
         asks_rx,
         input_rx,
         Some("hi".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3680,7 +3680,7 @@ async fn slash_exit_during_turn_does_not_block_second_ctrl_c() {
         asks_rx,
         input_rx,
         Some("hi".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3821,7 +3821,7 @@ async fn clear_failure_keeps_subagent_spawn_alive() {
         .with_sampler_override(sampler);
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         None,
@@ -3892,7 +3892,7 @@ async fn session_actor_death_exits_nonzero() {
             asks_rx,
             input_rx,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
         ),
@@ -3932,7 +3932,7 @@ async fn reasoning_delta_does_not_change_final_text() {
         asks_rx,
         input_rx,
         Some("think".into()),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -3962,7 +3962,7 @@ async fn slash_help_then_exit_returns_zero() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission,
             asks_rx,
@@ -3996,7 +3996,7 @@ async fn injected_permission_receives_slash_always_approve() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission.clone(),
             asks_rx,
@@ -4031,7 +4031,7 @@ async fn injected_permission_receives_slash_accept_edits() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission.clone(),
             asks_rx,
@@ -4075,7 +4075,7 @@ async fn slash_always_approve_and_accept_edits_toggle_off() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission.clone(),
             asks_rx,
@@ -4161,7 +4161,7 @@ async fn shift_tab_first_step_enables_accept_edits() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission.clone(),
             asks_rx,
@@ -4198,7 +4198,7 @@ async fn shift_tab_cycles_default_accept_edits_always_approve() {
         Duration::from_secs(5),
         run_session_ui_with_input(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             permission.clone(),
             asks_rx,
@@ -4268,7 +4268,7 @@ async fn session_ui_new_session_receives_resume_path() {
 
     let h = AgentHost::new_session(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(path),
@@ -4381,7 +4381,7 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -4459,7 +4459,7 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -4520,7 +4520,7 @@ async fn resume_picker_selection_loads_selected_session() {
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         permission,
         Some(path_a.clone()),
@@ -4575,7 +4575,7 @@ async fn resume_from_empty_current_deletes_abandoned_session() {
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         permission,
         Some(current.clone()),
@@ -4626,7 +4626,7 @@ async fn new_on_empty_session_does_not_create_another_file() {
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         permission,
         Some(current.clone()),
@@ -4670,7 +4670,7 @@ async fn session_exit_deletes_system_and_route_only() {
 
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(path.clone()),
@@ -4700,7 +4700,7 @@ async fn exit_without_user_turn_deletes_session() {
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         permission,
         Some(path.clone()),
@@ -4734,7 +4734,7 @@ async fn exit_after_user_turn_keeps_session() {
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         permission,
         Some(path.clone()),
@@ -4968,7 +4968,7 @@ async fn start_compact_ui(
         asks_rx,
         input_rx,
         None,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -5353,7 +5353,7 @@ async fn start_rewind_ui(
         asks_rx,
         input_rx,
         None,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         test_wiring(),
     ));
@@ -5387,7 +5387,7 @@ async fn start_recording_rewind_ui(
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -5957,7 +5957,7 @@ async fn spawn_recording_ui_with_permission(
             input_rx,
             None,
             first_prompt,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -5995,7 +5995,7 @@ async fn spawn_recording_ui(
             input_rx,
             None,
             first_prompt,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -6028,7 +6028,7 @@ async fn spawn_ui_with_factory(
             input_rx,
             term_rx,
             first_prompt,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -6933,7 +6933,7 @@ async fn resume_waits_for_rewind_without_cancel() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -6983,7 +6983,7 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -7062,7 +7062,7 @@ async fn replacement_future_keeps_terminal_and_tick_progressing() {
             input_rx,
             Some(term_rx),
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -7338,7 +7338,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -7603,7 +7603,7 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
             input_rx,
             Some(term_rx),
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -7691,7 +7691,7 @@ async fn hanging_mcp_reconnect_second_submit_is_busy() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8052,7 +8052,7 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
             input_rx,
             Some(term_rx),
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8144,7 +8144,7 @@ async fn hanging_skills_reload_second_submit_is_busy() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8226,7 +8226,7 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
             input_rx,
             Some(term_rx),
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8306,7 +8306,7 @@ async fn mcps_lists_without_single_line_dump() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8357,7 +8357,7 @@ async fn skills_unknown_does_not_echo_user() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8414,7 +8414,7 @@ async fn skill_command_prints_migration_hint() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -8743,7 +8743,7 @@ async fn spawn_image_session(
     let (sampler, _) = scripted_handle(scripts);
     AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -9683,7 +9683,7 @@ async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
         .with_sampler_override(parent_sampler);
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(session_path),
@@ -9825,7 +9825,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         });
     let mut old_handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(old_path),
@@ -9853,7 +9853,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
 
     let new_handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(new_path),
@@ -10114,7 +10114,7 @@ async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_ev
         .with_sampler_override(sampler);
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(session_path),
@@ -10242,7 +10242,7 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
     let sampler = test_sampler_config();
     let handle = AgentHost::new_session(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         Arc::new(AtomicPermission::allow_all()),
         Some(parent_path.clone()),
@@ -10362,7 +10362,7 @@ async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
 
     let handle = AgentHost::new_session(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(parent_path.clone()),
@@ -10470,7 +10470,7 @@ async fn actor_exit_delete_error_records_exit_warning_and_exits_with_code_1() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -10548,7 +10548,7 @@ async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_ex
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             hanging_factory(Arc::new(AtomicUsize::new(0))),
@@ -10595,7 +10595,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
     seed_session_file(&empty_path);
     let handle = AgentHost::new_session(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(empty_path.clone()),
@@ -10616,7 +10616,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
     seed_session_file(&warn_path);
     let warn_handle = AgentHost::new_session(
         dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(warn_path),
@@ -10649,7 +10649,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -10740,7 +10740,7 @@ async fn spawn_fork_session(
     let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         route_memory,
         permission.clone(),
         None,
@@ -10750,7 +10750,7 @@ async fn spawn_fork_session(
     );
     let handle = AgentHost::new_session_with_max_turns(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -10782,7 +10782,7 @@ async fn spawn_fork_session(
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             wiring,
             factory,
@@ -11452,7 +11452,7 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
         repo.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         route_memory,
         permission.clone(),
         None,
@@ -11462,7 +11462,7 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     );
     let handle = AgentHost::new_session_with_max_turns(
         repo.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler.clone(),
         permission.scoped_for_session(),
         None,
@@ -11489,7 +11489,7 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             source_wiring,
             factory,
@@ -12285,7 +12285,7 @@ high = "high"
     let (empty_perm, _empty_asks) = InteractivePermission::pair();
     let empty_handle = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler.clone(),
         empty_perm.clone(),
         None,
@@ -12378,7 +12378,7 @@ high = "high"
     let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         route_memory,
         permission.clone(),
         None,
@@ -12388,7 +12388,7 @@ high = "high"
     );
     let handle = AgentHost::new_session_with_max_turns(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler.clone(),
         permission.clone(),
         None,
@@ -12413,7 +12413,7 @@ high = "high"
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             wiring,
             factory,
@@ -12594,7 +12594,7 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     )
     .unwrap();
 
-    let startup_def = AgentDefinition::builtin();
+    let startup_def = PromptProfile::default();
     let (sampler_handle, _probe) = scripted_handle(vec![completed_text("ok")]);
     let (permission, asks_rx) = InteractivePermission::pair();
     permission.set_auto_approve(true);
@@ -12779,7 +12779,7 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
     let startup_path = seed_session(true).await;
     let resumed_path = seed_session(true).await;
 
-    let startup_def = AgentDefinition::builtin();
+    let startup_def = PromptProfile::default();
     let (sampler_handle, _probe) = scripted_handle(vec![]);
     let (permission, asks_rx) = InteractivePermission::pair();
     let live_slot = Arc::new(Mutex::new(cfg_route.clone()));
@@ -12926,7 +12926,7 @@ async fn manual_compact_ctrl_c_clears_cancelling_status_when_idle() {
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -13099,7 +13099,7 @@ async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_sett
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -13159,7 +13159,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     ]);
     let handle_a = AgentHost::new_session(
         ws.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -13260,7 +13260,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     ]);
     let handle_b = AgentHost::new_session(
         ws_b,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -13290,7 +13290,7 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
             input_rx,
             None,
             None,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             test_sampler_config(),
             test_wiring(),
             factory,
@@ -13382,7 +13382,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
     ]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         test_sampler_config(),
         perm_handle,
         None,

@@ -2761,7 +2761,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agent::AgentDefinition;
+    use agent::PromptProfile;
     use chat::ChatStateHandle;
     use protocol::{
         ApiBackend, AssistantItem, BackendToolCallItem, ConversationItem, ConversationResponse,
@@ -2853,7 +2853,7 @@ mod tests {
             }]);
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler,
                 chat.clone(),
                 Arc::new(AtomicPermission::deny_by_default()),
@@ -2942,7 +2942,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text("hi")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3008,7 +3008,7 @@ mod tests {
         ])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3069,7 +3069,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![reasoning.clone()])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3117,7 +3117,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![backend.clone()])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3160,7 +3160,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3211,7 +3211,7 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![small, oversized])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3282,7 +3282,7 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3350,7 +3350,7 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3433,7 +3433,7 @@ mod tests {
             );
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
-                AgentDefinition::builtin(),
+                PromptProfile::default(),
                 sampler,
                 chat.clone(),
                 Arc::new(AtomicPermission::deny_by_default()),
@@ -3511,7 +3511,7 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3577,7 +3577,7 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text("ok"), completed_text("next")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3683,7 +3683,7 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4235,12 +4235,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent2 =
-            agent::AgentBuilder::new(dir2.path().to_path_buf(), AgentDefinition::builtin())
-                .tools(ctx2.bridge.clone())
-                .build();
         let handle2 = crate::session::spawn(
-            agent2,
+            agent::PromptProfile::default(),
             ctx2,
             ev_rx2,
             std::collections::BTreeMap::new(),
@@ -4399,12 +4395,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent3 =
-            agent::AgentBuilder::new(dir3.path().to_path_buf(), AgentDefinition::builtin())
-                .tools(ctx3.bridge.clone())
-                .build();
         let handle3 = crate::session::spawn(
-            agent3,
+            agent::PromptProfile::default(),
             ctx3,
             ev_rx3,
             std::collections::BTreeMap::new(),
@@ -4545,11 +4537,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx.bridge.clone())
-            .build();
         let handle = crate::session::spawn(
-            agent,
+            agent::PromptProfile::default(),
             ctx,
             ev_rx,
             std::collections::BTreeMap::new(),
@@ -5088,11 +5077,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx.bridge.clone())
-            .build();
         let handle = crate::session::spawn(
-            agent,
+            agent::PromptProfile::default(),
             ctx,
             ev_rx,
             std::collections::BTreeMap::new(),
@@ -5364,11 +5350,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx.bridge.clone())
-            .build();
         let handle = crate::session::spawn(
-            agent,
+            agent::PromptProfile::default(),
             ctx,
             ev_rx,
             std::collections::BTreeMap::new(),
@@ -5514,11 +5497,8 @@ mod tests {
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
         };
-        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(ctx.bridge.clone())
-            .build();
         let handle = crate::session::spawn(
-            agent,
+            agent::PromptProfile::default(),
             ctx,
             ev_rx,
             std::collections::BTreeMap::new(),

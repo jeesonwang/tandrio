@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent::{Agent, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
+use agent::{
+    AgentCapabilities, AgentRole, ModelOptionInfo, PromptBundle, PromptProfile, RoleCatalog,
+};
 use protocol::{
     AgentMessageItem, AgentMessageKind, ApiBackend, ConversationItem, ConversationRequest,
     ImageRef, ReasoningRequest, ThinkingLevel, ToolSpec, TurnAbortedItem,
@@ -496,14 +498,11 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     );
     let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
 
-    let mut child_definition = parent_config.definition.clone();
-    if fork_turns == ForkTurns::None && role.prompt_mode == Some(agent::PromptMode::Full) {
-        child_definition.prompt_mode = agent::PromptMode::Full;
-        child_definition.custom_system_prompt = Some(role.instructions.clone());
-    } else {
-        child_definition.prompt_mode = agent::PromptMode::Extend;
-        child_definition.custom_system_prompt = None;
-    }
+    let child_profile = PromptProfile {
+        base: role.prompt_base(fork_turns),
+        interaction_mode: parent_config.prompt_profile.interaction_mode,
+        include_agents_md: parent_config.prompt_profile.include_agents_md,
+    };
 
     let policy = match live_root_policy {
         Some(live) => tighten_session_policy(
@@ -533,7 +532,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     let mut reload_spec: PersistedChildConfig = parent_config.reload_spec.clone();
     reload_spec.version = super::store::AGENT_RECORD_VERSION;
     reload_spec.definition =
-        super::config::PersistedAgentDefinition::from_definition(&child_definition);
+        super::config::PersistedAgentDefinition::from_prompt_profile(&child_profile);
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
     reload_spec.route = persisted_route;
     if let Some(origin) = (route_from_catalog || route.route_name != parent_config.route.route_name)
@@ -570,7 +569,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
 
     ChildSessionConfig {
         cwd: parent_config.cwd.clone(),
-        definition: child_definition,
+        prompt_profile: child_profile,
         route,
         routes: parent_config.routes.clone(),
         thinking_level: effective_thinking,
@@ -600,14 +599,14 @@ pub(crate) struct ChildBridgeOverrides {
 }
 
 #[cfg(test)]
-pub(crate) fn build_child_tool_bridge_and_agent(
+pub(crate) fn build_child_tool_bridge_and_prompt(
     config: &ChildSessionConfig,
     file_op_lock: FileOpLock,
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
-) -> (Agent, Arc<ToolBridge>) {
-    build_child_tool_bridge_and_agent_with(
+) -> (PromptBundle, Arc<ToolBridge>) {
+    build_child_tool_bridge_and_prompt_with(
         config,
         file_op_lock,
         agent_path,
@@ -617,14 +616,14 @@ pub(crate) fn build_child_tool_bridge_and_agent(
     )
 }
 
-pub(crate) fn build_child_tool_bridge_and_agent_with(
+pub(crate) fn build_child_tool_bridge_and_prompt_with(
     config: &ChildSessionConfig,
     file_op_lock: FileOpLock,
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
     overrides: Option<ChildBridgeOverrides>,
-) -> (Agent, Arc<ToolBridge>) {
+) -> (PromptBundle, Arc<ToolBridge>) {
     let effective_can_bg = config.can_background_bash && config.effective_tool_scope.allows("bash");
     let effective_scope = tighten_scope_for_max_resident(
         tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
@@ -687,12 +686,11 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
             "dropped over-budget tools in subagent because tool_search/tool_call bridge is unavailable"
         );
     }
-    let profile = config.definition.to_prompt_profile();
     let prepared_agents = crate::host::prepare_startup_agents_on_bridge(
         bridge.as_ref(),
         crate::host::StartupAgentsInit {
             cwd: &config.cwd,
-            profile: &profile,
+            profile: &config.prompt_profile,
             user_dir: config.discovery_roots.user_dir.as_deref(),
             session_home: config.discovery_roots.home.as_deref(),
             agents_text,
@@ -705,23 +703,17 @@ pub(crate) fn build_child_tool_bridge_and_agent_with(
     caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let bundle = crate::host::compile_prompt_with_prepared_bridge(
         &config.cwd,
-        &profile,
+        &config.prompt_profile,
         bridge.as_ref(),
         caps,
         prepared_agents.effective_agents_text,
         prepared_agents.is_git_repo,
         remote_workspace,
     );
-    let agent = Agent {
-        definition: config.definition.clone(),
-        system_prompt: bundle.system_prompt,
-        environment_context: bundle.environment_context,
-        tools: Arc::clone(&bridge),
-    };
-    (agent, bridge)
+    (bundle, bridge)
 }
 
-/// Builds a preview `ToolBridge` + `Agent` with optional remote/discovery overrides
+/// Builds a preview `ToolBridge` + `PromptBundle` with optional remote/discovery overrides
 /// to compute the child's exact system prompt, `<environment_context>`, and `ToolSpec`
 /// definitions before `spawn_forked`.
 pub(crate) fn preview_child_agent_surface_with(
@@ -731,7 +723,7 @@ pub(crate) fn preview_child_agent_surface_with(
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
     overrides: Option<ChildBridgeOverrides>,
 ) -> (String, String, Vec<ToolSpec>) {
-    let (agent, bridge) = build_child_tool_bridge_and_agent_with(
+    let (bundle, bridge) = build_child_tool_bridge_and_prompt_with(
         config,
         FileOpLock::new(),
         agent_path,
@@ -740,10 +732,10 @@ pub(crate) fn preview_child_agent_surface_with(
         overrides,
     );
     let tool_defs = bridge.tool_definitions();
-    (agent.system_prompt, agent.environment_context, tool_defs)
+    (bundle.system_prompt, bundle.environment_context, tool_defs)
 }
 
-/// Builds a preview `ToolBridge` + `Agent` to compute the child's exact system prompt,
+/// Builds a preview `ToolBridge` + `PromptBundle` to compute the child's exact system prompt,
 /// `<environment_context>`, and `ToolSpec` definitions before `spawn_forked`.
 #[cfg(test)]
 pub(crate) fn preview_child_agent_surface(
@@ -2028,7 +2020,7 @@ mod tests {
         );
         let mut parent = crate::subagents::config::ChildSessionConfig {
             cwd: dir.path().to_path_buf(),
-            definition: agent::AgentDefinition::builtin(),
+            prompt_profile: agent::PromptProfile::default(),
             route: route.clone(),
             routes: vec![route.clone()],
             thinking_level: None,
@@ -2046,8 +2038,8 @@ mod tests {
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
-                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
-                    &agent::AgentDefinition::builtin(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_prompt_profile(
+                    &agent::PromptProfile::default(),
                 ),
                 policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
                     &SessionPolicy::default(),
@@ -2139,7 +2131,7 @@ mod tests {
         );
         let parent_cfg = crate::subagents::config::ChildSessionConfig {
             cwd: dir.path().to_path_buf(),
-            definition: agent::AgentDefinition::builtin(),
+            prompt_profile: agent::PromptProfile::default(),
             route: route.clone(),
             routes: vec![route.clone()],
             thinking_level: None,
@@ -2157,8 +2149,8 @@ mod tests {
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
-                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
-                    &agent::AgentDefinition::builtin(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_prompt_profile(
+                    &agent::PromptProfile::default(),
                 ),
                 policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
                     &SessionPolicy::default(),
@@ -2201,38 +2193,38 @@ mod tests {
         // 1. child_control_slot == None: neither preview nor live advertises/registers coordination tools.
         let (prev_none_sys, prev_none_env, prev_none_defs) =
             preview_child_agent_surface(&worker_cfg, "/root/w", &catalog, None);
-        let (live_none_agent, live_none_bridge) = build_child_tool_bridge_and_agent(
+        let (live_none_bundle, live_none_bridge) = build_child_tool_bridge_and_prompt(
             &worker_cfg,
             FileOpLock::new(),
             "/root/w",
             &catalog,
             None,
         );
-        assert_eq!(prev_none_sys, live_none_agent.system_prompt);
-        assert_eq!(prev_none_env, live_none_agent.environment_context);
+        assert_eq!(prev_none_sys, live_none_bundle.system_prompt);
+        assert_eq!(prev_none_env, live_none_bundle.environment_context);
         assert_eq!(prev_none_defs, live_none_bridge.tool_definitions());
         for coord in AGENT_COORDINATION_TOOLS {
             assert!(!prev_none_defs.iter().any(|t| t.name == *coord));
-            assert!(!live_none_agent.system_prompt.contains(coord));
+            assert!(!live_none_bundle.system_prompt.contains(coord));
         }
 
         // 2. child_control_slot == Some(...): both preview and live advertise/register coordination tools.
         let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyAgentControl);
         let (prev_some_sys, prev_some_env, prev_some_defs) =
             preview_child_agent_surface(&worker_cfg, "/root/w", &catalog, Some(Arc::clone(&slot)));
-        let (live_some_agent, live_some_bridge) = build_child_tool_bridge_and_agent(
+        let (live_some_bundle, live_some_bridge) = build_child_tool_bridge_and_prompt(
             &worker_cfg,
             FileOpLock::new(),
             "/root/w",
             &catalog,
             Some(Arc::clone(&slot)),
         );
-        assert_eq!(prev_some_sys, live_some_agent.system_prompt);
-        assert_eq!(prev_some_env, live_some_agent.environment_context);
+        assert_eq!(prev_some_sys, live_some_bundle.system_prompt);
+        assert_eq!(prev_some_env, live_some_bundle.environment_context);
         assert_eq!(prev_some_defs, live_some_bridge.tool_definitions());
         for coord in AGENT_COORDINATION_TOOLS {
             assert!(prev_some_defs.iter().any(|t| t.name == *coord));
-            assert!(live_some_agent.system_prompt.contains(coord));
+            assert!(live_some_bundle.system_prompt.contains(coord));
         }
 
         // 3. can_delegate == false still excludes coordination tools even when slot is Some.
@@ -2271,7 +2263,7 @@ mod tests {
             None,
             None,
         );
-        let (_, nd_bridge) = build_child_tool_bridge_and_agent(
+        let (_, nd_bridge) = build_child_tool_bridge_and_prompt(
             &nd_worker_cfg,
             FileOpLock::new(),
             "/root/nd_w",
@@ -2301,7 +2293,7 @@ mod tests {
             None,
             None,
         );
-        let (coord_agent, coord_bridge) = build_child_tool_bridge_and_agent(
+        let (coord_bundle, coord_bridge) = build_child_tool_bridge_and_prompt(
             &coord_child_cfg,
             FileOpLock::new(),
             "/root/coord_child",
@@ -2316,14 +2308,14 @@ mod tests {
         );
         assert!(coord_caps.available_roles.is_empty());
         assert!(coord_caps.available_models.is_empty());
-        assert!(!coord_agent.system_prompt.contains("- Available roles:"));
-        assert!(!coord_agent.system_prompt.contains("- Available models:"));
-        assert!(!coord_agent.system_prompt.contains("spawn_agent"));
-        assert!(!coord_agent.system_prompt.contains("interrupt_agent"));
-        assert!(coord_agent
+        assert!(!coord_bundle.system_prompt.contains("- Available roles:"));
+        assert!(!coord_bundle.system_prompt.contains("- Available models:"));
+        assert!(!coord_bundle.system_prompt.contains("spawn_agent"));
+        assert!(!coord_bundle.system_prompt.contains("interrupt_agent"));
+        assert!(coord_bundle
             .system_prompt
             .contains("# Multi-Agent Coordination"));
-        assert!(coord_agent
+        assert!(coord_bundle
             .system_prompt
             .contains("Target `/root` accepts only `note`"));
 
@@ -2344,7 +2336,7 @@ mod tests {
         assert!(zero_child_cfg
             .effective_tool_scope
             .allows("send_agent_message"));
-        let (zero_agent, zero_bridge) = build_child_tool_bridge_and_agent(
+        let (zero_bundle, zero_bridge) = build_child_tool_bridge_and_prompt(
             &zero_child_cfg,
             FileOpLock::new(),
             "/root/zero_child",
@@ -2369,11 +2361,11 @@ mod tests {
             build_child_capabilities(&zero_child_cfg, "/root/zero_child", &zero_bridge, &catalog);
         assert!(zero_caps.available_roles.is_empty());
         assert!(zero_caps.available_models.is_empty());
-        assert!(!zero_agent.system_prompt.contains("spawn_agent"));
-        assert!(!zero_agent.system_prompt.contains("at most 0 subagents"));
-        assert!(!zero_agent.system_prompt.contains("- Available roles:"));
-        assert!(!zero_agent.system_prompt.contains("- Available models:"));
-        assert!(zero_agent
+        assert!(!zero_bundle.system_prompt.contains("spawn_agent"));
+        assert!(!zero_bundle.system_prompt.contains("at most 0 subagents"));
+        assert!(!zero_bundle.system_prompt.contains("- Available roles:"));
+        assert!(!zero_bundle.system_prompt.contains("- Available models:"));
+        assert!(zero_bundle
             .system_prompt
             .contains("# Multi-Agent Coordination"));
 
@@ -2414,7 +2406,7 @@ mod tests {
                 "effective_tool_scope should allow {kept}"
             );
         }
-        let (nd_coord_agent, nd_coord_bridge) = build_child_tool_bridge_and_agent(
+        let (nd_coord_bundle, nd_coord_bridge) = build_child_tool_bridge_and_prompt(
             &non_delegating_coord_cfg,
             FileOpLock::new(),
             "/root/coord_only",
@@ -2444,12 +2436,14 @@ mod tests {
         );
         assert!(nd_coord_caps.available_roles.is_empty());
         assert!(nd_coord_caps.available_models.is_empty());
-        assert!(nd_coord_agent
+        assert!(nd_coord_bundle
             .system_prompt
             .contains("# Multi-Agent Coordination"));
-        assert!(!nd_coord_agent.system_prompt.contains("spawn_agent"));
-        assert!(!nd_coord_agent.system_prompt.contains("- Available roles:"));
-        assert!(!nd_coord_agent.system_prompt.contains("- Available models:"));
+        assert!(!nd_coord_bundle.system_prompt.contains("spawn_agent"));
+        assert!(!nd_coord_bundle.system_prompt.contains("- Available roles:"));
+        assert!(!nd_coord_bundle
+            .system_prompt
+            .contains("- Available models:"));
     }
 
     #[cfg(unix)]
@@ -2609,7 +2603,7 @@ mod tests {
 
         let parent_cfg = crate::subagents::config::ChildSessionConfig {
             cwd: dir.path().to_path_buf(),
-            definition: agent::AgentDefinition::builtin(),
+            prompt_profile: agent::PromptProfile::default(),
             route: parent_route.clone(),
             routes: vec![sibling_route],
             thinking_level: Some(ThinkingLevel::Medium),
@@ -2627,8 +2621,8 @@ mod tests {
             reload_spec: crate::subagents::config::PersistedChildConfig {
                 version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
-                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
-                    &agent::AgentDefinition::builtin(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_prompt_profile(
+                    &agent::PromptProfile::default(),
                 ),
                 policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
                     &SessionPolicy::default(),
@@ -2791,7 +2785,7 @@ mod tests {
             64_000,
             false,
         );
-        let parent_def = agent::AgentDefinition::builtin();
+        let parent_profile = agent::PromptProfile::default();
         let legacy_parent_persisted = crate::subagents::config::PersistedAgentDefinition {
             name: "legacy-parent".to_string(),
             description: "Legacy parent description".to_string(),
@@ -2804,7 +2798,7 @@ mod tests {
         };
         let parent_cfg = crate::subagents::config::ChildSessionConfig {
             cwd: dir.path().to_path_buf(),
-            definition: parent_def,
+            prompt_profile: parent_profile,
             route: route.clone(),
             routes: vec![route.clone()],
             thinking_level: None,
@@ -2878,5 +2872,202 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(child_cfg.reload_spec.definition.model, None);
+    }
+
+    #[test]
+    fn full_role_uses_effective_fork_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let parent_profile = agent::PromptProfile::default()
+            .with_interaction_mode(agent::InteractionMode::Headless)
+            .with_agents_md(false);
+        let parent_cfg = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            prompt_profile: parent_profile.clone(),
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            fork_surface: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_prompt_profile(
+                    &parent_profile,
+                ),
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 50,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(&route, None),
+                provider: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: "provider:openai".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::All,
+                output: None,
+                fork_surface_path: None,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+
+        let full_role_default_all = AgentRole {
+            name: "full_all".to_string(),
+            description: "Full role defaulting to all".to_string(),
+            instructions: "CUSTOM-FULL-ROLE-BODY".to_string(),
+            fork_turns: Some(ForkTurns::All),
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        };
+        let full_role_default_none = AgentRole {
+            name: "full_none".to_string(),
+            description: "Full role defaulting to none".to_string(),
+            instructions: "CUSTOM-FULL-ROLE-BODY".to_string(),
+            fork_turns: Some(ForkTurns::None),
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        };
+        let full_role_default_omitted = AgentRole {
+            name: "full_omitted".to_string(),
+            description: "Full role with omitted fork_turns".to_string(),
+            instructions: "CUSTOM-FULL-ROLE-BODY".to_string(),
+            fork_turns: None,
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        };
+
+        let mut catalog = RoleCatalog::builtin();
+        catalog.register(full_role_default_all.clone()).unwrap();
+        catalog.register(full_role_default_none.clone()).unwrap();
+        catalog.register(full_role_default_omitted.clone()).unwrap();
+
+        // 1. Explicit `none` overriding role default `all` uses Custom and persists `full`.
+        let effective_none = Some(ForkTurns::None)
+            .or(full_role_default_all.fork_turns)
+            .unwrap_or(ForkTurns::All);
+        assert_eq!(effective_none, ForkTurns::None);
+        let none_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            full_role_default_all,
+            effective_none,
+            route.clone(),
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            none_cfg.prompt_profile.base,
+            agent::SystemPromptBase::Custom("CUSTOM-FULL-ROLE-BODY".to_string())
+        );
+        assert_eq!(
+            none_cfg.prompt_profile.interaction_mode,
+            agent::InteractionMode::Headless
+        );
+        assert!(!none_cfg.prompt_profile.include_agents_md);
+        assert_eq!(none_cfg.reload_spec.definition.prompt_mode, "full");
+        assert_eq!(
+            none_cfg
+                .reload_spec
+                .definition
+                .custom_system_prompt
+                .as_deref(),
+            Some("CUSTOM-FULL-ROLE-BODY")
+        );
+        assert!(!none_cfg.reload_spec.definition.agents_md);
+        assert_eq!(
+            none_cfg.reload_spec.definition.to_prompt_profile().unwrap(),
+            agent::PromptProfile::default()
+                .with_base(agent::SystemPromptBase::Custom(
+                    "CUSTOM-FULL-ROLE-BODY".to_string()
+                ))
+                .with_agents_md(false)
+        );
+        let (none_sys, _, _) = preview_child_agent_surface(&none_cfg, "/root/none", &catalog, None);
+        assert!(
+            none_sys.starts_with("CUSTOM-FULL-ROLE-BODY\n\n## Host Security Invariants"),
+            "expected Custom base without built-in template:\n{none_sys}"
+        );
+        assert!(!none_sys.contains("You are a Tandrio subagent"));
+        assert!(!none_sys.contains("## Role Instructions"));
+
+        // 2. Explicit `all` overriding role default `none`, and both omitted (`all`), use Builtin and persist `extend`.
+        for (label, role, explicit) in [
+            ("override_all", full_role_default_none, Some(ForkTurns::All)),
+            ("omitted_all", full_role_default_omitted, None),
+        ] {
+            let effective = explicit.or(role.fork_turns).unwrap_or(ForkTurns::All);
+            assert_eq!(effective, ForkTurns::All, "{label}");
+            let cfg = build_child_config_for_spawn_with_source(
+                &parent_cfg,
+                &SubagentOrigins::default(),
+                role,
+                effective,
+                route.clone(),
+                None,
+                None,
+                false,
+                None,
+                false,
+            );
+            assert_eq!(
+                cfg.prompt_profile.base,
+                agent::SystemPromptBase::Builtin,
+                "{label}"
+            );
+            assert_eq!(cfg.reload_spec.definition.prompt_mode, "extend", "{label}");
+            assert_eq!(
+                cfg.reload_spec.definition.custom_system_prompt, None,
+                "{label}"
+            );
+            assert_eq!(
+                cfg.reload_spec.definition.to_prompt_profile().unwrap(),
+                agent::PromptProfile::default().with_agents_md(false),
+                "{label}"
+            );
+            let (preview_sys, _, _) =
+                preview_child_agent_surface(&cfg, "/root/all", &catalog, None);
+            assert!(
+                preview_sys.contains("You are a Tandrio subagent"),
+                "{label}: {preview_sys}"
+            );
+            assert!(
+                preview_sys.contains("## Role Instructions\n\nCUSTOM-FULL-ROLE-BODY"),
+                "{label}: {preview_sys}"
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
 use chat::ChatStateHandle;
 use protocol::{
@@ -123,7 +123,7 @@ async fn spawn_session_with_wiring(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -1488,7 +1488,7 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
     let (sampler1, _) = scripted_handle(vec![completed_text("ok")]);
     let h1 = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler1,
         chat1,
         Arc::new(AtomicPermission::allow_all()),
@@ -2068,7 +2068,7 @@ async fn reopening_session_restores_tasks_and_log_pages() {
     let (sampler, _) = scripted_handle(vec![]);
     let first = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2092,7 +2092,7 @@ async fn reopening_session_restores_tasks_and_log_pages() {
     let (sampler, _) = scripted_handle(vec![]);
     let second = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2151,7 +2151,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
     let (sampler, _) = scripted_handle(vec![]);
     let first = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2176,7 +2176,7 @@ async fn reopening_session_delivers_previously_pending_completion_on_next_prompt
     let (sampler, _) = scripted_handle(vec![completed_text("answer")]);
     let second = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2284,7 +2284,7 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2319,7 +2319,7 @@ async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
     let (sampler, _) = scripted_handle(vec![]);
     let mem_handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         mem_chat,
         Arc::new(AtomicPermission::allow_all()),

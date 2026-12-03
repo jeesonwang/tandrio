@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentDefinition, RoleCatalog};
+use agent::{PromptProfile, RoleCatalog};
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -108,7 +108,7 @@ impl ChildConfigResolver for ScriptedTestResolver {
         let route = test_route(&saved.route.model_id);
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition: saved.definition.to_definition().unwrap(),
+            prompt_profile: saved.definition.to_prompt_profile().unwrap(),
             route: route.clone(),
             routes: vec![route],
             thinking_level: saved.route.thinking_level,
@@ -202,7 +202,7 @@ impl TreeHarness {
         .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
         let root_handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             root_sampler,
             root_chat,
             Arc::new(AtomicPermission::allow_all()),
@@ -4727,7 +4727,7 @@ impl HostTreeFixture {
         let wiring = wiring_fn(base_wiring, root_dir.clone());
         let root_handle = Arc::new(AgentHost::new_session_with_handles(
             root_dir,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             root_sampler,
             root_chat.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -6281,7 +6281,7 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
 
     let root_handle = AgentHost::new_session_with_max_turns(
         root_dir,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path.clone()),
@@ -6632,7 +6632,7 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat1 = ChatStateHandle::spawn(path1, "sys".into()).await.unwrap();
     let h1 = Arc::new(AgentHost::new_session_with_handles(
         dir1.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         s1,
         chat1,
         Arc::new(AtomicPermission::allow_all()),
@@ -6662,7 +6662,7 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat2 = ChatStateHandle::spawn(path2, "sys".into()).await.unwrap();
     let h2 = Arc::new(AgentHost::new_session_with_handles(
         dir2.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         s2,
         chat2,
         Arc::new(AtomicPermission::allow_all()),
@@ -6709,7 +6709,7 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat3 = ChatStateHandle::spawn(path3, "sys".into()).await.unwrap();
     let h3 = Arc::new(AgentHost::new_session_with_handles(
         dir3.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         s3,
         chat3,
         Arc::new(AtomicPermission::allow_all()),
@@ -8917,7 +8917,7 @@ async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_r
     let (custom_sampler, _) = scripted_handle(vec![completed_text_response("ok")]);
     let custom_handle = AgentHost::new_session_with_handles(
         custom_dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         custom_sampler,
         custom_chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -10196,7 +10196,7 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         .unwrap();
     let handle_s = AgentHost::new_session_with_handles(
         dir_s.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         samp_s,
         chat_s,
         Arc::new(AtomicPermission::allow_all()),
@@ -10245,7 +10245,7 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         .unwrap();
     let handle_r = AgentHost::new_session_with_handles(
         dir_r.path().to_path_buf(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         samp_r,
         chat_r,
         Arc::new(AtomicPermission::allow_all()),
@@ -11578,7 +11578,7 @@ async fn custom_role_explicitly_disallowing_tool_call_never_re_adds_bridge_under
 
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11651,7 +11651,7 @@ async fn custom_role_explicitly_disallowing_tool_call_never_re_adds_bridge_under
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -11741,7 +11741,7 @@ async fn non_delegating_unlisted_role_hides_coordination_tools_on_spawn_and_resu
         });
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11798,7 +11798,7 @@ async fn non_delegating_unlisted_role_hides_coordination_tools_on_spawn_and_resu
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -11905,7 +11905,7 @@ async fn non_delegating_allowlist_role_listing_spawn_agent_strips_it_on_spawn_an
         });
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11969,7 +11969,7 @@ async fn non_delegating_allowlist_role_listing_spawn_agent_strips_it_on_spawn_an
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -12044,8 +12044,8 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         )]),
         completed_text_response("done-a"),
     ]);
-    let mut acp_def = AgentDefinition::builtin();
-    acp_def.interaction_mode = agent::InteractionMode::Acp;
+    let mut acp_profile = PromptProfile::default();
+    acp_profile.interaction_mode = agent::InteractionMode::Acp;
     let refs_a: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_a_obs = Arc::clone(&refs_a);
     let wiring_a = SessionWiring::new(sampler_a.provider_scope.clone())
@@ -12072,7 +12072,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_acp = AgentHost::new_session_with_max_turns(
         root_dir_a,
-        acp_def,
+        acp_profile,
         sampler_a,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12146,7 +12146,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
     let a_ref = refs_a.lock().unwrap()[&a_sid].clone();
     let a_snap = a_ref.snapshot_for_fork().await.unwrap().child_config;
     assert_eq!(
-        a_snap.definition.interaction_mode,
+        a_snap.prompt_profile.interaction_mode,
         agent::InteractionMode::Acp
     );
     assert!(!a_snap.effective_tool_scope.allows("ask_user"));
@@ -12189,7 +12189,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_int = AgentHost::new_session_with_max_turns(
         root_dir_b.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_b.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12225,8 +12225,8 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         )]),
         completed_text_response("done-headless"),
     ]);
-    let mut headless_def = AgentDefinition::builtin();
-    headless_def.interaction_mode = agent::InteractionMode::Headless;
+    let mut headless_profile = PromptProfile::default();
+    headless_profile.interaction_mode = agent::InteractionMode::Headless;
     let refs_b: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_b_obs = Arc::clone(&refs_b);
     let wiring_b2 = SessionWiring::new(sampler_b.provider_scope.clone())
@@ -12252,7 +12252,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_headless = AgentHost::new_session_with_max_turns(
         root_dir_b,
-        headless_def,
+        headless_profile,
         sampler_b,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path_b),
@@ -12298,7 +12298,7 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
     let c_ref = refs_b.lock().unwrap()[&c_sid].clone();
     let c_snap = c_ref.snapshot_for_fork().await.unwrap().child_config;
     assert_eq!(
-        c_snap.definition.interaction_mode,
+        c_snap.prompt_profile.interaction_mode,
         agent::InteractionMode::Headless
     );
     assert!(!c_snap.effective_tool_scope.allows("ask_user"));
@@ -12327,30 +12327,57 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
         ..primary_caps.clone()
     };
 
-    let primary_prompt =
-        agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(Arc::clone(&bridge))
-            .with_capabilities(primary_caps)
-            .build()
-            .system_prompt;
+    let default_profile = PromptProfile::default();
+    let test_date = chrono::Local::now().date_naive();
+    let shell_cap = bridge.commands().shell_capability();
+    let primary_prompt = agent::PromptCompiler::new(
+        &default_profile,
+        agent::PromptEnvironment {
+            cwd: dir.path(),
+            date: test_date,
+            shell: &shell_cap,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bridge)
+    .with_capabilities(primary_caps)
+    .compile()
+    .system_prompt;
 
-    let subagent_prompt =
-        agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(Arc::clone(&bridge))
-            .with_capabilities(subagent_caps.clone())
-            .build()
-            .system_prompt;
+    let subagent_prompt = agent::PromptCompiler::new(
+        &default_profile,
+        agent::PromptEnvironment {
+            cwd: dir.path(),
+            date: test_date,
+            shell: &shell_cap,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bridge)
+    .with_capabilities(subagent_caps.clone())
+    .compile()
+    .system_prompt;
 
-    let full_def = AgentDefinition {
-        prompt_mode: agent::PromptMode::Full,
-        custom_system_prompt: Some("Custom full prompt without image notice.".into()),
-        ..AgentDefinition::builtin()
+    let full_profile = PromptProfile {
+        base: agent::SystemPromptBase::Custom("Custom full prompt without image notice.".into()),
+        ..PromptProfile::default()
     };
-    let full_prompt = agent::AgentBuilder::new(dir.path().to_path_buf(), full_def)
-        .tools(Arc::clone(&bridge))
-        .with_capabilities(subagent_caps)
-        .build()
-        .system_prompt;
+    let full_prompt = agent::PromptCompiler::new(
+        &full_profile,
+        agent::PromptEnvironment {
+            cwd: dir.path(),
+            date: test_date,
+            shell: &shell_cap,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bridge)
+    .with_capabilities(subagent_caps)
+    .compile()
+    .system_prompt;
 
     let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5");
     for (label, sys_prompt) in [
@@ -12502,7 +12529,7 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
 
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12545,7 +12572,11 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
     };
     let lead_snap = lead_ref.snapshot_for_fork().await.unwrap().child_config;
     assert_eq!(lead_snap.max_turns, 3);
-    assert_eq!(lead_snap.definition.prompt_mode, agent::PromptMode::Full);
+    assert!(matches!(
+        lead_snap.prompt_profile.base,
+        agent::SystemPromptBase::Custom(_)
+    ));
+    assert_eq!(lead_snap.reload_spec.definition.prompt_mode, "full");
     assert_eq!(lead_snap.route.model_id, "scripted");
 
     let gc_sid = mgr1
@@ -12617,7 +12648,7 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
 
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -13737,7 +13768,7 @@ async fn nested_agents_md_uses_live_bridge() {
 
         let root_handle = AgentHost::new_session_with_max_turns(
             ws.clone(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14037,7 +14068,7 @@ async fn nested_agents_md_uses_live_bridge() {
 
         let root_handle = AgentHost::new_session_in_workspace(
             workspace,
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14160,4 +14191,531 @@ async fn nested_agents_md_uses_live_bridge() {
         root_handle.shutdown().await.unwrap();
         root_handle.shutdown_history().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_role_uses_effective_fork_turns() {
+    use std::collections::VecDeque;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(dir.path().join("workspace")).unwrap_or_else(|_| {
+        let p = dir.path().join("workspace");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::canonicalize(p).unwrap()
+    });
+    std::fs::write(ws.join("AGENTS.md"), "ROOT-AGENTS-MARKER\n").unwrap();
+
+    let mut catalog = RoleCatalog::builtin();
+    catalog
+        .register(agent::AgentRole {
+            name: "full_default_all".to_string(),
+            description: "Full role defaulting to all".to_string(),
+            instructions: "BODY-DEFAULT-ALL".to_string(),
+            fork_turns: Some(ForkTurns::All),
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        })
+        .unwrap();
+    catalog
+        .register(agent::AgentRole {
+            name: "full_default_none".to_string(),
+            description: "Full role defaulting to none".to_string(),
+            instructions: "BODY-DEFAULT-NONE".to_string(),
+            fork_turns: Some(ForkTurns::None),
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        })
+        .unwrap();
+    catalog
+        .register(agent::AgentRole {
+            name: "full_default_omitted".to_string(),
+            description: "Full role omitting fork_turns".to_string(),
+            instructions: "BODY-DEFAULT-OMITTED".to_string(),
+            fork_turns: None,
+            prompt_mode: Some(agent::PromptMode::Full),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let route = test_route("gpt-5");
+    let sampler_cfg = crate::sampler_config_from_route(&route, 85).unwrap();
+    let resolver = ScriptedTestResolver::ok();
+
+    let (root_sampler1, root_probe1) = scripted_handle(vec![
+        // 1. Explicit `none` overriding role default `all`
+        calls_response(vec![make_tool_call(
+            "sp1",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "override_none",
+                "message": "m1",
+                "agent_type": "full_default_all",
+                "fork_turns": "none"
+            }),
+        )]),
+        calls_response(vec![make_tool_call(
+            "w1",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        // 2. Explicit `all` overriding role default `none`
+        calls_response(vec![make_tool_call(
+            "sp2",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "override_all",
+                "message": "m2",
+                "agent_type": "full_default_none",
+                "fork_turns": "all"
+            }),
+        )]),
+        calls_response(vec![make_tool_call(
+            "w2",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        // 3. Both omitted -> defaults to `all`
+        calls_response(vec![make_tool_call(
+            "sp3",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "omitted_all",
+                "message": "m3",
+                "agent_type": "full_default_omitted"
+            }),
+        )]),
+        calls_response(vec![make_tool_call(
+            "w3",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        // 4. Role default `none` omitted at call site -> `none`
+        calls_response(vec![make_tool_call(
+            "sp4",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "natural_none",
+                "message": "m4",
+                "agent_type": "full_default_none"
+            }),
+        )]),
+        calls_response(vec![make_tool_call(
+            "w4",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        completed_text_response("root-create-done"),
+    ]);
+
+    let child_probes1: Arc<Mutex<Vec<(String, ScriptedProbe)>>> = Arc::new(Mutex::new(Vec::new()));
+    let child_probes1_cb = Arc::clone(&child_probes1);
+    let child_refs1: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
+    let child_refs1_cb = Arc::clone(&child_refs1);
+    let batches1 = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed_text_response("c1-done")],
+        vec![completed_text_response("c2-done")],
+        vec![completed_text_response("c3-done")],
+        vec![completed_text_response("c4-done")],
+    ])));
+    let sessions_root = dir.path().join("sessions");
+
+    let wiring1 = SessionWiring::new(sampler_cfg.provider_scope.clone())
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+        .with_storage(chat::SessionStorageLayout {
+            root: sessions_root.clone(),
+        })
+        .with_role_catalog(catalog.clone())
+        .with_skill_roots(None, None, None)
+        .with_max_resident_subagents(4)
+        .with_sampler_override(root_sampler1)
+        .with_file_op_lock(FileOpLock::new())
+        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+        .with_child_sampler_factory(move |cfg| {
+            let batch = batches1.lock().unwrap().pop_front().unwrap();
+            let (s, p) = scripted_handle(batch);
+            child_probes1_cb
+                .lock()
+                .unwrap()
+                .push((cfg.role.name.clone(), p));
+            s
+        })
+        .with_child_observer(move |h| {
+            child_refs1_cb
+                .lock()
+                .unwrap()
+                .insert(h.session_id(), h.session_ref());
+        });
+
+    let h1 = AgentHost::new_session_with_max_turns(
+        ws.clone(),
+        agent::PromptProfile::default(),
+        sampler_cfg.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring1,
+    )
+    .await
+    .unwrap();
+    let root_path = h1.session_path();
+    let mgr1 = h1.cleanup_coordinator().manager().unwrap();
+    assert!(matches!(
+        prompt_outcome(&h1, "p-create", "spawn all four").await,
+        crate::TurnOutcome::Completed { .. }
+    ));
+
+    let sid_override_none = mgr1
+        .resolve_target(&h1.session_id(), "/root/override_none")
+        .unwrap();
+    let sid_override_all = mgr1
+        .resolve_target(&h1.session_id(), "/root/override_all")
+        .unwrap();
+    let sid_omitted_all = mgr1
+        .resolve_target(&h1.session_id(), "/root/omitted_all")
+        .unwrap();
+    let _sid_natural_none = mgr1
+        .resolve_target(&h1.session_id(), "/root/natural_none")
+        .unwrap();
+    for path in [
+        "/root/override_none",
+        "/root/override_all",
+        "/root/omitted_all",
+        "/root/natural_none",
+    ] {
+        wait_for_status(&mgr1, &h1.session_id(), path, AgentStatus::Completed).await;
+    }
+
+    let root_reqs = root_probe1.captured_requests();
+    let root_req_override_all = &root_reqs[2];
+    let root_req_omitted_all = &root_reqs[4];
+    let root_sys_override_all = root_req_override_all.items[0].clone();
+    let root_env_override_all = root_req_override_all.items[1].clone();
+    let root_tools_override_all = root_req_override_all.tools.clone();
+    let root_sys_omitted_all = root_req_omitted_all.items[0].clone();
+    let root_env_omitted_all = root_req_omitted_all.items[1].clone();
+    let root_tools_omitted_all = root_req_omitted_all.tools.clone();
+
+    let (
+        create_sys_override_none,
+        create_env_override_none,
+        create_tools_override_none,
+        create_sys_natural_none,
+        create_env_natural_none,
+        create_tools_natural_none,
+    ) = {
+        let probes = child_probes1.lock().unwrap();
+        assert_eq!(probes.len(), 4);
+
+        let r0 = probes[0].1.captured_requests()[0].clone();
+        let sys0 = match &r0.items[0] {
+            ConversationItem::System(s) => s.content.clone(),
+            other => panic!("expected system: {other:?}"),
+        };
+        assert!(
+            sys0.starts_with("BODY-DEFAULT-ALL\n\n## Host Security Invariants"),
+            "override_none must use Custom base: {sys0}"
+        );
+        assert!(!sys0.contains("You are a Tandrio subagent"));
+        assert!(!sys0.contains("## Role Instructions"));
+
+        let r1 = probes[1].1.captured_requests()[0].clone();
+        assert_eq!(r1.items[0], root_sys_override_all);
+        assert_eq!(r1.items[1], root_env_override_all);
+        assert_eq!(r1.tools, root_tools_override_all);
+
+        let r2 = probes[2].1.captured_requests()[0].clone();
+        assert_eq!(r2.items[0], root_sys_omitted_all);
+        assert_eq!(r2.items[1], root_env_omitted_all);
+        assert_eq!(r2.tools, root_tools_omitted_all);
+
+        let r3 = probes[3].1.captured_requests()[0].clone();
+        let sys3 = match &r3.items[0] {
+            ConversationItem::System(s) => s.content.clone(),
+            other => panic!("expected system: {other:?}"),
+        };
+        assert!(
+            sys3.starts_with("BODY-DEFAULT-NONE\n\n## Host Security Invariants"),
+            "natural_none must use Custom base: {sys3}"
+        );
+        assert!(!sys3.contains("You are a Tandrio subagent"));
+        assert!(!sys3.contains("## Role Instructions"));
+
+        (
+            r0.items[0].clone(),
+            r0.items[1].clone(),
+            r0.tools.clone(),
+            r3.items[0].clone(),
+            r3.items[1].clone(),
+            r3.tools.clone(),
+        )
+    };
+
+    // Real child sessions return Ok(None) from scan_agents_and_roles_candidate even after disk updates.
+    std::fs::write(ws.join("AGENTS.md"), "MODIFIED-AGENTS-AFTER-SPAWN\n").unwrap();
+    let roles_dir = ws.join(".tandrio").join("agents");
+    std::fs::create_dir_all(&roles_dir).unwrap();
+    std::fs::write(
+        roles_dir.join("late_role.md"),
+        "---\nname: late_role\ndescription: Late role\n---\nLate\n",
+    )
+    .unwrap();
+    for (label, sid) in [
+        ("override_none", &sid_override_none),
+        ("override_all", &sid_override_all),
+    ] {
+        let cref = child_refs1.lock().unwrap()[sid].clone();
+        assert!(
+            cref.scan_agents_and_roles_candidate_for_test(true)
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: real child scan_agents_and_roles_candidate(true) must return Ok(None)"
+        );
+        assert!(
+            cref.scan_agents_and_roles_candidate_for_test(false)
+                .await
+                .unwrap()
+                .is_none(),
+            "{label}: real child scan_agents_and_roles_candidate(false) must return Ok(None)"
+        );
+    }
+    std::fs::write(ws.join("AGENTS.md"), "ROOT-AGENTS-MARKER\n").unwrap();
+    let _ = std::fs::remove_file(roles_dir.join("late_role.md"));
+
+    h1.shutdown().await.unwrap();
+    h1.shutdown_history().await.unwrap();
+
+    // Check persisted v1 metadata on disk before cold recovery.
+    let store = SubagentStore::open(&root_path).unwrap();
+    let rec_override_none = store.read_record(&sid_override_none).unwrap();
+    assert_eq!(rec_override_none.fork_turns, ForkTurns::None);
+    assert_eq!(
+        rec_override_none.creation_config.definition.prompt_mode,
+        "full"
+    );
+    assert_eq!(
+        rec_override_none
+            .creation_config
+            .definition
+            .custom_system_prompt
+            .as_deref(),
+        Some("BODY-DEFAULT-ALL")
+    );
+    let rec_override_all = store.read_record(&sid_override_all).unwrap();
+    assert_eq!(rec_override_all.fork_turns, ForkTurns::All);
+    assert_eq!(
+        rec_override_all.creation_config.definition.prompt_mode,
+        "extend"
+    );
+    assert_eq!(
+        rec_override_all
+            .creation_config
+            .definition
+            .custom_system_prompt,
+        None
+    );
+    assert!(store
+        .fork_surface_path(&sid_override_all)
+        .unwrap()
+        .is_file());
+    let rec_omitted_all = store.read_record(&sid_omitted_all).unwrap();
+    assert_eq!(rec_omitted_all.fork_turns, ForkTurns::All);
+    assert_eq!(
+        rec_omitted_all.creation_config.definition.prompt_mode,
+        "extend"
+    );
+    assert_eq!(
+        rec_omitted_all
+            .creation_config
+            .definition
+            .custom_system_prompt,
+        None
+    );
+    assert!(store.fork_surface_path(&sid_omitted_all).unwrap().is_file());
+
+    // Cold recovery via AgentHost resume: wake all 4 children and verify first requests & ordered tools.
+    let (root_sampler2, _) = scripted_handle(vec![
+        calls_response(vec![make_tool_call(
+            "rw1",
+            "send_agent_message",
+            serde_json::json!({"target": "/root/override_none", "mode": "queue", "message": "wake1"}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "ww1",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "rw2",
+            "send_agent_message",
+            serde_json::json!({"target": "/root/override_all", "mode": "queue", "message": "wake2"}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "ww2",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "rw3",
+            "send_agent_message",
+            serde_json::json!({"target": "/root/omitted_all", "mode": "queue", "message": "wake3"}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "ww3",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "rw4",
+            "send_agent_message",
+            serde_json::json!({"target": "/root/natural_none", "mode": "queue", "message": "wake4"}),
+        )]),
+        calls_response(vec![make_tool_call(
+            "ww4",
+            "wait_agent",
+            serde_json::json!({}),
+        )]),
+        completed_text_response("root-resume-done"),
+    ]);
+    let child_probes2: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let child_probes2_cb = Arc::clone(&child_probes2);
+    let batches2 = Arc::new(Mutex::new(VecDeque::from(vec![
+        vec![completed_text_response("r1-done")],
+        vec![completed_text_response("r2-done")],
+        vec![completed_text_response("r3-done")],
+        vec![completed_text_response("r4-done")],
+    ])));
+    let wiring2 = SessionWiring::new(sampler_cfg.provider_scope.clone())
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+        .with_storage(chat::SessionStorageLayout {
+            root: sessions_root.clone(),
+        })
+        .with_role_catalog(catalog.clone())
+        .with_skill_roots(None, None, None)
+        .with_max_resident_subagents(4)
+        .with_sampler_override(root_sampler2)
+        .with_file_op_lock(FileOpLock::new())
+        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+        .with_child_sampler_factory(move |_| {
+            let batch = batches2.lock().unwrap().pop_front().unwrap();
+            let (s, p) = scripted_handle(batch);
+            child_probes2_cb.lock().unwrap().push(p);
+            s
+        });
+    let h2 = AgentHost::new_session_with_max_turns(
+        ws.clone(),
+        agent::PromptProfile::default(),
+        sampler_cfg.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(root_path.clone()),
+        None,
+        wiring2,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        prompt_outcome(&h2, "p-resume", "wake all four").await,
+        crate::TurnOutcome::Completed { .. }
+    ));
+    let mgr2 = h2.cleanup_coordinator().manager().unwrap();
+    for path in [
+        "/root/override_none",
+        "/root/override_all",
+        "/root/omitted_all",
+        "/root/natural_none",
+    ] {
+        wait_for_status(&mgr2, &h2.session_id(), path, AgentStatus::Completed).await;
+    }
+    {
+        let probes = child_probes2.lock().unwrap();
+        assert_eq!(probes.len(), 4);
+        // `none + full` recompiled via PromptProfile matches creation request byte-for-byte.
+        let r0 = probes[0].captured_requests()[0].clone();
+        assert_eq!(r0.items[0], create_sys_override_none);
+        assert_eq!(r0.items[1], create_env_override_none);
+        assert_eq!(r0.tools, create_tools_override_none);
+
+        let r1 = probes[1].captured_requests()[0].clone();
+        assert_eq!(r1.items[0], root_sys_override_all);
+        assert_eq!(r1.items[1], root_env_override_all);
+        assert_eq!(r1.tools, root_tools_override_all);
+
+        let r2 = probes[2].captured_requests()[0].clone();
+        assert_eq!(r2.items[0], root_sys_omitted_all);
+        assert_eq!(r2.items[1], root_env_omitted_all);
+        assert_eq!(r2.tools, root_tools_omitted_all);
+
+        let r3 = probes[3].captured_requests()[0].clone();
+        assert_eq!(r3.items[0], create_sys_natural_none);
+        assert_eq!(r3.items[1], create_env_natural_none);
+        assert_eq!(r3.tools, create_tools_natural_none);
+    }
+    h2.shutdown().await.unwrap();
+    h2.shutdown_history().await.unwrap();
+
+    // Removing required `all` sidecar returns existing unrecoverable `missing_fork_surface` error on boot and wake.
+    std::fs::remove_file(store.fork_surface_path(&sid_override_all).unwrap()).unwrap();
+    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
+        .await
+        .unwrap();
+    let missing_rec = boot
+        .records
+        .iter()
+        .find(|r| r.session_id == sid_override_all)
+        .unwrap();
+    assert!(!missing_rec.resumable);
+    assert_eq!(
+        missing_rec.reload_failure,
+        Some(ReloadConfigError::MissingForkSurface)
+    );
+    assert_eq!(
+        missing_rec.snapshot.reload_failure.as_deref(),
+        Some("missing_fork_surface")
+    );
+
+    let (root_sampler3, _) = scripted_handle(vec![completed_text_response("unused")]);
+    let wiring3 = SessionWiring::new(sampler_cfg.provider_scope.clone())
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route], ThinkingLevel::Medium)
+        .with_storage(chat::SessionStorageLayout {
+            root: sessions_root,
+        })
+        .with_role_catalog(catalog)
+        .with_skill_roots(None, None, None)
+        .with_sampler_override(root_sampler3)
+        .with_file_op_lock(FileOpLock::new())
+        .with_child_config_resolver(resolver);
+    let h3 = AgentHost::new_session_with_max_turns(
+        ws,
+        agent::PromptProfile::default(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        Some(root_path),
+        None,
+        wiring3,
+    )
+    .await
+    .unwrap();
+    let mgr3 = h3.cleanup_coordinator().manager().unwrap();
+    let cancel = CancellationToken::new();
+    let err = mgr3
+        .send_agent_message(
+            &h3.session_id(),
+            "/root/override_all",
+            AgentMessageMode::Queue,
+            "wake missing sidecar".to_string(),
+            Some("t-missing"),
+            "c-missing",
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SubagentError::NotResumable(ref msg) if msg == "missing_fork_surface"),
+        "expected NotResumable(missing_fork_surface), got {err:?}"
+    );
+    h3.shutdown().await.unwrap();
+    h3.shutdown_history().await.unwrap();
 }

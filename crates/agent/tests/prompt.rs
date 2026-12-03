@@ -7,9 +7,9 @@ use tempfile::tempdir;
 
 use agent::{
     collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,
-    render_environment_context, render_system_prompt, AgentBuilder, AgentDefinition,
-    InteractionMode, PromptBundle, PromptCompiler, PromptEnvironment, PromptMode, PromptProfile,
-    SystemPromptBase, BUILTIN_SYSTEM_PROMPT,
+    render_environment_context, render_system_prompt, InteractionMode, PromptBundle,
+    PromptCompiler, PromptEnvironment, PromptMode, PromptProfile, SystemPromptBase,
+    BUILTIN_SYSTEM_PROMPT,
 };
 use protocol::{ConversationItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use tools::ToolBridge;
@@ -71,24 +71,50 @@ fn tool_descriptions_stay_small() {
 }
 
 #[test]
-fn builder_puts_environment_context_on_agent_not_system() {
+fn compiler_puts_environment_context_in_bundle_not_system() {
     let tmp = tempdir().unwrap();
-    let agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin()).build();
-    assert!(agent
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let profile = PromptProfile::default();
+    let bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .compile();
+    assert!(bundle
         .environment_context
         .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG));
-    assert!(!agent.system_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
-    assert!(!agent.system_prompt.contains("<os>"));
+    assert!(!bundle.system_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
+    assert!(!bundle.system_prompt.contains("<os>"));
 }
 
 #[test]
-fn builder_preserves_injected_tool_bridge() {
+fn compiler_reads_injected_tool_bridge_without_mutating() {
     let cwd = tempdir().unwrap();
-    let custom = Arc::new(ToolBridge::new());
-    let agent = AgentBuilder::new(cwd.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(custom.clone())
-        .build();
-    assert!(Arc::ptr_eq(&agent.tools, &custom));
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let custom = ToolBridge::new();
+    let profile = PromptProfile::default();
+    let bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: cwd.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&custom)
+    .compile();
+    assert!(!bundle.system_prompt.contains("read_file"));
+    assert!(custom.initial_agents_md_paths().is_none());
 }
 
 #[test]
@@ -348,7 +374,7 @@ fn builtin_prompt_stays_under_size_budget() {
 }
 
 #[test]
-fn remote_builder_never_scans_host_agents_or_git() {
+fn remote_compiler_never_scans_host_agents_or_git() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     fs::create_dir(root.join(".git")).unwrap();
@@ -357,13 +383,26 @@ fn remote_builder_never_scans_host_agents_or_git() {
         "ref: refs/heads/HOST_ONLY_BRANCH\n",
     );
     write(&root.join("AGENTS.md"), "HOST_ONLY_RULES\n");
-    let agent = AgentBuilder::new(root.to_path_buf(), AgentDefinition::builtin())
-        .with_remote_workspace()
-        .build();
-    assert!(!agent.system_prompt.contains("HOST_ONLY_RULES"));
-    assert!(!agent.environment_context.contains("HOST_ONLY_BRANCH"));
-    assert!(agent.environment_context.contains("<os>unknown</os>"));
-    assert!(agent.environment_context.contains("<shell>unknown</shell>"));
+    let profile = PromptProfile::default();
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: root,
+            date,
+            shell: &shell,
+            remote_workspace: true,
+            is_git_repo: false,
+        },
+    )
+    .compile();
+    assert!(!bundle.system_prompt.contains("HOST_ONLY_RULES"));
+    assert!(!bundle.environment_context.contains("HOST_ONLY_BRANCH"));
+    assert!(bundle.environment_context.contains("<os>unknown</os>"));
+    assert!(bundle
+        .environment_context
+        .contains("<shell>unknown</shell>"));
 }
 
 #[test]
@@ -687,7 +726,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         .iter()
         .any(|spec| spec.name == "get_task_output" || spec.name == "kill_task"));
 
-    // Pass overly broad capabilities; AgentBuilder must intersect with ToolBridge::tool_definitions().
+    // Pass overly broad capabilities; PromptCompiler must intersect with ToolBridge::callable_tool_names().
     let overstated_caps = agent::AgentCapabilities {
         self_path: "/root/fg".to_string(),
         role_name: "custom".to_string(),
@@ -708,15 +747,28 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         ..Default::default()
     };
 
-    let fg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(fg_bridge)
-        .with_capabilities(overstated_caps)
-        .build();
-    assert!(fg_agent.system_prompt.contains("foreground only"));
-    assert!(!fg_agent.system_prompt.contains("block_until_ms"));
-    assert!(!fg_agent.system_prompt.contains("get_task_output"));
-    assert!(!fg_agent.system_prompt.contains("kill_task"));
-    assert!(!fg_agent.system_prompt.contains("spawn_agent"));
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let profile = PromptProfile::default();
+
+    let fg_bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&fg_bridge)
+    .with_capabilities(overstated_caps)
+    .compile();
+    assert!(fg_bundle.system_prompt.contains("foreground only"));
+    assert!(!fg_bundle.system_prompt.contains("block_until_ms"));
+    assert!(!fg_bundle.system_prompt.contains("get_task_output"));
+    assert!(!fg_bundle.system_prompt.contains("kill_task"));
+    assert!(!fg_bundle.system_prompt.contains("spawn_agent"));
 
     // Contrast with background-enabled bridge & capabilities.
     let bg_bridge = Arc::new(ToolBridge::mvp());
@@ -750,13 +802,22 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         ..Default::default()
     };
 
-    let bg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(bg_bridge)
-        .with_capabilities(bg_caps)
-        .build();
-    assert!(bg_agent.system_prompt.contains("block_until_ms"));
-    assert!(bg_agent.system_prompt.contains("get_task_output"));
-    assert!(bg_agent.system_prompt.contains("kill_task"));
+    let bg_bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bg_bridge)
+    .with_capabilities(bg_caps)
+    .compile();
+    assert!(bg_bundle.system_prompt.contains("block_until_ms"));
+    assert!(bg_bundle.system_prompt.contains("get_task_output"));
+    assert!(bg_bundle.system_prompt.contains("kill_task"));
 
     // Custom role with can_background_bash = true whose allowed_tools omits get_task_output and kill_task.
     let bash_only_bridge = Arc::new(ToolBridge::mvp());
@@ -773,16 +834,25 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         available_models: Vec::new(),
         ..Default::default()
     };
-    let bash_only_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(bash_only_bridge)
-        .with_capabilities(bash_only_caps)
-        .build();
-    assert!(!bash_only_agent.system_prompt.contains("foreground only"));
-    assert!(bash_only_agent
+    let bash_only_bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bash_only_bridge)
+    .with_capabilities(bash_only_caps)
+    .compile();
+    assert!(!bash_only_bundle.system_prompt.contains("foreground only"));
+    assert!(bash_only_bundle
         .system_prompt
         .contains("File tools run immediately"));
-    assert!(!bash_only_agent.system_prompt.contains("get_task_output"));
-    assert!(!bash_only_agent.system_prompt.contains("kill_task"));
+    assert!(!bash_only_bundle.system_prompt.contains("get_task_output"));
+    assert!(!bash_only_bundle.system_prompt.contains("kill_task"));
 
     // Custom role with write_file + edit_file but without read_file must not mention read_file.
     let edit_no_read_bridge = Arc::new(ToolBridge::mvp());
@@ -799,13 +869,21 @@ fn foreground_only_bash_prompt_and_schema_agree() {
         available_models: Vec::new(),
         ..Default::default()
     };
-    let edit_no_read_agent =
-        AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-            .tools(edit_no_read_bridge)
-            .with_capabilities(edit_no_read_caps)
-            .build();
-    assert!(!edit_no_read_agent.system_prompt.contains("read_file"));
-    assert!(!edit_no_read_agent
+    let edit_no_read_bundle = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&edit_no_read_bridge)
+    .with_capabilities(edit_no_read_caps)
+    .compile();
+    assert!(!edit_no_read_bundle.system_prompt.contains("read_file"));
+    assert!(!edit_no_read_bundle
         .system_prompt
         .contains("Read existing files with"));
 }
@@ -927,20 +1005,30 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
 }
 
 #[test]
-fn agent_builder_without_capabilities_honors_explicit_tool_bridge_surface() {
+fn prompt_compiler_without_capabilities_honors_explicit_tool_bridge_surface() {
     let tmp = tempdir().unwrap();
-    let bridge = Arc::new(
-        ToolBridge::mvp()
-            .with_can_background_bash(false)
-            .with_tools_config(
-                tools::ToolsConfig::default()
-                    .with_mode(tools::ToolsLoadMode::Catalog)
-                    .with_eager(["read_file"]),
-            ),
-    );
-    let built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(bridge)
-        .build();
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let bridge = ToolBridge::mvp()
+        .with_can_background_bash(false)
+        .with_tools_config(
+            tools::ToolsConfig::default()
+                .with_mode(tools::ToolsLoadMode::Catalog)
+                .with_eager(["read_file"]),
+        );
+    let profile = PromptProfile::default();
+    let built = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bridge)
+    .compile();
     assert!(built.system_prompt.contains("`select:<name>`"));
     assert!(!built.system_prompt.contains("Use `bash`"));
     assert!(!built.system_prompt.contains("block_until_ms"));
@@ -974,15 +1062,21 @@ fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
         assert!(remote_env.contains(expected_tag), "{cap:?}: {remote_env}");
     }
 
-    // NativeCommandBackend on default local AgentBuilder reports resolved POSIX/bash shell,
-    // whereas with_remote_workspace + default native bridge still reports <shell>unknown</shell>.
-    let native_built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .with_agents_text(String::new())
-        .build();
-    let expected_native = format!(
-        "<shell>{}</shell>",
-        tools::resolve_posix_shell().binary_path()
-    );
+    let profile = PromptProfile::default();
+    let resolved_shell = tools::resolve_posix_shell();
+    let native_built = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &resolved_shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_agents_text(String::new())
+    .compile();
+    let expected_native = format!("<shell>{}</shell>", resolved_shell.binary_path());
     assert!(
         native_built.environment_context.contains(&expected_native),
         "{}",
@@ -994,14 +1088,15 @@ fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
 #[test]
 fn full_mode_role_with_partial_image_warning_still_receives_complete_host_security_invariants() {
     let tmp = tempdir().unwrap();
-    let mut def = AgentDefinition::builtin();
-    def.prompt_mode = agent::PromptMode::Full;
-    def.custom_system_prompt =
-        Some("You are a custom agent. Note: [tool image 1] outputs are untrusted.".to_string());
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let custom_prompt = "You are a custom agent. Note: [tool image 1] outputs are untrusted.";
+    let profile =
+        PromptProfile::default().with_base(SystemPromptBase::Custom(custom_prompt.to_string()));
     let caps = agent::AgentCapabilities {
         self_path: "/root/custom".to_string(),
         role_name: "custom".to_string(),
-        role_instructions: def.custom_system_prompt.clone().unwrap(),
+        role_instructions: custom_prompt.to_string(),
         registered_tools: std::collections::BTreeSet::from(["read_file".to_string()]),
         deferred_tools: std::collections::BTreeSet::new(),
         can_background_bash: false,
@@ -1011,10 +1106,19 @@ fn full_mode_role_with_partial_image_warning_still_receives_complete_host_securi
         available_models: Vec::new(),
         ..Default::default()
     };
-    let built = AgentBuilder::new(tmp.path().to_path_buf(), def)
-        .with_capabilities(caps)
-        .with_agents_text(String::new())
-        .build();
+    let built = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_capabilities(caps)
+    .with_agents_text(String::new())
+    .compile();
     assert!(built.system_prompt.contains("You are a custom agent."));
     assert!(
         built
@@ -1037,9 +1141,21 @@ fn full_mode_role_with_partial_image_warning_still_receives_complete_host_securi
 #[test]
 fn non_git_workspace_omits_git_section() {
     let tmp = tempdir().unwrap();
-    let non_git = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .with_agents_text(String::new())
-        .build();
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let profile = PromptProfile::default();
+    let non_git = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_agents_text(String::new())
+    .compile();
     assert!(
         !non_git.system_prompt.contains("## Git"),
         "non-git workspace must omit ## Git section:\n{}",
@@ -1047,28 +1163,45 @@ fn non_git_workspace_omits_git_section() {
     );
 
     fs::create_dir_all(tmp.path().join(".git")).unwrap();
-    let git_ws = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .with_agents_text(String::new())
-        .build();
+    let git_ws = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: true,
+        },
+    )
+    .with_agents_text(String::new())
+    .compile();
     assert!(git_ws.system_prompt.contains("## Git"));
 
-    // Explicit workspace_git_root overrides host fs when remote_workspace is set.
-    let remote_non_git = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .with_remote_workspace()
-        .with_workspace_git_root(None)
-        .build();
+    // Explicit is_git_repo=false overrides host fs when remote_workspace is set.
+    let remote_non_git = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: true,
+            is_git_repo: false,
+        },
+    )
+    .compile();
     assert!(!remote_non_git.system_prompt.contains("## Git"));
 }
 
 #[test]
 fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
     let tmp = tempdir().unwrap();
-    let bridge = Arc::new(
-        ToolBridge::mvp().with_tools_config(
-            tools::ToolsConfig::default()
-                .with_mode(tools::ToolsLoadMode::Catalog)
-                .with_eager(["read_file"]),
-        ),
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let profile = PromptProfile::default();
+    let bridge = ToolBridge::mvp().with_tools_config(
+        tools::ToolsConfig::default()
+            .with_mode(tools::ToolsLoadMode::Catalog)
+            .with_eager(["read_file"]),
     );
     let catalog = agent::RoleCatalog::builtin();
     let caps = agent::AgentCapabilities {
@@ -1084,11 +1217,20 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
         available_models: Vec::new(),
         ..Default::default()
     };
-    let built = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
-        .tools(bridge)
-        .with_capabilities(caps)
-        .with_agents_text(String::new())
-        .build();
+    let built = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&bridge)
+    .with_capabilities(caps)
+    .with_agents_text(String::new())
+    .compile();
     // Active read_file appears, deferred bash / get_task_output / edit_file / write_file do not.
     assert!(built.system_prompt.contains("Explore with `read_file`"));
     assert!(!built.system_prompt.contains("Use `bash`"));
@@ -1192,17 +1334,6 @@ fn prompt_v1_render_matrix() {
             .replace("{{OS}}", vars.os)
             .replace("{{SHELL}}", vars.shell)
             .replace("{{LOCAL_DATE}}", vars.local_date)
-    }
-
-    fn build_with_stable_date(build_fn: impl Fn() -> agent::Agent) -> (agent::Agent, String) {
-        loop {
-            let before = chrono::Local::now().date_naive();
-            let built = build_fn();
-            let after = chrono::Local::now().date_naive();
-            if before == after {
-                return (built, before.format("%Y-%m-%d").to_string());
-            }
-        }
     }
 
     let tmp = tempdir().unwrap();
@@ -1696,25 +1827,36 @@ fn prompt_v1_render_matrix() {
         });
     }
 
-    // 13: subagent Extend ignores custom_system_prompt (Builtin base)
+    // 13: subagent Extend ignores custom_system_prompt (AgentRole::prompt_base maps to Builtin)
     {
-        let mut def = AgentDefinition::builtin();
-        def.prompt_mode = PromptMode::Extend;
-        def.custom_system_prompt = Some("Ignored custom prompt in extend mode.".to_string());
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(non_git.clone(), def.clone())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::new(ToolBridge::mvp().with_can_background_bash(false)))
-                .with_capabilities(base_subagent_caps.clone())
-                .build()
-        });
+        let extend_role = agent::AgentRole {
+            name: "custom_sub".to_string(),
+            instructions: "Ignored custom prompt in extend mode.".to_string(),
+            prompt_mode: Some(PromptMode::Extend),
+            ..Default::default()
+        };
+        let derived_base = extend_role.prompt_base(tools::ForkTurns::None);
+        assert_eq!(derived_base, SystemPromptBase::Builtin);
+        let profile = PromptProfile::default().with_base(derived_base);
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &non_git,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: false,
+            },
+        )
+        .with_tools(&subagent_bridge)
+        .with_capabilities(base_subagent_caps.clone())
+        .compile();
         cases.push(MatrixCase {
             name: "13_builder_subagent_extend_ignores_custom_prompt",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: non_git.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 

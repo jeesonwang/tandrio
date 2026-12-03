@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use futures::StreamExt;
 use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
@@ -115,7 +115,7 @@ pub async fn run_session_loop(
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
     first_prompt: Option<String>,
-    definition: AgentDefinition,
+    definition: PromptProfile,
     sampler: SamplerConfig,
     wiring: SessionWiring,
 ) -> i32 {
@@ -171,7 +171,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
     term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
     first_prompt: Option<String>,
-    _definition: AgentDefinition,
+    _definition: PromptProfile,
     sampler: SamplerConfig,
     wiring: SessionWiring,
     factory: SessionFactory,

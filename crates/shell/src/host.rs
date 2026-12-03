@@ -11,8 +11,7 @@ use crate::session::{
     SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{
-    Agent, AgentCapabilities, AgentDefinition, PromptBundle, PromptCompiler, PromptEnvironment,
-    PromptProfile, RoleCatalog,
+    AgentCapabilities, PromptBundle, PromptCompiler, PromptEnvironment, PromptProfile, RoleCatalog,
 };
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
@@ -472,11 +471,11 @@ impl SessionWiring {
 pub struct AgentHost;
 
 struct BuiltTools {
-    agent: Agent,
+    profile: PromptProfile,
+    bundle: PromptBundle,
     bridge: Arc<ToolBridge>,
     base_capabilities: AgentCapabilities,
     workspace_git_root: Option<PathBuf>,
-    initial_agents_text: Option<String>,
 }
 
 fn extract_explicit_custom_roles(catalog: &RoleCatalog) -> Vec<agent::AgentRole> {
@@ -679,14 +678,13 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
     compiler.compile()
 }
 
-fn build_agent_and_bridge(
+fn build_prompt_and_bridge(
     cwd: PathBuf,
-    definition: AgentDefinition,
+    profile: PromptProfile,
     wiring: &SessionWiring,
     agent_slot: Option<Arc<AgentControlSlot>>,
     extras: Option<AgentBuildExtras>,
 ) -> BuiltTools {
-    let profile = definition.to_prompt_profile();
     let base_scope = if profile.interaction_mode == agent::InteractionMode::Headless {
         wiring.tool_scope.without_tool("ask_user")
     } else {
@@ -803,18 +801,12 @@ fn build_agent_and_bridge(
         prepared_agents.is_git_repo,
         remote_workspace,
     );
-    let agent = Agent {
-        definition,
-        system_prompt: bundle.system_prompt,
-        environment_context: bundle.environment_context,
-        tools: Arc::clone(&bridge),
-    };
     BuiltTools {
-        agent,
+        profile,
+        bundle,
         bridge,
         base_capabilities,
         workspace_git_root: prepared_agents.git_root,
-        initial_agents_text: bundle.initial_agents_text,
     }
 }
 
@@ -1124,7 +1116,7 @@ fn finish_session(
             crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
         })
         .map(|backends| Arc::clone(&backends.discovery_files));
-    let agents_md_enabled = built.agent.definition.agents_md;
+    let agents_md_enabled = built.profile.include_agents_md;
     let role_catalog = Arc::new(std::sync::RwLock::new(wiring.role_catalog.clone()));
     let remote_workspace = wiring
         .workspace
@@ -1132,12 +1124,12 @@ fn finish_session(
         .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
         || wiring.policy.policy.uses_remote_paths();
     let system_prompt_spec = Some(Arc::new(crate::session::SystemPromptRebuildSpec {
-        definition: built.agent.definition.clone(),
+        profile: built.profile.clone(),
         base_capabilities: built.base_capabilities,
         remote_workspace,
         workspace_git_root: built.workspace_git_root,
         explicit_config_roles,
-        last_agents_rendered: Arc::new(std::sync::Mutex::new(built.initial_agents_text)),
+        last_agents_rendered: Arc::new(std::sync::Mutex::new(built.bundle.initial_agents_text)),
         freeze_inherited_prompt: false,
     }));
     let turn_ctx = TurnCtx {
@@ -1205,7 +1197,7 @@ fn finish_session(
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(
-        built.agent,
+        built.profile,
         turn_ctx,
         event_rx,
         mcp_servers,
@@ -1219,7 +1211,6 @@ fn finish_session(
 }
 
 pub(crate) struct LoadedChildChat {
-    agent: Agent,
     chat: ChatStateHandle,
     pub(crate) bridge: Arc<ToolBridge>,
 }
@@ -1332,7 +1323,7 @@ pub(crate) async fn load_child_chat(
         Some(overrides) => overrides,
         None => build_child_bridge_overrides(config, inherited.as_ref()).await?,
     };
-    let (agent, bridge) = subagent_fork::build_child_tool_bridge_and_agent_with(
+    let (bundle, bridge) = subagent_fork::build_child_tool_bridge_and_prompt_with(
         config,
         file_op_lock,
         agent_path,
@@ -1351,8 +1342,8 @@ pub(crate) async fn load_child_chat(
         let (system_prompt, env_override) = match &config.fork_surface {
             Some(surface) => (surface.effective_system_prompt.clone(), None),
             None => (
-                agent.system_prompt.clone(),
-                Some(agent.environment_context.clone()),
+                bundle.system_prompt.clone(),
+                Some(bundle.environment_context.clone()),
             ),
         };
         ChatStateHandle::load_with_environment_budget(
@@ -1367,17 +1358,13 @@ pub(crate) async fn load_child_chat(
     } else {
         ChatStateHandle::spawn_with_environment_budget(
             session_path,
-            agent.system_prompt.clone(),
-            Some(agent.environment_context.clone()),
+            bundle.system_prompt,
+            Some(bundle.environment_context),
             inherited.as_ref().and_then(|value| value.budget.clone()),
         )
         .await?
     };
-    Ok(LoadedChildChat {
-        agent,
-        chat,
-        bridge,
-    })
+    Ok(LoadedChildChat { chat, bridge })
 }
 
 pub(crate) struct ChildSessionWiring {
@@ -1435,11 +1422,7 @@ fn finish_child_session_inner(
 ) -> SessionHandle {
     let delivery = child_wiring.delivery;
     let inherited = child_wiring.inherited;
-    let LoadedChildChat {
-        agent,
-        chat,
-        bridge,
-    } = loaded;
+    let LoadedChildChat { chat, bridge } = loaded;
     sampler.set_auto_compact_threshold_percent(config.auto_compact_threshold_percent);
     let inherited_budget = inherited
         .as_ref()
@@ -1560,7 +1543,7 @@ fn finish_child_session_inner(
     } else {
         None
     };
-    let child_agents_md_enabled = config.definition.agents_md;
+    let child_agents_md_enabled = config.prompt_profile.include_agents_md;
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -1620,7 +1603,7 @@ fn finish_child_session_inner(
         inherited_fork_surface: config.fork_surface.clone().map(Arc::new),
     };
     let mut prepared = session::prepare_session(
-        agent,
+        config.prompt_profile,
         turn_ctx,
         event_rx,
         mcp_servers,
@@ -1659,7 +1642,7 @@ struct SessionWorkspaceScopes {
 impl AgentHost {
     pub async fn new_session(
         cwd: PathBuf,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1676,7 +1659,7 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            definition,
+            profile,
             sampler,
             permission,
             resume_path,
@@ -1688,7 +1671,7 @@ impl AgentHost {
 
     pub async fn new_session_with_max_turns(
         cwd: PathBuf,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1706,7 +1689,7 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            definition,
+            profile,
             sampler,
             permission,
             resume_path,
@@ -1718,7 +1701,7 @@ impl AgentHost {
 
     pub async fn new_session_in_workspace(
         workspace: WorkspaceIdentity,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1731,7 +1714,7 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            definition,
+            profile,
             sampler,
             permission,
             resume_path,
@@ -1743,7 +1726,7 @@ impl AgentHost {
 
     async fn new_session_in_workspace_with_authorized_scope(
         scopes: SessionWorkspaceScopes,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1754,7 +1737,7 @@ impl AgentHost {
             workspace,
             authorized_workspace,
         } = scopes;
-        wiring.interaction_mode = definition.interaction_mode;
+        wiring.interaction_mode = profile.interaction_mode;
         let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
         wiring.policy.policy = wiring
             .policy
@@ -1809,9 +1792,9 @@ impl AgentHost {
             agents.as_ref().and_then(|(_, root)| root.as_deref()),
         )
         .await;
-        let built = build_agent_and_bridge(
+        let built = build_prompt_and_bridge(
             cwd.clone(),
-            definition,
+            profile,
             &wiring,
             slot.clone(),
             Some(AgentBuildExtras {
@@ -1828,8 +1811,8 @@ impl AgentHost {
         let chat = match resume_path {
             Some(path) => ChatStateHandle::load_with_environment_budget(
                 path,
-                built.agent.system_prompt.clone(),
-                Some(built.agent.environment_context.clone()),
+                built.bundle.system_prompt.clone(),
+                Some(built.bundle.environment_context.clone()),
                 wiring.delivery_policy.budget().cloned(),
             )
             .await
@@ -1850,8 +1833,8 @@ impl AgentHost {
                 };
                 ChatStateHandle::spawn_with_environment_budget(
                     path,
-                    built.agent.system_prompt.clone(),
-                    Some(built.agent.environment_context.clone()),
+                    built.bundle.system_prompt.clone(),
+                    Some(built.bundle.environment_context.clone()),
                     wiring.delivery_policy.budget().cloned(),
                 )
                 .await?
@@ -2004,27 +1987,27 @@ impl AgentHost {
 
     pub fn new_session_with_handles(
         cwd: PathBuf,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
         wiring: SessionWiring,
     ) -> SessionHandle {
         Self::new_session_with_handles_and_max_turns(
-            cwd, definition, sampler, chat, permission, wiring, None,
+            cwd, profile, sampler, chat, permission, wiring, None,
         )
     }
 
     pub fn new_session_with_handles_and_max_turns(
         cwd: PathBuf,
-        definition: AgentDefinition,
+        profile: PromptProfile,
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
         mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
-        wiring.interaction_mode = definition.interaction_mode;
+        wiring.interaction_mode = profile.interaction_mode;
         if let Some(scope) = wiring.authorized_workspace.as_ref() {
             let remote = !matches!(scope.namespace(), "native" | "local");
             let contained = if !cwd.is_absolute() {
@@ -2073,9 +2056,9 @@ impl AgentHost {
             if wiring.inbox_drainer.is_none() {
                 wiring.inbox_drainer = Some(Arc::clone(&drainer) as Arc<dyn AgentInboxDrainer>);
             }
-            let built = build_agent_and_bridge(
+            let built = build_prompt_and_bridge(
                 cwd.clone(),
-                definition,
+                profile,
                 &wiring,
                 Some(Arc::clone(&slot)),
                 Some(AgentBuildExtras {
@@ -2086,9 +2069,9 @@ impl AgentHost {
             );
             (built, Some(slot), Some(drainer))
         } else {
-            let built = build_agent_and_bridge(
+            let built = build_prompt_and_bridge(
                 cwd.clone(),
-                definition,
+                profile,
                 &wiring,
                 None,
                 Some(AgentBuildExtras {
@@ -2440,7 +2423,7 @@ async fn write_new_session_route(
 mod tests {
     use super::*;
     use crate::SessionCommand;
-    use agent::AgentDefinition;
+    use agent::PromptProfile;
     use protocol::{ApiBackend, AuthScheme, ConversationItem};
     use tools::AtomicPermission;
 
@@ -2475,24 +2458,6 @@ mod tests {
         std::fs::write(path, format!("{line}\n")).unwrap();
     }
 
-    #[test]
-    fn agent_and_turn_ctx_share_the_single_tool_bridge() {
-        let wiring = SessionWiring::new(ProviderScope::new(
-            ApiBackend::ChatCompletions,
-            "test",
-            "gpt-5",
-        ))
-        .with_subagents(false);
-        let built = build_agent_and_bridge(
-            std::env::temp_dir(),
-            AgentDefinition::builtin(),
-            &wiring,
-            None,
-            None,
-        );
-        assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
-    }
-
     #[tokio::test]
     async fn new_session_with_max_turns_keeps_caller_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -2518,7 +2483,7 @@ mod tests {
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             Arc::new(AtomicPermission::allow_all()),
             Some(resume),
@@ -2548,9 +2513,9 @@ mod tests {
         .with_tool_scope(scope)
         .with_can_background_bash(false);
 
-        let built = build_agent_and_bridge(
+        let built = build_prompt_and_bridge(
             std::env::temp_dir(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             &wiring,
             None,
             None,
@@ -2570,7 +2535,7 @@ mod tests {
             ])
         );
         assert!(!built.bridge.can_background_bash());
-        let sys = &built.agent.system_prompt;
+        let sys = &built.bundle.system_prompt;
         assert!(sys.contains("# Agent Capabilities"));
         assert!(sys.contains("foreground only"));
         assert!(!sys.contains("write_file"));
@@ -2594,7 +2559,7 @@ mod tests {
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             Arc::new(AtomicPermission::allow_all()),
             Some(resume),
@@ -2635,9 +2600,9 @@ mod tests {
         ))
         .with_max_resident_subagents(0);
         let slot = AgentControlSlot::new();
-        let built = build_agent_and_bridge(
+        let built = build_prompt_and_bridge(
             std::env::temp_dir(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             &wiring,
             Some(slot),
             None,
@@ -2663,7 +2628,7 @@ mod tests {
                 "max_resident_subagents=0 must keep {kept} for resumed tree inspection"
             );
         }
-        let sys = &built.agent.system_prompt;
+        let sys = &built.bundle.system_prompt;
         assert!(!sys.contains("spawn_agent"), "{sys}");
         assert!(!sys.contains("at most 0 subagents"), "{sys}");
         assert!(!sys.contains("- Available roles:"), "{sys}");

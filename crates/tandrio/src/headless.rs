@@ -681,7 +681,7 @@ mod tests {
         let (sampler, _) = sampler::scripted_handle(write_and_background_scripts());
         let handle = shell::AgentHost::new_session_with_handles(
             cwd.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat,
             std::sync::Arc::new(crate::HeadlessPermission::new(true)),
@@ -712,7 +712,7 @@ mod tests {
 
         let resumed = shell::AgentHost::new_session_with_max_turns(
             cwd,
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             test_sampler_config(),
             std::sync::Arc::new(crate::HeadlessPermission::new(true)),
             Some(session_path),
@@ -880,7 +880,7 @@ mod tests {
         let (sampler, _) = sampler::scripted_handle(write_and_background_scripts());
         let handle = shell::AgentHost::new_session_with_handles(
             cwd.clone(),
-            agent::AgentDefinition::builtin(),
+            agent::PromptProfile::default(),
             sampler,
             chat,
             std::sync::Arc::new(crate::HeadlessPermission::new(true)),
@@ -911,7 +911,7 @@ mod tests {
                 input_rx,
                 None,
                 Some("go".into()),
-                agent::AgentDefinition::builtin(),
+                agent::PromptProfile::default(),
                 test_sampler_config(),
                 test_wiring(),
                 factory,

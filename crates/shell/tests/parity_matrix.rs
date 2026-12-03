@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::rewind::{load_points, rewind_points_path};
 use chat::{list_session_paths, ChatStateHandle};
 use protocol::conversation::messages::encode_messages;
@@ -115,7 +115,7 @@ async fn spawn_session(
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission,

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentDefinition, AgentRole, RoleCatalog};
+use agent::{AgentRole, PromptProfile, RoleCatalog};
 use async_trait::async_trait;
 use chat::persist_fault::fail_remove_for;
 use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
@@ -270,8 +270,8 @@ fn marker_policy(root: PathBuf) -> SessionPolicy {
     }
 }
 
-fn agent_def() -> AgentDefinition {
-    AgentDefinition::builtin()
+fn agent_def() -> PromptProfile {
+    PromptProfile::default()
 }
 
 async fn prompt_outcome(handle: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
@@ -593,9 +593,9 @@ impl ChildConfigResolver for ConfigurableResolver {
         if routes.is_empty() {
             routes.push(route.clone());
         }
-        let definition = saved
+        let prompt_profile = saved
             .definition
-            .to_definition()
+            .to_prompt_profile()
             .unwrap_or_else(|_| agent_def());
         let policy = saved
             .policy
@@ -603,7 +603,7 @@ impl ChildConfigResolver for ConfigurableResolver {
             .unwrap_or_else(|_| marker_policy(saved.cwd.clone()));
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition,
+            prompt_profile,
             route,
             routes,
             thinking_level: saved.route.thinking_level,

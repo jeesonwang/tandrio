@@ -344,7 +344,7 @@ impl ChildSessionFactory {
     }
 
     pub(crate) fn enforce_host_constraints(&self, config: &mut ChildSessionConfig) {
-        config.definition.interaction_mode = self.host_interaction_mode;
+        config.prompt_profile.interaction_mode = self.host_interaction_mode;
         config.effective_tool_scope = config
             .effective_tool_scope
             .without_tool("ask_user")
@@ -352,7 +352,7 @@ impl ChildSessionFactory {
         config
             .reload_spec
             .definition
-            .sync_from_definition(&config.definition);
+            .sync_from_prompt_profile(&config.prompt_profile);
         config.reload_spec.effective_tool_scope = config.effective_tool_scope.clone();
     }
 
@@ -1119,7 +1119,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use agent::{AgentDefinition, RoleCatalog};
+    use agent::{PromptProfile, RoleCatalog};
     use async_trait::async_trait;
     use protocol::{
         AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme, ConversationItem,
@@ -1288,13 +1288,13 @@ mod tests {
     }
 
     fn parent_config(cwd: &Path, route: RouteSnapshot) -> ChildSessionConfig {
-        let definition = AgentDefinition::builtin();
+        let prompt_profile = PromptProfile::default();
         let policy = SessionPolicy::default();
         let role = default_child_role();
         let reload_spec = PersistedChildConfig {
             version: super::super::store::AGENT_RECORD_VERSION,
             cwd: cwd.to_path_buf(),
-            definition: PersistedAgentDefinition::from_definition(&definition),
+            definition: PersistedAgentDefinition::from_prompt_profile(&prompt_profile),
             policy: PersistedSessionPolicy::from_policy(&policy),
             skills: SkillsConfig::default(),
             discovery_roots: DiscoveryRoots::default(),
@@ -1322,7 +1322,7 @@ mod tests {
         };
         ChildSessionConfig {
             cwd: cwd.to_path_buf(),
-            definition,
+            prompt_profile,
             route: route.clone(),
             routes: vec![route],
             thinking_level: None,
@@ -2148,7 +2148,7 @@ mod tests {
             .unwrap();
         let parent = crate::AgentHost::new_session_with_handles(
             cwd.clone(),
-            AgentDefinition::builtin(),
+            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -2327,5 +2327,503 @@ mod tests {
             .await
             .expect("parent.shutdown() timed out")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_role_uses_effective_fork_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let sessions_dir = ws.join("subagents").join("root-1");
+        let parent_jsonl = ws.join("root-1.jsonl");
+        let perm = Arc::new(RecordingPermission::new());
+
+        let mut catalog = RoleCatalog::builtin();
+        catalog
+            .register(agent::AgentRole {
+                name: "full_worker".to_string(),
+                description: "Full worker".to_string(),
+                instructions: "FULL-ROLE-INSTRUCTION-BODY".to_string(),
+                prompt_mode: Some(agent::PromptMode::Full),
+                fork_turns: Some(ForkTurns::None),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let route = test_route("gpt-5", 128_000);
+        let parent_cfg = parent_config(&ws, route);
+
+        let captured_tools = vec![protocol::ToolSpec {
+            name: "read_file".to_string(),
+            description: "captured read tool".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let captured_surface_with_env = ForkRequestSurface {
+            effective_system_prompt: "CAPTURED-SYS-PROMPT".to_string(),
+            tool_specs: captured_tools.clone(),
+            inherited_environment_context: Some(
+                "<environment_context>CAPTURED-ENV</environment_context>".to_string(),
+            ),
+            effective_route: parent_cfg.reload_spec.route.clone(),
+            effective_thinking_level: None,
+        };
+        let captured_surface_no_env = ForkRequestSurface {
+            effective_system_prompt: "CAPTURED-SYS-NO-ENV".to_string(),
+            tool_specs: captured_tools.clone(),
+            inherited_environment_context: None,
+            effective_route: parent_cfg.reload_spec.route.clone(),
+            effective_thinking_level: None,
+        };
+
+        async fn run_one_turn(
+            handle: &SessionHandle,
+            probe: &sampler::ScriptedProbe,
+        ) -> protocol::RequestPayload {
+            let turn = handle.submit_prompt("execute".into()).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(6), turn.completion)
+                    .await
+                    .expect("timed out waiting for child turn")
+                    .unwrap(),
+                TurnOutcome::Completed { .. }
+            ));
+            probe
+                .captured_requests()
+                .into_iter()
+                .next()
+                .expect("expected captured child request")
+        }
+
+        // 1. Captured surface with env -> uses captured sys, captured env, captured ordered tools; persists `extend`.
+        //    Also verifies scan_agents_and_roles_candidate returns Ok(None) in real child context and cold reload preserves surface.
+        {
+            let (s1, p1) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s1_slot = Arc::new(Mutex::new(Some(s1)));
+            let factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+                .with_sampler_factory(move |_| s1_slot.lock().unwrap().take().unwrap());
+            let (handle, spawned) = factory
+                .create(SpawnRequest {
+                    parent_config: parent_cfg.clone(),
+                    parent_origins: SubagentOrigins::default(),
+                    parent_items: vec![
+                        ConversationItem::system("PARENT-HISTORY-SYS"),
+                        ConversationItem::user(
+                            "<environment_context>PARENT-HISTORY-ENV</environment_context>",
+                        ),
+                    ],
+                    parent_is_mid_turn: false,
+                    parent_session_path: parent_jsonl.clone(),
+                    parent_session_id: "root-1".to_string(),
+                    parent_path: "/root".to_string(),
+                    root_session_id: "root-1".to_string(),
+                    agent_path: "/root/cap_both".to_string(),
+                    initial_task: "task".to_string(),
+                    agent_type: Some("full_worker".to_string()),
+                    fork_turns: ForkTurns::All,
+                    fork_surface: Some(captured_surface_with_env.clone()),
+                    model: None,
+                    reasoning_effort: None,
+                    role_catalog: catalog.clone(),
+                    shared_role_catalog: None,
+                    default_thinking_level: ThinkingLevel::Medium,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                spawned.config.prompt_profile.base,
+                agent::SystemPromptBase::Builtin
+            );
+            assert_eq!(spawned.config.reload_spec.definition.prompt_mode, "extend");
+            assert_eq!(
+                spawned.config.reload_spec.definition.custom_system_prompt,
+                None
+            );
+
+            // Real child context must return Ok(None) from scan_agents_and_roles_candidate even if files exist.
+            std::fs::write(ws.join("AGENTS.md"), "LATE-CHILD-AGENTS-SHOULD-NOT-SCAN\n").unwrap();
+            assert!(
+                handle
+                    .scan_agents_and_roles_candidate_for_test(true)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "child session scan_agents_and_roles_candidate must return Ok(None)"
+            );
+            std::fs::remove_file(ws.join("AGENTS.md")).unwrap();
+
+            let req = run_one_turn(&handle, &p1).await;
+            assert_eq!(
+                req.items[0],
+                ConversationItem::system("CAPTURED-SYS-PROMPT")
+            );
+            assert_eq!(
+                req.items[1],
+                ConversationItem::user("<environment_context>CAPTURED-ENV</environment_context>")
+            );
+            assert_eq!(req.tools, captured_tools);
+
+            let child_path = handle.session_path();
+            let child_id = handle.session_id();
+            handle.shutdown().await.unwrap();
+            handle.shutdown_history().await.unwrap();
+
+            // Cold recovery with `fork_surface`: uses surface sys, keeps transcript env, and keeps ordered tools.
+            let mut reloaded_cfg = spawned.config.clone();
+            reloaded_cfg.prompt_profile = reloaded_cfg
+                .reload_spec
+                .definition
+                .to_prompt_profile()
+                .unwrap();
+            let (s2, p2) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "reloaded-ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s2_slot = Arc::new(Mutex::new(Some(s2)));
+            let reload_factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+                .with_sampler_factory(move |_| s2_slot.lock().unwrap().take().unwrap());
+            let reloaded = reload_factory
+                .reload(ReloadRequest {
+                    config: reloaded_cfg,
+                    origins: SubagentOrigins::default(),
+                    session_path: child_path,
+                    root_session_id: "root-1".to_string(),
+                    parent_session_id: "root-1".to_string(),
+                    session_id: child_id,
+                    agent_path: "/root/cap_both".to_string(),
+                    role_catalog: catalog.clone(),
+                    shared_role_catalog: None,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+            let req2 = run_one_turn(&reloaded, &p2).await;
+            assert_eq!(
+                req2.items[0],
+                ConversationItem::system("CAPTURED-SYS-PROMPT")
+            );
+            assert_eq!(
+                req2.items[1],
+                ConversationItem::user("<environment_context>CAPTURED-ENV</environment_context>")
+            );
+            assert_eq!(req2.tools, captured_tools);
+            reloaded.shutdown().await.unwrap();
+            reloaded.shutdown_history().await.unwrap();
+        }
+
+        // 2. Captured surface missing env -> falls back to parent history env; if parent history also lacks env -> falls back to preview env only.
+        for (label, parent_items, expected_env_is_parent) in [
+            (
+                "cap_no_env_parent_env",
+                vec![
+                    ConversationItem::system("PARENT-SYS"),
+                    ConversationItem::user(
+                        "<environment_context>PARENT-ONLY-ENV</environment_context>",
+                    ),
+                ],
+                true,
+            ),
+            (
+                "cap_no_env_no_parent_env",
+                vec![ConversationItem::system("PARENT-SYS")],
+                false,
+            ),
+        ] {
+            let (s, p) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s_slot = Arc::new(Mutex::new(Some(s)));
+            let factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+                .with_sampler_factory(move |_| s_slot.lock().unwrap().take().unwrap());
+            let (handle, spawned) = factory
+                .create(SpawnRequest {
+                    parent_config: parent_cfg.clone(),
+                    parent_origins: SubagentOrigins::default(),
+                    parent_items,
+                    parent_is_mid_turn: false,
+                    parent_session_path: parent_jsonl.clone(),
+                    parent_session_id: "root-1".to_string(),
+                    parent_path: "/root".to_string(),
+                    root_session_id: "root-1".to_string(),
+                    agent_path: format!("/root/{label}"),
+                    initial_task: "task".to_string(),
+                    agent_type: Some("full_worker".to_string()),
+                    fork_turns: ForkTurns::All,
+                    fork_surface: Some(captured_surface_no_env.clone()),
+                    model: None,
+                    reasoning_effort: None,
+                    role_catalog: catalog.clone(),
+                    shared_role_catalog: None,
+                    default_thinking_level: ThinkingLevel::Medium,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+            let (_, preview_env, _) = preview_child_agent_surface(
+                &spawned.config,
+                &format!("/root/{label}"),
+                &catalog,
+                None,
+            );
+            let req = run_one_turn(&handle, &p).await;
+            assert_eq!(
+                req.items[0],
+                ConversationItem::system("CAPTURED-SYS-NO-ENV"),
+                "{label}"
+            );
+            let expected_env = if expected_env_is_parent {
+                "<environment_context>PARENT-ONLY-ENV</environment_context>".to_string()
+            } else {
+                preview_env
+            };
+            assert_eq!(
+                req.items[1],
+                ConversationItem::user(expected_env),
+                "{label}"
+            );
+            assert_eq!(req.tools, captured_tools, "{label}");
+            handle.shutdown().await.unwrap();
+            handle.shutdown_history().await.unwrap();
+        }
+
+        // 3. Missing captured surface (`fork_surface: None`): single-item fallback per item (system vs env) -> preview.
+        for (label, parent_items, expect_parent_sys, expect_parent_env) in [
+            (
+                "missing_surface_parent_sys_only",
+                vec![ConversationItem::system("PARENT-SYS-ONLY")],
+                true,
+                false,
+            ),
+            (
+                "missing_surface_parent_env_only",
+                vec![ConversationItem::user(
+                    "<environment_context>PARENT-ENV-ONLY</environment_context>",
+                )],
+                false,
+                true,
+            ),
+        ] {
+            let (s, p) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s_slot = Arc::new(Mutex::new(Some(s)));
+            let factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+                .with_sampler_factory(move |_| s_slot.lock().unwrap().take().unwrap());
+            let (handle, spawned) = factory
+                .create(SpawnRequest {
+                    parent_config: parent_cfg.clone(),
+                    parent_origins: SubagentOrigins::default(),
+                    parent_items,
+                    parent_is_mid_turn: false,
+                    parent_session_path: parent_jsonl.clone(),
+                    parent_session_id: "root-1".to_string(),
+                    parent_path: "/root".to_string(),
+                    root_session_id: "root-1".to_string(),
+                    agent_path: format!("/root/{label}"),
+                    initial_task: "task".to_string(),
+                    agent_type: Some("full_worker".to_string()),
+                    fork_turns: ForkTurns::All,
+                    fork_surface: None,
+                    model: None,
+                    reasoning_effort: None,
+                    role_catalog: catalog.clone(),
+                    shared_role_catalog: None,
+                    default_thinking_level: ThinkingLevel::Medium,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+            let (preview_sys, preview_env, preview_tools) = preview_child_agent_surface(
+                &spawned.config,
+                &format!("/root/{label}"),
+                &catalog,
+                None,
+            );
+            assert!(
+                preview_sys.contains("You are a Tandrio subagent"),
+                "{label}: all+full preview must use Builtin base: {preview_sys}"
+            );
+            let req = run_one_turn(&handle, &p).await;
+            let expected_sys = if expect_parent_sys {
+                "PARENT-SYS-ONLY".to_string()
+            } else {
+                preview_sys
+            };
+            let expected_env = if expect_parent_env {
+                "<environment_context>PARENT-ENV-ONLY</environment_context>".to_string()
+            } else {
+                preview_env
+            };
+            assert_eq!(
+                req.items[0],
+                ConversationItem::system(expected_sys),
+                "{label}"
+            );
+            assert_eq!(
+                req.items[1],
+                ConversationItem::user(expected_env),
+                "{label}"
+            );
+            assert_eq!(req.tools, preview_tools, "{label}");
+            handle.shutdown().await.unwrap();
+            handle.shutdown_history().await.unwrap();
+        }
+
+        // 4. `ForkTurns::None` + `Full`: uses Custom body on create & cold reload, persists `full`.
+        {
+            let (s1, p1) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s1_slot = Arc::new(Mutex::new(Some(s1)));
+            let factory = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+                .with_sampler_factory(move |_| s1_slot.lock().unwrap().take().unwrap());
+            let (handle, spawned) = factory
+                .create(SpawnRequest {
+                    parent_config: parent_cfg,
+                    parent_origins: SubagentOrigins::default(),
+                    parent_items: vec![ConversationItem::system("PARENT-SHOULD-NOT-LEAK")],
+                    parent_is_mid_turn: false,
+                    parent_session_path: parent_jsonl,
+                    parent_session_id: "root-1".to_string(),
+                    parent_path: "/root".to_string(),
+                    root_session_id: "root-1".to_string(),
+                    agent_path: "/root/none_full".to_string(),
+                    initial_task: "task".to_string(),
+                    agent_type: Some("full_worker".to_string()),
+                    fork_turns: ForkTurns::None,
+                    fork_surface: None,
+                    model: None,
+                    reasoning_effort: None,
+                    role_catalog: catalog.clone(),
+                    shared_role_catalog: None,
+                    default_thinking_level: ThinkingLevel::Medium,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                spawned.config.prompt_profile.base,
+                agent::SystemPromptBase::Custom("FULL-ROLE-INSTRUCTION-BODY".to_string())
+            );
+            assert_eq!(spawned.config.reload_spec.definition.prompt_mode, "full");
+            assert_eq!(
+                spawned
+                    .config
+                    .reload_spec
+                    .definition
+                    .custom_system_prompt
+                    .as_deref(),
+                Some("FULL-ROLE-INSTRUCTION-BODY")
+            );
+            let (preview_sys, preview_env, preview_tools) =
+                preview_child_agent_surface(&spawned.config, "/root/none_full", &catalog, None);
+            assert!(preview_sys
+                .starts_with("FULL-ROLE-INSTRUCTION-BODY\n\n## Host Security Invariants"));
+            let req = run_one_turn(&handle, &p1).await;
+            assert_eq!(req.items[0], ConversationItem::system(preview_sys.clone()));
+            assert_eq!(req.items[1], ConversationItem::user(preview_env.clone()));
+            assert_eq!(req.tools, preview_tools);
+
+            let child_path = handle.session_path();
+            let child_id = handle.session_id();
+            handle.shutdown().await.unwrap();
+            handle.shutdown_history().await.unwrap();
+
+            let mut reloaded_cfg = spawned.config.clone();
+            reloaded_cfg.prompt_profile = reloaded_cfg
+                .reload_spec
+                .definition
+                .to_prompt_profile()
+                .unwrap();
+            let (s2, p2) = scripted_handle(vec![ScriptedResponse::Events(vec![
+                SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "reloaded-ok",
+                        vec![],
+                    )]),
+                },
+            ])]);
+            let s2_slot = Arc::new(Mutex::new(Some(s2)));
+            let reload_factory = ChildSessionFactory::new(perm, sessions_dir)
+                .with_sampler_factory(move |_| s2_slot.lock().unwrap().take().unwrap());
+            let reloaded = reload_factory
+                .reload(ReloadRequest {
+                    config: reloaded_cfg,
+                    origins: SubagentOrigins::default(),
+                    session_path: child_path,
+                    root_session_id: "root-1".to_string(),
+                    parent_session_id: "root-1".to_string(),
+                    session_id: child_id,
+                    agent_path: "/root/none_full".to_string(),
+                    role_catalog: catalog,
+                    shared_role_catalog: None,
+                    live_root_policy: None,
+                    caller_taint: None,
+                    inbox_drainer: None,
+                    waiting_counter: None,
+                    child_control_slot: None,
+                })
+                .await
+                .unwrap();
+            let req2 = run_one_turn(&reloaded, &p2).await;
+            assert_eq!(req2.items[0], ConversationItem::system(preview_sys));
+            assert_eq!(req2.items[1], ConversationItem::user(preview_env));
+            assert_eq!(req2.tools, preview_tools);
+            reloaded.shutdown().await.unwrap();
+            reloaded.shutdown_history().await.unwrap();
+        }
     }
 }

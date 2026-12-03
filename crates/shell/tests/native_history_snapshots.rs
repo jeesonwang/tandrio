@@ -44,7 +44,7 @@ async fn native_snapshots_actual_shell_waiting_question_replaces_paid_payload() 
     }]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_path_buf(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -111,7 +111,7 @@ async fn native_request_late_reliable_binding_pays_first_model_copy_on_same_ledg
     ])]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_owned(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::deny_by_default()),
@@ -204,7 +204,7 @@ async fn waiting_answer_starts_only_after_rewrite_with_committed_source_epoch() 
     }]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_path_buf(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -310,7 +310,7 @@ async fn waiting_answer_rewrite_failure_does_not_start_or_sample() {
     ])]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_path_buf(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -394,7 +394,7 @@ async fn rejected_waiting_answer_does_not_consume_the_question() {
     let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Events(vec![])]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_path_buf(),
-        agent::AgentDefinition::builtin(),
+        agent::PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(tools::AtomicPermission::allow_all()),

@@ -619,7 +619,7 @@ impl ForkSurfaceSlot {
 
 #[derive(Clone, Debug)]
 pub struct SystemPromptRebuildSpec {
-    pub definition: agent::AgentDefinition,
+    pub profile: agent::PromptProfile,
     pub base_capabilities: agent::AgentCapabilities,
     pub remote_workspace: bool,
     pub workspace_git_root: Option<PathBuf>,

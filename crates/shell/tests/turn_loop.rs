@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
-use agent::AgentDefinition;
+use agent::PromptProfile;
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
     ApiBackend, AssistantItem, AssistantPhase, AuthScheme, ConversationItem, ConversationRequest,
@@ -276,7 +276,7 @@ async fn spawn_session_with(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         permission,
@@ -746,7 +746,7 @@ async fn spawn_session_with_max_turns(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat,
         permission,
@@ -944,7 +944,7 @@ async fn accept_edits_mode_sets_flag_on_session_start() {
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(vec![completed_text("ok")]);
-    let definition = AgentDefinition::builtin();
+    let definition = PromptProfile::default();
     let _handle = AgentHost::new_session_with_handles(
         cwd,
         definition,
@@ -984,7 +984,7 @@ async fn spawn_session_with_chat(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1007,7 +1007,7 @@ async fn spawn_session_with_chat_context(
     let (sampler, probe) = scripted_handle_with_limits(scripts, context_window, 8);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1031,7 +1031,7 @@ async fn spawn_session_with_chat_context_perm(
     let (sampler, probe) = scripted_handle_with_limits(scripts, context_window, 8);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission,
@@ -8383,7 +8383,7 @@ async fn spawn_session_with_sampler_perm(
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission,
@@ -10097,7 +10097,7 @@ async fn send_now_during_toolless_over_window_hard_compact_at_max_turns_returns_
     );
     let h = AgentHost::new_session_with_handles_and_max_turns(
         cwd,
-        AgentDefinition::builtin(),
+        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
