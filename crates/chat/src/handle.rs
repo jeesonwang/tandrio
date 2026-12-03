@@ -2243,14 +2243,9 @@ mod tests {
         );
 
         let response = vec![ConversationItem::assistant("committed", Vec::new())];
-        chat.commit_sample(
-            anchor.clone(),
-            response.clone(),
-            pc_usage_sample(30, 5),
-            "",
-        )
-        .await
-        .unwrap();
+        chat.commit_sample(anchor.clone(), response.clone(), pc_usage_sample(30, 5), "")
+            .await
+            .unwrap();
         assert!(matches!(
             chat.commit_sample(anchor, response, pc_usage_sample(30, 5), "")
                 .await,
@@ -2260,7 +2255,10 @@ mod tests {
         assert_eq!(committed.authoritative_total, Some(32));
         pc_usage_assert_stats(&empty_usage, (100, 40), Some((100, 40)));
         pc_usage_assert_stats(&committed, (130, 45), Some((30, 5)));
-        assert_eq!(usage::read_meta(&sidecar).unwrap().unwrap().usage, committed);
+        assert_eq!(
+            usage::read_meta(&sidecar).unwrap().unwrap().usage,
+            committed
+        );
     }
 
     #[tokio::test]
