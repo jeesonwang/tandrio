@@ -4531,7 +4531,7 @@ mod packet_layout_check {
         for window in [0, u64::MAX] {
             for v2 in [false, true] {
                 let mut packet = DequeuedEvent::new(
-                    SessionEvent::Usage { used_tokens: 13 },
+                    shell::CacheUsageSnapshot::default().event(13),
                     None,
                     None,
                     None,

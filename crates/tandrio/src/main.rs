@@ -51,5 +51,5 @@ fn terminal_main(args: &[std::ffi::OsString]) -> i32 {
 
 #[tokio::main]
 async fn runtime_main(cli: Cli) -> i32 {
-    tandrio::run(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
+    tandrio::run_standalone(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
 }

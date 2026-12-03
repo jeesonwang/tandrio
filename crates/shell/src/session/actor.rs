@@ -5945,6 +5945,7 @@ impl SessionActor {
                 snapshot.endpoint.context_window,
                 snapshot.endpoint.max_completion_tokens,
                 usage,
+                super::CacheUsageSnapshot::from(&staged.ledger),
                 route_outbox.take().expect("reserved route output"),
             ) {
                 Ok(refresh) => refresh,

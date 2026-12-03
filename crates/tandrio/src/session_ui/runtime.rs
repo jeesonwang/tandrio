@@ -47,6 +47,8 @@ pub(crate) struct StatusSnapshot {
     pub(crate) accepts_images: bool,
     pub(crate) max_completion_tokens: u32,
     pub(crate) used_tokens: Option<u64>,
+    pub(crate) cache_usage: shell::CacheUsageSnapshot,
+    pub(crate) prompt_cache_enabled: bool,
     pub(crate) context_window: u64,
     pub(crate) auto_compact_threshold_percent: u8,
     pub(crate) base_url: String,
@@ -371,6 +373,7 @@ impl SessionRuntime {
         self.status.thinking = live.startup_thinking;
         self.status.thinking_map = live.thinking_map;
         self.status.accepts_images = live.endpoint.accepts_images;
+        self.status.prompt_cache_enabled = live.endpoint.prompt_cache.enabled;
         self.status.max_completion_tokens = live.endpoint.max_completion_tokens;
         if live.endpoint.context_window > 0 {
             self.status.context_window = live.endpoint.context_window;

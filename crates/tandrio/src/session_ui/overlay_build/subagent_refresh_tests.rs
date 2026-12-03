@@ -38,6 +38,8 @@ fn status_for(route: &shell::RouteSnapshot) -> StatusSnapshot {
         accepts_images: route.endpoint.accepts_images,
         max_completion_tokens: route.endpoint.max_completion_tokens,
         used_tokens: None,
+        cache_usage: Default::default(),
+        prompt_cache_enabled: true,
         context_window: route.endpoint.context_window,
         auto_compact_threshold_percent: 60,
         base_url: route.endpoint.base_url.clone(),

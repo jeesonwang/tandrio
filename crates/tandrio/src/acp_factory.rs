@@ -890,7 +890,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         );
     }
     let secrets = secret_values(&cfg);
-    let _tracing = install_stderr_tracing(secrets.clone());
+    let _tracing = install_stderr_tracing(secrets.clone(), true, cache_trace_enabled());
     let permission_mode = permission_mode_from_cli(&cli);
     let skill_home = Some(state_dir.clone());
     let skill_user_dir = match std::env::var_os("TANDRIO_HOME") {
@@ -1164,8 +1164,31 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
-fn install_stderr_tracing(secrets: Vec<String>) -> bool {
+const CACHE_TRACE_TARGET: &str = "tandrio::prompt_cache";
+
+fn cache_trace_enabled() -> bool {
+    std::env::var("RUST_LOG")
+        .unwrap_or_default()
+        .split(',')
+        .rev()
+        .find_map(|directive| {
+            let (target, level) = directive.trim().split_once('=')?;
+            (target.trim() == CACHE_TRACE_TARGET)
+                .then(|| matches!(level.trim(), "info" | "debug" | "trace"))
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn install_cache_tracing(cfg: &AppConfig) {
+    if cache_trace_enabled() {
+        install_stderr_tracing(secret_values(cfg), false, true);
+    }
+}
+
+fn install_stderr_tracing(secrets: Vec<String>, acp: bool, prompt_cache: bool) -> bool {
     tracing::subscriber::set_global_default(StderrTracing {
+        acp,
+        prompt_cache,
         next: AtomicU64::new(1),
         secrets: Arc::new(secrets),
     })
@@ -1173,6 +1196,8 @@ fn install_stderr_tracing(secrets: Vec<String>) -> bool {
 }
 
 struct StderrTracing {
+    acp: bool,
+    prompt_cache: bool,
     next: AtomicU64,
     secrets: Arc<Vec<String>>,
 }
@@ -1180,6 +1205,11 @@ struct StderrTracing {
 impl Subscriber for StderrTracing {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         *metadata.level() <= tracing::Level::INFO
+            && if metadata.target() == CACHE_TRACE_TARGET {
+                self.prompt_cache
+            } else {
+                self.acp
+            }
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -1193,11 +1223,17 @@ impl Subscriber for StderrTracing {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut visitor = RedactingVisit {
             secrets: &self.secrets,
+            cache_target: event.metadata().target() == CACHE_TRACE_TARGET,
             fields: String::new(),
         };
         event.record(&mut visitor);
         eprintln!(
-            "acp_trace {} {}{}",
+            "{} {} {}{}",
+            if self.acp {
+                "acp_trace"
+            } else {
+                "tandrio_trace"
+            },
             event.metadata().level(),
             event.metadata().target(),
             visitor.fields
@@ -1210,31 +1246,67 @@ impl Subscriber for StderrTracing {
 }
 
 struct RedactingVisit<'a> {
+    cache_target: bool,
     secrets: &'a [String],
     fields: String,
 }
 
 impl Visit for RedactingVisit<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.push(field.name(), &format!("{value:?}"));
+        self.push(field.name(), &format!("{value:?}"), false);
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.push(field.name(), value);
+        self.push(
+            field.name(),
+            value,
+            self.cache_target && field.name() == "prompt_cache_key",
+        );
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if self.cache_target
+            && matches!(
+                field.name(),
+                "input_tokens" | "cached_input_tokens" | "cache_creation_input_tokens"
+            )
+        {
+            self.append(field.name(), &value.to_string());
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if self.cache_target && field.name() == "cache_hit_percent" {
+            self.append(field.name(), &value.to_string());
+        } else {
+            self.record_debug(field, &value);
+        }
     }
 }
 
 impl RedactingVisit<'_> {
-    fn push(&mut self, name: &str, value: &str) {
-        let rendered = if secret_field(name) {
-            "<redacted>".to_string()
+    fn push(&mut self, name: &str, value: &str, safe_key_field: bool) {
+        let sensitive = if safe_key_field {
+            self.secrets
+                .iter()
+                .any(|secret| !secret.is_empty() && value.contains(secret))
         } else {
-            redact_secrets(value, self.secrets)
+            secret_field(name) || self.cache_target && name == "cache_hit_percent"
         };
+        if sensitive {
+            self.append(name, "<redacted>");
+        } else {
+            self.append(name, &redact_secrets(value, self.secrets));
+        }
+    }
+
+    fn append(&mut self, name: &str, rendered: &str) {
         self.fields.push(' ');
         self.fields.push_str(name);
         self.fields.push('=');
-        self.fields.push_str(&rendered);
+        self.fields.push_str(rendered);
     }
 }
 
@@ -2378,5 +2450,36 @@ model = "alt-small"
             matches!(small, SmallModelRoute::UnavailableInConnection { ref provider, ref model } if provider == "alt" && model == "alt-small"),
             "overridden small_model provider without discovered models must be UnavailableInConnection: {small:?}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_trace_field_redaction() {
+    use tracing::callsite::Callsite;
+    let site = tracing::callsite!(name:"cache field test", kind:tracing::metadata::Kind::EVENT,
+        fields: prompt_cache_key, api_key, auth_header, input_tokens, cache_hit_percent);
+    let field = |name| site.metadata().fields().field(name).unwrap();
+    let secrets = vec!["credential".into()];
+    for cache_target in [false, true] {
+        let mut visitor = RedactingVisit {
+            cache_target,
+            secrets: &secrets,
+            fields: String::new(),
+        };
+        visitor.record_str(&field("prompt_cache_key"), "visible");
+        visitor.record_u64(&field("input_tokens"), 100);
+        visitor.record_f64(&field("cache_hit_percent"), 25.0);
+        assert_eq!(
+            visitor.fields.contains("prompt_cache_key=visible"),
+            cache_target
+        );
+        assert_eq!(visitor.fields.contains("input_tokens=100"), cache_target);
+        visitor.fields.clear();
+        visitor.record_str(&field("prompt_cache_key"), "prefix-credential-suffix");
+        visitor.record_str(&field("api_key"), "sensitive");
+        visitor.record_str(&field("auth_header"), "sensitive");
+        visitor.record_str(&field("input_tokens"), "sensitive");
+        assert_eq!(visitor.fields, " prompt_cache_key=<redacted> api_key=<redacted> auth_header=<redacted> input_tokens=<redacted>");
     }
 }

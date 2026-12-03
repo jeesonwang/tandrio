@@ -140,6 +140,15 @@ pub struct NativeTurnBinding {
 }
 
 impl NativeTurnBinding {
+    /// Project only the public identifiers of this immutable execution endpoint.
+    pub fn cache_trace_fields(
+        &self,
+        session_id: &str,
+        raw: Option<&str>,
+        wire: Option<&str>,
+    ) -> crate::CacheTraceFields {
+        self.config.cache_trace_fields(session_id, raw, wire)
+    }
     pub fn generation(&self) -> u64 {
         self.config.generation
     }

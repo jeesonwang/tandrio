@@ -118,6 +118,17 @@ pub struct SamplingPermit {
     pub(crate) handle: Option<Arc<()>>,
 }
 impl SamplingPermit {
+    /// Project only the public identifiers of this immutable execution endpoint.
+    pub fn cache_trace_fields(
+        &self,
+        session_id: &str,
+        raw: Option<&str>,
+        wire: Option<&str>,
+    ) -> crate::CacheTraceFields {
+        self.snapshot
+            .config
+            .cache_trace_fields(session_id, raw, wire)
+    }
     pub fn scope(&self) -> &ProviderScope {
         &self.snapshot.config.provider_scope
     }

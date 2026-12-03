@@ -1230,6 +1230,8 @@ mod tests {
             accepts_images: true,
             max_completion_tokens: 8_192,
             used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: true,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://api.example.com/v1".into(),
@@ -2698,7 +2700,7 @@ id = "gpt-5-mini"
     }
 
     #[test]
-    fn status_overlay_formats_used_tokens_and_always_approve() {
+    fn pc_observe_overlay_formats_used_tokens_and_always_approve() {
         let overlay = status_overlay_from(
             "gpt-5",
             "high",
@@ -2716,6 +2718,17 @@ id = "gpt-5-mini"
             "not a url https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
             "main (fallback)",
+            true,
+            shell::CacheUsageSnapshot {
+                last_input_tokens: Some(100),
+                last_cached_input_tokens: Some(25),
+                total_input_tokens: 400,
+                total_cached_input_tokens: 100,
+            },
+        );
+        assert_eq!(
+            overlay.last().unwrap(),
+            &("cache".into(), "last 25/100 (25%) · total 100/400 (25%)".into())
         );
         assert_eq!(overlay[4].1, "always-approve");
         assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
@@ -2745,6 +2758,8 @@ id = "gpt-5-mini"
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b",
+            true,
+            Default::default(),
         );
         assert_eq!(
             defaulted
@@ -2763,6 +2778,7 @@ id = "gpt-5-mini"
                 "cwd",
                 "endpoint",
                 "small model",
+                "cache",
             ]
         );
         assert_eq!(defaulted[4].1, "default");
@@ -2798,6 +2814,8 @@ id = "gpt-5-mini"
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
             "main (fallback)",
+            true,
+            Default::default(),
         );
         assert_eq!(
             rows.iter()
@@ -2815,6 +2833,7 @@ id = "gpt-5-mini"
                 "cwd",
                 "endpoint",
                 "small model",
+                "cache",
             ]
         );
         assert_eq!(rows[0].1, "openai/gpt-5.1");
@@ -2847,6 +2866,8 @@ id = "gpt-5-mini"
             "https://api.example.com/v1",
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b (unavailable)",
+            true,
+            Default::default(),
         );
         assert_eq!(text_only[1].1, "auto (base: high)");
         assert_eq!(text_only[2].1, "text");
@@ -3234,4 +3255,32 @@ id = "gpt-5-mini"
         let code = exit_ui_after_session_replace(input_tx, ui).await;
         assert_eq!(code, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_overlay() {
+    use overlay_build::format_cache_usage;
+    use shell::CacheUsageSnapshot;
+    let mut stats = CacheUsageSnapshot::default();
+    assert_eq!(format_cache_usage(false, stats), "off");
+    assert_eq!(format_cache_usage(true, stats), "—");
+    stats.total_input_tokens = 400;
+    stats.total_cached_input_tokens = 100;
+    assert_eq!(
+        format_cache_usage(true, stats),
+        "last — · total 100/400 (25%)"
+    );
+    stats.last_input_tokens = Some(100);
+    stats.last_cached_input_tokens = Some(25);
+    assert_eq!(
+        format_cache_usage(true, stats),
+        "last 25/100 (25%) · total 100/400 (25%)"
+    );
+    stats.last_cached_input_tokens = None;
+    assert!(format_cache_usage(true, stats).starts_with("last —/100 (—)"));
+    stats.last_cached_input_tokens = Some(0);
+    assert!(format_cache_usage(true, stats).starts_with("last 0/100 (0%)"));
+    stats.last_input_tokens = Some(0);
+    assert!(format_cache_usage(true, stats).starts_with("last 0/0 (—)"));
 }

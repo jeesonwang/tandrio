@@ -77,7 +77,10 @@ async fn route_test_cleanup(
     }
 }
 
-fn route_usage_snapshot(cell: &SessionCell, version: u64) -> crate::observability::UsagePair {
+fn route_usage_snapshot(
+    cell: &SessionCell,
+    version: u64,
+) -> crate::observability::SessionObservability {
     if version == 1 {
         cell.inner.usage.lock().unwrap().usage_snapshot()
     } else {
@@ -826,7 +829,7 @@ pub(super) fn pause_before_v1_dispatch(
     inner: &SessionInner,
     packet: &DequeuedEvent,
 ) -> Option<oneshot::Receiver<()>> {
-    let SessionEvent::Usage { used_tokens } = &packet.event else {
+    let SessionEvent::Usage { used_tokens, .. } = &packet.event else {
         return None;
     };
     let latch = inner
@@ -921,27 +924,36 @@ async fn v1_returned_head_and_unread_prefix_precede_selected_packet_and_tail() {
             max_completion_tokens: 32,
         })
         .is_ok());
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 40 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(40))
+        .is_ok());
     let baseline =
         v1_handoff_usage_until_marker(&sender, &mut client, &id, "nested-handoff-start").await;
     assert_eq!(baseline.last(), Some(&(40, 100)));
 
     let mut first = EventHold::take(&cell.inner).unwrap();
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 41 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(41))
+        .is_ok());
     let head = tokio::time::timeout(Duration::from_secs(3), recv_event(&mut first))
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(
         head.event,
-        SessionEvent::Usage { used_tokens: 41 }
+        SessionEvent::Usage {
+            used_tokens: 41,
+            ..
+        }
     ));
     let head_token = head.token.unwrap();
 
     let mut tracked = vec![head_token];
     for used_tokens in [42, 52, 53] {
         let (release, at_dispatch) = pause_v1_usage(&cell, used_tokens);
-        assert!(sender.send(SessionEvent::Usage { used_tokens }).is_ok());
+        assert!(sender
+            .send(shell::CacheUsageSnapshot::default().event(used_tokens))
+            .is_ok());
         let token = v1_sender_signal(at_dispatch, "first return FIFO packet")
             .await
             .unwrap();
@@ -949,7 +961,9 @@ async fn v1_returned_head_and_unread_prefix_precede_selected_packet_and_tail() {
         assert!(release.send(()).is_ok());
     }
     let (release_later, at_later) = pause_v1_usage(&cell, 54);
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 54 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(54))
+        .is_ok());
     let later = v1_sender_signal(at_later, "first return selected packet")
         .await
         .unwrap();
@@ -975,7 +989,10 @@ async fn v1_returned_head_and_unread_prefix_precede_selected_packet_and_tail() {
     assert_eq!(head.token, Some(head_token));
     assert!(matches!(
         head.event,
-        SessionEvent::Usage { used_tokens: 41 }
+        SessionEvent::Usage {
+            used_tokens: 41,
+            ..
+        }
     ));
     assert_eq!(second.rx.as_ref().unwrap().len(), 1);
     drop(second);
@@ -1025,7 +1042,9 @@ async fn v1_returned_window_precedes_later_idle_usage() {
         "handoff baseline window enqueue"
     );
     assert!(
-        sender.send(SessionEvent::Usage { used_tokens: 40 }).is_ok(),
+        sender
+            .send(shell::CacheUsageSnapshot::default().event(40))
+            .is_ok(),
         "handoff baseline usage enqueue"
     );
     let baseline = v1_handoff_usage_until_marker(&sender, &mut client, &id, "handoff-start").await;
@@ -1069,7 +1088,9 @@ async fn v1_returned_window_precedes_later_idle_usage() {
         resume,
     });
     assert!(
-        sender.send(SessionEvent::Usage { used_tokens: 51 }).is_ok(),
+        sender
+            .send(shell::CacheUsageSnapshot::default().event(51))
+            .is_ok(),
         "handoff later usage enqueue"
     );
     let usage_token = tokio::time::timeout(Duration::from_secs(3), at_dispatch)
@@ -1131,7 +1152,7 @@ async fn v1_returned_route_window_keeps_origin_across_new_holder() {
             };
             sender.send(window()).unwrap();
             sender
-                .send(SessionEvent::Usage { used_tokens: 40 })
+                .send(shell::CacheUsageSnapshot::default().event(40))
                 .unwrap();
             let baseline =
                 v1_handoff_usage_until_marker(&sender, &mut client, &id, "route-handoff-start")
@@ -1150,7 +1171,7 @@ async fn v1_returned_route_window_keeps_origin_across_new_holder() {
             let window_token = held.token.unwrap();
             let (release, dispatched) = pause_v1_usage(&cell, 51);
             sender
-                .send(SessionEvent::Usage { used_tokens: 51 })
+                .send(shell::CacheUsageSnapshot::default().event(51))
                 .unwrap();
             let usage_token = v1_sender_signal(dispatched, "route handoff later usage")
                 .await
@@ -1212,7 +1233,7 @@ async fn v1_rejected_route_usage_returns_before_later_ordinary_usage() {
                 })
                 .unwrap();
             sender
-                .send(SessionEvent::Usage { used_tokens: 40 })
+                .send(shell::CacheUsageSnapshot::default().event(40))
                 .unwrap();
             let baseline =
                 v1_handoff_usage_until_marker(&sender, &mut client, &id, "retry-handoff-start")
@@ -1221,7 +1242,7 @@ async fn v1_rejected_route_usage_returns_before_later_ordinary_usage() {
 
             let mut first = EventHold::take(&cell.inner).unwrap();
             sender
-                .send(SessionEvent::Usage { used_tokens: 51 })
+                .send(shell::CacheUsageSnapshot::default().event(51))
                 .unwrap();
             let held = tokio::time::timeout(Duration::from_secs(3), recv_event(&mut first))
                 .await
@@ -1238,7 +1259,7 @@ async fn v1_rejected_route_usage_returns_before_later_ordinary_usage() {
 
             let (release, at_dispatch) = pause_v1_usage(&cell, 52);
             sender
-                .send(SessionEvent::Usage { used_tokens: 52 })
+                .send(shell::CacheUsageSnapshot::default().event(52))
                 .unwrap();
             let later_token = v1_sender_signal(at_dispatch, "retry handoff later usage")
                 .await
@@ -3963,7 +3984,11 @@ async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_r
         let mut first = actual_root_packet(&mut receiver).await;
         admit_actual_root(&cell, &mut first).await.unwrap();
         receiver.finish_write_token(first.token.unwrap());
-        sender.send(SessionEvent::Usage { used_tokens: 40 }).unwrap();
+        let old_cache = shell::CacheUsageSnapshot {
+            last_input_tokens: Some(40), last_cached_input_tokens: Some(10),
+            total_input_tokens: 40, total_cached_input_tokens: 10,
+        };
+        sender.send(old_cache.event(40)).unwrap();
         let mut old = actual_root_packet(&mut receiver).await;
         admit_actual_root(&cell, &mut old).await.unwrap();
         gateway.outbox().barrier(&old.writes).await.unwrap();
@@ -3976,11 +4001,16 @@ async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_r
         assert!(route_window.writes.is_empty());
         receiver.finish_write_token(route_window.token.unwrap());
 
-        sender.send(SessionEvent::Usage { used_tokens: 51 }).unwrap();
+        let next_cache = shell::CacheUsageSnapshot {
+            last_input_tokens: Some(51), last_cached_input_tokens: Some(7),
+            total_input_tokens: 91, total_cached_input_tokens: 17,
+        };
+        sender.send(next_cache.event(51)).unwrap();
         let mut route_usage = actual_root_packet(&mut receiver).await;
         route_usage.set_usage_origin(Some(shell::session::RouteUsageOrigin::Usage { context_window: 100 }));
         let original_token = route_usage.token;
         let before = route_usage_snapshot(&cell, version);
+        assert_eq!(before.cache_usage(), old_cache);
         let reserved = RouteTestReservations::saturate(gateway.outbox());
         assert!(admit_actual_root(&cell, &mut route_usage).await.is_err());
         assert_eq!(route_usage.token, original_token);
@@ -4016,6 +4046,7 @@ async fn route_usage_outbound_rejection_preserves_state_and_original_packet_on_r
             }
         }).await.expect("route usage retry wire deadline");
         assert_eq!(pairs, [(40, 100), (51, 100)]);
+        assert_eq!(route_usage_snapshot(&cell, version).cache_usage(), next_cache);
         assert_ne!(route_usage_snapshot(&cell, version), before, "successful retry must commit fresh usage");
         receiver.finish_write_token(route_usage.token.unwrap());
         drop((first, old, route_window, route_usage, sender, receiver));
@@ -4038,7 +4069,7 @@ async fn route_window_journal_failure_preserves_state_until_retry() {
             let mut first = actual_root_packet(&mut receiver).await;
             admit_actual_root(&cell, &mut first).await.unwrap();
             receiver.finish_write_token(first.token.unwrap());
-            sender.send(SessionEvent::Usage { used_tokens: 40 }).unwrap();
+            sender.send(shell::CacheUsageSnapshot::default().event(40)).unwrap();
             let mut used = actual_root_packet(&mut receiver).await;
             admit_actual_root(&cell, &mut used).await.unwrap();
             gateway.outbox().barrier(&used.writes).await.unwrap();
@@ -4675,7 +4706,7 @@ async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
         );
         // A last producer-ordered marker proves the earlier events were consumed.
         sender
-            .send(SessionEvent::Usage { used_tokens: 98765 })
+            .send(shell::CacheUsageSnapshot::default().event(98765))
             .unwrap();
         let mut updates = Vec::new();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -6133,7 +6164,12 @@ pub(super) fn observe_v1_sender(
         .lock()
         .expect("v1 sender probe")
         .take_if(|probe| match (probe, &packet.event) {
-            (V1SenderProbe::BeforeSend { .. }, SessionEvent::Usage { used_tokens: 52 }) => true,
+            (
+                V1SenderProbe::BeforeSend { .. },
+                SessionEvent::Usage {
+                    used_tokens: 52, ..
+                },
+            ) => true,
             (
                 V1SenderProbe::EndMarker { marker, .. },
                 SessionEvent::CommandsChanged { commands },
@@ -6198,7 +6234,9 @@ async fn v1_sender_race(order: V1SenderOrder) -> (Vec<(u64, u64)>, (bool, bool))
         "sender race baseline window"
     );
     assert!(
-        sender.send(SessionEvent::Usage { used_tokens: 40 }).is_ok(),
+        sender
+            .send(shell::CacheUsageSnapshot::default().event(40))
+            .is_ok(),
         "sender race baseline usage"
     );
     let baseline =
@@ -6210,7 +6248,9 @@ async fn v1_sender_race(order: V1SenderOrder) -> (Vec<(u64, u64)>, (bool, bool))
 
     let mut hold = EventHold::take(&cell.inner).expect("sender race active consumer");
     assert!(
-        sender.send(SessionEvent::Usage { used_tokens: 41 }).is_ok(),
+        sender
+            .send(shell::CacheUsageSnapshot::default().event(41))
+            .is_ok(),
         "sender race held enqueue"
     );
     let packet = tokio::time::timeout(Duration::from_secs(3), recv_event(&mut hold))
@@ -6218,8 +6258,13 @@ async fn v1_sender_race(order: V1SenderOrder) -> (Vec<(u64, u64)>, (bool, bool))
         .expect("sender race held deadline")
         .expect("sender race active receiver closed");
     assert!(
-        matches!(packet.event, SessionEvent::Usage { used_tokens: 41 })
-            && !packet.admitted
+        matches!(
+            packet.event,
+            SessionEvent::Usage {
+                used_tokens: 41,
+                ..
+            }
+        ) && !packet.admitted
             && packet.writes.is_empty(),
         "sender race held envelope"
     );
@@ -6236,7 +6281,9 @@ async fn v1_sender_race(order: V1SenderOrder) -> (Vec<(u64, u64)>, (bool, bool))
             sent,
         });
     assert!(
-        sender.send(SessionEvent::Usage { used_tokens: 52 }).is_ok(),
+        sender
+            .send(shell::CacheUsageSnapshot::default().event(52))
+            .is_ok(),
         "sender race later enqueue"
     );
     let (later, ready) = v1_sender_signal(before_send, "before active sender lookup").await;
@@ -6490,7 +6537,9 @@ async fn v1_stop_rechecks_registration_after_idle_snapshot() {
     let mut hold = EventHold::take(&cell.inner).expect("registration wins before stop seal");
     let mut stop = std::pin::pin!(cell.stop_event_pump());
     assert!(futures::poll!(stop.as_mut()).is_pending() && cell.inner.pump_stop.is_cancelled());
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 51 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(51))
+        .is_ok());
     assert!(release.send(()).is_ok());
     v1_sender_signal(idle_select, "stop race stale cancellation select").await;
     let packet = tokio::time::timeout(deadline, recv_event(&mut hold))
@@ -6498,7 +6547,14 @@ async fn v1_stop_rechecks_registration_after_idle_snapshot() {
         .expect("live hold receive after stale stop decision")
         .expect("stop closed the winning hold");
     assert!(
-        packet.token.is_some() && matches!(packet.event, SessionEvent::Usage { used_tokens: 51 })
+        packet.token.is_some()
+            && matches!(
+                packet.event,
+                SessionEvent::Usage {
+                    used_tokens: 51,
+                    ..
+                }
+            )
     );
     drop(hold);
     tokio::time::timeout(deadline, stop.as_mut())
@@ -6578,7 +6634,9 @@ async fn v1_finished_keeps_priority_when_tokio_budget_is_exhausted() {
 
     let mut hold = EventHold::take(&cell.inner).unwrap();
     let (release_p, at_p) = pause_v1_usage(&cell, 41);
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 41 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(41))
+        .is_ok());
     let p_token = v1_sender_signal(at_p, "budget priority P selection")
         .await
         .unwrap();
@@ -6608,7 +6666,9 @@ async fn v1_finished_keeps_priority_when_tokio_budget_is_exhausted() {
     }
 
     let (release_q, at_q) = pause_v1_usage(&cell, 52);
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 52 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(52))
+        .is_ok());
     let q_token = {
         let mut finished = std::pin::pin!(hold.finish_all_confirmed());
         // Publish the real completion command while the pump is paused.
@@ -6667,13 +6727,22 @@ async fn v1_shell_eof_seals_registration_and_replays_original_hold() {
     let _ = v1_handoff_usage_until_marker(&sender, &mut client, &id, "eof-handoff-start").await;
 
     let mut hold = EventHold::take(&cell.inner).unwrap();
-    assert!(sender.send(SessionEvent::Usage { used_tokens: 51 }).is_ok());
+    assert!(sender
+        .send(shell::CacheUsageSnapshot::default().event(51))
+        .is_ok());
     let packet = tokio::time::timeout(deadline, recv_event(&mut hold))
         .await
         .unwrap()
         .unwrap();
     assert!(
-        packet.token.is_some() && matches!(packet.event, SessionEvent::Usage { used_tokens: 51 })
+        packet.token.is_some()
+            && matches!(
+                packet.event,
+                SessionEvent::Usage {
+                    used_tokens: 51,
+                    ..
+                }
+            )
     );
     drop(sender);
     tokio::time::timeout(deadline, cell.handle().shutdown())
@@ -7299,7 +7368,7 @@ async fn v1_local_finish_queue_observation(partial_text: bool) {
     let mut finish_resume = None;
     let observation = tokio::time::timeout(Duration::from_secs(20),
         std::panic::AssertUnwindSafe(async {
-            assert!(sender.send(SessionEvent::Usage { used_tokens: 9001 }).is_ok(), "pump trigger");
+            assert!(sender.send(shell::CacheUsageSnapshot::default().event(9001)).is_ok(), "pump trigger");
             assert!(tokio::time::timeout(Duration::from_secs(3), dispatch).await.unwrap().unwrap().is_some(), "pump dispatch");
             *cell.inner.v1_budget_latch.lock().unwrap() = Some(V1BudgetLatch { arrived: budget_arrived, resume: budget_resume });
             assert!(release_dispatch.send(()).is_ok(), "dispatch resume");
@@ -7465,7 +7534,7 @@ async fn v2_local_finish_queue_observation(partial_text: bool) {
     let observation = tokio::time::timeout(Duration::from_secs(20),
         std::panic::AssertUnwindSafe(async {
             cell.ensure_pump().await;
-            assert!(sender.send(SessionEvent::Usage { used_tokens: 9003 }).is_ok(), "v2 pump trigger");
+            assert!(sender.send(shell::CacheUsageSnapshot::default().event(9003)).is_ok(), "v2 pump trigger");
             assert!(tokio::time::timeout(Duration::from_secs(3), paused).await.unwrap().is_ok(), "v2 pump pause");
             let (reached, resume_finish) = cell.inner.handle.pause_local_finish_for_test(String::new(), !partial_text).await.unwrap();
             finish_resume = Some(resume_finish);

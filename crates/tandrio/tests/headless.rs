@@ -718,3 +718,164 @@ async fn headless_mode_omits_ask_user_and_instructs_non_interactive() {
         "{sys}"
     );
 }
+
+#[tokio::test]
+async fn pc_observe_headless() {
+    let mut response = ConversationResponse::assistant("final", vec![]);
+    response.usage = Some(protocol::TokenUsage {
+        input_tokens: Some(100),
+        cached_input_tokens: Some(25),
+        completeness: protocol::UsageCompleteness::Partial,
+        ..Default::default()
+    });
+    let (handle, _) = spawn_headless(
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        }])],
+        Arc::new(HeadlessPermission::new(false)),
+    )
+    .await;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut usage = Vec::new();
+    let code = run_headless_with_event_observer(
+        handle,
+        "hi".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+        |event| {
+            if let Some((_, cache)) = event.usage() {
+                usage.push(cache);
+            }
+        },
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, b"final\n");
+    assert!(
+        usage.contains(&shell::CacheUsageSnapshot {
+            last_input_tokens: Some(100),
+            last_cached_input_tokens: Some(25),
+            total_input_tokens: 100,
+            total_cached_input_tokens: 25,
+        }),
+        "{usage:?}"
+    );
+}
+
+#[tokio::test]
+async fn pc_observe_trace_and_missing_usage_after_hit() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".tandrio");
+    std::fs::create_dir(&config_dir).unwrap();
+    let secret = "endpoint credential with spaces";
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, (log, pinned, reading)) in [
+        (false, "ordinary", Some(25)),
+        (true, "ordinary", Some(25)),
+        (true, "ordinary", None),
+        (true, "ordinary", Some(0)),
+        (true, secret, Some(25)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        server.reset().await;
+        std::fs::write(config_dir.join("config.toml"), format!(
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key=true\nprompt_cache_key='{pinned}'\n", server.uri())).unwrap();
+        let mut chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":"final"},"finish_reason":"stop"}]});
+        if let Some(cached) = reading {
+            chunk["usage"] = serde_json::json!({"prompt_tokens":100,"completion_tokens":1,
+                "total_tokens":101,"prompt_tokens_details":{"cached_tokens":cached}});
+        }
+        Mock::given(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ))
+            .mount(&server)
+            .await;
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("TANDRIO_HOME", &config_dir)
+            .current_dir(workspace.path())
+            .stdin(std::process::Stdio::null());
+        if log {
+            cmd.env("RUST_LOG", "tandrio::prompt_cache=info");
+        }
+        if i > 0 {
+            cmd.arg("--resume");
+        }
+        let out = timeout(Duration::from_secs(30), cmd.args(["-p", "hi"]).output())
+            .await
+            .unwrap()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{err}");
+        assert_eq!(out.stdout, b"final\n");
+        assert!(!err.contains(secret));
+        let records: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("tandrio::prompt_cache"))
+            .collect();
+        assert_eq!(records.len(), usize::from(log), "{err}");
+        if !log {
+            continue;
+        }
+        let record = records[0];
+        let id = record
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix("request_id="))
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok() && ids.insert(id.to_owned()));
+        for field in [
+            "kind=main",
+            "model=m",
+            "backend=chat_completions",
+            "session_id=",
+        ] {
+            assert!(record.contains(field), "{record}");
+        }
+        let wire_key = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|request| {
+                request.body_json::<serde_json::Value>().ok()?["prompt_cache_key"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        if pinned == secret {
+            assert_eq!(
+                Some(wire_key.as_str()),
+                protocol::normalize_prompt_cache_key(secret).as_deref()
+            );
+            assert!(record.contains("prompt_cache_key=<redacted>") && !record.contains(&wire_key));
+        } else {
+            assert_eq!(wire_key, pinned);
+            assert!(record.contains("prompt_cache_key=ordinary"));
+        }
+        if let Some(cached) = reading {
+            assert!(
+                record.contains("input_tokens=100")
+                    && record.contains(&format!("cached_input_tokens={cached}"))
+                    && record.contains(&format!("cache_hit_percent={cached}")),
+                "{record}"
+            );
+        } else {
+            for absent in ["input_tokens=", "cache_hit_percent="] {
+                assert!(!record.contains(absent), "{record}");
+            }
+        }
+    }
+}

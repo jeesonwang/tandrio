@@ -124,6 +124,8 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
     mut response: ConversationResponse,
+    cache_trace: Option<&sampler::CacheTraceFields>,
+    request_id: &str,
     opened_text: bool,
     batch_mode: chat::ToolBatchMode,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
@@ -165,12 +167,18 @@ async fn persist_sample_response(
         .commit_sample_with_batch_policy(
             anchor,
             response.items,
-            response.usage.unwrap_or_default(),
+            response.usage.clone().unwrap_or_default(),
             &extension,
             display_content,
             batch_request,
         )
         .await?;
+    super::prompt_cache::record_completion(
+        cache_trace,
+        request_id,
+        super::prompt_cache::CacheRequestKind::Main,
+        response.usage.as_ref(),
+    );
     ctx.events
         .native_history_position(committed.next_assistant_ordinal)
         .map_err(ChatError::PersistenceFailed)?;
@@ -1481,11 +1489,11 @@ async fn process_conversation_turn_inner(
         if req.set_route(binding.scope()).is_err() {
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
-        if let Err(error) =
-            stamp_prompt_cache(&ctx, &mut req, binding.policy(), CacheRequestKind::Main).await
-        {
-            return persistence_outcome(&ctx.events, error);
-        }
+        let cache_trace =
+            match stamp_prompt_cache(&ctx, &mut req, &binding, CacheRequestKind::Main).await {
+                Ok(trace) => trace,
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            };
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
         let step_surface =
@@ -1736,18 +1744,25 @@ async fn process_conversation_turn_inner(
         } else {
             chat::ToolBatchMode::Normal
         };
-        let committed_batch =
-            match persist_sample_response(&ctx, sample_anchor, response, opened_text, batch_mode)
-                .await
-            {
-                Ok(batch) => batch,
-                Err(error) => {
-                    if let Some(d) = stream_dispatcher.take() {
-                        d.abort_discard().await;
-                    }
-                    return persistence_outcome(&ctx.events, error);
+        let committed_batch = match persist_sample_response(
+            &ctx,
+            sample_anchor,
+            response,
+            cache_trace.as_ref(),
+            &request_id,
+            opened_text,
+            batch_mode,
+        )
+        .await
+        {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
                 }
-            };
+                return persistence_outcome(&ctx.events, error);
+            }
+        };
         if tool_calls.is_empty() {
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
@@ -3505,6 +3520,137 @@ mod tests {
                 "next round must auto-compact using the full local estimate: {items:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pc_observe_missing_usage_after_hit() {
+        use std::{collections::BTreeMap, sync::Mutex};
+        use tracing::{
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+            Subscriber,
+        };
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+        struct Fields(BTreeMap<String, String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().into(), value.to_string());
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "tandrio::prompt_cache"
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let usage = |cached| {
+            Some(TokenUsage {
+                input_tokens: Some(100),
+                cached_input_tokens: Some(cached),
+                cache_creation_input_tokens: Some(0),
+                completeness: UsageCompleteness::Partial,
+                ..Default::default()
+            })
+        };
+        let (sampler, _) = scripted_handle(vec![
+            completed_with_usage("hit", usage(25)),
+            completed_with_usage("missing", None),
+            completed_with_usage(&compacted_summary("ok"), usage(70)),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        for prompt in ["hit", "missing"] {
+            let (reply, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: prompt.into(),
+                text: prompt.into(),
+                route: FollowUpRoute::Queue,
+                respond_to: reply,
+                image_spans: Vec::new(),
+            });
+            assert!(matches!(
+                timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        assert_eq!(
+            chat.usage_snapshot()
+                .await
+                .unwrap()
+                .last_cached_input_tokens,
+            Some(25)
+        );
+        seed_user_turns(&chat, 5, "a").await;
+        let (reply, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: reply,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        assert_eq!(
+            chat.usage_snapshot()
+                .await
+                .unwrap()
+                .total_cached_input_tokens,
+            25
+        );
+        let rows = capture.0.lock().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(
+            (
+                &rows[0]["kind"][..],
+                &rows[1]["kind"][..],
+                &rows[2]["kind"][..]
+            ),
+            ("main", "main", "compaction")
+        );
+        let ids: std::collections::BTreeSet<_> =
+            rows.iter().map(|row| &row["request_id"]).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(rows[0]["cached_input_tokens"], "25");
+        assert_eq!(rows[0]["cache_creation_input_tokens"], "0");
+        for key in [
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_hit_percent",
+            "cache_creation_input_tokens",
+        ] {
+            assert!(!rows[1].contains_key(key));
+        }
+        assert_eq!(rows[2]["cached_input_tokens"], "70");
     }
 
     #[tokio::test]

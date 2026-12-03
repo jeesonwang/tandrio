@@ -67,10 +67,11 @@ pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub(crate) use events::{event_payload_bytes, WeakSessionEventSender};
 pub use events::{
-    session_event_channel, AgentEventCorrelation, CompactionSummaryOp, CompactionTerminal,
-    EventDeliveryPolicy, EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView,
-    RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation,
-    SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
+    session_event_channel, AgentEventCorrelation, CacheUsageSnapshot, CompactionSummaryOp,
+    CompactionTerminal, EventDeliveryPolicy, EventWriteToken, OutputBarrierReceipt, QueuedKind,
+    QueuedPromptView, RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender,
+    SessionOperation, SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus,
+    SubscribeError,
 };
 pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
@@ -758,7 +759,7 @@ impl TurnCtx {
             context_window,
             max_completion_tokens: self.sampler.max_completion_tokens(),
         };
-        let usage = SessionEvent::Usage { used_tokens: used };
+        let usage = CacheUsageSnapshot::from(&ledger).event(used);
         if route_committed {
             let _ = self.events.send_route_reserved(
                 window,

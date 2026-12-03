@@ -127,6 +127,8 @@ pub(crate) fn status_overlay_from(
     base_url: &str,
     follow_up: FollowUpBehavior,
     small_model: &str,
+    cache_enabled: bool,
+    cache_usage: shell::CacheUsageSnapshot,
 ) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
@@ -152,7 +154,37 @@ pub(crate) fn status_overlay_from(
         ("cwd".into(), shorten_cwd(cwd, home)),
         ("endpoint".into(), status_endpoint(base_url)),
         ("small model".into(), small_model.to_string()),
+        (
+            "cache".into(),
+            format_cache_usage(cache_enabled, cache_usage),
+        ),
     ]
+}
+
+pub(crate) fn format_cache_usage(enabled: bool, usage: shell::CacheUsageSnapshot) -> String {
+    if !enabled {
+        return "off".into();
+    }
+    if usage == shell::CacheUsageSnapshot::default() {
+        return "—".into();
+    }
+    fn ratio(cached: Option<u64>, input: u64) -> String {
+        let count = cached.map(fmt_tokens).unwrap_or_else(|| "—".into());
+        let percent = cached
+            .filter(|_| input > 0)
+            .map(|n| format!("{:.0}%", n as f64 * 100.0 / input as f64))
+            .unwrap_or_else(|| "—".into());
+        format!("{count}/{} ({percent})", fmt_tokens(input))
+    }
+    let last = usage
+        .last_input_tokens
+        .map(|input| ratio(usage.last_cached_input_tokens, input))
+        .unwrap_or_else(|| "—".into());
+    let total = ratio(
+        Some(usage.total_cached_input_tokens),
+        usage.total_input_tokens,
+    );
+    format!("last {last} · total {total}")
 }
 
 pub(crate) fn small_model_status_label(route: &SmallModelRoute) -> String {
@@ -305,6 +337,8 @@ pub(crate) fn handle_status_command(
         &snapshot.base_url,
         follow_up,
         &small_model,
+        snapshot.prompt_cache_enabled,
+        snapshot.cache_usage,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),
@@ -467,6 +501,7 @@ fn refresh_status_windows(
     status.context_window = route.endpoint.context_window;
     status.max_completion_tokens = route.endpoint.max_completion_tokens;
     status.base_url = route.endpoint.base_url.clone();
+    status.prompt_cache_enabled = route.endpoint.prompt_cache.enabled;
     status.accepts_images = route.endpoint.accepts_images;
 }
 

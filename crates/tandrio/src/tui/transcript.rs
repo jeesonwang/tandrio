@@ -4644,7 +4644,11 @@ mod tests {
         }
 
         let mut t = TranscriptModel::default();
-        t.apply_event(&SessionEvent::Usage { used_tokens: 9 }, now(), tick());
+        t.apply_event(
+            &shell::CacheUsageSnapshot::default().event(9),
+            now(),
+            tick(),
+        );
         t.apply_event(
             &SessionEvent::PromptQueueState {
                 running_prompt_id: None,

@@ -980,13 +980,9 @@ async fn compact_full_replace(
             request
                 .set_route(binding.scope())
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            stamp_prompt_cache(
-                ctx,
-                &mut request,
-                binding.policy(),
-                CacheRequestKind::Compaction,
-            )
-            .await?;
+            let cache_trace =
+                stamp_prompt_cache(ctx, &mut request, &binding, CacheRequestKind::Compaction)
+                    .await?;
             let request = request.freeze();
             let mut attempt = 0;
             while attempt < MAX_SUMMARY_ATTEMPTS {
@@ -1032,6 +1028,12 @@ async fn compact_full_replace(
                         break;
                     }
                     SampleOut::Response { response, .. } => {
+                        super::prompt_cache::record_completion(
+                            cache_trace.as_ref(),
+                            &request_id,
+                            CacheRequestKind::Compaction,
+                            response.usage.as_ref(),
+                        );
                         if response.stop_reason == Some(protocol::StopReason::MaxTokens) {
                             last_error =
                                 Some("compaction failed: summary truncated by max_tokens".into());

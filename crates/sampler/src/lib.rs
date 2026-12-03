@@ -28,7 +28,7 @@ pub use budget::{
 };
 pub use client::{endpoint_url, shared_sampling_client, validate_header, validate_http_url};
 pub use config::{
-    derive_provider_scope, ProviderScopeError, SamplerConfig,
+    derive_provider_scope, CacheTraceFields, ProviderScopeError, SamplerConfig,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 pub use events::{SamplingError, SamplingEvent};

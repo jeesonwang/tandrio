@@ -574,6 +574,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             accepts_images: true,
             max_completion_tokens: 8_192,
             used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: true,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),

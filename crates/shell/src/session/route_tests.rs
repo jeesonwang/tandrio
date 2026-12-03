@@ -2704,7 +2704,7 @@ async fn route_switch_with_full_reliable_outbox_reports_fresh_usage() {
         let mut count = 0;
         let mut budget_full = false;
         for _ in 0..2048 {
-            match sender.send(SessionEvent::Usage { used_tokens: 1 }) {
+            match sender.send(crate::CacheUsageSnapshot::default().event(1)) {
                 Ok(()) => count += 1,
                 Err(super::SessionSendError::Budget(_)) => {
                     budget_full = true;
@@ -2980,7 +2980,7 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
                     );
                     windows = Some((context_window, max_completion_tokens));
                 }
-                Some(SessionEvent::Usage { used_tokens }) => {
+                Some(SessionEvent::Usage { used_tokens, .. }) => {
                     assert_eq!(
                         events.last_usage_origin(),
                         Some(super::RouteUsageOrigin::Usage {

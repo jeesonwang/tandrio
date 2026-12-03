@@ -293,6 +293,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             accepts_images: sampler.accepts_images,
             max_completion_tokens: sampler.max_completion_tokens,
             used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: sampler.prompt_cache.enabled,
             context_window: sampler.context_window,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
             base_url: sampler.base_url.clone(),
@@ -441,8 +443,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.images_omitted_noted = true;
                         ephemeral_info(view, "images omitted for this model", ToastKind::Info);
                     }
-                    if let SessionEvent::Usage { used_tokens } = &event {
-                        rt.status.used_tokens = Some(*used_tokens);
+                    if let Some((used, cache)) = event.usage() {
+                        rt.status.used_tokens = Some(used);
+                        rt.status.cache_usage = cache;
                     }
                     if let SessionEvent::ModelWindows {
                         context_window,
@@ -868,6 +871,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
+                        rt.status.cache_usage = Default::default();
                         rt.status.effort_auto = rt.handle.effort_auto();
                         view.set_permission_mode(
                             rt.permission.bypass(),

@@ -387,14 +387,59 @@ fn write_patch(object: &mut serde_json::Map<String, Value>, key: &str, patch: &I
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionObservability {
     usage: UsagePair,
+    cache: shell::CacheUsageSnapshot,
 }
 
 impl SessionObservability {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cache counters from the latest delivered root usage event.
+    pub fn cache_usage(&self) -> shell::CacheUsageSnapshot {
+        self.cache
+    }
+
+    pub(crate) fn observe_event(&mut self, event: &shell::SessionEvent) -> Option<UsageRecord> {
+        if let Some((used, cache)) = event.usage() {
+            self.cache = cache;
+            self.observe_used(used, None)
+        } else if let shell::SessionEvent::ModelWindows { context_window, .. } = event {
+            self.observe_window(*context_window)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn observe_route(
+        &mut self,
+        event: &shell::SessionEvent,
+        origin: shell::session::RouteUsageOrigin,
+    ) -> crate::AcpResult<Option<UsageRecord>> {
+        use shell::session::RouteUsageOrigin;
+        match (event, origin) {
+            (
+                shell::SessionEvent::ModelWindows { context_window, .. },
+                RouteUsageOrigin::Window,
+            ) => {
+                self.usage.observe_route_window(*context_window);
+                Ok(None)
+            }
+            (_, RouteUsageOrigin::Usage { context_window }) => {
+                let (used, cache) = event
+                    .usage()
+                    .ok_or_else(|| crate::ProtocolError::internal("route usage origin mismatch"))?;
+                self.cache = cache;
+                let (used, size) = self.usage.observe_route_used(used, context_window);
+                Ok(Some(self.update_usage(used, size, None)))
+            }
+            _ => Err(crate::ProtocolError::internal(
+                "route usage origin mismatch",
+            )),
+        }
     }
 
     pub fn update_usage(&self, used: u64, size: u64, cost: Option<VerifiedCost>) -> UsageRecord {

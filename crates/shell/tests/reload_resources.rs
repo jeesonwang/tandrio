@@ -770,7 +770,7 @@ async fn reload_command_reloads_agents_md_skills_and_roles_together_while_keepin
                     saw_commands = true;
                 }
             }
-            SessionEvent::Usage { used_tokens } => {
+            SessionEvent::Usage { used_tokens, .. } => {
                 saw_usage = Some(used_tokens);
             }
             _ => {}
