@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentDefinition, PermissionMode as AgentPermissionMode, RoleCatalog};
+use agent::{AgentDefinition, RoleCatalog};
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -1274,8 +1274,7 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     };
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = AgentPermissionMode::Auto;
+    let def = AgentDefinition::builtin();
 
     let skills_cfg = SkillsConfig {
         enabled: true,
@@ -1288,6 +1287,7 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
         "test",
         "gpt-5",
     ))
+    .with_permission_mode(shell::PermissionMode::Auto)
     .with_active_route(route.clone())
     .with_route_catalog(vec![route], ThinkingLevel::Medium)
     .with_skills(skills_cfg)

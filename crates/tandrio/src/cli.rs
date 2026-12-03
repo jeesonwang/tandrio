@@ -93,16 +93,16 @@ pub fn permission_conflict(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-/// Map validated CLI permission flags to `agent::PermissionMode`.
-pub fn permission_mode_from_cli(cli: &Cli) -> agent::PermissionMode {
+/// Map validated CLI permission flags to `shell::PermissionMode`.
+pub fn permission_mode_from_cli(cli: &Cli) -> shell::PermissionMode {
     if cli.bypass {
-        agent::PermissionMode::BypassPermissions
+        shell::PermissionMode::Bypass
     } else if cli.auto {
-        agent::PermissionMode::Auto
+        shell::PermissionMode::Auto
     } else if cli.accept_edits {
-        agent::PermissionMode::AcceptEdits
+        shell::PermissionMode::AcceptEdits
     } else {
-        agent::PermissionMode::Default
+        shell::PermissionMode::Default
     }
 }
 

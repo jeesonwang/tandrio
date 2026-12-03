@@ -1035,7 +1035,7 @@ impl FilePermissionProbe {
 
 async fn permissioned_session(
     cwd: &std::path::Path,
-    mode: agent::PermissionMode,
+    mode: shell::PermissionMode,
     rules: &[tools::PermissionRule],
     scripts: Vec<ScriptedResponse>,
 ) -> (
@@ -1047,8 +1047,7 @@ async fn permissioned_session(
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let mut agent = AgentDefinition::builtin();
-    agent.permission_mode = mode;
+    let agent = AgentDefinition::builtin();
     let permission = Arc::new(FilePermissionProbe {
         inner: AtomicPermission::deny_by_default(),
         requests: std::sync::Mutex::default(),
@@ -1066,6 +1065,7 @@ async fn permissioned_session(
             "test",
             "model",
         ))
+        .with_permission_mode(mode)
         .with_policy(tools::SessionPolicy {
             policy: tools::PermissionPolicy::compile(rules).unwrap(),
             ..tools::SessionPolicy::default()
@@ -1122,8 +1122,8 @@ async fn assert_tool(
     result.clone()
 }
 
-use agent::PermissionMode::{AcceptEdits, BypassPermissions, Default as DefaultMode};
 use protocol::InvocationOutcome::{Denied, Failed, Succeeded};
+use shell::PermissionMode::{AcceptEdits, Bypass, Default as DefaultMode};
 use tools::{PermissionRule, RuleAction, RuleTool};
 
 #[tokio::test]
@@ -1187,7 +1187,7 @@ async fn known_missing_edit_file_fails_before_permission() {
 
 #[tokio::test]
 async fn unread_stale_and_partial_overwrites_fail_before_permission() {
-    for mode in [DefaultMode, AcceptEdits, BypassPermissions] {
+    for mode in [DefaultMode, AcceptEdits, Bypass] {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         for (path, text) in [

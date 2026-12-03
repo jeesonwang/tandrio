@@ -206,7 +206,7 @@ pub struct ShellSessionFactory {
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
     extra_routes: Vec<RouteSnapshot>,
-    permission_mode: agent::PermissionMode,
+    permission_mode: shell::PermissionMode,
     subagents: bool,
     small_model: shell::SmallModelRoute,
     files_backend: Option<Arc<dyn tools::FileBackend>>,
@@ -223,7 +223,7 @@ impl ShellSessionFactory {
             max_turns: None,
             route: None,
             extra_routes: Vec::new(),
-            permission_mode: agent::PermissionMode::Default,
+            permission_mode: shell::PermissionMode::Default,
             subagents: false,
             small_model: shell::SmallModelRoute::Unconfigured,
             files_backend: None,
@@ -285,8 +285,8 @@ impl ShellSessionFactory {
         self
     }
 
-    /// Session mode copied onto the root definition at creation.
-    pub fn with_permission_mode(mut self, mode: agent::PermissionMode) -> Self {
+    /// Session mode applied to the root session wiring at creation.
+    pub fn with_permission_mode(mut self, mode: shell::PermissionMode) -> Self {
         self.permission_mode = mode;
         self
     }
@@ -501,9 +501,10 @@ impl SessionFactory for ShellSessionFactory {
             }
         }
         let mut definition = agent::AgentDefinition::builtin();
-        definition.permission_mode = self.permission_mode;
         definition.interaction_mode = agent::InteractionMode::Acp;
-        wiring = wiring.with_interaction_mode(agent::InteractionMode::Acp);
+        wiring = wiring
+            .with_interaction_mode(agent::InteractionMode::Acp)
+            .with_permission_mode(self.permission_mode);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
             definition,

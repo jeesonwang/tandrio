@@ -207,6 +207,9 @@ mod tests {
         bypass: AtomicBool,
         accept_edits: AtomicBool,
         auto_approve: AtomicBool,
+        bypass_sets: AtomicUsize,
+        accept_sets: AtomicUsize,
+        auto_sets: AtomicUsize,
         grants: Mutex<Vec<PermissionGrant>>,
         last_preview: Mutex<Option<PermissionPreview>>,
         gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
@@ -219,10 +222,25 @@ mod tests {
                 bypass: AtomicBool::new(false),
                 accept_edits: AtomicBool::new(false),
                 auto_approve: AtomicBool::new(false),
+                bypass_sets: AtomicUsize::new(0),
+                accept_sets: AtomicUsize::new(0),
+                auto_sets: AtomicUsize::new(0),
                 grants: Mutex::new(Vec::new()),
                 last_preview: Mutex::new(None),
                 gate: Mutex::new(None),
             }
+        }
+
+        fn bypass_sets(&self) -> usize {
+            self.bypass_sets.load(Ordering::SeqCst)
+        }
+
+        fn accept_sets(&self) -> usize {
+            self.accept_sets.load(Ordering::SeqCst)
+        }
+
+        fn auto_sets(&self) -> usize {
+            self.auto_sets.load(Ordering::SeqCst)
         }
 
         fn with_gate(self, entered: Arc<Notify>, release: Arc<Notify>) -> Self {
@@ -275,6 +293,7 @@ mod tests {
         }
 
         fn set_bypass(&self, on: bool) {
+            self.bypass_sets.fetch_add(1, Ordering::SeqCst);
             self.bypass.store(on, Ordering::SeqCst);
         }
 
@@ -283,6 +302,7 @@ mod tests {
         }
 
         fn set_accept_edits(&self, on: bool) {
+            self.accept_sets.fetch_add(1, Ordering::SeqCst);
             self.accept_edits.store(on, Ordering::SeqCst);
         }
 
@@ -291,6 +311,7 @@ mod tests {
         }
 
         fn set_auto_approve(&self, on: bool) {
+            self.auto_sets.fetch_add(1, Ordering::SeqCst);
             self.auto_approve.store(on, Ordering::SeqCst);
         }
 
@@ -341,13 +362,59 @@ mod tests {
         assert_eq!(parent.last_preview_session_id().as_deref(), Some("sess-a"));
         parent.set_bypass(true);
         assert!(child_a.bypass());
+        assert!(child_b.bypass());
         parent.set_bypass(false); // Live tightening takes effect immediately.
         assert!(!child_a.bypass());
-        // Child setters must not mutate parent state.
+        assert!(!child_b.bypass());
+
+        parent.set_accept_edits(true);
+        assert!(child_a.accept_edits());
+        assert!(child_b.accept_edits());
+        parent.set_accept_edits(false);
+        assert!(!child_a.accept_edits());
+        assert!(!child_b.accept_edits());
+
+        parent.set_auto_approve(true);
+        assert!(child_a.auto_approve());
+        assert!(child_b.auto_approve());
+        parent.set_auto_approve(false);
+        assert!(!child_a.auto_approve());
+        assert!(!child_b.auto_approve());
+
+        let bypass_sets_before = parent.bypass_sets();
+        let accept_sets_before = parent.accept_sets();
+        let auto_sets_before = parent.auto_sets();
+
+        // Child setters must not mutate parent state or count on parent.
         child_a.set_bypass(true);
         assert!(!parent.bypass());
+        assert!(!child_a.bypass());
         child_a.set_accept_edits(true);
         assert!(!parent.accept_edits());
+        assert!(!child_a.accept_edits());
+        child_a.set_auto_approve(true);
+        assert!(!parent.auto_approve());
+        assert!(!child_a.auto_approve());
+        assert_eq!(parent.bypass_sets(), bypass_sets_before);
+        assert_eq!(parent.accept_sets(), accept_sets_before);
+        assert_eq!(parent.auto_sets(), auto_sets_before);
+
+        // Child setters also cannot disable an active parent mode.
+        parent.set_bypass(true);
+        parent.set_accept_edits(true);
+        parent.set_auto_approve(true);
+        child_a.set_bypass(false);
+        child_a.set_accept_edits(false);
+        child_a.set_auto_approve(false);
+        assert!(parent.bypass());
+        assert!(child_a.bypass());
+        assert!(parent.accept_edits());
+        assert!(child_a.accept_edits());
+        assert!(parent.auto_approve());
+        assert!(child_a.auto_approve());
+        assert_eq!(parent.bypass_sets(), bypass_sets_before + 1);
+        assert_eq!(parent.accept_sets(), accept_sets_before + 1);
+        assert_eq!(parent.auto_sets(), auto_sets_before + 1);
     }
 
     #[tokio::test]

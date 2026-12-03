@@ -352,7 +352,7 @@ async fn cli_permission_conflict_rejects_any_two_or_three_flags_with_exit_2_and_
     assert!(permission_conflict(&single_auto).is_none());
     assert_eq!(
         permission_mode_from_cli(&single_auto),
-        agent::PermissionMode::Auto
+        shell::PermissionMode::Auto
     );
 
     let conflict_cases = [

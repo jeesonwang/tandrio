@@ -153,7 +153,7 @@ async fn lifecycle_shutdown_and_snapshot() {
     let (sampler, _) = scripted_handle(vec![completed("ok")]);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         permission_handle,
@@ -285,7 +285,7 @@ async fn unsampleable_route_refuses_snapshot() {
     let (sampler, probe) = scripted_handle(vec![completed("ok")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -336,7 +336,7 @@ async fn cleanup_error_is_returned() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -372,7 +372,7 @@ async fn submit_races_shutdown_returns_no_false_receipt() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -913,7 +913,7 @@ async fn scripted_session(
     }
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::deny_by_default()),
@@ -1059,13 +1059,9 @@ async fn child_boot_preserves_parent_permission() {
     let factory = ChildSessionFactory::new(permission_handle.clone(), dir.path().join("children"))
         .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let mut children = Vec::new();
-    for (idx, mode) in [
-        agent::PermissionMode::Default,
-        agent::PermissionMode::AcceptEdits,
-        agent::PermissionMode::BypassPermissions,
-    ]
-    .into_iter()
-    .enumerate()
+    for (idx, mode) in ["default", "accept_edits", "auto", "bypass_permissions"]
+        .into_iter()
+        .enumerate()
     {
         let config = plain_child_config(cwd.clone(), mode, BTreeMap::new());
         let (child, _spawned) = factory
@@ -1080,12 +1076,19 @@ async fn child_boot_preserves_parent_permission() {
     }
     assert_eq!(permission.bypass_sets(), 0);
     assert_eq!(permission.accept_sets(), 0);
+    assert_eq!(permission.auto_sets(), 0);
     assert!(!permission.bypass());
     assert!(!permission.accept_edits());
+    assert!(!permission.auto_approve());
     permission.set_accept_edits(true);
     for child in &children {
         assert!(child.permission().accept_edits());
         assert!(!child.permission().bypass());
+        assert!(!child.permission().auto_approve());
+    }
+    permission.set_auto_approve(true);
+    for child in &children {
+        assert!(child.permission().auto_approve());
     }
     permission.set_bypass(true);
     for child in &children {
@@ -1093,6 +1096,18 @@ async fn child_boot_preserves_parent_permission() {
     }
     assert_eq!(permission.bypass_sets(), 1);
     assert_eq!(permission.accept_sets(), 1);
+    assert_eq!(permission.auto_sets(), 1);
+    for child in &children {
+        child.permission().set_bypass(false);
+        child.permission().set_accept_edits(false);
+        child.permission().set_auto_approve(false);
+    }
+    assert_eq!(permission.bypass_sets(), 1);
+    assert_eq!(permission.accept_sets(), 1);
+    assert_eq!(permission.auto_sets(), 1);
+    assert!(permission.bypass());
+    assert!(!permission.accept_edits());
+    assert!(!permission.auto_approve());
     for child in children {
         child.shutdown().await.unwrap();
     }
@@ -1151,7 +1166,7 @@ async fn child_slots_and_extensions_are_isolated() {
     let (sampler, _) = scripted_handle(vec![]);
     let parent = AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         permission_handle.clone(),
@@ -1164,11 +1179,7 @@ async fn child_slots_and_extensions_are_isolated() {
         .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let (empty_child, _) = factory
         .create(spawn_req(
-            plain_child_config(
-                cwd.clone(),
-                agent::PermissionMode::BypassPermissions,
-                BTreeMap::new(),
-            ),
+            plain_child_config(cwd.clone(), "bypass_permissions", BTreeMap::new()),
             parent_path.clone(),
             "empty_child",
         ))
@@ -1190,7 +1201,7 @@ async fn child_slots_and_extensions_are_isolated() {
     );
     let (busy_child, _) = factory
         .create(spawn_req(
-            plain_child_config(cwd.clone(), agent::PermissionMode::AcceptEdits, child_mcp),
+            plain_child_config(cwd.clone(), "accept_edits", child_mcp),
             parent_path.clone(),
             "busy_child",
         ))
@@ -1210,7 +1221,7 @@ async fn child_slots_and_extensions_are_isolated() {
     assert_eq!(permission.bypass_sets(), 0);
     assert_eq!(permission.accept_sets(), 0);
 
-    let saved = plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new());
+    let saved = plain_child_config(cwd, "default", BTreeMap::new());
     let (created, spawned) = factory
         .create(spawn_req(saved.clone(), parent_path, "keep_child"))
         .await
@@ -1311,7 +1322,7 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
     let (sampler, _) = scripted_handle(vec![]);
     let parent = AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         permission_handle.clone(),
@@ -1325,7 +1336,7 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
 
     let (child, _) = factory
         .create(spawn_req(
-            plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new()),
+            plain_child_config(cwd, "default", BTreeMap::new()),
             parent_path,
             "lock_child",
         ))
@@ -1629,7 +1640,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
         config_dir: None,
     };
     let policy = marker_policy(cwd.join("writes"));
-    let definition = agent_definition(agent::PermissionMode::Default);
+    let definition = agent_definition();
     let provider = ConfigRef {
         source: ConfigSourceRef::File { path: source },
         selector: "provider.main".into(),
@@ -1696,7 +1707,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
 
 fn plain_child_config(
     cwd: PathBuf,
-    mode: agent::PermissionMode,
+    permission_mode_str: &str,
     mcp_servers: BTreeMap<String, shell::McpServerConfig>,
 ) -> ChildSessionConfig {
     let route = route_snapshot(
@@ -1705,7 +1716,7 @@ fn plain_child_config(
         false,
         None,
     );
-    let definition = agent_definition(mode);
+    let definition = agent_definition();
     let policy = SessionPolicy::default();
     let skills = SkillsConfig::default();
     let discovery_roots = DiscoveryRoots {
@@ -1713,10 +1724,12 @@ fn plain_child_config(
         ..DiscoveryRoots::default()
     };
     let role = shell::default_child_role();
+    let mut persisted_definition = PersistedAgentDefinition::from_definition(&definition);
+    persisted_definition.permission_mode = permission_mode_str.to_string();
     let reload_spec = PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
         cwd: cwd.clone(),
-        definition: PersistedAgentDefinition::from_definition(&definition),
+        definition: persisted_definition,
         policy: PersistedSessionPolicy::from_policy(&policy),
         skills: skills.clone(),
         discovery_roots: discovery_roots.clone(),
@@ -1837,10 +1850,8 @@ fn marker_policy(root: PathBuf) -> tools::SessionPolicy {
     }
 }
 
-fn agent_definition(mode: agent::PermissionMode) -> agent::AgentDefinition {
-    let mut definition = agent::AgentDefinition::builtin();
-    definition.permission_mode = mode;
-    definition
+fn agent_definition() -> agent::AgentDefinition {
+    agent::AgentDefinition::builtin()
 }
 
 fn endpoint(
@@ -1924,6 +1935,7 @@ struct CountingPermission {
     requests: AtomicUsize,
     bypass_sets: AtomicUsize,
     accept_sets: AtomicUsize,
+    auto_sets: AtomicUsize,
 }
 
 impl CountingPermission {
@@ -1933,6 +1945,7 @@ impl CountingPermission {
             requests: AtomicUsize::new(0),
             bypass_sets: AtomicUsize::new(0),
             accept_sets: AtomicUsize::new(0),
+            auto_sets: AtomicUsize::new(0),
         }
     }
 
@@ -1942,6 +1955,10 @@ impl CountingPermission {
 
     fn accept_sets(&self) -> usize {
         self.accept_sets.load(Ordering::SeqCst)
+    }
+
+    fn auto_sets(&self) -> usize {
+        self.auto_sets.load(Ordering::SeqCst)
     }
 }
 
@@ -1973,6 +1990,15 @@ impl PermissionHandle for CountingPermission {
 
     fn accept_edits(&self) -> bool {
         self.inner.accept_edits()
+    }
+
+    fn set_auto_approve(&self, on: bool) {
+        self.auto_sets.fetch_add(1, Ordering::SeqCst);
+        self.inner.set_auto_approve(on);
+    }
+
+    fn auto_approve(&self) -> bool {
+        self.inner.auto_approve()
     }
 
     fn grant(&self, grant: PermissionGrant) {
@@ -2172,7 +2198,7 @@ impl ParentFixture {
             .unwrap();
         let handle = Arc::new(AgentHost::new_session_with_handles_and_max_turns(
             cwd,
-            agent_definition(agent::PermissionMode::Default),
+            agent_definition(),
             sampler,
             chat.clone(),
             permission_handle.clone(),

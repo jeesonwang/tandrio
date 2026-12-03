@@ -8,8 +8,9 @@ use tokio_util::sync::CancellationToken;
 pub const CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED: &str =
     "configuration committed but directory sync failed";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionMode {
+    #[default]
     Default,
     AcceptEdits,
     Auto,

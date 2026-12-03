@@ -609,7 +609,7 @@ async fn open_root(
 ) -> SessionHandle {
     AgentHost::new_session_with_max_turns(
         cwd.to_path_buf(),
-        super::agent_definition(agent::PermissionMode::Default),
+        super::agent_definition(),
         dummy_sampler(),
         permission,
         None,
@@ -739,7 +739,7 @@ impl ChildConfigResolver for RebuildResolver {
         );
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
-            definition: super::agent_definition(agent::PermissionMode::Default),
+            definition: super::agent_definition(),
             route: route.clone(),
             routes: vec![route],
             thinking_level: saved.route.thinking_level,

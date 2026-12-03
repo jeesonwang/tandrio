@@ -1340,7 +1340,7 @@ async fn subagent_store_recovery_and_reload() {
     );
     let (_env_child_id, env_child_path) =
         chat::create_session_file(&fixture.store_dir).expect("env credential jsonl");
-    let env_rotated = sample_record(
+    let mut env_rotated = sample_record(
         &parent_id,
         &sid_env_rotated,
         "env_rotated",
@@ -1358,6 +1358,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_display(&env_child_path)),
         "2026-03-01T00:00:19.000Z",
     );
+    env_rotated.creation_config.definition.permission_mode = "auto".into();
     let pending = sample_record(
         &parent_id,
         &sid_pending,
@@ -1476,6 +1477,24 @@ async fn subagent_store_recovery_and_reload() {
     let seen_before = fixture.seen_models.lock().expect("models").len();
     let bypass_before = fixture.counting.bypass_sets();
     let accept_before = fixture.counting.accept_sets();
+    let auto_before = fixture.counting.auto_sets();
+
+    let good_disk =
+        std::fs::read_to_string(fixture.store_dir.join(format!("{sid_good}.meta.json"))).unwrap();
+    assert!(
+        good_disk.contains("\"permission_mode\":\"bypass_permissions\""),
+        "disk fixture must retain historical bypass_permissions: {good_disk}"
+    );
+    let env_disk = std::fs::read_to_string(
+        fixture
+            .store_dir
+            .join(format!("{sid_env_rotated}.meta.json")),
+    )
+    .unwrap();
+    assert!(
+        env_disk.contains("\"permission_mode\":\"auto\""),
+        "disk fixture must retain historical auto mode: {env_disk}"
+    );
 
     let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
         .await
@@ -1487,6 +1506,7 @@ async fn subagent_store_recovery_and_reload() {
     );
     assert_eq!(fixture.counting.bypass_sets(), bypass_before);
     assert_eq!(fixture.counting.accept_sets(), accept_before);
+    assert_eq!(fixture.counting.auto_sets(), auto_before);
     let manager =
         fixture.manager_with_boot(boot, Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>);
     assert!(!manager.has_open_agents());
@@ -1604,8 +1624,31 @@ async fn subagent_store_recovery_and_reload() {
     );
     assert_eq!(fixture.counting.bypass_sets(), bypass_before);
     assert_eq!(fixture.counting.accept_sets(), accept_before + 1);
+    assert_eq!(fixture.counting.auto_sets(), auto_before);
     assert!(fixture.counting.accept_edits());
     assert!(!fixture.counting.bypass());
+    assert!(!fixture.counting.auto_approve());
+    let child_good_perm = fixture
+        .observed
+        .lock()
+        .expect("obs")
+        .iter()
+        .find(|obs| obs.session_path == child_path)
+        .expect("observed good child")
+        .permission
+        .clone();
+    assert!(child_good_perm.accept_edits());
+    assert!(!child_good_perm.bypass());
+    assert!(!child_good_perm.auto_approve());
+    child_good_perm.set_bypass(true);
+    child_good_perm.set_accept_edits(false);
+    child_good_perm.set_auto_approve(true);
+    assert_eq!(fixture.counting.bypass_sets(), bypass_before);
+    assert_eq!(fixture.counting.accept_sets(), accept_before + 1);
+    assert_eq!(fixture.counting.auto_sets(), auto_before);
+    assert!(fixture.counting.accept_edits());
+    assert!(!fixture.counting.bypass());
+    assert!(!fixture.counting.auto_approve());
     manager
         .send_agent_message(
             &fixture.handle.session_id(),
@@ -1619,6 +1662,65 @@ async fn subagent_store_recovery_and_reload() {
         .await
         .expect("env name matches after value rotation");
     assert_eq!(fixture.counting.bypass_sets(), bypass_before);
+    assert_eq!(fixture.counting.accept_sets(), accept_before + 1);
+    assert_eq!(fixture.counting.auto_sets(), auto_before);
+    let child_env_perm = fixture
+        .observed
+        .lock()
+        .expect("obs")
+        .iter()
+        .find(|obs| obs.session_path == env_child_path)
+        .expect("observed env_rotated child")
+        .permission
+        .clone();
+    assert!(child_env_perm.accept_edits());
+    assert!(!child_env_perm.bypass());
+    assert!(!child_env_perm.auto_approve());
+
+    // Parent live mode update propagates to all cold-recovered children, and creation
+    // does not mutate parent setter counts while keeping session grants isolated.
+    fixture.counting.set_auto_approve(true);
+    assert_eq!(fixture.counting.auto_sets(), auto_before + 1);
+    assert!(child_good_perm.auto_approve());
+    assert!(child_env_perm.auto_approve());
+
+    let fresh_path = spawn_ok(&manager, "fresh_perm_check").await;
+    wait_status(&manager, &fresh_path, AgentStatus::Completed).await;
+    assert_eq!(fixture.counting.bypass_sets(), bypass_before);
+    assert_eq!(fixture.counting.accept_sets(), accept_before + 1);
+    assert_eq!(fixture.counting.auto_sets(), auto_before + 1);
+    let fresh_snap = lookup_by_path(&manager, &fresh_path).await;
+    let fresh_path_on_disk = PathBuf::from(fresh_snap.session_path.expect("fresh session_path"));
+    let child_fresh_perm = fixture
+        .observed
+        .lock()
+        .expect("obs")
+        .iter()
+        .find(|obs| obs.session_path == fresh_path_on_disk)
+        .expect("observed fresh child")
+        .permission
+        .clone();
+    assert!(!child_fresh_perm.accept_edits());
+    assert!(child_fresh_perm.auto_approve());
+    assert!(!child_fresh_perm.bypass());
+
+    let good_grant = tools::PermissionGrant::Command {
+        command: "good-only-cmd".into(),
+    };
+    child_good_perm.grant(good_grant.clone());
+    assert!(child_good_perm.is_granted(&good_grant));
+    assert!(!fixture.counting.is_granted(&good_grant));
+    assert!(!child_env_perm.is_granted(&good_grant));
+    assert!(!child_fresh_perm.is_granted(&good_grant));
+
+    let fresh_grant = tools::PermissionGrant::Command {
+        command: "fresh-only-cmd".into(),
+    };
+    child_fresh_perm.grant(fresh_grant.clone());
+    assert!(child_fresh_perm.is_granted(&fresh_grant));
+    assert!(!fixture.counting.is_granted(&fresh_grant));
+    assert!(!child_good_perm.is_granted(&fresh_grant));
+    assert!(!child_env_perm.is_granted(&fresh_grant));
     let calls_before_flip = resolver.calls.load(Ordering::SeqCst);
     resolver.fail.store(true, Ordering::SeqCst);
     let open_taints = fixture

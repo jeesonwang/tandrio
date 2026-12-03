@@ -383,7 +383,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     };
 
     let mut definition = AgentDefinition::builtin();
-    definition.permission_mode = permission_mode_from_cli(&cli);
     let provider_scope =
         match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
             Ok(scope) => scope,
@@ -399,7 +398,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
                 _ => skill_home.as_ref().map(|dir| dir.join(".tandrio")),
             };
-            wiring.with_skill_roots(skill_user_dir, skill_home, config_dir)
+            wiring
+                .with_permission_mode(permission_mode_from_cli(&cli))
+                .with_skill_roots(skill_user_dir, skill_home, config_dir)
         }
         Err(err) => {
             print_config_error(&err);
@@ -541,8 +542,8 @@ pub mod acp_auth;
 #[cfg(test)]
 mod cli_auto_tests {
     use super::*;
-    use agent::PermissionMode;
     use clap::Parser;
+    use shell::PermissionMode;
 
     #[test]
     fn tui_and_headless_auto_cli_flags_wire_permission_mode_exclusively() {

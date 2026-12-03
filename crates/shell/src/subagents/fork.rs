@@ -497,7 +497,6 @@ pub(crate) fn build_child_config_for_spawn_with_source(
     let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
 
     let mut child_definition = parent_config.definition.clone();
-    child_definition.permission_mode = agent::PermissionMode::Default;
     if fork_turns == ForkTurns::None && role.prompt_mode == Some(agent::PromptMode::Full) {
         child_definition.prompt_mode = agent::PromptMode::Full;
         child_definition.custom_system_prompt = Some(role.instructions.clone());
@@ -2773,8 +2772,7 @@ mod tests {
             64_000,
             false,
         );
-        let mut parent_def = agent::AgentDefinition::builtin();
-        parent_def.permission_mode = agent::PermissionMode::BypassPermissions;
+        let parent_def = agent::AgentDefinition::builtin();
         let legacy_parent_persisted = crate::subagents::config::PersistedAgentDefinition {
             name: "legacy-parent".to_string(),
             description: "Legacy parent description".to_string(),
@@ -2846,10 +2844,6 @@ mod tests {
             false,
             None,
             false,
-        );
-        assert_eq!(
-            child_cfg.definition.permission_mode,
-            agent::PermissionMode::Default
         );
         assert_eq!(child_cfg.reload_spec.definition.name, "Tandrio");
         assert_eq!(

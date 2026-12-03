@@ -1492,7 +1492,7 @@ async fn compact_session(
     ));
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(agent::PermissionMode::Default),
+        agent_definition(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::deny_by_default()),

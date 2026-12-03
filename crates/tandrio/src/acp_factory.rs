@@ -12,7 +12,6 @@ use acp::{
     InputCapabilities, ProtocolError, RuntimeSession, SessionBindings, SessionFactory,
     SessionStart, SessionStorageLayout, TerminalHelper, WorkspaceProfile,
 };
-use agent::PermissionMode;
 use async_trait::async_trait;
 use chat::SessionDescriptor;
 use mcp::{
@@ -22,8 +21,8 @@ use mcp::{
 use protocol::ProviderScope;
 use sampler::{SamplerConfig, SamplerHandle, SamplingAccess};
 use shell::{
-    sampler_config_from_route, AgentHost, ChildSessionConfig, RouteSnapshot, SessionHandle,
-    SmallModelRoute,
+    sampler_config_from_route, AgentHost, ChildSessionConfig, PermissionMode, RouteSnapshot,
+    SessionHandle, SmallModelRoute,
 };
 use tokio_util::sync::CancellationToken;
 use tools::{
@@ -430,9 +429,10 @@ impl SessionFactory for TandrioSessionFactory {
         let disabled = bindings.catalog.clone();
         wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         let mut definition = agent::AgentDefinition::builtin();
-        definition.permission_mode = self.permission_mode;
         definition.interaction_mode = agent::InteractionMode::Acp;
-        wiring = wiring.with_interaction_mode(agent::InteractionMode::Acp);
+        wiring = wiring
+            .with_interaction_mode(agent::InteractionMode::Acp)
+            .with_permission_mode(self.permission_mode);
         let max_turns = start.max_turns.or(self.max_turns);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
@@ -1615,9 +1615,9 @@ model = "alt-small"
                 scope.clone(),
                 auth.clone(),
             ))
-            .with_disabled_providers(move |visit| disabled_ref.inspect_disabled(visit));
-        let mut definition = agent::AgentDefinition::builtin();
-        definition.permission_mode = PermissionMode::Auto;
+            .with_disabled_providers(move |visit| disabled_ref.inspect_disabled(visit))
+            .with_permission_mode(PermissionMode::Auto);
+        let definition = agent::AgentDefinition::builtin();
         let handle = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),
@@ -1951,9 +1951,9 @@ model = "qwen3:8b"
                 scope_pre.clone(),
                 auth_pre.clone(),
             ))
-            .with_disabled_providers(move |visit| cat_pre.inspect_disabled(visit));
-        let mut def_pre = agent::AgentDefinition::builtin();
-        def_pre.permission_mode = PermissionMode::Auto;
+            .with_disabled_providers(move |visit| cat_pre.inspect_disabled(visit))
+            .with_permission_mode(PermissionMode::Auto);
+        let def_pre = agent::AgentDefinition::builtin();
         let handle_pre = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),
@@ -2139,9 +2139,9 @@ model = "qwen3:8b"
                 scope_post.clone(),
                 auth_post.clone(),
             ))
-            .with_disabled_providers(move |visit| cat_post.inspect_disabled(visit));
-        let mut def_post = agent::AgentDefinition::builtin();
-        def_post.permission_mode = PermissionMode::Auto;
+            .with_disabled_providers(move |visit| cat_post.inspect_disabled(visit))
+            .with_permission_mode(PermissionMode::Auto);
+        let def_post = agent::AgentDefinition::builtin();
         let handle_post = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),

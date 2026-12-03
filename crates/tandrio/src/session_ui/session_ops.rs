@@ -77,6 +77,11 @@ impl UninstalledHandleGuard {
     pub(crate) fn take(&mut self) -> Option<SessionHandle> {
         self.handle.take()
     }
+
+    #[cfg(test)]
+    pub(crate) fn handle_ref(&self) -> Option<&SessionHandle> {
+        self.handle.as_ref()
+    }
 }
 
 impl Drop for UninstalledHandleGuard {
@@ -498,8 +503,7 @@ pub(crate) fn host_session_factory(
         let default_cwd = cwd.clone();
         let target_cwd = target.cwd.unwrap_or_else(|| default_cwd.clone());
         let resume_path = target.resume_path;
-        let mut definition = definition.clone();
-        definition.permission_mode = agent::PermissionMode::Default;
+        let definition = definition.clone();
         let memory = memory.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();
@@ -517,7 +521,9 @@ pub(crate) fn host_session_factory(
             wiring.startup_route = Some(memory.startup.clone());
             wiring.live_route = Some(memory.live.clone());
             wiring.active_route = Some(config.chosen);
-            wiring = wiring.with_subagent_origins(config.origins);
+            wiring = wiring
+                .with_subagent_origins(config.origins)
+                .with_permission_mode(shell::PermissionMode::Default);
             let handle = AgentHost::new_session_with_max_turns(
                 target_cwd,
                 definition,

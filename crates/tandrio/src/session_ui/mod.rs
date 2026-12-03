@@ -3038,4 +3038,319 @@ id = "gpt-5-mini"
         let code = exit_ui_after_session_replace(input_tx, ui).await;
         assert_eq!(code, 0);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_preserves_live_permission_mode() {
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        struct ReplaceTrackView {
+            inner: NullView,
+            replace_pending: bool,
+            replaces: Arc<AtomicUsize>,
+            replaced: Arc<Notify>,
+            view_modes: Arc<Mutex<Vec<(bool, bool, bool)>>>,
+        }
+
+        impl TerminalEvents for ReplaceTrackView {}
+
+        impl SessionView for ReplaceTrackView {
+            fn echo_user(&mut self, text: &str) {
+                self.inner.echo_user(text);
+            }
+            fn begin_turn(&mut self) {
+                self.inner.begin_turn();
+            }
+            fn apply_event(&mut self, event: &SessionEvent) {
+                self.inner.apply_event(event);
+            }
+            fn system(&mut self, text: &str, kind: SystemKind) {
+                self.inner.system(text, kind);
+            }
+            fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+                self.inner.set_permission_ask(ask);
+            }
+            fn permission_resolved(&mut self, allowed: bool) {
+                self.inner.permission_resolved(allowed);
+            }
+            fn set_permission_mode(
+                &mut self,
+                bypass: bool,
+                accept_edits: bool,
+                auto_approve: bool,
+            ) {
+                self.view_modes
+                    .lock()
+                    .unwrap()
+                    .push((bypass, accept_edits, auto_approve));
+                self.inner
+                    .set_permission_mode(bypass, accept_edits, auto_approve);
+            }
+            fn set_cancelling(&mut self) {
+                self.inner.set_cancelling();
+            }
+            fn clear_cancelling(&mut self) {
+                self.inner.clear_cancelling();
+            }
+            fn set_queue(&mut self, queue: &PromptQueueView) {
+                self.inner.set_queue(queue);
+            }
+            fn set_model(&mut self, model: &str) {
+                self.inner.set_model(model);
+            }
+            fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
+                self.inner.set_header(branch, cwd);
+            }
+            fn set_context_window(&mut self, window: u64) {
+                self.inner.set_context_window(window);
+            }
+            fn replace_items(&mut self, items: &[ConversationItem]) {
+                self.inner.replace_items(items);
+            }
+            fn reset_usage(&mut self) {
+                self.inner.reset_usage();
+            }
+            fn tick(&mut self, now: Instant) {
+                self.inner.tick(now);
+            }
+            fn input_is_empty(&self) -> bool {
+                self.inner.input_is_empty()
+            }
+            fn clear_input(&mut self) {
+                self.inner.clear_input();
+            }
+            fn set_input(&mut self, text: &str) {
+                self.inner.set_input(text);
+            }
+            fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+                self.inner.set_ui_operation(operation);
+            }
+            fn set_session_replace_pending(&mut self, pending: bool) {
+                if self.replace_pending && !pending {
+                    self.replaces.fetch_add(1, Ordering::SeqCst);
+                    self.replaced.notify_waiters();
+                }
+                self.replace_pending = pending;
+                self.inner.set_session_replace_pending(pending);
+            }
+            fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+                self.inner.toast(text, duration, kind);
+            }
+            fn overlay(&mut self, cmd: crate::ui::OverlayCommand) -> crate::ui::OverlayAck {
+                self.inner.overlay(cmd)
+            }
+        }
+
+        async fn run_case(
+            cli_args: &[&str],
+            sidecar_mode: &str,
+            toggle_cmd: &str,
+            expect_initial: (bool, bool, bool),
+            expect_replaced: (bool, bool, bool),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = std::fs::canonicalize(dir.path()).unwrap();
+            let layout = chat::SessionStorageLayout {
+                root: cwd.join("sessions"),
+            };
+            let ws =
+                protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+            let (_, resume_target) = chat::create_session(&layout, &ws).unwrap();
+            let resume_chat = chat::ChatStateHandle::spawn(resume_target.clone(), "sys".into())
+                .await
+                .unwrap();
+            resume_chat
+                .push_user_message("prior-msg".into())
+                .await
+                .unwrap();
+            resume_chat.shutdown_history().await.unwrap();
+            std::fs::write(
+                resume_target.with_extension("config.json"),
+                serde_json::json!({
+                    "mode": sidecar_mode,
+                    "compact_threshold": 85,
+                    "effort_auto": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let cli = Cli::try_parse_from(cli_args).unwrap();
+            let startup_mode = crate::permission_mode_from_cli(&cli);
+            let sampler = unused_sampler_config();
+            let mut wiring = empty_config_wiring(&cwd)
+                .with_storage(layout)
+                .with_permission_mode(startup_mode)
+                .with_restore_persisted_permission_mode(false);
+            let route_memory = RouteMemory::install(&mut wiring, &sampler);
+            let (permission, asks_rx) = InteractivePermission::pair();
+            let handle = AgentHost::new_session_with_max_turns(
+                cwd.clone(),
+                AgentDefinition::builtin(),
+                sampler.clone(),
+                permission.scoped_for_session(),
+                None,
+                None,
+                wiring.clone(),
+            )
+            .await
+            .unwrap();
+            let initial_perm = handle.permission();
+            assert_eq!(
+                (
+                    initial_perm.bypass(),
+                    initial_perm.accept_edits(),
+                    initial_perm.auto_approve(),
+                ),
+                expect_initial,
+                "initial handle permission mismatch for {cli_args:?}"
+            );
+            handle
+                .push_item(ConversationItem::user("seed-for-new"))
+                .await
+                .unwrap();
+
+            let events = handle.subscribe().unwrap();
+            let inner_factory = host_session_factory(
+                cwd,
+                AgentDefinition::builtin(),
+                route_memory,
+                permission.clone(),
+                None,
+                wiring.clone(),
+                Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent)),
+                Vec::new(),
+            );
+            let created_handles: Arc<Mutex<Vec<(Option<PathBuf>, bool, bool, bool)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let created_log = Arc::clone(&created_handles);
+            let spy_factory: SessionFactory = Arc::new(move |target| {
+                let inner = Arc::clone(&inner_factory);
+                let created_log = Arc::clone(&created_log);
+                Box::pin(async move {
+                    let resume_path = target.resume_path.clone();
+                    let prepared = inner(target).await?;
+                    let created = prepared.guard.handle_ref().expect("created handle");
+                    let perm = created.permission();
+                    created_log.lock().unwrap().push((
+                        resume_path.clone(),
+                        perm.bypass(),
+                        perm.accept_edits(),
+                        perm.auto_approve(),
+                    ));
+                    if resume_path.is_none() {
+                        created
+                            .push_item(ConversationItem::user("seed-for-clear"))
+                            .await?;
+                    }
+                    Ok(prepared)
+                })
+            });
+
+            let replaces = Arc::new(AtomicUsize::new(0));
+            let replaced = Arc::new(Notify::new());
+            let view_modes = Arc::new(Mutex::new(Vec::new()));
+            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let mut view = ReplaceTrackView {
+                inner: NullView::default(),
+                replace_pending: false,
+                replaces: Arc::clone(&replaces),
+                replaced: Arc::clone(&replaced),
+                view_modes: Arc::clone(&view_modes),
+            };
+            let ui = tokio::spawn(async move {
+                run_session_loop_with_factory(
+                    handle,
+                    events,
+                    permission,
+                    asks_rx,
+                    input_rx,
+                    None,
+                    None,
+                    AgentDefinition::builtin(),
+                    sampler,
+                    wiring,
+                    spy_factory,
+                    &mut view,
+                )
+                .await
+            });
+
+            let wait_replace = |target_count: usize| {
+                let replaces = Arc::clone(&replaces);
+                let replaced = Arc::clone(&replaced);
+                async move {
+                    timeout(Duration::from_secs(10), async move {
+                        while replaces.load(Ordering::SeqCst) < target_count {
+                            replaced.notified().await;
+                        }
+                    })
+                    .await
+                    .expect("replacement completed");
+                }
+            };
+
+            input_tx
+                .send(InputEvent::Line(toggle_cmd.to_string()))
+                .unwrap();
+            input_tx.send(InputEvent::Line("/new".into())).unwrap();
+            wait_replace(1).await;
+
+            input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+            wait_replace(2).await;
+
+            input_tx
+                .send(InputEvent::ResumeSession(resume_target.clone()))
+                .unwrap();
+            wait_replace(3).await;
+
+            input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+            let code = timeout(Duration::from_secs(10), ui)
+                .await
+                .expect("ui exit")
+                .expect("ui join");
+            assert_eq!(code, 0);
+
+            let recorded = created_handles.lock().unwrap();
+            assert_eq!(recorded.len(), 3, "expected /new, /clear, and resume");
+            assert!(recorded[0].0.is_none(), "/new should have no resume_path");
+            assert!(recorded[1].0.is_none(), "/clear should have no resume_path");
+            assert_eq!(
+                recorded[2].0.as_ref(),
+                Some(&resume_target),
+                "third replacement should be resume target"
+            );
+            for (idx, (_, bypass, accept_edits, auto_approve)) in recorded.iter().enumerate() {
+                assert_eq!(
+                    (*bypass, *accept_edits, *auto_approve),
+                    expect_replaced,
+                    "created handle #{idx} permission mismatch for {cli_args:?} after {toggle_cmd}"
+                );
+            }
+            assert_eq!(
+                view_modes.lock().unwrap().last().copied(),
+                Some(expect_replaced)
+            );
+        }
+
+        // 1. Start with --bypass, disable bypass at runtime, replace via /new, /clear, and resume.
+        run_case(
+            &["tandrio", "--bypass"],
+            "Bypass",
+            "/always-approve",
+            (true, false, false),
+            (false, false, false),
+        )
+        .await;
+
+        // 2. Start with normal mode, enable accept-edits at runtime, replace via /new, /clear, and resume.
+        run_case(
+            &["tandrio"],
+            "Default",
+            "/accept-edits",
+            (false, false, false),
+            (false, true, false),
+        )
+        .await;
+    }
 }

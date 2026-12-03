@@ -4601,8 +4601,7 @@ impl SessionActor {
         } else {
             self.turn_ctx.routes.clone()
         };
-        let mut definition = self.agent.definition.clone();
-        definition.permission_mode = agent::PermissionMode::Default;
+        let definition = self.agent.definition.clone();
         let policy = self.turn_ctx.effective_policy();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();

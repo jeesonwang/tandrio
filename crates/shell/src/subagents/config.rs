@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agent::{AgentDefinition, AgentRole, PermissionMode, PromptMode};
+use agent::{AgentDefinition, AgentRole, PromptMode};
 use async_trait::async_trait;
 use mcp::McpServerConfig;
 use protocol::{ApiBackend, AuthScheme, ConversationItem, ThinkingLevel};
@@ -13,7 +13,7 @@ use tools::{
     WaitBounds,
 };
 
-use crate::session::RouteSnapshot;
+use crate::session::{PermissionMode, RouteSnapshot};
 
 pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 4;
 
@@ -121,7 +121,6 @@ impl PersistedAgentDefinition {
             prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
             custom_system_prompt: self.custom_system_prompt.clone(),
             interaction_mode: agent::InteractionMode::Interactive,
-            permission_mode: PermissionMode::Default,
             agents_md: self.agents_md,
         })
     }
@@ -394,7 +393,7 @@ fn parse_permission_mode(name: &str) -> Result<PermissionMode, String> {
         "default" => Ok(PermissionMode::Default),
         "accept_edits" => Ok(PermissionMode::AcceptEdits),
         "auto" => Ok(PermissionMode::Auto),
-        "bypass_permissions" => Ok(PermissionMode::BypassPermissions),
+        "bypass_permissions" => Ok(PermissionMode::Bypass),
         other => Err(format!("unknown permission mode: {other}")),
     }
 }
@@ -412,7 +411,7 @@ fn permission_mode_name(mode: PermissionMode) -> &'static str {
         PermissionMode::Default => "default",
         PermissionMode::AcceptEdits => "accept_edits",
         PermissionMode::Auto => "auto",
-        PermissionMode::BypassPermissions => "bypass_permissions",
+        PermissionMode::Bypass => "bypass_permissions",
     }
 }
 
@@ -493,7 +492,7 @@ mod tests {
             ("default", PermissionMode::Default),
             ("accept_edits", PermissionMode::AcceptEdits),
             ("auto", PermissionMode::Auto),
-            ("bypass_permissions", PermissionMode::BypassPermissions),
+            ("bypass_permissions", PermissionMode::Bypass),
         ] {
             let parsed = parse_permission_mode(name).unwrap();
             assert_eq!(parsed, expected);
@@ -620,7 +619,7 @@ mod tests {
         }
 
         // 2. New record creation: must write fixed v1 defaults and permission_mode = "default"
-        //    even if parent started with another permission mode.
+        //    even when interaction_mode differs from default.
         let expected_tools = vec![
             serde_json::json!("read_file"),
             serde_json::json!("list_dir"),
@@ -632,15 +631,13 @@ mod tests {
             serde_json::json!("kill_task"),
             serde_json::json!("todo_write"),
         ];
-        for parent_perm in [
-            PermissionMode::Default,
-            PermissionMode::AcceptEdits,
-            PermissionMode::Auto,
-            PermissionMode::BypassPermissions,
+        for interaction_mode in [
+            agent::InteractionMode::Interactive,
+            agent::InteractionMode::Headless,
+            agent::InteractionMode::Acp,
         ] {
             let mut parent_def = AgentDefinition::builtin();
-            parent_def.permission_mode = parent_perm;
-            parent_def.interaction_mode = agent::InteractionMode::Acp;
+            parent_def.interaction_mode = interaction_mode;
             let created = PersistedAgentDefinition::from_definition(&parent_def);
             let value = serde_json::to_value(&created).unwrap();
             let obj = value.as_object().unwrap();
@@ -656,7 +653,10 @@ mod tests {
             ]
             .into_iter()
             .collect();
-            assert_eq!(keys, expected_keys, "keys mismatch for {parent_perm:?}");
+            assert_eq!(
+                keys, expected_keys,
+                "keys mismatch for {interaction_mode:?}"
+            );
             assert_eq!(obj["name"], serde_json::json!("Tandrio"));
             assert_eq!(
                 obj["description"],
@@ -666,7 +666,7 @@ mod tests {
             assert_eq!(
                 obj["permission_mode"],
                 serde_json::json!("default"),
-                "new child record must write permission_mode = default even when parent had {parent_perm:?}"
+                "new child record must write permission_mode = default"
             );
             assert_eq!(
                 obj["tools"],

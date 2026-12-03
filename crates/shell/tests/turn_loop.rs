@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
-use agent::{AgentDefinition, PermissionMode};
+use agent::AgentDefinition;
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
     ApiBackend, AssistantItem, AssistantPhase, AuthScheme, ConversationItem, ConversationRequest,
@@ -944,15 +944,14 @@ async fn accept_edits_mode_sets_flag_on_session_start() {
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(vec![completed_text("ok")]);
-    let mut definition = AgentDefinition::builtin();
-    definition.permission_mode = PermissionMode::AcceptEdits;
+    let definition = AgentDefinition::builtin();
     let _handle = AgentHost::new_session_with_handles(
         cwd,
         definition,
         sampler,
         chat,
         perm.clone(),
-        test_wiring(),
+        test_wiring().with_permission_mode(shell::PermissionMode::AcceptEdits),
     );
     assert!(perm.accept_edits());
 }

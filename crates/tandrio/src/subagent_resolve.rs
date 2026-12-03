@@ -1078,10 +1078,6 @@ mod tests {
 
         let resolved = resolver.resolve(&saved).await.unwrap();
         assert_eq!(resolved.reload_spec.definition, hist_def);
-        assert_eq!(
-            resolved.definition.permission_mode,
-            agent::PermissionMode::Default
-        );
 
         saved.definition.permission_mode = "unknown_v1_perm".to_string();
         assert_eq!(

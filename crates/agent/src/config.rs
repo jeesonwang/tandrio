@@ -23,14 +23,6 @@ pub enum PromptAudience {
     Subagent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionMode {
-    Default,
-    AcceptEdits,
-    Auto,
-    BypassPermissions,
-}
-
 pub const DEFAULT_MVP_PROMPT_TOOLS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -48,7 +40,6 @@ pub struct AgentDefinition {
     pub prompt_mode: PromptMode,
     pub custom_system_prompt: Option<String>,
     pub interaction_mode: InteractionMode,
-    pub permission_mode: PermissionMode,
     pub agents_md: bool,
 }
 
@@ -58,7 +49,6 @@ impl AgentDefinition {
             prompt_mode: PromptMode::Extend,
             custom_system_prompt: None,
             interaction_mode: InteractionMode::Interactive,
-            permission_mode: PermissionMode::Default,
             agents_md: true,
         }
     }

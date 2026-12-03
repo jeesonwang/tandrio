@@ -9,11 +9,10 @@ use std::time::Duration;
 use acp::{
     ProtocolFlavor, ServerLimits, SessionFactory, SessionStorageLayout, ShellSessionFactory,
 };
-use agent::PermissionMode;
 use protocol::{ConversationResponse, StopReason, ToolCall};
 use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedResponse};
 use serde_json::{json, Value};
-use shell::RouteSnapshot;
+use shell::{PermissionMode, RouteSnapshot};
 use tokio::time::timeout;
 use tools::PermissionDecision;
 
@@ -754,13 +753,7 @@ async fn wait_late_permission_idle(
 
 async fn hard_deny_beats_bypass() -> HardDenied {
     let scripts = Scripts::new(vec![vec![read_env(), done("env-done")]]);
-    let (mut gateway, _) = start_with(
-        ProtocolFlavor::V1,
-        scripts,
-        PermissionMode::BypassPermissions,
-        false,
-    )
-    .await;
+    let (mut gateway, _) = start_with(ProtocolFlavor::V1, scripts, PermissionMode::Bypass, false).await;
     let session = gateway.open_session().await;
     std::fs::write(gateway.cwd().join(".env"), format!("TOKEN={SECRET}")).unwrap();
     let before = permission_frames(&gateway).len();

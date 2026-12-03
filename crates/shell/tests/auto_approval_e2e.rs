@@ -426,10 +426,10 @@ async fn run_session(
         .with_small_model(small_model)
         .with_aux_llm_client(aux)
         .with_sampler_override(sampler)
-        .with_tools_config(tools::ToolsConfig::default());
+        .with_tools_config(tools::ToolsConfig::default())
+        .with_permission_mode(PermissionMode::Auto);
     let wiring = customize(wiring);
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
     let handle = AgentHost::new_session(
         cwd,
         def,
@@ -1026,11 +1026,7 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
     let ws = WorkspaceIdentity::new("remote".into(), remote_root.clone(), vec![]).unwrap();
     let rem_handle = AgentHost::new_session_in_workspace(
         ws.clone(),
-        {
-            let mut d = AgentDefinition::builtin();
-            d.permission_mode = agent::PermissionMode::Auto;
-            d
-        },
+        AgentDefinition::builtin(),
         test_sampler_config("model-alpha"),
         perm_rem.clone(),
         None,
@@ -1040,6 +1036,7 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
             "alpha",
             "model-alpha",
         ))
+        .with_permission_mode(PermissionMode::Auto)
         .with_storage(chat::SessionStorageLayout {
             root: base.join("rem_storage"),
         })
@@ -1627,10 +1624,10 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
     })
     .with_child_observer(move |child| {
         cp.lock().unwrap().push(child.session_path());
-    });
+    })
+    .with_permission_mode(PermissionMode::Auto);
 
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
     let handle = AgentHost::new_session_with_handles(
         repo.clone(),
         def,
@@ -2165,8 +2162,7 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
     });
     let rem_aux = MockAuxClient::new();
     let rem_perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
-    let mut rem_def = AgentDefinition::builtin();
-    rem_def.permission_mode = agent::PermissionMode::Auto;
+    let rem_def = AgentDefinition::builtin();
     let rem_ws =
         WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let rem_handle = AgentHost::new_session_in_workspace(
@@ -2181,6 +2177,7 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
             "alpha",
             "model-alpha",
         ))
+        .with_permission_mode(PermissionMode::Auto)
         .with_storage(chat::SessionStorageLayout {
             root: base.join("storage_remote_p1"),
         })
@@ -2343,8 +2340,7 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
     let perm = RecordingPermission::new([]).auto_on();
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
     let ws =
         WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
@@ -2359,6 +2355,7 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
             "alpha",
             "model-alpha",
         ))
+        .with_permission_mode(PermissionMode::Auto)
         .with_storage(chat::SessionStorageLayout {
             root: base.join("storage_remote_id"),
         })
@@ -2471,8 +2468,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         completed_text("spawned-cross"),
     ]);
     let perm = RecordingPermission::new([]).auto_on();
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
     let handle = AgentHost::new_session_with_handles(
         repo,
         def,
@@ -2484,6 +2480,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
             "alpha",
             "model-alpha",
         ))
+        .with_permission_mode(PermissionMode::Auto)
         .with_route_catalog(vec![alpha.clone(), beta], ThinkingLevel::Medium)
         .with_active_route(alpha)
         .with_small_model(SmallModelRoute::Available(small))
@@ -2608,8 +2605,7 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
         )]),
         completed_text("steer-done"),
     ]);
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
     let handle = AgentHost::new_session_with_handles(
         repo,
         def,
@@ -2621,6 +2617,7 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
             "alpha",
             "model-alpha",
         ))
+        .with_permission_mode(PermissionMode::Auto)
         .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
         .with_active_route(alpha)
         .with_small_model(SmallModelRoute::Available(small))
@@ -2774,8 +2771,7 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
 
     let cmd2 = format!("touch {}", marker_file.display());
     let (sampler_handle, _sampler_ctrl) = scripted_handle(vec![
@@ -2793,6 +2789,7 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
         "alpha",
         "model-alpha",
     ))
+    .with_permission_mode(PermissionMode::Auto)
     .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
@@ -2936,8 +2933,7 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     let perm =
         RecordingPermission::new([PermissionDecision::Allow, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
-    let mut def = AgentDefinition::builtin();
-    def.permission_mode = agent::PermissionMode::Auto;
+    let def = AgentDefinition::builtin();
 
     let cmd1 = format!("printf one > {}", f1.display());
     let cmd2 = format!("printf two > {}", f2.display());
@@ -2956,6 +2952,7 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
         "alpha",
         "model-alpha",
     ))
+    .with_permission_mode(PermissionMode::Auto)
     .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
@@ -3030,8 +3027,7 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
         PermissionDecision::Allow,
     ])
     .auto_on();
-    let mut def2 = AgentDefinition::builtin();
-    def2.permission_mode = agent::PermissionMode::Auto;
+    let def2 = AgentDefinition::builtin();
     let (sampler_p12, _ctrl_p12) = scripted_handle(vec![completed_calls(vec![
         tool_call("wa", "write_file", json!({"path": fa, "content": "ok-a"})),
         tool_call("wb", "write_file", json!({"path": fb, "content": "no-b"})),
@@ -3045,6 +3041,7 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
         "alpha",
         "model-alpha",
     ))
+    .with_permission_mode(PermissionMode::Auto)
     .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha);
     let handle_p12 = AgentHost::new_session_with_handles(
@@ -3304,8 +3301,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         map
     });
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
-    let mut def1 = AgentDefinition::builtin();
-    def1.permission_mode = agent::PermissionMode::Auto;
+    let def1 = AgentDefinition::builtin();
     let (sampler1, _ctrl1) = scripted_handle(vec![completed_calls(vec![
         tool_call(
             "c0",
@@ -3326,6 +3322,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         "alpha",
         "model-alpha",
     ))
+    .with_permission_mode(PermissionMode::Auto)
     .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
@@ -3404,8 +3401,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"allow","reason":""}"#,
     );
-    let mut def2 = AgentDefinition::builtin();
-    def2.permission_mode = agent::PermissionMode::Auto;
+    let def2 = AgentDefinition::builtin();
     let (sampler2, _ctrl2) = scripted_handle(vec![
         completed_calls(vec![
             tool_call(
@@ -3425,6 +3421,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         "alpha",
         "model-alpha",
     ))
+    .with_permission_mode(PermissionMode::Auto)
     .with_route_catalog(vec![alpha.clone(), small.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))

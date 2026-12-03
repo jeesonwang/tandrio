@@ -556,7 +556,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         })
         .with_route(main_route.clone())
         .with_small_model(SmallModelRoute::Available(small_route))
-        .with_permission_mode(agent::PermissionMode::Auto),
+        .with_permission_mode(PermissionMode::Auto),
     );
     let mut stage_rig = AcpTestRig::start_with_factory(
         ProtocolFlavor::V1,
@@ -661,7 +661,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
             root: remote_home.path().to_path_buf(),
         })
         .with_route(remote_route)
-        .with_permission_mode(agent::PermissionMode::Auto)
+        .with_permission_mode(PermissionMode::Auto)
         .with_files_backend(Arc::clone(&remote_backend) as Arc<dyn FileBackend>),
         remote_backend: Arc::clone(&remote_backend),
     });
@@ -1170,7 +1170,7 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
         ShellSessionFactory::new(storage)
             .with_route(main_route)
             .with_small_model(SmallModelRoute::Available(disabled_small))
-            .with_permission_mode(agent::PermissionMode::Auto)
+            .with_permission_mode(PermissionMode::Auto)
             .with_sampler_factory(move || {
                 let (handle, _rx) = sampler::scripted_handle(Vec::new());
                 handle

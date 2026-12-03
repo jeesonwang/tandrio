@@ -12594,8 +12594,7 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     )
     .unwrap();
 
-    let mut startup_def = AgentDefinition::builtin();
-    startup_def.permission_mode = agent::PermissionMode::Auto;
+    let startup_def = AgentDefinition::builtin();
     let (sampler_handle, _probe) = scripted_handle(vec![completed_text("ok")]);
     let (permission, asks_rx) = InteractivePermission::pair();
     permission.set_auto_approve(true);
@@ -12604,6 +12603,7 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
         .with_storage(layout)
         .with_route_slots(cfg_route.clone(), live_slot)
         .with_active_route(cfg_route.clone())
+        .with_permission_mode(shell::PermissionMode::Auto)
         .with_restore_persisted_permission_mode(false)
         .with_sampler_override(sampler_handle);
     wiring.routes = vec![cfg_route];

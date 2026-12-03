@@ -7,10 +7,10 @@ use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
     AgentEventCorrelation, AgentInboxDrainer, ChangesLedger, CompactPolicy, EventDeliveryPolicy,
-    ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent, SessionEventSender,
-    SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    ExtensionOps, PermissionMode, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
+    SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
-use agent::{Agent, AgentBuilder, AgentCapabilities, AgentDefinition, PermissionMode, RoleCatalog};
+use agent::{Agent, AgentBuilder, AgentCapabilities, AgentDefinition, RoleCatalog};
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
@@ -95,6 +95,7 @@ pub struct SessionWiring {
     pub tools_config: tools::ToolsConfig,
     pub can_background_bash: bool,
     pub interaction_mode: agent::InteractionMode,
+    pub permission_mode: PermissionMode,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
@@ -136,6 +137,11 @@ impl SessionWiring {
         self
     }
 
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
     pub fn new(provider_scope: ProviderScope) -> Self {
         Self {
             resident_budget: None,
@@ -165,6 +171,7 @@ impl SessionWiring {
             tools_config: tools::ToolsConfig::default(),
             can_background_bash: true,
             interaction_mode: agent::InteractionMode::Interactive,
+            permission_mode: PermissionMode::Default,
             file_op_lock: None,
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
@@ -768,8 +775,8 @@ fn finish_session(
     changes: Option<Arc<crate::ChangesLedger>>,
     explicit_config_roles: Vec<agent::AgentRole>,
 ) -> crate::session::PreparedSession {
-    match built.agent.definition.permission_mode {
-        PermissionMode::BypassPermissions => permission.set_bypass(true),
+    match wiring.permission_mode {
+        PermissionMode::Bypass => permission.set_bypass(true),
         PermissionMode::Auto => permission.set_auto_approve(true),
         PermissionMode::AcceptEdits => permission.set_accept_edits(true),
         PermissionMode::Default => {}
