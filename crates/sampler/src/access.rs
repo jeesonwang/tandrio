@@ -128,6 +128,12 @@ impl SamplingPermit {
     pub fn child_cache_pinned_seed(&self) -> Option<String> {
         self.snapshot.config.child_cache_pinned_seed()
     }
+    /// Check the exact public route preferences against this request's credentials.
+    pub fn can_persist_cache_overrides(&self, local: &protocol::PromptCacheOverrides) -> bool {
+        crate::EndpointRedactor::can_persist_cache_overrides(local, || {
+            crate::EndpointRedactor::from_config(&self.snapshot.config)
+        })
+    }
     pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
         &self.snapshot.config.prompt_cache
     }

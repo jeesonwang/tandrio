@@ -92,20 +92,8 @@ impl EndpointUpdate {
     /// the verified configuration source on recovery instead of writing it to disk.
     pub fn persistable_prompt_cache_overrides(&self) -> Option<protocol::PromptCacheOverrides> {
         let local = &self.prompt_cache_overrides;
-        if local.prompt_cache_key.is_some() || local.prompt_cache_session_header.is_some() {
-            let redactor = self.redactor();
-            if [
-                local.prompt_cache_key.as_deref(),
-                local.prompt_cache_session_header.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|value| redactor.contains_endpoint_value(value) || redactor.text(value) != value)
-            {
-                return None;
-            }
-        }
-        Some(local.clone())
+        crate::EndpointRedactor::can_persist_cache_overrides(local, || self.redactor())
+            .then(|| local.clone())
     }
 
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
@@ -158,6 +146,12 @@ impl NativeTurnBinding {
     }
     pub fn child_cache_pinned_seed(&self) -> Option<String> {
         self.config.child_cache_pinned_seed()
+    }
+    /// Check the exact public route preferences against this request's credentials.
+    pub fn can_persist_cache_overrides(&self, local: &protocol::PromptCacheOverrides) -> bool {
+        crate::EndpointRedactor::can_persist_cache_overrides(local, || {
+            crate::EndpointRedactor::from_config(&self.config)
+        })
     }
     pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
         &self.config.prompt_cache

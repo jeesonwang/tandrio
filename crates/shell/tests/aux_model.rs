@@ -3305,19 +3305,39 @@ async fn pc_request_aux_gate() {
             (true, false, true),
             (false, true, true),
         ] {
-            let server = MockServer::start().await;
-            let mut route = route_for_server(
-                &server,
-                "a",
-                "model",
-                ApiBackend::Messages,
-                AuthScheme::None,
-                false,
+            let small_server = MockServer::start().await;
+            let main_server = MockServer::start().await;
+            let make_route = |server: &MockServer, name: &str, enabled| {
+                let mut route = route_for_server(
+                    server,
+                    name,
+                    &format!("{name}-model"),
+                    ApiBackend::Messages,
+                    AuthScheme::None,
+                    false,
+                );
+                route.endpoint.prompt_cache.enabled = enabled;
+                route.endpoint.prompt_cache.session_header = Some("x-session".into());
+                route.endpoint.prompt_cache.pinned_key = Some(format!("{name}-only"));
+                route
+            };
+            let small_route = make_route(
+                &small_server,
+                "small",
+                if small { configured } else { !configured },
             );
-            route.endpoint.prompt_cache.enabled = configured;
-            route.endpoint.prompt_cache.session_header = Some("x-session".into());
-            route.endpoint.prompt_cache.pinned_key = Some("main-only".into());
-            let mut granted = route.clone();
+            let main_route = make_route(
+                &main_server,
+                "main",
+                if small { !configured } else { configured },
+            );
+            let (server, unused, selected) = if small {
+                (&small_server, &main_server, &small_route)
+            } else {
+                (&main_server, &small_server, &main_route)
+            };
+            let model = selected.model_id.clone();
+            let mut granted = selected.clone();
             granted.endpoint.prompt_cache.enabled = actual;
             let access = ScriptedSamplingAccess::new(vec![granted]);
             let client = if guarded {
@@ -3325,14 +3345,13 @@ async fn pc_request_aux_gate() {
             } else {
                 SamplerAuxClient::native()
             };
-            let small_route = if small {
-                SmallModelRoute::Available(route.clone())
-            } else {
-                SmallModelRoute::Unconfigured
-            };
             let router = AuxModelRouter::new(
-                small_route,
-                Arc::new(move || route.clone()),
+                if small {
+                    SmallModelRoute::Available(small_route)
+                } else {
+                    SmallModelRoute::Unconfigured
+                },
+                Arc::new(move || main_route.clone()),
                 None,
                 None,
                 Arc::new(client),
@@ -3394,7 +3413,9 @@ async fn pc_request_aux_gate() {
             let received = server.received_requests().await.unwrap();
             assert_eq!(received.len(), 2);
             for req in received {
-                let body = req.body_json::<serde_json::Value>().unwrap().to_string();
+                let json = req.body_json::<serde_json::Value>().unwrap();
+                assert_eq!(json["model"], model);
+                let body = json.to_string();
                 assert_eq!(body.contains("cache_control"), actual);
                 assert!(
                     !body.contains("prompt_cache_key") && !body.contains("prompt_cache_options")
@@ -3420,6 +3441,7 @@ async fn pc_request_aux_gate() {
                 }
             ));
             assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert!(unused.received_requests().await.unwrap().is_empty());
             assert_eq!(
                 serde_json::to_value(chat.usage_snapshot().await.unwrap()).unwrap(),
                 before

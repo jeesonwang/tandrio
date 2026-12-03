@@ -1890,3 +1890,149 @@ async fn pc_request_cold_first_http() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_guarded_history_fork_rechecks_persisted_cache_strings() {
+    let rotated = "rotation-overlap";
+    for (earlier_pin, earlier_header) in [
+        (rotated, "x-session"),
+        ("old-pin", rotated),
+        ("old-pin", "x-session"),
+    ] {
+        guarded_history_fork_cache_case(rotated, earlier_pin, earlier_header).await;
+    }
+}
+
+async fn guarded_history_fork_cache_case(rotated: &str, earlier_pin: &str, earlier_header: &str) {
+    use acp::{CatalogAccess, ConnectionAuth, CONFIGURED_CREDENTIALS};
+    use serde_json::json;
+    use wiremock::{
+        matchers::{body_partial_json, header, method},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let config = |credential: &str, pin: &str, header: &str| {
+        format!(
+        "providers=[{{id='a', api='chat_completions', base_url='{}', api_key='{credential}', model_discovery=false, supports_prompt_cache_key=true, shared_prompt_cache=true, prompt_cache_key='{pin}', prompt_cache_session_header='{header}', models=[{{id='a-model'}}]}}]", server.uri()
+    )
+    };
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, config("startup-token", earlier_pin, earlier_header)).unwrap();
+    let wiring = load_wiring(&path, tmp.path());
+    let initial = disk_snapshot(&wiring, tmp.path());
+    let public = initial.route.prompt_cache_overrides.unwrap();
+    assert_eq!(public.prompt_cache_key.as_deref(), Some(earlier_pin));
+    assert_eq!(
+        public.prompt_cache_session_header.as_deref(),
+        Some(earlier_header)
+    );
+    let mut public_config =
+        shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
+
+    // The already-projected wiring retains the earlier pin. The guarded source
+    // reloads the current endpoint for the turn, including its changed pin and credential.
+    let source_path = tmp.path().join("live-auth.toml");
+    std::fs::write(
+        &source_path,
+        config("startup-token", earlier_pin, earlier_header),
+    )
+    .unwrap();
+    let source = tandrio::acp_auth::AppCredentialSource::with_env_reader(
+        Some(source_path.clone()),
+        Cli::try_parse_from(["tandrio"]).unwrap(),
+        EnvSnapshot::default,
+    );
+    let access = Arc::new(
+        ConnectionAuth::new(Arc::new(source), "a", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    access.login(CONFIGURED_CREDENTIALS).unwrap();
+    std::fs::write(
+        &source_path,
+        config(rotated, "current-pin", "x-current-session"),
+    )
+    .unwrap();
+
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"spawn-history","type":"function","function":{
+        "name":"spawn_agent","arguments":json!({"task_name":"history","message":"follow","fork_turns":"all"}).to_string()
+    }}]},"finish_reason":"tool_calls"}]});
+    Mock::given(method("POST"))
+        .and(header(
+            "authorization",
+            format!("Bearer {rotated}").as_str(),
+        ))
+        .and(body_partial_json(json!({"prompt_cache_key":"current-pin"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("data: {call}\n\ndata: [DONE]\n\n")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        .with_priority(10).mount(&server).await;
+    public_config.provider_scope =
+        ProviderScope::new(protocol::ApiBackend::ChatCompletions, "a", "a-model");
+    let guarded = sampler::SamplerHandle::spawn_with_access(public_config.clone(), access.clone());
+    let host = AgentHost::new_session(
+        tmp.path().to_owned(),
+        AgentDefinition::builtin(),
+        public_config,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring
+            .with_sampler_override(guarded)
+            .with_sampling_access(access)
+            .with_storage(chat::SessionStorageLayout {
+                root: tmp.path().join("sessions"),
+            }),
+    )
+    .await
+    .unwrap();
+    let store = SubagentStore::open(host.session_path()).unwrap();
+    let turn = host.submit_prompt("start history child".into()).unwrap();
+    let outcome = timeout(Duration::from_secs(10), turn.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let child = host
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|child| child.canonical_path == "/root/history")
+        .expect("history child");
+    let record = std::fs::read_to_string(
+        store
+            .directory()
+            .join(format!("{}.meta.json", child.session_id)),
+    )
+    .unwrap();
+    let record_json: AgentRecord = serde_json::from_str(&record).unwrap();
+    let sidecar =
+        std::fs::read_to_string(store.fork_surface_path(&child.session_id).unwrap()).unwrap();
+    let leaked = (record.contains(rotated), sidecar.contains(rotated));
+    assert_eq!(
+        leaked,
+        (false, false),
+        "credential in creation config / history surface"
+    );
+    let safe = earlier_pin != rotated && earlier_header != rotated;
+    let expected = safe.then_some(public);
+    assert_eq!(
+        record_json.creation_config.route.prompt_cache_overrides,
+        expected
+    );
+    let restored = serde_json::from_str::<serde_json::Value>(&sidecar).unwrap();
+    assert_eq!(
+        restored["effective_route"]["prompt_cache_overrides"],
+        json!(expected)
+    );
+    host.shutdown().await.unwrap();
+}

@@ -42,6 +42,15 @@ impl<'a> SampleBinding<'a> {
             Self::Guarded(p) => p.prompt_cache_policy(),
         }
     }
+    pub(super) fn can_persist_cache_overrides(
+        &self,
+        local: &protocol::PromptCacheOverrides,
+    ) -> bool {
+        match self {
+            Self::Native(b) => b.can_persist_cache_overrides(local),
+            Self::Guarded(p) => p.can_persist_cache_overrides(local),
+        }
+    }
     pub(super) fn fork_policy(&self) -> ForkCachePolicy {
         let pinned = match self {
             Self::Native(b) => b.child_cache_pinned_seed(),

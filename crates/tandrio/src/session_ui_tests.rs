@@ -10732,15 +10732,28 @@ async fn spawn_fork_session(
     responses: Vec<ScriptedResponse>,
     hosted: bool,
 ) -> ForkUiHarness {
-    let layout = chat::SessionStorageLayout {
-        root: storage_root.to_path_buf(),
-    };
-    let sampler = test_sampler_config();
     let (sampler_handle, _probe) = scripted_handle(responses);
+    spawn_fork_session_with_sampler(
+        cwd,
+        storage_root,
+        test_sampler_config(),
+        test_wiring().with_sampler_override(sampler_handle),
+        hosted,
+    )
+    .await
+}
+
+async fn spawn_fork_session_with_sampler(
+    cwd: PathBuf,
+    storage_root: &std::path::Path,
+    sampler: SamplerConfig,
+    wiring: SessionWiring,
+    hosted: bool,
+) -> ForkUiHarness {
     let (permission, asks_rx) = InteractivePermission::pair();
-    let mut wiring = test_wiring()
-        .with_storage(layout)
-        .with_sampler_override(sampler_handle);
+    let mut wiring = wiring.with_storage(chat::SessionStorageLayout {
+        root: storage_root.to_path_buf(),
+    });
     let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
     let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
@@ -10818,6 +10831,87 @@ async fn finish_fork_harness(h: ForkUiHarness) {
         .expect("ui exit timeout")
         .expect("ui join");
     assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_user_fork_first_http() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        .mount(&server).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = test_sampler_config();
+    config.base_url = server.uri();
+    config.provider_scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5");
+    config.prompt_cache.supports_prompt_cache_key = true;
+    config.prompt_cache.session_header = Some("x-grok-conv-id".into());
+    let h = spawn_fork_session_with_sampler(
+        cwd.path().canonicalize().unwrap(),
+        storage.path(),
+        config,
+        test_wiring(),
+        false,
+    )
+    .await;
+    h.input_tx
+        .send(InputEvent::Line("parent first turn".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "parent HTTP turn ended",
+    )
+    .await;
+    let bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree branch".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("Forked from"))
+        },
+        "published fork",
+    )
+    .await;
+    let child_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    assert_ne!(child_id, h.source_id);
+    let ended = h.turn_ended.load(Ordering::SeqCst);
+    h.input_tx
+        .send(InputEvent::Line("fork first turn".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) > ended,
+        "first HTTP turn after fork",
+    )
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    let keys = |id: &str| {
+        requests
+            .iter()
+            .filter(|r| {
+                r.headers
+                    .get("x-grok-conv-id")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(id)
+            })
+            .map(|r| {
+                r.body_json::<serde_json::Value>().unwrap()["prompt_cache_key"]
+                    .as_str()
+                    .expect("body key")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = format!("{}:m:gpt-5", h.source_id);
+    assert_eq!(keys(&h.source_id), [expected.clone()]);
+    assert_eq!(keys(&child_id), [expected]);
+    finish_fork_harness(h).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

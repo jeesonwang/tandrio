@@ -13896,6 +13896,45 @@ async fn pc_request_parent_pinned_seed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_child_padded_auth_header_is_never_a_lineage() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        .expect(1).mount(&server).await;
+    let mut routes = cache_test_routes("cache-pin");
+    routes[0].endpoint.headers = vec![("x-auth".into(), " \tSECRET_FIXTURE\t ".into())];
+    routes[0].endpoint.prompt_cache.pinned_key = Some(" \tpad_SECRET_FIXTURE\t ".into());
+    routes[1].endpoint.base_url = server.uri();
+    let h = TreeHarness::with_routes(4, WaitBounds::default(), vec![], vec![], routes, true).await;
+    h.begin_root_checkpoint(1);
+    let child = h
+        .cache_spawn(
+            &h.root_id,
+            "worker",
+            None,
+            ForkTurns::None,
+            Some("test/cache-A"),
+        )
+        .await;
+    let transcript = h.child_handles.lock().unwrap()[&child]
+        .session_path()
+        .clone();
+    let sidecar = std::fs::read_to_string(chat::usage::meta_path_for(&transcript)).unwrap();
+    let body = server.received_requests().await.unwrap()[0]
+        .body_json::<serde_json::Value>()
+        .unwrap();
+    let family = "pc_ff48d584d23b5844bb3aa3978a00f2eb:default";
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sidecar).unwrap()["task_prompt_cache_key"],
+        family
+    );
+    assert_eq!(body["prompt_cache_key"], format!("{family}:m:cache-A"));
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pc_request_warm_eviction() {
     let h = TreeHarness::cache_harness("cache-B", 2).await;
     let one = h

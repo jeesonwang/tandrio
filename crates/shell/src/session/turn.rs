@@ -932,6 +932,7 @@ fn effective_thinking_level_for_request(
 fn capture_fork_request_surface(
     ctx: &TurnCtx,
     req: &protocol::RequestBuilder,
+    binding: &super::prompt_cache::SampleBinding<'_>,
     effective_thinking_level: Option<ThinkingLevel>,
 ) -> Arc<crate::subagents::ForkRequestSurface> {
     let effective_system_prompt = req
@@ -990,6 +991,10 @@ fn capture_fork_request_surface(
             include_stream_options: false,
         },
     };
+    // A guarded permit can carry credentials rotated since this public route was projected.
+    effective_route.prompt_cache_overrides = effective_route
+        .prompt_cache_overrides
+        .filter(|local| binding.can_persist_cache_overrides(local));
     effective_route.model_id = scope.model;
     effective_route.api_backend = scope.backend;
     effective_route.thinking_level = effective_thinking_level;
@@ -1483,7 +1488,8 @@ async fn process_conversation_turn_inner(
         }
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
-        let step_surface = capture_fork_request_surface(&ctx, &req, effective_thinking_level);
+        let step_surface =
+            capture_fork_request_surface(&ctx, &req, &binding, effective_thinking_level);
         let step_role_catalog = Arc::new(
             ctx.role_catalog
                 .read()

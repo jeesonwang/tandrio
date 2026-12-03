@@ -45,16 +45,19 @@ impl ErrorRedactor {
             redactor.add(key);
             redactor.add(key.trim());
         }
-        for (name, value) in headers {
-            redactor.add(value);
-            // Auth echoes often omit the scheme. Do not require a minimum
-            // secret length: even a one-character credential is confidential.
-            if name.eq_ignore_ascii_case("authorization")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-                || value.starts_with("Bearer ")
-                || value.starts_with("Basic ")
-            {
-                if let Some((_, credential)) = value.split_once(' ') {
+        for (name, raw) in headers {
+            redactor.add(raw);
+            let value = raw.trim_matches([' ', '\t']);
+            if value.len() != raw.len() {
+                redactor.add(value);
+            }
+            // Auth echoes often omit the scheme. Even a one-character credential is confidential.
+            if let Some((scheme, credential)) = value.split_once(' ') {
+                if name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("proxy-authorization")
+                    || scheme.eq_ignore_ascii_case("Bearer")
+                    || scheme.eq_ignore_ascii_case("Basic")
+                {
                     redactor.add(credential.trim());
                 }
             }
@@ -136,6 +139,23 @@ impl ErrorRedactor {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         self.add(url.as_str());
+    }
+
+    pub(crate) fn can_persist_cache_overrides(
+        local: &protocol::PromptCacheOverrides,
+        redactor: impl FnOnce() -> Self,
+    ) -> bool {
+        if local.prompt_cache_key.is_none() && local.prompt_cache_session_header.is_none() {
+            return true;
+        }
+        let redactor = redactor();
+        [
+            local.prompt_cache_key.as_deref(),
+            local.prompt_cache_session_header.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| !redactor.contains_endpoint_value(value) && redactor.text(value) == value)
     }
 
     /// A pinned key may name a shared child lineage only after removing any
@@ -426,6 +446,21 @@ fn encoded_starts_with(value: &str, secret: &str) -> bool {
 
 #[cfg(test)]
 mod child_cache_tests {
+    #[test]
+    fn pc_request_padded_auth_scheme_credentials_are_redacted() {
+        for value in [" \tBearer only-token\t ", "\tbAsIc only-token "] {
+            let r = super::ErrorRedactor::from_endpoint_parts(
+                None,
+                &[("x-auth".into(), value.into())],
+                &[],
+                "https://test.invalid",
+                protocol::ApiBackend::Messages,
+                None,
+            );
+            assert!(r.contains_endpoint_value("only-token"));
+            assert!(r.child_cache_seed("only-token").unwrap().starts_with("pc_"));
+        }
+    }
     #[test]
     fn pc_request_literal_redaction_marker_is_also_an_endpoint_credential() {
         let r = super::ErrorRedactor::from_endpoint_parts(
