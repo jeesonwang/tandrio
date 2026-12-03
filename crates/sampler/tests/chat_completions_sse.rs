@@ -1579,3 +1579,117 @@ fn emits_tool_done_on_stop_or_end_finish_reason() {
             .any(|d| matches!(d, sampler::Delta::ToolDone { index: 0, call } if call.id == "c1")));
     }
 }
+
+#[tokio::test]
+async fn pc_request_header_collision_and_gate() {
+    for (name, scheme, custom, enabled, expected) in [
+        (
+            "x-grok-conv-id",
+            AuthScheme::None,
+            false,
+            true,
+            Some("session-id"),
+        ),
+        (
+            "AUTHORIZATION",
+            AuthScheme::Bearer,
+            false,
+            true,
+            Some("Bearer test-key"),
+        ),
+        (
+            "X-Api-Key",
+            AuthScheme::XApiKey,
+            false,
+            true,
+            Some("test-key"),
+        ),
+        (
+            "Content-Type",
+            AuthScheme::None,
+            false,
+            true,
+            Some("application/json"),
+        ),
+        ("X-CuStOm", AuthScheme::None, true, true, Some("explicit")),
+        ("x-grok-conv-id", AuthScheme::None, false, false, None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = cfg(&server);
+        config.auth_scheme = scheme;
+        config.prompt_cache.enabled = enabled;
+        config.prompt_cache.session_header = Some(name.into());
+        if custom {
+            config.headers.push(("x-custom".into(), "explicit".into()));
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut rx = handle.subscribe();
+        let mut request = req();
+        request.prompt_cache_session_id = Some(" session-id ".into());
+        handle.submit("header".into(), request);
+        collect_until_terminal(&mut rx).await;
+        let received = server.received_requests().await.unwrap();
+        let values: Vec<_> = received[0]
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_native_binding_owner_and_startup_switch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(serde_json::json!({"data":[{"id":"gpt-5"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut config = cfg(&server);
+    config.provider_scope.provider_id = "named-parent".into();
+    config.model_discovery = true;
+    config.context_window_overridden = false;
+    config.prompt_cache.supports_prompt_cache_key = true;
+    let other = SamplerHandle::spawn(cfg(&server));
+    let handle = SamplerHandle::spawn(config);
+    handle.apply_prompt_cache_switch(false).await.unwrap();
+    let bound = handle.bind_native_turn().await.unwrap();
+    assert_eq!(bound.replay_scope().provider_id, "named-parent");
+    assert!(!bound.prompt_cache_policy().enabled);
+    let request = ConversationRequest::new(
+        bound.replay_scope().clone(),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    assert_eq!(
+        other.submit_bound_turn(
+            bound.clone(),
+            "wrong-owner".into(),
+            request.clone().into(),
+            None
+        ),
+        Err(sampler::SamplingAccessError::ExecutorMismatch)
+    );
+    let mut foreign = bound.replay_scope().clone();
+    foreign.provider_id = "other".into();
+    assert!(matches!(
+        bound.clone().for_context(&foreign),
+        Err(sampler::SamplingAccessError::ScopeMismatch)
+    ));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method.as_str() != "POST"));
+}

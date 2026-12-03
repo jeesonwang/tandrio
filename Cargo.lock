@@ -3305,6 +3305,7 @@ dependencies = [
  "url",
  "uuid",
  "vte",
+ "wiremock",
 ]
 
 [[package]]

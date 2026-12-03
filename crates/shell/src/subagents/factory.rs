@@ -23,7 +23,7 @@ use super::{
 };
 use crate::host::{
     build_child_bridge_overrides, finish_child_session, load_child_chat, prepare_child_discovery,
-    ChildSessionWiring,
+    ChildChatStartup, ChildSessionWiring,
 };
 use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
 use crate::HostError;
@@ -132,6 +132,8 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
 
 #[derive(Clone)]
 pub struct SpawnRequest {
+    pub parent_cache_lineage: chat::CacheLineage,
+    pub parent_cache_seed: Option<String>,
     pub parent_config: ChildSessionConfig,
     pub parent_origins: SubagentOrigins,
     pub parent_items: Vec<ConversationItem>,
@@ -159,12 +161,14 @@ pub struct SpawnRequest {
 
 #[derive(Clone, Debug)]
 pub struct SpawnedChild {
+    pub(crate) pending_task_cache_key: Option<chat::PendingTaskCacheKey>,
     pub config: ChildSessionConfig,
     pub artifacts: StagedChildArtifacts,
 }
 
 #[derive(Clone)]
 pub struct ReloadRequest {
+    pub pending_task_cache_key: Option<chat::PendingTaskCacheKey>,
     pub config: ChildSessionConfig,
     pub origins: SubagentOrigins,
     pub session_path: PathBuf,
@@ -728,6 +732,19 @@ impl ChildSessionFactory {
             &req.initial_task,
         )?;
 
+        let (inherited_cache, pending_task_cache_key) = match req.fork_turns {
+            ForkTurns::All => (
+                req.parent_cache_lineage
+                    .for_history_fork(Some(&req.parent_session_id)),
+                None,
+            ),
+            ForkTurns::None => (
+                chat::CacheLineage::default(),
+                req.parent_cache_seed
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|seed| chat::PendingTaskCacheKey::new(format!("{seed}:{}", role.name))),
+            ),
+        };
         let persisted_config = config.clone();
         config.initial_items = Some(initial_items);
 
@@ -738,7 +755,10 @@ impl ChildSessionFactory {
             .start(
                 &mut config,
                 child_session_path,
-                false,
+                ChildChatStartup::Create {
+                    inherited: inherited_cache,
+                    candidate: pending_task_cache_key.clone(),
+                },
                 child_session_id,
                 req.agent_path,
                 req.root_session_id,
@@ -784,6 +804,7 @@ impl ChildSessionFactory {
         }
 
         Ok(SpawnedChild {
+            pending_task_cache_key,
             config: persisted_config,
             artifacts,
         })
@@ -807,7 +828,9 @@ impl ChildSessionFactory {
         self.start(
             &mut req.config,
             req.session_path,
-            true,
+            ChildChatStartup::Reload {
+                retained: req.pending_task_cache_key,
+            },
             req.session_id,
             req.agent_path,
             req.root_session_id,
@@ -872,7 +895,7 @@ impl ChildSessionFactory {
         &self,
         config: &mut ChildSessionConfig,
         session_path: PathBuf,
-        reload: bool,
+        startup: ChildChatStartup,
         child_session_id: String,
         agent_path: String,
         root_session_id: String,
@@ -1005,7 +1028,7 @@ impl ChildSessionFactory {
             config,
             session_path,
             FileOpLock::new(),
-            reload,
+            startup,
             &agent_path,
             role_catalog,
             child_control_slot,
@@ -1414,6 +1437,8 @@ mod tests {
         // Use built-in `explorer` role (can_delegate = false, can_background_bash = false).
         let (handle, spawned) = factory
             .create(SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items,
@@ -1582,6 +1607,7 @@ mod tests {
         }));
         let reloaded = reload_factory
             .reload(ReloadRequest {
+                pending_task_cache_key: None,
                 config: spawned.config,
                 origins: SubagentOrigins::default(),
                 session_path: child_path,
@@ -1640,6 +1666,8 @@ mod tests {
         let err = factory
             .create_tracked(
                 SpawnRequest {
+                    parent_cache_lineage: Default::default(),
+                    parent_cache_seed: None,
                     parent_config: parent_config(dir.path(), test_route("gpt-5", 10)),
                     parent_origins: SubagentOrigins::default(),
                     parent_items: vec![ConversationItem::User(UserItem {
@@ -1696,6 +1724,8 @@ mod tests {
         let staged_slot2 = Arc::new(Mutex::new(None));
         let fut = gated_factory.create_tracked(
             SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1857,6 +1887,8 @@ mod tests {
         // 1. Worker role with child_control_slot == None.
         let (handle_none, spawned_none) = factory_none
             .create(SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1911,6 +1943,8 @@ mod tests {
         let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyFactoryAgentControl);
         let (handle_some, spawned_some) = factory_some
             .create(SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1996,6 +2030,8 @@ mod tests {
         // 1. Symlinked intermediate directory inside `cwd` must be rejected!
         let err = match factory
             .create(SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
@@ -2044,6 +2080,8 @@ mod tests {
         // 2. Real workspace image under `cwd` succeeds across separate roots (`/var` vs `/tmp`).
         let (handle, spawned) = factory
             .create(SpawnRequest {
+                parent_cache_lineage: Default::default(),
+                parent_cache_seed: None,
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
@@ -2227,6 +2265,8 @@ mod tests {
             factory
                 .create_tracked(
                     SpawnRequest {
+                        parent_cache_lineage: Default::default(),
+                        parent_cache_seed: None,
                         parent_config: parent_config(&cwd, test_route("gpt-5", 128_000)),
                         parent_origins: snap.origins,
                         parent_items: snap.items,

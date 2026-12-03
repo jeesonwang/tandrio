@@ -72,26 +72,35 @@ impl EndpointUpdate {
         changed
     }
 
+    pub fn child_cache_pinned_seed(&self) -> Option<String> {
+        let pinned = self.prompt_cache.pinned_key.as_deref()?;
+        self.redactor().child_cache_seed(pinned)
+    }
+
+    fn redactor(&self) -> crate::EndpointRedactor {
+        crate::EndpointRedactor::from_endpoint_parts(
+            self.api_key.as_deref(),
+            &self.headers,
+            &self.query_params,
+            &self.base_url,
+            self.api_backend,
+            self.models_url.as_deref(),
+        )
+    }
+
     /// If a local cache preference contains credentials, resolve it again from
     /// the verified configuration source on recovery instead of writing it to disk.
     pub fn persistable_prompt_cache_overrides(&self) -> Option<protocol::PromptCacheOverrides> {
         let local = &self.prompt_cache_overrides;
         if local.prompt_cache_key.is_some() || local.prompt_cache_session_header.is_some() {
-            let redactor = crate::redact::ErrorRedactor::from_endpoint_parts(
-                self.api_key.as_deref(),
-                &self.headers,
-                &self.query_params,
-                &self.base_url,
-                self.api_backend,
-                self.models_url.as_deref(),
-            );
+            let redactor = self.redactor();
             if [
                 local.prompt_cache_key.as_deref(),
                 local.prompt_cache_session_header.as_deref(),
             ]
             .into_iter()
             .flatten()
-            .any(|value| redactor.text(value) != value)
+            .any(|value| redactor.contains_endpoint_value(value) || redactor.text(value) != value)
             {
                 return None;
             }
@@ -131,7 +140,83 @@ impl EndpointUpdate {
     }
 }
 
+/// The execution configuration selected in sampler command order.
+#[derive(Clone)]
+pub struct NativeTurnBinding {
+    owner: Arc<SamplerExternal>,
+    pub(crate) config: Arc<SamplerConfig>,
+    #[cfg(feature = "test-util")]
+    scripted_default: bool,
+}
+
+impl NativeTurnBinding {
+    pub fn generation(&self) -> u64 {
+        self.config.generation
+    }
+    pub fn replay_scope(&self) -> &ProviderScope {
+        &self.config.provider_scope
+    }
+    pub fn child_cache_pinned_seed(&self) -> Option<String> {
+        self.config.child_cache_pinned_seed()
+    }
+    pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
+        &self.config.prompt_cache
+    }
+
+    /// Verify that the history was prepared for the selected execution endpoint.
+    pub fn for_context(self, scope: &ProviderScope) -> Result<Self, SamplingAccessError> {
+        #[cfg(feature = "test-util")]
+        if self.scripted_default {
+            // A script with no installed endpoint replays the caller's supplied fixture scope.
+            let mut binding = self;
+            let config = Arc::make_mut(&mut binding.config);
+            config.model = scope.model.clone();
+            config.api_backend = scope.backend;
+            config.provider_scope = scope.clone();
+            return Ok(binding);
+        }
+        if self.replay_scope() != scope {
+            // Native children prepare history against the endpoint fingerprint, while
+            // their initial sampler may tag provider state with a configured name.
+            let origin = crate::derive_provider_scope(
+                self.config.api_backend,
+                None,
+                &self.config.model,
+                &self.config.base_url,
+            )
+            .map_err(|_| SamplingAccessError::ScopeMismatch)?;
+            if &origin != scope {
+                return Err(SamplingAccessError::ScopeMismatch);
+            }
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) struct NativeBindingReply {
+    owner: Arc<SamplerExternal>,
+    reply: oneshot::Sender<NativeTurnBinding>,
+}
+
+impl NativeBindingReply {
+    pub(crate) fn send(self, config: &SamplerConfig, _scripted_default: bool) {
+        let _ = self.reply.send(NativeTurnBinding {
+            owner: self.owner,
+            config: Arc::new(config.clone()),
+            #[cfg(feature = "test-util")]
+            scripted_default: _scripted_default,
+        });
+    }
+}
+
 pub(crate) enum SamplerCommand {
+    BindNative(NativeBindingReply),
+    SubmitBound {
+        config: Arc<SamplerConfig>,
+        request_id: String,
+        request: RequestPayload,
+        token_estimate: RequestTokenEstimate,
+    },
     Submit {
         request_id: String,
         request: RequestPayload,
@@ -464,6 +549,10 @@ impl SamplerHandle {
         }
     }
 
+    pub fn is_guarded(&self) -> bool {
+        self.access.is_some()
+    }
+
     /// Native handles have no access. Guarded handles must return a permit.
     /// `Unavailable` is not turned into a Native submit.
     pub fn begin_execution(&self) -> Result<TurnSampling, SamplingAccessError> {
@@ -529,6 +618,58 @@ impl SamplerHandle {
             .map_err(|_| SamplingAccessError::Unavailable)
     }
 
+    pub async fn bind_native_turn(&self) -> Result<NativeTurnBinding, SamplingAccessError> {
+        if self.access.is_some() {
+            return Err(SamplingAccessError::AuthRequired);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SamplerCommand::BindNative(NativeBindingReply {
+                owner: self.external.clone(),
+                reply,
+            }))
+            .map_err(|_| SamplingAccessError::Unavailable)?;
+        rx.await.map_err(|_| SamplingAccessError::Unavailable)
+    }
+
+    pub fn submit_bound_turn(
+        &self,
+        binding: NativeTurnBinding,
+        request_id: String,
+        request: RequestPayload,
+        token_estimate: Option<RequestTokenEstimate>,
+    ) -> Result<(), SamplingAccessError> {
+        if !Arc::ptr_eq(&binding.owner, &self.external) {
+            return Err(SamplingAccessError::ExecutorMismatch);
+        }
+        if binding.replay_scope() != &request.provider_scope
+            || binding.replay_scope().model != request.model
+        {
+            return Err(SamplingAccessError::ScopeMismatch);
+        }
+        self.validate_request_owner(&request)?;
+        let token_estimate =
+            token_estimate.unwrap_or_else(|| estimate_request_token_budget(&request));
+        #[cfg(feature = "test-util")]
+        self.notify_submit_observer();
+        self.cmd_tx
+            .send(SamplerCommand::SubmitBound {
+                config: binding.config,
+                request_id,
+                request,
+                token_estimate,
+            })
+            .map_err(|_| SamplingAccessError::Unavailable)
+    }
+
+    #[cfg(feature = "test-util")]
+    fn notify_submit_observer(&self) {
+        let observer = self.submit_observer.lock().unwrap().clone();
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
     /// One submit path for a turn. Native ignores the permit. Guarded requires it.
     pub fn submit_for_turn(
         &self,
@@ -543,12 +684,7 @@ impl SamplerHandle {
             token_estimate.unwrap_or_else(|| estimate_request_token_budget(&request));
         if self.access.is_none() {
             #[cfg(feature = "test-util")]
-            {
-                let observer = self.submit_observer.lock().unwrap().clone();
-                if let Some(observer) = observer {
-                    observer();
-                }
-            }
+            self.notify_submit_observer();
             return self
                 .cmd_tx
                 .send(SamplerCommand::Submit {

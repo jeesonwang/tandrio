@@ -1796,3 +1796,97 @@ async fn pc_route_cold_reload_recovers_secret_collisions_only_from_verified_sour
         ReloadConfigError::ConfigChanged
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_cold_first_http() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let chat = "supports_prompt_cache_key=true, prompt_cache_session_header='x-grok-conv-id',";
+    let responses = concat!(
+        "supports_prompt_cache_key=true, supports_prompt_cache_breakpoints=true, ",
+        "prompt_cache_mode='explicit', prompt_cache_ttl='12h',"
+    );
+    let routes = [
+        ("chat_completions", chat),
+        ("responses", responses),
+        ("messages", ""),
+    ];
+    for (api, capability) in routes {
+        for legacy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string("fixture stop"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let path = tmp.path().join("config.toml");
+            let provider = format!("providers=[{{id='a', api='{api}', base_url='{}', auth_scheme='none', model_discovery=false, prompt_cache=true, {capability} models=[{{id='a-model'}}]}}]",server.uri());
+            std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
+            let old = load_wiring(&path, tmp.path());
+            let mut saved = serde_json::to_value(disk_snapshot(&old, tmp.path())).unwrap();
+            if legacy {
+                saved["route"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompt_cache_overrides");
+            }
+            let (parent_path, _, target) =
+                seed_completed_record(tmp.path(), serde_json::from_value(saved).unwrap());
+            std::fs::write(&path, format!("prompt_cache=false\n{provider}")).unwrap();
+            let wiring = load_wiring(&path, tmp.path());
+            let cfg = shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60)
+                .unwrap();
+            let (root_sampler, _) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+            let handle = AgentHost::new_session(
+                tmp.path().into(),
+                AgentDefinition::builtin(),
+                cfg,
+                Arc::new(AtomicPermission::allow_all()),
+                Some(parent_path),
+                wiring.with_sampler_override(root_sampler),
+            )
+            .await
+            .unwrap();
+            let turn = handle.submit_prompt("resume child".into()).unwrap();
+            turn.accepted.await.unwrap().unwrap();
+            handle
+                .agent_control()
+                .unwrap()
+                .send_agent_message(
+                    target,
+                    "continue".into(),
+                    AgentMessageMode::Steer,
+                    None,
+                    "resume",
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let received = timeout(Duration::from_secs(4), async {
+                loop {
+                    let requests = server.received_requests().await.unwrap();
+                    if !requests.is_empty() {
+                        break requests;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("restored child must reach the original provider");
+            let body = received[0]
+                .body_json::<serde_json::Value>()
+                .unwrap()
+                .to_string();
+            for signal in [
+                "prompt_cache_key",
+                "prompt_cache_options",
+                "prompt_cache_breakpoint",
+                "cache_control",
+            ] {
+                assert!(!body.contains(signal), "{api} legacy={legacy}: {signal}");
+            }
+            assert!(received[0].headers.get("x-grok-conv-id").is_none());
+            handle.shutdown().await.unwrap();
+        }
+    }
+}

@@ -3295,3 +3295,148 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
         start.elapsed()
     );
 }
+
+#[tokio::test]
+async fn pc_request_aux_gate() {
+    for small in [false, true] {
+        for (configured, actual, guarded) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let server = MockServer::start().await;
+            let mut route = route_for_server(
+                &server,
+                "a",
+                "model",
+                ApiBackend::Messages,
+                AuthScheme::None,
+                false,
+            );
+            route.endpoint.prompt_cache.enabled = configured;
+            route.endpoint.prompt_cache.session_header = Some("x-session".into());
+            route.endpoint.prompt_cache.pinned_key = Some("main-only".into());
+            let mut granted = route.clone();
+            granted.endpoint.prompt_cache.enabled = actual;
+            let access = ScriptedSamplingAccess::new(vec![granted]);
+            let client = if guarded {
+                SamplerAuxClient::guarded(access.clone(), None)
+            } else {
+                SamplerAuxClient::native()
+            };
+            let small_route = if small {
+                SmallModelRoute::Available(route.clone())
+            } else {
+                SmallModelRoute::Unconfigured
+            };
+            let router = AuxModelRouter::new(
+                small_route,
+                Arc::new(move || route.clone()),
+                None,
+                None,
+                Arc::new(client),
+            );
+            for (marker, replies) in [
+                ("Generate the session title now", r#"{"title":"Change"}"#),
+                (
+                    "Pending tool call to classify",
+                    r#"{"verdict":"allow","reason":""}"#,
+                ),
+            ] {
+                Mock::given(method("POST"))
+                    .and(body_string_contains(marker))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(messages_sse(replies)))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let chat = chat::ChatStateHandle::spawn(dir.path().join("main.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            chat.push_user_message("update the tests".into())
+                .await
+                .unwrap();
+            chat.init_cache_lineage(
+                Default::default(),
+                Some(chat::PendingTaskCacheKey::new("family".into())),
+            )
+            .await
+            .unwrap();
+            let history = chat.items().await.unwrap();
+            let before = serde_json::to_value(chat.usage_snapshot().await.unwrap()).unwrap();
+            let cancel = CancellationToken::new();
+            assert_eq!(
+                generate_session_title(&router, &history, &cancel)
+                    .await
+                    .as_deref(),
+                Some("Change")
+            );
+            let tools = snapshot_with_mcp_query();
+            let approval = || {
+                classify_approval(
+                    &router,
+                    &history,
+                    &tools,
+                    PendingApprovalContext {
+                        tool_name: "bash",
+                        classifier_input: r#"{"command":"cargo test"}"#,
+                        truncated: false,
+                        resolved_target: None,
+                        fast_path_escalation: None,
+                    },
+                    &cancel,
+                )
+            };
+            let verdict = approval().await;
+            assert_eq!(verdict, ApprovalVerdict::Allow);
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 2);
+            for req in received {
+                let body = req.body_json::<serde_json::Value>().unwrap().to_string();
+                assert_eq!(body.contains("cache_control"), actual);
+                assert!(
+                    !body.contains("prompt_cache_key") && !body.contains("prompt_cache_options")
+                );
+                assert!(!req.headers.contains_key("x-session"));
+            }
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(400).set_body_string("unsupported cache_control"),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            assert!(generate_session_title(&router, &history, &cancel)
+                .await
+                .is_none());
+            assert!(matches!(
+                approval().await,
+                ApprovalVerdict::Block {
+                    unavailable: true,
+                    ..
+                }
+            ));
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert_eq!(
+                serde_json::to_value(chat.usage_snapshot().await.unwrap()).unwrap(),
+                before
+            );
+            assert!(chat
+                .cache_lineage()
+                .await
+                .unwrap()
+                .task_prompt_cache_key
+                .is_none());
+            assert_eq!(
+                chat.resolve_cache_lineage(true, true)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("family")
+            );
+        }
+    }
+}

@@ -1126,11 +1126,21 @@ pub(crate) async fn build_child_bridge_overrides(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) enum ChildChatStartup {
+    Create {
+        inherited: chat::CacheLineage,
+        candidate: Option<chat::PendingTaskCacheKey>,
+    },
+    Reload {
+        retained: Option<chat::PendingTaskCacheKey>,
+    },
+}
+
 pub(crate) async fn load_child_chat(
     config: &mut ChildSessionConfig,
     session_path: PathBuf,
     file_op_lock: FileOpLock,
-    reload: bool,
+    startup: ChildChatStartup,
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn AgentControl>>,
@@ -1150,6 +1160,7 @@ pub(crate) async fn load_child_chat(
         child_control_slot,
         overrides,
     );
+    let reload = matches!(&startup, ChildChatStartup::Reload { .. });
     if reload {
         *bridge
             .file_read_initialization()
@@ -1183,6 +1194,16 @@ pub(crate) async fn load_child_chat(
         )
         .await?
     };
+    match startup {
+        ChildChatStartup::Create {
+            inherited,
+            candidate,
+        } => chat.init_cache_lineage(inherited, candidate).await?,
+        ChildChatStartup::Reload {
+            retained: Some(slot),
+        } => chat.attach_pending_task_cache_key(slot).await?,
+        ChildChatStartup::Reload { retained: None } => {}
+    }
     Ok(LoadedChildChat {
         agent,
         chat,

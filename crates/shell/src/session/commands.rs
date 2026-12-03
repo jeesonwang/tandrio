@@ -41,6 +41,8 @@ pub trait AgentInboxDrainer: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct ForkSnapshot {
+    pub cache_lineage: chat::CacheLineage,
+    pub(crate) native_cache_policy: bool,
     pub(crate) file_reads: super::file_read_history::ForkReadHistory,
     pub items: Vec<ConversationItem>,
     pub is_mid_turn: bool,

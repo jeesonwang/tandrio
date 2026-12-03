@@ -14,6 +14,7 @@ mod compact_policy;
 mod event_identity;
 mod events;
 mod processing;
+pub(crate) mod prompt_cache;
 pub use processing::{
     ChildCompletionAdmission, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
     EventRetainedOwner, PresentationAssociation, PresentationSource,
@@ -507,6 +508,7 @@ const MAX_FORK_SURFACE_ENTRIES: usize = 128;
 /// sees the same wire surface and role catalog snapshot that triggered the call.
 #[derive(Clone, Debug)]
 pub struct CapturedRequestContext {
+    pub(crate) cache_policy: prompt_cache::ForkCachePolicy,
     pub surface: Arc<crate::subagents::ForkRequestSurface>,
     pub role_catalog: Arc<agent::RoleCatalog>,
 }

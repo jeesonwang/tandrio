@@ -111,6 +111,10 @@ impl std::fmt::Debug for SamplerConfig {
 }
 
 impl SamplerConfig {
+    pub(crate) fn child_cache_pinned_seed(&self) -> Option<String> {
+        let key = self.prompt_cache.pinned_key.as_deref()?;
+        crate::redact::ErrorRedactor::from_config(self).child_cache_seed(key)
+    }
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
         self.parallel_tool_calls = parallel;
         self.parallel_tool_calls_overridden = parallel.is_some();

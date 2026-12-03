@@ -1227,6 +1227,7 @@ async fn child_slots_and_extensions_are_isolated() {
     created.shutdown_history().await.unwrap();
     let reloaded = factory
         .reload(ReloadRequest {
+            pending_task_cache_key: None,
             config: spawned.config,
             origins: Default::default(),
             session_path: path.clone(),
@@ -1777,6 +1778,8 @@ fn spawn_req(
     task_name: &str,
 ) -> SpawnRequest {
     SpawnRequest {
+        parent_cache_lineage: Default::default(),
+        parent_cache_seed: None,
         parent_config,
         parent_origins: Default::default(),
         parent_items: Vec::new(),

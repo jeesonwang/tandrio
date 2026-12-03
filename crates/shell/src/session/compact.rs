@@ -967,11 +967,26 @@ async fn compact_full_replace(
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
             super::turn::stamp_reasoning(&mut request, ctx, None)
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            if let Some(permit) = permit {
-                request
-                    .set_route(permit.replay_scope())
-                    .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            }
+            use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+            let binding = tokio::select! {
+                _ = cancel.cancelled() => return Ok(CompactOutcome::Cancelled),
+                res = SampleBinding::select(ctx, permit) => match res {
+                    Ok(binding) => binding,
+                    Err(error) => return Ok(CompactOutcome::Failed {
+                        message: error.to_string(), kind: CompactFailKind::Transient,
+                    }),
+                }
+            };
+            request
+                .set_route(binding.scope())
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            stamp_prompt_cache(
+                ctx,
+                &mut request,
+                binding.policy(),
+                CacheRequestKind::Compaction,
+            )
+            .await?;
             let request = request.freeze();
             let mut attempt = 0;
             while attempt < MAX_SUMMARY_ATTEMPTS {
@@ -986,8 +1001,7 @@ async fn compact_full_replace(
                     emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
                 if let Err(error) =
-                    ctx.sampler
-                        .submit_for_turn(request_id.clone(), request.clone(), None, permit)
+                    binding.submit(&ctx.sampler, request_id.clone(), request.clone(), None)
                 {
                     if error == sampler::SamplingAccessError::ContentBudgetExceeded {
                         fail_content_budget(ctx, cancel);
@@ -3685,6 +3699,222 @@ mod tests {
         }
     }
 
+    async fn cache_sample(handle: &crate::SessionHandle, compact: bool) -> bool {
+        if compact {
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Compact {
+                focus: None,
+                respond_to: tx,
+            });
+            return timeout(Duration::from_secs(5), rx).await.unwrap().unwrap() == Ok(true);
+        }
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: uuid::Uuid::now_v7().to_string(),
+            text: "continue".into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: vec![],
+        });
+        matches!(
+            timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pc_request_native_endpoint_race() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for compact in [false, true] {
+            let a = MockServer::start().await;
+            let b = MockServer::start().await;
+            let response = serde_json::json!({"choices":[{"delta":{"content":"valid summary ".repeat(70)},"finish_reason":"stop"}]});
+            Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(ResponseTemplate::new(429).insert_header("retry-after-ms", "0"))
+                .up_to_n_times(1)
+                .mount(&a)
+                .await;
+            for server in [&a, &b] {
+                Mock::given(wiremock::matchers::method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_string(format!("data: {response}\n\ndata: [DONE]\n\n")),
+                    )
+                    .mount(server)
+                    .await;
+            }
+            let (scripted, _) = scripted_handle(vec![]);
+            let mut endpoint = scripted.current_endpoint();
+            endpoint.base_url = a.uri();
+            endpoint.prompt_cache.supports_prompt_cache_key = true;
+            endpoint.prompt_cache.session_header = Some("x-session".into());
+            endpoint.prompt_cache.shared_prompt_cache = true;
+            let route = crate::RouteSnapshot {
+                model_id: endpoint.model.clone(),
+                route_name: "a".into(),
+                endpoint: endpoint.clone(),
+                parallel_tool_calls: None,
+                reasoning: false,
+                startup_thinking: None,
+                thinking_map: Default::default(),
+            };
+            let cfg = crate::sampler_config_from_route(&route, 85).unwrap();
+            let scope = cfg.provider_scope.clone();
+            let sampler = sampler::SamplerHandle::spawn(cfg);
+            let dir = tempfile::tempdir().unwrap();
+            let chat = ChatStateHandle::spawn(dir.path().join("first.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let handle = crate::AgentHost::new_session_with_handles(
+                dir.path().into(),
+                AgentDefinition::builtin(),
+                sampler.clone(),
+                chat.clone(),
+                Arc::new(AtomicPermission::deny_by_default()),
+                crate::SessionWiring::new(scope),
+            );
+            chat.push_auto_title_if_unset("Existing".into(), 0, 0)
+                .await
+                .unwrap();
+            seed_user_turns(&chat, 1, "work").await;
+            let mut next = endpoint;
+            next.base_url = b.uri();
+            next.model = "second".into();
+            next.prompt_cache.enabled = false;
+            let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let target = sampler.clone();
+            sampler.test_observe_turn_submit(Arc::new(move || {
+                if !switched.swap(true, Ordering::AcqRel) {
+                    target.update_endpoint(next.clone()).unwrap();
+                }
+            }));
+            assert!(cache_sample(&handle, compact).await);
+            let received = a.received_requests().await.unwrap();
+            assert_eq!(
+                received.len(),
+                2,
+                "the bound request and its transport retry must both execute on A"
+            );
+            assert_eq!(
+                received[0].body_json::<serde_json::Value>().unwrap()["prompt_cache_key"],
+                "first:m:scripted"
+            );
+            assert_eq!(received[0].body, received[1].body);
+            for sent in received {
+                assert_eq!(sent.headers.get("x-session").unwrap(), "first");
+            }
+            assert!(b.received_requests().await.unwrap().is_empty());
+            sampler.apply_prompt_cache_switch(true).await.unwrap();
+            chat.attach_pending_task_cache_key(chat::PendingTaskCacheKey::new("pending".into()))
+                .await
+                .unwrap();
+            assert!(
+                !cache_sample(&handle, compact).await,
+                "stale context must fail"
+            );
+            assert!(chat
+                .cache_lineage()
+                .await
+                .unwrap()
+                .task_prompt_cache_key
+                .is_none());
+            assert!(b.received_requests().await.unwrap().is_empty());
+
+            sampler.apply_prompt_cache_switch(false).await.unwrap();
+            let scope = sampler::derive_provider_scope(
+                ApiBackend::ChatCompletions,
+                None,
+                "second",
+                &b.uri(),
+            )
+            .unwrap();
+            let other = ChatStateHandle::spawn(dir.path().join("other.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let fresh = crate::AgentHost::new_session_with_handles(
+                dir.path().into(),
+                AgentDefinition::builtin(),
+                sampler.clone(),
+                other.clone(),
+                Arc::new(AtomicPermission::deny_by_default()),
+                crate::SessionWiring::new(scope),
+            );
+            other
+                .push_auto_title_if_unset("Existing".into(), 0, 0)
+                .await
+                .unwrap();
+            seed_user_turns(&other, 1, "work").await;
+            assert!(cache_sample(&fresh, compact).await);
+            let received = b.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1);
+            assert!(received[0]
+                .body_json::<serde_json::Value>()
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none());
+            assert!(received[0].headers.get("x-session").is_none());
+            sampler.test_observe_turn_submit(Arc::new(|| {}));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pc_request_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("stage.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.init_cache_lineage(
+            Default::default(),
+            Some(chat::PendingTaskCacheKey::new("family".into())),
+        )
+        .await
+        .unwrap();
+        let (sampler, probe) = scripted_handle(
+            (0..4)
+                .map(|_| completed_text(&"valid summary ".repeat(55)))
+                .collect(),
+        );
+        let mut endpoint = sampler.current_endpoint();
+        endpoint.model = "gpt-5".into();
+        endpoint.prompt_cache.shared_prompt_cache = true;
+        endpoint.prompt_cache.supports_prompt_cache_key = true;
+        endpoint.prompt_cache.session_header = Some("x-session".into());
+        sampler
+            .update_endpoint_scoped(endpoint, test_wiring().provider_scope)
+            .unwrap();
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().into(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 1, "first").await;
+        assert!(cache_sample(&handle, true).await);
+        assert!(chat
+            .cache_lineage()
+            .await
+            .unwrap()
+            .task_prompt_cache_key
+            .is_none());
+        for compact in [false, true, false] {
+            assert!(cache_sample(&handle, compact).await);
+        }
+        let requests = probe.captured_requests();
+        assert_eq!(requests.len(), 4);
+        for (r, expected) in requests.iter().zip([
+            "stage:m:gpt-5",
+            "family:m:gpt-5",
+            "family:m:gpt-5",
+            "family:m:gpt-5",
+        ]) {
+            assert_eq!(r.prompt_cache_key.as_deref(), Some(expected));
+            assert_eq!(r.prompt_cache_session_id.as_deref(), Some("stage"));
+        }
+    }
     fn test_wiring() -> crate::SessionWiring {
         crate::SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,

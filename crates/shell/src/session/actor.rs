@@ -4159,6 +4159,13 @@ impl SessionActor {
                 return;
             }
         };
+        let cache_lineage = match self.turn_ctx.chat.cache_lineage().await {
+            Ok(saved) => saved,
+            Err(error) => {
+                let _ = respond_to.send(Err(error.to_string()));
+                return;
+            }
+        };
         // A result and its committed baseline publish under the same lock.
         let _publication = self.turn_ctx.bridge.file_read_initialization().lock().await;
         match self.turn_ctx.chat.working_replay_bundle(false).await {
@@ -4180,6 +4187,8 @@ impl SessionActor {
                     mcp: self.origins.mcp.clone(),
                 };
                 let _ = respond_to.send(Ok(ForkSnapshot {
+                    cache_lineage,
+                    native_cache_policy: !self.turn_ctx.sampler.is_guarded(),
                     items,
                     file_reads,
                     is_mid_turn,

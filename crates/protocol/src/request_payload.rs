@@ -141,14 +141,9 @@ impl RequestBuilder {
             .saturating_add(tools_bytes(&tools, tools.capacity(), false))
             .saturating_add(scope_bytes(&provider_scope, false))
             .saturating_add(provider_scope.model.len());
-        let cache = session
-            .and_then(Path::file_stem)
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty());
         let image_path = session.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some());
-        bytes = bytes
-            .saturating_add(cache.map_or(0, str::len))
-            .saturating_add(image_path.map_or(0, |p| p.as_os_str().len().saturating_add(7)));
+        bytes =
+            bytes.saturating_add(image_path.map_or(0, |p| p.as_os_str().len().saturating_add(7)));
         let claim = reserve(budget, 1 + count + tools.len(), bytes)?;
         let mut items = Vec::with_capacity(count);
         if insert {
@@ -179,7 +174,6 @@ impl RequestBuilder {
             items.push(item);
         }
         let mut request = ConversationRequest::new(provider_scope, items, tools);
-        request.prompt_cache_key = cache.map(str::to_owned);
         request.image_root = image_path.map(|p| {
             let mut name = std::ffi::OsString::with_capacity(p.as_os_str().len() + 7);
             name.push(p);

@@ -122,6 +122,17 @@ impl SamplerAuxClient {
     }
 }
 
+fn stamp_aux_cache(request: &mut ConversationRequest, backend: ApiBackend, enabled: bool) {
+    request.prompt_cache_key = None;
+    request.prompt_cache_session_id = None;
+    request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+        enabled,
+        send_prompt_cache_key: false,
+        apply_messages_cache_control: enabled && backend == ApiBackend::Messages,
+        openai_breakpoints: None,
+    });
+}
+
 #[async_trait]
 impl AuxLlmClient for SamplerAuxClient {
     async fn complete(
@@ -178,6 +189,11 @@ impl AuxLlmClient for SamplerAuxClient {
                 return Err(AuxLlmError::Timeout);
             }
 
+            stamp_aux_cache(
+                &mut request,
+                permit.replay_scope().backend,
+                permit.prompt_cache_policy().enabled,
+            );
             let mut builder = RequestBuilder::adopt(request, self.content_budget.as_ref())
                 .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
             builder
@@ -475,6 +491,11 @@ impl AuxModelRouter {
         }
         let scope = provider_scope_for_route(route);
         let mut request = ConversationRequest::new(scope, items, Vec::new());
+        stamp_aux_cache(
+            &mut request,
+            route.endpoint.api_backend,
+            route.endpoint.prompt_cache.enabled,
+        );
         let mut effective_options = options.clone();
         apply_options_to_request(route, &mut request, &effective_options);
         let reasoning_active = matches!(&request.reasoning, ReasoningRequest::MessagesAdaptive { .. })

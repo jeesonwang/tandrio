@@ -48,6 +48,7 @@ pub async fn run(
     };
     let mut startup_cache_switch = None;
     let mut pending_requests = VecDeque::new();
+    let mut pending_bindings = Vec::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
@@ -79,6 +80,33 @@ pub async fn run(
                     *lock_endpoint(&endpoint) = Arc::new(update);
                 }
                 let _ = ack.send(Ok(()));
+            }
+            SamplerCommand::BindNative(reply) => {
+                if access.is_none() {
+                    if let Some(config) = &config {
+                        reply.send(config, false);
+                    } else {
+                        pending_bindings.push(reply);
+                    }
+                }
+            }
+            SamplerCommand::SubmitBound {
+                config,
+                request_id,
+                request,
+                token_estimate,
+            } => {
+                spawn_request(
+                    &config,
+                    &client,
+                    request_id,
+                    request,
+                    token_estimate,
+                    &mut tokens,
+                    &mut pending_cancels,
+                    &cmd_tx,
+                    &event_tx,
+                );
             }
             SamplerCommand::Submit {
                 request_id,
@@ -233,6 +261,9 @@ pub async fn run(
                 let installing_first = config.is_none();
                 sync_runtime(&runtime, &windows_tx, &built);
                 if installing_first {
+                    for reply in pending_bindings.drain(..) {
+                        reply.send(&built, false);
+                    }
                     flush_pending(
                         &built,
                         &client,
@@ -316,6 +347,9 @@ pub async fn run(
                     &cmd_tx,
                     &event_tx,
                 );
+                for reply in pending_bindings.drain(..) {
+                    reply.send(&discovered, false);
+                }
                 config = Some(discovered);
             }
             SamplerCommand::Stop => {
@@ -381,7 +415,7 @@ fn spawn_guarded_resolution(
     });
 }
 
-fn config_from_endpoint_update(
+pub(crate) fn config_from_endpoint_update(
     update: &EndpointUpdate,
     auto_compact_threshold_percent: u8,
     generation: u64,
@@ -994,9 +1028,36 @@ async fn do_attempt(
         Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
     };
 
+    let mut http = match builder.build() {
+        Ok(http) => http,
+        Err(error) => {
+            return AttemptOutcome::Fatal(SamplingError::Config {
+                message: error.to_string(),
+            })
+        }
+    };
+    if config.prompt_cache.enabled {
+        if let (Some(name), Some(id)) = (
+            config.prompt_cache.session_header.as_deref(),
+            request
+                .prompt_cache_session_id
+                .as_deref()
+                .and_then(protocol::normalize_prompt_cache_key),
+        ) {
+            let Ok(name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) else {
+                return AttemptOutcome::Fatal(SamplingError::Config {
+                    message: "invalid prompt cache session header".into(),
+                });
+            };
+            http.headers_mut().entry(name).or_insert_with(|| {
+                reqwest::header::HeaderValue::from_str(&id)
+                    .expect("normalized printable ASCII session id")
+            });
+        }
+    }
     let response = tokio::select! {
         _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
-        res = builder.send() => match res {
+        res = client.execute(http) => match res {
             Ok(r) => r,
             Err(e) => {
                 let message = e.to_string();

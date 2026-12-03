@@ -138,6 +138,47 @@ impl ErrorRedactor {
         self.add(url.as_str());
     }
 
+    /// A pinned key may name a shared child lineage only after removing any
+    /// endpoint credential material. Preserve ordinary user-provided seeds.
+    pub(crate) fn child_cache_seed(&self, raw: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let key = raw.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if !self.contains_endpoint_value(key) {
+            return Some(key.into());
+        }
+        let digest = Sha256::digest(key.as_bytes());
+        Some(format!(
+            "pc_{:032x}",
+            u128::from_be_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+        ))
+    }
+
+    /// Cache keys are arbitrary strings, not structured provider diagnostics.
+    /// Match the endpoint's literal and encoded values even inside malformed JSON.
+    pub(crate) fn contains_endpoint_value(&self, value: &str) -> bool {
+        let mut text = std::borrow::Cow::Borrowed(value);
+        for _ in 0..=16 {
+            if text.char_indices().any(|(offset, _)| {
+                self.needles
+                    .iter()
+                    .any(|needle| encoded_starts_with(&text[offset..], needle))
+            }) {
+                return true;
+            }
+            if !text.contains('\\') {
+                return false;
+            }
+            let Some(decoded) = decode_json_escape_layer(&text) else {
+                return false;
+            };
+            text = std::borrow::Cow::Owned(decoded);
+        }
+        true
+    }
+
     /// Replace the complete identifier when it contains endpoint credentials.
     pub fn safe_identifier<'a>(&self, value: &'a str) -> &'a str {
         if self.text(value) == value {
@@ -381,4 +422,28 @@ fn encoded_starts_with(value: &str, secret: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod child_cache_tests {
+    #[test]
+    fn pc_request_literal_redaction_marker_is_also_an_endpoint_credential() {
+        let r = super::ErrorRedactor::from_endpoint_parts(
+            Some("[redacted]"),
+            &[],
+            &[],
+            "https://test.invalid",
+            protocol::ApiBackend::Responses,
+            None,
+        );
+        assert!(r.child_cache_seed("[redacted]").unwrap().starts_with("pc_"));
+        assert!(r
+            .child_cache_seed(r"prefix\u005bredacted]")
+            .unwrap()
+            .starts_with("pc_"));
+        assert_eq!(
+            r.child_cache_seed("{project:stable}").as_deref(),
+            Some("{project:stable}")
+        );
+    }
 }

@@ -107,12 +107,17 @@ impl ChildConfigResolver for ScriptedTestResolver {
             entered.notify_waiters();
             rel.await;
         }
-        let route = test_route(&saved.route.model_id);
+        let routes = if saved.route.model_id.starts_with("cache-") {
+            cache_test_routes(&saved.route.model_id)
+        } else {
+            vec![test_route(&saved.route.model_id)]
+        };
+        let route = routes[0].clone();
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition: saved.definition.to_definition().unwrap(),
             route: route.clone(),
-            routes: vec![route],
+            routes,
             thinking_level: saved.route.thinking_level,
             policy: saved.policy.to_policy().unwrap(),
             mcp_servers: BTreeMap::new(),
@@ -184,6 +189,25 @@ impl TreeHarness {
         root_scripts: Vec<ScriptedResponse>,
         child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
     ) -> Self {
+        Self::with_routes(
+            max_resident,
+            wait_bounds,
+            root_scripts,
+            child_batches,
+            vec![test_route("test-model")],
+            false,
+        )
+        .await
+    }
+
+    async fn with_routes(
+        max_resident: usize,
+        wait_bounds: WaitBounds,
+        root_scripts: Vec<ScriptedResponse>,
+        child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+        routes: Vec<RouteSnapshot>,
+        native_children: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("root-1.jsonl");
         let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
@@ -191,17 +215,19 @@ impl TreeHarness {
             .unwrap();
         let (root_sampler, root_probe) = scripted_handle(root_scripts);
         let root_drainer_slot = AgentInboxDrainerSlot::new();
-        let route = test_route("test-model");
-        let wiring = SessionWiring::new(ProviderScope::new(
-            ApiBackend::ChatCompletions,
-            "test",
-            "test-model",
-        ))
-        .with_active_route(route.clone())
-        .with_route_catalog(vec![route], ThinkingLevel::Medium)
-        .with_file_op_lock(FileOpLock::new())
-        .with_subagents(false)
-        .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
+        let route = routes[0].clone();
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", route.model_id.clone());
+        if route.model_id.starts_with("cache-") {
+            root_sampler
+                .update_endpoint_scoped(route.endpoint.clone(), scope.clone())
+                .unwrap();
+        }
+        let wiring = SessionWiring::new(scope)
+            .with_active_route(route.clone())
+            .with_route_catalog(routes, ThinkingLevel::Medium)
+            .with_file_op_lock(FileOpLock::new())
+            .with_subagents(false)
+            .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
         let root_handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             AgentDefinition::builtin(),
@@ -236,31 +262,47 @@ impl TreeHarness {
         let count_for_observer = Arc::clone(&created_count);
 
         let factory =
-            ChildSessionFactory::new(root_handle.permission(), store.directory().to_path_buf())
-                .with_sampler_factory(move |cfg| {
-                    let key = cfg.role.name.clone();
-                    let mut map = queues_for_factory.lock().unwrap();
-                    let next_batch = map
-                        .get_mut(&key)
-                        .and_then(VecDeque::pop_front)
-                        .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
-                        .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
-                    let (sampler, probe) = scripted_handle(next_batch);
-                    probes_for_factory
-                        .lock()
-                        .unwrap()
-                        .entry(key)
-                        .or_default()
-                        .push(probe);
-                    sampler
-                })
-                .on_created(move |handle| {
-                    count_for_observer.fetch_add(1, Ordering::SeqCst);
-                    handles_for_observer
-                        .lock()
-                        .unwrap()
-                        .insert(handle.session_id(), handle.session_ref());
-                });
+            ChildSessionFactory::new(root_handle.permission(), store.directory().to_path_buf());
+        let factory = if native_children {
+            factory
+        } else {
+            factory.with_sampler_factory(move |cfg| {
+                let key = cfg.role.name.clone();
+                let mut map = queues_for_factory.lock().unwrap();
+                let next_batch = map
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
+                    .unwrap_or_else(|| {
+                        let n = if cfg.route.model_id.starts_with("cache-") {
+                            12
+                        } else {
+                            1
+                        };
+                        (0..n)
+                            .map(|_| completed_text_response("child-ok"))
+                            .collect()
+                    });
+                let (sampler, probe) = scripted_handle(next_batch);
+                if cfg.route.model_id.starts_with("cache-") {
+                    sampler.update_endpoint(cfg.route.endpoint.clone()).unwrap();
+                }
+                probes_for_factory
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_default()
+                    .push(probe);
+                sampler
+            })
+        };
+        let factory = factory.on_created(move |handle| {
+            count_for_observer.fetch_add(1, Ordering::SeqCst);
+            handles_for_observer
+                .lock()
+                .unwrap()
+                .insert(handle.session_id(), handle.session_ref());
+        });
 
         let manager = AgentTreeManager::new(
             &root_handle,
@@ -13472,6 +13514,7 @@ fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
     let slot = Arc::new(Mutex::new(ForkSurfaceSlot::default()));
     let role_catalog = Arc::new(RoleCatalog::builtin());
     let make_ctx = |label: &str| CapturedRequestContext {
+        cache_policy: Default::default(),
         surface: Arc::new(ForkRequestSurface {
             effective_system_prompt: format!("sys-{label}"),
             tool_specs: Vec::new(),
@@ -13599,4 +13642,365 @@ async fn spawn_agent_retry_after_role_reload_returns_cached_receipt() {
         .await
         .expect("idempotent retry after role reload must return cached receipt");
     assert_eq!(retry, first);
+}
+
+fn cache_test_routes(first: &str) -> Vec<RouteSnapshot> {
+    std::iter::once(first)
+        .chain(
+            [
+                "cache-A",
+                "cache-B",
+                "cache-pin",
+                "cache-pin2",
+                "cache-secret",
+            ]
+            .into_iter()
+            .filter(|m| *m != first),
+        )
+        .map(|model| {
+            let mut r = test_route(model);
+            r.endpoint.prompt_cache.supports_prompt_cache_key = true;
+            r.endpoint.prompt_cache.session_header = Some("x-session".into());
+            r.endpoint.prompt_cache.shared_prompt_cache = model == "cache-A";
+            if model.starts_with("cache-pin") {
+                r.endpoint.prompt_cache.pinned_key = Some("parent-pin".into());
+            }
+            if model == "cache-secret" {
+                r.endpoint.api_key = Some("SECRET_FIXTURE".into());
+                r.endpoint.prompt_cache.pinned_key = Some("p_SECRET_FIXTURE".into());
+            }
+            r
+        })
+        .collect()
+}
+
+impl TreeHarness {
+    async fn cache_harness(first: &str, capacity: usize) -> Self {
+        let h = Self::with_routes(
+            capacity,
+            WaitBounds::default(),
+            vec![],
+            vec![],
+            cache_test_routes(first),
+            false,
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        h
+    }
+
+    async fn cache_spawn(
+        &self,
+        parent: &str,
+        name: &str,
+        role: Option<&str>,
+        fork: ForkTurns,
+        model: Option<&str>,
+    ) -> String {
+        let child = self
+            .manager
+            .spawn_agent(
+                parent,
+                name,
+                "run".into(),
+                role,
+                Some(fork),
+                model,
+                None,
+                Some("t1"),
+                &format!("spawn-{name}"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &self.manager,
+            &self.root_id,
+            &child.task_name,
+            AgentStatus::Completed,
+        )
+        .await;
+        self.manager
+            .resolve_target(&self.root_id, &child.task_name)
+            .unwrap()
+    }
+
+    fn keys(&self, id: &str) -> Vec<(String, String)> {
+        self.child_probes
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .flat_map(|probe| probe.captured_requests())
+            .filter(|r| r.prompt_cache_session_id.as_deref() == Some(id))
+            .map(|r| {
+                (
+                    r.model.clone(),
+                    r.prompt_cache_key.clone().expect("body key"),
+                )
+            })
+            .collect()
+    }
+
+    async fn cache_switch(&self, sid: &str, model: &str) {
+        let child = self.child_handles.lock().unwrap()[sid].clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        child.send(SessionCommand::SetRoute {
+            route_name: "test".into(),
+            model_id: model.into(),
+            respond_to: tx,
+        });
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn cache_follow(&self, sid: &str) {
+        let path = self.manager.snapshot(sid).unwrap().canonical_path;
+        let sent = self
+            .manager
+            .send_agent_message(
+                &self.root_id,
+                &path,
+                AgentMessageMode::Queue,
+                "continue".into(),
+                Some("t1"),
+                &uuid::Uuid::now_v7().to_string(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(sent.accepted);
+        wait_for_status(&self.manager, &self.root_id, &path, AgentStatus::Completed).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_switch_and_fork() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST")).respond_with(wiremock::ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")).mount(&server).await;
+    let mut routes = cache_test_routes("cache-A");
+    for r in &mut routes {
+        r.endpoint.base_url = server.uri();
+        r.endpoint.prompt_cache.session_header = Some("x-grok-conv-id".into());
+    }
+    let h = TreeHarness::with_routes(8, WaitBounds::default(), vec![], vec![], routes, true).await;
+    h.begin_root_checkpoint(1);
+    let one = h
+        .cache_spawn(&h.root_id, "one", None, ForkTurns::None, None)
+        .await;
+    let two = h
+        .cache_spawn(&h.root_id, "two", None, ForkTurns::None, None)
+        .await;
+    let other = h
+        .cache_spawn(
+            &h.root_id,
+            "explore",
+            Some("explorer"),
+            ForkTurns::None,
+            None,
+        )
+        .await;
+    for id in [&one, &two] {
+        h.cache_switch(id, "cache-B").await;
+        h.cache_follow(id).await;
+    }
+    let nested = h
+        .cache_spawn(&one, "history", None, ForkTurns::All, None)
+        .await;
+    for id in [&nested, &one, &two] {
+        h.cache_switch(id, "cache-A").await;
+        h.cache_follow(id).await;
+    }
+    let grandchild = h
+        .cache_spawn(&one, "fresh", None, ForkTurns::None, None)
+        .await;
+    let recorded = server.received_requests().await.unwrap();
+    let keys = |id: &str| -> Vec<(String, String)> {
+        recorded
+            .iter()
+            .filter(|r| {
+                r.headers
+                    .get("x-grok-conv-id")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(id)
+            })
+            .map(|r| {
+                let body = r.body_json::<serde_json::Value>().unwrap();
+                let key = body["prompt_cache_key"]
+                    .as_str()
+                    .expect("OpenAI-family body key");
+                assert!(!key.is_empty());
+                (body["model"].as_str().unwrap().into(), key.into())
+            })
+            .collect()
+    };
+    let a = keys(&one);
+    let b = keys(&two);
+    assert_eq!(a.len(), 3);
+    assert_eq!(b.len(), 3);
+    assert_eq!(a[0], b[0]);
+    assert_ne!(a[1], b[1]);
+    assert_eq!(a[0], a[2]);
+    assert_eq!(b[0], b[2]);
+    assert_ne!(keys(&other)[0], a[0]);
+    assert_eq!(keys(&nested), vec![a[1].clone(), a[0].clone()]);
+    assert_eq!(keys(&grandchild)[0].1, "root-1:default:default:m:cache-A");
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_parent_pinned_seed() {
+    for (model, expected) in [
+        ("cache-pin", Some("parent-pin:default:m:cache-A")),
+        ("cache-secret", None),
+    ] {
+        let h = TreeHarness::cache_harness(model, 4).await;
+        let child = h
+            .cache_spawn(
+                &h.root_id,
+                "worker",
+                None,
+                ForkTurns::None,
+                Some("test/cache-A"),
+            )
+            .await;
+        let key = &h.keys(&child)[0].1;
+        if let Some(expected) = expected {
+            assert_eq!(key, expected);
+            let pinned = h
+                .cache_spawn(&h.root_id, "pinned", None, ForkTurns::None, None)
+                .await;
+            h.cache_switch(&pinned, "cache-pin2").await;
+            h.cache_follow(&pinned).await;
+            assert!(h.keys(&pinned).iter().all(|(_, key)| key == "parent-pin"));
+            h.cache_switch(&pinned, "cache-A").await;
+            h.cache_follow(&pinned).await;
+            assert_eq!(h.keys(&pinned)[2].1, expected);
+        } else {
+            assert!(!key.contains("SECRET_FIXTURE"));
+            let path = h.child_handles.lock().unwrap()[&child]
+                .session_path()
+                .clone();
+            let sidecar = std::fs::read_to_string(chat::usage::meta_path_for(&path)).unwrap();
+            assert!(!sidecar.contains("SECRET_FIXTURE"));
+            assert!(serde_json::from_str::<serde_json::Value>(&sidecar).unwrap()
+                ["task_prompt_cache_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("pc_"));
+        }
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_warm_eviction() {
+    let h = TreeHarness::cache_harness("cache-B", 2).await;
+    let one = h
+        .cache_spawn(&h.root_id, "one", None, ForkTurns::None, None)
+        .await;
+    let two = h
+        .cache_spawn(&h.root_id, "two", None, ForkTurns::None, None)
+        .await;
+    // The lower-level fork runs before promotion and inherits only the ordinary lineage.
+    let nested = h
+        .cache_spawn(&two, "history", None, ForkTurns::All, None)
+        .await;
+    assert!(!h.manager.snapshot(&one).unwrap().resident);
+    h.cache_switch(&nested, "cache-A").await;
+    h.cache_follow(&nested).await;
+    let nested_key = h.keys(&nested).last().unwrap().1.clone();
+    h.cache_switch(&two, "cache-A").await;
+    h.cache_follow(&two).await;
+    let shared = h.keys(&two).last().unwrap().1.clone();
+    assert_ne!(nested_key, shared);
+    let path = h.child_handles.lock().unwrap()[&one].session_path().clone();
+    let original = path.with_extension("saved-fixture");
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let failed = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/one",
+            AgentMessageMode::Queue,
+            "retry reload".into(),
+            Some("t1"),
+            "fail-reload",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(failed.is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(original, &path).unwrap();
+    h.cache_follow(&one).await;
+    h.cache_switch(&one, "cache-A").await;
+    h.cache_follow(&one).await;
+    assert_eq!(h.keys(&one).last().unwrap().1, shared);
+    let _ = h
+        .cache_spawn(&h.root_id, "third", None, ForkTurns::None, None)
+        .await;
+    let pending = h
+        .cache_spawn(&h.root_id, "fourth", None, ForkTurns::None, None)
+        .await;
+    assert!(!h.manager.snapshot(&one).unwrap().resident);
+    h.cache_follow(&one).await;
+    h.cache_switch(&one, "cache-A").await;
+    h.cache_follow(&one).await;
+    assert_eq!(h.keys(&one).last().unwrap().1, shared);
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+    // A fresh factory has only disk state. A promoted child recovers its family,
+    // while a sibling that never used a shared route starts from its own id.
+    for (id, expected) in [(&one, shared), (&pending, format!("{pending}:m:cache-A"))] {
+        let saved = h.manager.shared.store.read_record(id).unwrap();
+        let config = h.resolver.resolve(&saved.creation_config).await.unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text_response("reopened")]);
+        sampler
+            .update_endpoint(config.route.endpoint.clone())
+            .unwrap();
+        let factory = ChildSessionFactory::new(
+            Arc::new(AtomicPermission::allow_all()),
+            h.manager.shared.store.directory().into(),
+        )
+        .with_sampler_factory(move |_| sampler.clone());
+        let reopened = factory
+            .reload(crate::ReloadRequest {
+                pending_task_cache_key: None,
+                config,
+                origins: Default::default(),
+                session_path: saved.snapshot.session_path.unwrap().into(),
+                root_session_id: h.root_id.clone(),
+                parent_session_id: h.root_id.clone(),
+                session_id: id.to_string(),
+                agent_path: saved.canonical_path,
+                role_catalog: RoleCatalog::builtin(),
+                shared_role_catalog: None,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .unwrap();
+        reopened
+            .set_route("test".into(), "cache-A".into())
+            .await
+            .unwrap();
+        let prompt = reopened.submit_prompt("after restart".into()).unwrap();
+        prompt.accepted.await.unwrap().unwrap();
+        assert!(matches!(
+            prompt.completion.await.unwrap(),
+            crate::TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            probe.captured_requests()[0].prompt_cache_key.as_deref(),
+            Some(expected.as_str())
+        );
+        reopened.shutdown().await.unwrap();
+        reopened.shutdown_history().await.unwrap();
+    }
 }

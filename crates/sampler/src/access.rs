@@ -125,6 +125,9 @@ impl SamplingPermit {
     pub fn replay_scope(&self) -> &ProviderScope {
         &self.snapshot.replay_scope
     }
+    pub fn child_cache_pinned_seed(&self) -> Option<String> {
+        self.snapshot.config.child_cache_pinned_seed()
+    }
     pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
         &self.snapshot.config.prompt_cache
     }

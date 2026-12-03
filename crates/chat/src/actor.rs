@@ -228,6 +228,12 @@ impl Drop for WriterSupervisor {
 #[derive(Clone)]
 pub struct PendingTaskCacheKey(Arc<Mutex<Option<String>>>);
 
+impl std::fmt::Debug for PendingTaskCacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingTaskCacheKey(<redacted>)")
+    }
+}
+
 impl PendingTaskCacheKey {
     /// Retain a candidate until the session writer commits it to metadata.
     pub fn new(raw: String) -> Self {

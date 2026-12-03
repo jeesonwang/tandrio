@@ -933,7 +933,6 @@ fn capture_fork_request_surface(
     ctx: &TurnCtx,
     req: &protocol::RequestBuilder,
     effective_thinking_level: Option<ThinkingLevel>,
-    sampling: Option<&SamplingPermit>,
 ) -> Arc<crate::subagents::ForkRequestSurface> {
     let effective_system_prompt = req
         .items
@@ -962,9 +961,7 @@ fn capture_fork_request_surface(
                 })
                 .cloned()
         });
-    let scope = sampling
-        .map(|permit| permit.replay_scope().clone())
-        .unwrap_or_else(|| ctx.provider_scope.clone());
+    let scope = req.provider_scope.clone();
     let mut effective_route = match base_route {
         Some(route) => {
             crate::subagents::PersistedRouteSettings::from_route(&route, effective_thinking_level)
@@ -1468,15 +1465,25 @@ async fn process_conversation_turn_inner(
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
-        if let Some(permit) = sampling.as_ref() {
-            if req.set_route(permit.replay_scope()).is_err() {
-                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+        use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+        let binding = tokio::select! {
+            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+            res = SampleBinding::select(&ctx, sampling.as_ref()) => match res {
+                Ok(binding) => binding,
+                Err(error) => return TurnOutcome::Error { message: error.to_string() },
             }
+        };
+        if req.set_route(binding.scope()).is_err() {
+            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+        }
+        if let Err(error) =
+            stamp_prompt_cache(&ctx, &mut req, binding.policy(), CacheRequestKind::Main).await
+        {
+            return persistence_outcome(&ctx.events, error);
         }
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
-        let step_surface =
-            capture_fork_request_surface(&ctx, &req, effective_thinking_level, sampling.as_ref());
+        let step_surface = capture_fork_request_surface(&ctx, &req, effective_thinking_level);
         let step_role_catalog = Arc::new(
             ctx.role_catalog
                 .read()
@@ -1484,6 +1491,7 @@ async fn process_conversation_turn_inner(
                 .clone(),
         );
         let step_context = super::CapturedRequestContext {
+            cache_policy: binding.fork_policy(),
             surface: step_surface,
             role_catalog: step_role_catalog,
         };
@@ -1495,11 +1503,11 @@ async fn process_conversation_turn_inner(
                 _ => None,
             })
             .collect();
-        if let Err(error) = ctx.sampler.submit_for_turn(
+        if let Err(error) = binding.submit(
+            &ctx.sampler,
             request_id.clone(),
             req.freeze(),
             Some(token_estimate),
-            sampling.as_ref(),
         ) {
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
                 fail_content_budget(&ctx, &compact_cancel);
