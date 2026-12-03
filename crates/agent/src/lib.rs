@@ -6,9 +6,10 @@ mod roles;
 mod roles_md;
 
 pub use agent::Agent;
-pub use builder::AgentBuilder;
+pub use builder::{AgentBuilder, PromptBundle, PromptCompiler, PromptEnvironment};
 pub use config::{
-    AgentDefinition, InteractionMode, PromptAudience, PromptMode, DEFAULT_MVP_PROMPT_TOOLS,
+    AgentDefinition, InteractionMode, PromptAudience, PromptMode, PromptProfile, SystemPromptBase,
+    DEFAULT_MVP_PROMPT_TOOLS,
 };
 pub use prompt::{
     collect_agents_md, collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,

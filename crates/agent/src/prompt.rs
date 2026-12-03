@@ -11,7 +11,7 @@ use tools::{
 };
 
 pub use crate::config::DEFAULT_MVP_PROMPT_TOOLS;
-use crate::config::{AgentDefinition, InteractionMode, PromptAudience, PromptMode};
+use crate::config::{InteractionMode, PromptAudience, PromptProfile, SystemPromptBase};
 use crate::roles::AgentCapabilities;
 
 const ADDITIONAL_AGENTS_HINT: &str =
@@ -463,14 +463,51 @@ fn render_agents_md_section_with_override(cwd: &Path, agents: Option<&str>) -> S
     }
 }
 
-pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
-    render_system_prompt_with_agents(cwd, definition, now, None)
+pub fn render_system_prompt(cwd: &Path, profile: &PromptProfile, now: NaiveDate) -> String {
+    render_system_prompt_with_agents(cwd, profile, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_base_and_agents_parts(
+    cwd: &Path,
+    profile: &PromptProfile,
+    audience: PromptAudience,
+    active_tools: &BTreeSet<String>,
+    deferred_tools: &BTreeSet<String>,
+    can_background_bash: bool,
+    can_delegate: bool,
+    is_git_repo: bool,
+    agents: Option<&str>,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    match &profile.base {
+        SystemPromptBase::Builtin => parts.push(render_builtin_prompt(
+            audience,
+            profile.interaction_mode,
+            is_git_repo,
+            active_tools,
+            deferred_tools,
+            can_background_bash,
+            can_delegate,
+        )),
+        SystemPromptBase::Custom(custom) => {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            parts.push(render_host_security_invariants_section());
+        }
+    }
+    if profile.include_agents_md {
+        parts.push(render_agents_md_section_with_override(cwd, agents));
+    }
+    parts
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_system_prompt_with_tools_and_agents_and_git(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     audience: PromptAudience,
     active_tools: &BTreeSet<String>,
     deferred_tools: &BTreeSet<String>,
@@ -478,50 +515,32 @@ pub(crate) fn render_system_prompt_with_tools_and_agents_and_git(
     is_git_repo: bool,
     agents: Option<&str>,
 ) -> String {
-    let mut parts = Vec::new();
     let can_delegate =
         active_tools.contains("spawn_agent") || deferred_tools.contains("spawn_agent");
-
-    match definition.prompt_mode {
-        PromptMode::Extend => parts.push(render_builtin_prompt(
-            audience,
-            definition.interaction_mode,
-            is_git_repo,
-            active_tools,
-            deferred_tools,
-            can_background_bash,
-            can_delegate,
-        )),
-        PromptMode::Full => {
-            if let Some(custom) = definition
-                .custom_system_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parts.push(custom.to_string());
-            }
-            parts.push(render_host_security_invariants_section());
-        }
-    }
-
-    if definition.agents_md {
-        parts.push(render_agents_md_section_with_override(cwd, agents));
-    }
-
-    parts.join("\n\n")
+    render_base_and_agents_parts(
+        cwd,
+        profile,
+        audience,
+        active_tools,
+        deferred_tools,
+        can_background_bash,
+        can_delegate,
+        is_git_repo,
+        agents,
+    )
+    .join("\n\n")
 }
 
 fn render_system_prompt_with_agents(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     _now: NaiveDate,
     agents: Option<&str>,
 ) -> String {
     let deferred = BTreeSet::new();
     render_system_prompt_with_tools_and_agents_and_git(
         cwd,
-        definition,
+        profile,
         PromptAudience::Primary,
         &default_builtin_tools(),
         &deferred,
@@ -593,7 +612,7 @@ fn sanitize_prompt_inline_token(raw: &str, max_bytes: usize) -> String {
 
 fn render_capabilities_section(
     caps: &AgentCapabilities,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     can_delegate: bool,
 ) -> String {
     let safe_self_path =
@@ -698,8 +717,10 @@ fn render_capabilities_section(
         }
     }
     let instructions = caps.role_instructions.trim();
-    let custom_matches_instructions = definition.prompt_mode == PromptMode::Full
-        && definition.custom_system_prompt.as_deref().map(str::trim) == Some(instructions);
+    let custom_matches_instructions = matches!(
+        &profile.base,
+        SystemPromptBase::Custom(custom) if custom.trim() == instructions
+    );
     let mut section = lines.join("\n");
     if !instructions.is_empty() && !custom_matches_instructions {
         section.push_str(&format!("\n\n## Role Instructions\n\n{instructions}"));
@@ -830,24 +851,24 @@ fn render_multiagent_section(
 
 pub fn render_system_prompt_with_capabilities(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     now: NaiveDate,
     capabilities: Option<&AgentCapabilities>,
 ) -> String {
-    render_system_prompt_with_capabilities_and_agents(cwd, definition, now, capabilities, None)
+    render_system_prompt_with_capabilities_and_agents(cwd, profile, now, capabilities, None)
 }
 
 /// `agents` replaces the local AGENTS.md scan. `None` reads this machine.
 pub(crate) fn render_system_prompt_with_capabilities_and_agents(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     now: NaiveDate,
     capabilities: Option<&AgentCapabilities>,
     agents: Option<&str>,
 ) -> String {
-    render_system_prompt_with_capabilities_and_agents_and_git(
+    render_system_prompt_with_profile_capabilities_and_agents_and_git(
         cwd,
-        definition,
+        profile,
         now,
         capabilities,
         agents,
@@ -857,14 +878,33 @@ pub(crate) fn render_system_prompt_with_capabilities_and_agents(
 
 pub fn render_system_prompt_with_capabilities_and_agents_and_git(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: impl Into<PromptProfile>,
+    now: NaiveDate,
+    capabilities: Option<&AgentCapabilities>,
+    agents: Option<&str>,
+    is_git_repo: bool,
+) -> String {
+    let profile = profile.into();
+    render_system_prompt_with_profile_capabilities_and_agents_and_git(
+        cwd,
+        &profile,
+        now,
+        capabilities,
+        agents,
+        is_git_repo,
+    )
+}
+
+pub(crate) fn render_system_prompt_with_profile_capabilities_and_agents_and_git(
+    cwd: &Path,
+    profile: &PromptProfile,
     now: NaiveDate,
     capabilities: Option<&AgentCapabilities>,
     agents: Option<&str>,
     is_git_repo: bool,
 ) -> String {
     let Some(caps) = capabilities else {
-        return render_system_prompt_with_agents_and_git(cwd, definition, now, agents, is_git_repo);
+        return render_system_prompt_with_agents_and_git(cwd, profile, now, agents, is_git_repo);
     };
 
     let effective_registered = effective_registered_tools(caps);
@@ -877,33 +917,18 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
         PromptAudience::Subagent
     };
 
-    let mut parts = Vec::new();
-    match definition.prompt_mode {
-        PromptMode::Extend => parts.push(render_builtin_prompt(
-            audience,
-            definition.interaction_mode,
-            is_git_repo,
-            &active_tools,
-            &deferred_tools,
-            caps.can_background_bash,
-            can_delegate,
-        )),
-        PromptMode::Full => {
-            if let Some(custom) = definition
-                .custom_system_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parts.push(custom.to_string());
-            }
-            parts.push(render_host_security_invariants_section());
-        }
-    }
-    if definition.agents_md {
-        parts.push(render_agents_md_section_with_override(cwd, agents));
-    }
-    parts.push(render_capabilities_section(caps, definition, can_delegate));
+    let mut parts = render_base_and_agents_parts(
+        cwd,
+        profile,
+        audience,
+        &active_tools,
+        &deferred_tools,
+        caps.can_background_bash,
+        can_delegate,
+        is_git_repo,
+        agents,
+    );
+    parts.push(render_capabilities_section(caps, profile, can_delegate));
     if let Some(coord_section) = render_multiagent_section(caps, &active_tools, &deferred_tools) {
         parts.push(coord_section);
     }
@@ -912,7 +937,7 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
 
 fn render_system_prompt_with_agents_and_git(
     cwd: &Path,
-    definition: &AgentDefinition,
+    profile: &PromptProfile,
     _now: NaiveDate,
     agents: Option<&str>,
     is_git_repo: bool,
@@ -920,7 +945,7 @@ fn render_system_prompt_with_agents_and_git(
     let deferred = BTreeSet::new();
     render_system_prompt_with_tools_and_agents_and_git(
         cwd,
-        definition,
+        profile,
         PromptAudience::Primary,
         &default_builtin_tools(),
         &deferred,
@@ -1063,7 +1088,7 @@ mod edit_prompt_tests {
             available_models: Vec::new(),
             ..Default::default()
         };
-        let rendered = render_capabilities_section(&caps, &AgentDefinition::builtin(), true);
+        let rendered = render_capabilities_section(&caps, &PromptProfile::default(), true);
         assert!(rendered.contains("injname&lt;script&gt;"), "{rendered}");
         assert!(!rendered.contains("<system>"), "{rendered}");
         assert!(rendered.contains("&lt;system&gt;"), "{rendered}");
@@ -1115,7 +1140,7 @@ mod edit_prompt_tests {
             ..Default::default()
         };
         let rendered_angles =
-            render_capabilities_section(&angle_caps, &AgentDefinition::builtin(), true);
+            render_capabilities_section(&angle_caps, &PromptProfile::default(), true);
         assert!(rendered_angles.contains("`default`:"), "{rendered_angles}");
         assert!(rendered_angles.contains("`explorer`:"), "{rendered_angles}");
         assert!(rendered_angles.contains("`reviewer`:"), "{rendered_angles}");

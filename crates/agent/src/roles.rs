@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tools::AGENT_COORDINATION_TOOLS;
 use tools::{ForkTurns, ToolScope, WaitBounds};
 
-use crate::config::PromptMode;
+use crate::config::{PromptMode, SystemPromptBase};
 
 const BUILTIN_DEFAULT_MD: &str = include_str!("builtin-agents/default.md");
 const BUILTIN_EXPLORER_MD: &str = include_str!("builtin-agents/explorer.md");
@@ -190,6 +190,16 @@ impl AgentRole {
                 "get_task_output".to_string(),
                 "kill_task".to_string(),
             ])))
+        }
+    }
+
+    /// Derive the system prompt base for a child agent from its effective `fork_turns`.
+    pub fn prompt_base(&self, effective_fork_turns: ForkTurns) -> SystemPromptBase {
+        match (effective_fork_turns, self.prompt_mode) {
+            (ForkTurns::None, Some(PromptMode::Full)) => {
+                SystemPromptBase::Custom(self.instructions.clone())
+            }
+            _ => SystemPromptBase::Builtin,
         }
     }
 }

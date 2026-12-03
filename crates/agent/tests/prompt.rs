@@ -6,8 +6,10 @@ use chrono::NaiveDate;
 use tempfile::tempdir;
 
 use agent::{
-    collect_agents_md_with_user_dir, render_environment_context, render_system_prompt,
-    AgentBuilder, AgentDefinition, BUILTIN_SYSTEM_PROMPT,
+    collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,
+    render_environment_context, render_system_prompt, AgentBuilder, AgentDefinition,
+    InteractionMode, PromptBundle, PromptCompiler, PromptEnvironment, PromptMode, PromptProfile,
+    SystemPromptBase, BUILTIN_SYSTEM_PROMPT,
 };
 use protocol::{ConversationItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use tools::ToolBridge;
@@ -169,7 +171,7 @@ fn system_prompt_does_not_embed_runtime_environment() {
     let cwd = tmp.path().canonicalize().unwrap();
     let s = render_system_prompt(
         &cwd,
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
     assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
@@ -213,11 +215,10 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let blurb = "You are Tandrio, a coding agent for software engineering tasks.";
 
-    let extend = render_system_prompt(&cwd, &AgentDefinition::builtin(), date);
+    let extend = render_system_prompt(&cwd, &PromptProfile::default(), date);
     assert!(extend.contains(blurb));
 
-    let mut full = AgentDefinition::builtin();
-    full.prompt_mode = agent::PromptMode::Full;
+    let full = PromptProfile::default().with_base(SystemPromptBase::Custom(String::new()));
     let full_prompt = render_system_prompt(&cwd, &full, date);
     assert!(!full_prompt.contains(blurb));
     assert!(full_prompt.contains(protocol::HOST_SECURITY_INVARIANTS));
@@ -311,7 +312,7 @@ fn builtin_prompt_includes_git_safety_and_verification() {
     fs::create_dir_all(tmp.path().join(".git")).unwrap();
     let s = render_system_prompt(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
     assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
@@ -401,7 +402,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
 
     let explorer_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&explorer_caps),
     );
@@ -459,7 +460,7 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
 
     let root_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&root_caps),
     );
@@ -526,7 +527,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
         };
         let prompt = agent::render_system_prompt_with_capabilities(
             tmp.path(),
-            &AgentDefinition::builtin(),
+            &PromptProfile::default(),
             date,
             Some(&caps),
         );
@@ -576,7 +577,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     };
     let coord_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&coord_caps),
     );
@@ -617,7 +618,7 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
     };
     let zero_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&zero_cap_caps),
     );
@@ -835,7 +836,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
     };
     let prompt_with_bridge = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&with_bridge),
     );
@@ -874,7 +875,7 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
         };
         let prompt = agent::render_system_prompt_with_capabilities(
             tmp.path(),
-            &AgentDefinition::builtin(),
+            &PromptProfile::default(),
             date,
             Some(&caps),
         );
@@ -913,7 +914,7 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
     };
     let rendered = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&caps),
     );
@@ -1127,7 +1128,7 @@ fn structured_output_prompt_and_fork_boundary_restrictions_render() {
     };
     let prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
-        &AgentDefinition::builtin(),
+        &PromptProfile::default(),
         date,
         Some(&caps),
     );
@@ -1266,6 +1267,7 @@ fn prompt_v1_render_matrix() {
         reasoning_efforts: vec![protocol::ThinkingLevel::Low, protocol::ThinkingLevel::High],
     }];
 
+    let resolved_shell = tools::resolve_posix_shell();
     let bash_shell = tools::BackendShell::Bash {
         program: "/bin/bash".to_string(),
     };
@@ -1273,7 +1275,7 @@ fn prompt_v1_render_matrix() {
         program: "/bin/sh".to_string(),
     };
     let unknown_shell = tools::BackendShell::Unknown;
-    let native_shell = tools::resolve_posix_shell().binary_path();
+    let native_shell = resolved_shell.binary_path();
     let os_name = std::env::consts::OS;
 
     struct MatrixCase {
@@ -1288,8 +1290,8 @@ fn prompt_v1_render_matrix() {
 
     // 01: direct 9-tool fallback, Interactive, local Git, local AGENTS.md
     {
-        let def = AgentDefinition::builtin();
-        let system = render_system_prompt(&direct_repo_pkg, &def, fixed_date);
+        let profile = PromptProfile::default();
+        let system = render_system_prompt(&direct_repo_pkg, &profile, fixed_date);
         let env =
             agent::render_environment_context_with_shell(&direct_repo_pkg, fixed_date, &bash_shell);
         cases.push(MatrixCase {
@@ -1303,10 +1305,10 @@ fn prompt_v1_render_matrix() {
 
     // 02: direct 9-tool fallback, Headless, non-Git, agents_md = false
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Headless;
-        def.agents_md = false;
-        let system = render_system_prompt(&non_git, &def, fixed_date);
+        let profile = PromptProfile::default()
+            .with_interaction_mode(InteractionMode::Headless)
+            .with_agents_md(false);
+        let system = render_system_prompt(&non_git, &profile, fixed_date);
         let env = agent::render_environment_context_with_shell(&non_git, fixed_date, &sh_shell);
         cases.push(MatrixCase {
             name: "02_direct_nine_tool_primary_headless_non_git_no_agents",
@@ -1319,12 +1321,11 @@ fn prompt_v1_render_matrix() {
 
     // 03: direct 9-tool fallback, ACP, remote logical cwd, empty AGENTS.md, non-Git
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Acp;
+        let profile = PromptProfile::default().with_interaction_mode(InteractionMode::Acp);
         let remote_cwd = Path::new("/remote/proj");
         let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
             remote_cwd,
-            &def,
+            &profile,
             fixed_date,
             None,
             Some(""),
@@ -1346,7 +1347,7 @@ fn prompt_v1_render_matrix() {
 
     // 04: direct capabilities with deferred spawn_agent, bridge, roles & models
     {
-        let def = AgentDefinition::builtin();
+        let profile = PromptProfile::default();
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
             role_name: "default".to_string(),
@@ -1370,7 +1371,7 @@ fn prompt_v1_render_matrix() {
         };
         let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
             &direct_repo_pkg,
-            &def,
+            &profile,
             fixed_date,
             Some(&caps),
             Some("<project_instructions path=\"AGENTS.md\">\nDirect caps rule.\n</project_instructions>"),
@@ -1387,9 +1388,10 @@ fn prompt_v1_render_matrix() {
         });
     }
 
-    // 05: builder primary Interactive, explicit bridge + caps, Git + user/root/leaf AGENTS.md
+    // 05: compiler primary Interactive, explicit bridge + caps, Git + user/root/leaf AGENTS.md
     {
-        let bridge = Arc::new(ToolBridge::mvp());
+        let profile = PromptProfile::default();
+        let bridge = ToolBridge::mvp();
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
             role_name: "default".to_string(),
@@ -1403,74 +1405,101 @@ fn prompt_v1_render_matrix() {
             available_models: models.clone(),
             ..Default::default()
         };
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(home_repo_pkg.clone(), AgentDefinition::builtin())
-                .with_session_home(Some(isolated_home.clone()))
-                .with_user_dir(Some(isolated_user_dir.clone()))
-                .tools(Arc::clone(&bridge))
-                .with_capabilities(caps.clone())
-                .build()
-        });
+        let agents_text = collect_startup_agents_md_with_roots(
+            &home_repo_pkg,
+            Some(&isolated_user_dir),
+            Some(&isolated_home),
+        )
+        .rendered;
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &home_repo_pkg,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: true,
+            },
+        )
+        .with_tools(&bridge)
+        .with_capabilities(caps)
+        .with_agents_text(agents_text.clone())
+        .compile();
+        assert_eq!(
+            bundle.initial_agents_text.as_deref(),
+            Some(agents_text.as_str())
+        );
         cases.push(MatrixCase {
             name: "05_builder_primary_interactive_explicit_bridge_git_with_agents",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: home_repo_pkg.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 06: builder primary 9-tool fallback (no .tools, no .with_capabilities), detached HEAD, empty AGENTS.md
+    // 06: compiler primary 9-tool fallback (no .with_tools, no .with_capabilities), detached HEAD, empty AGENTS.md
     {
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(git_empty.clone(), AgentDefinition::builtin())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .build()
-        });
+        let profile = PromptProfile::default();
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &git_empty,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: true,
+            },
+        )
+        .compile();
+        assert_eq!(bundle.initial_agents_text.as_deref(), Some(""));
         cases.push(MatrixCase {
             name: "06_builder_primary_default_nine_tool_fallback_git",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: git_empty.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 07: builder primary Headless, explicit bridge WITHOUT capabilities
+    // 07: compiler primary Headless, explicit bridge WITHOUT capabilities
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Headless;
-        let bridge = Arc::new(
-            ToolBridge::mvp()
-                .with_can_background_bash(false)
-                .with_tools_config(
-                    tools::ToolsConfig::default()
-                        .with_mode(tools::ToolsLoadMode::Catalog)
-                        .with_eager(["read_file"]),
-                ),
-        );
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(non_git.clone(), def.clone())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::clone(&bridge))
-                .build()
-        });
+        let profile = PromptProfile::default().with_interaction_mode(InteractionMode::Headless);
+        let bridge = ToolBridge::mvp()
+            .with_can_background_bash(false)
+            .with_tools_config(
+                tools::ToolsConfig::default()
+                    .with_mode(tools::ToolsLoadMode::Catalog)
+                    .with_eager(["read_file"]),
+            );
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &non_git,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: false,
+            },
+        )
+        .with_tools(&bridge)
+        .compile();
+        assert_eq!(bundle.initial_agents_text.as_deref(), Some(""));
         cases.push(MatrixCase {
             name: "07_builder_primary_headless_explicit_bridge_only_no_caps",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: non_git.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 08: builder primary ACP, capabilities ONLY (default MVP bridge intersection), agents_md = false
+    // 08: compiler primary ACP, capabilities + default MVP bridge intersection, agents_md = false
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Acp;
-        def.agents_md = false;
+        let profile = PromptProfile::default()
+            .with_interaction_mode(InteractionMode::Acp)
+            .with_agents_md(false);
+        let mvp_bridge = ToolBridge::mvp();
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
             role_name: "default".to_string(),
@@ -1489,30 +1518,36 @@ fn prompt_v1_render_matrix() {
             available_models: models.clone(),
             ..Default::default()
         };
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(git_empty.clone(), def.clone())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .with_capabilities(caps.clone())
-                .build()
-        });
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &git_empty,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: true,
+            },
+        )
+        .with_tools(&mvp_bridge)
+        .with_capabilities(caps)
+        .compile();
+        assert_eq!(bundle.initial_agents_text, None);
         cases.push(MatrixCase {
             name: "08_builder_primary_acp_caps_only_default_bridge_intersection",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: git_empty.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 09: builder primary Interactive, explicit deferred bridge + caps
+    // 09: compiler primary Interactive, explicit deferred bridge + caps
     {
-        let bridge = Arc::new(
-            ToolBridge::mvp().with_tools_config(
-                tools::ToolsConfig::default()
-                    .with_mode(tools::ToolsLoadMode::Catalog)
-                    .with_eager(["read_file"]),
-            ),
+        let profile = PromptProfile::default();
+        let bridge = ToolBridge::mvp().with_tools_config(
+            tools::ToolsConfig::default()
+                .with_mode(tools::ToolsLoadMode::Catalog)
+                .with_eager(["read_file"]),
         );
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
@@ -1527,29 +1562,34 @@ fn prompt_v1_render_matrix() {
             available_models: Vec::new(),
             ..Default::default()
         };
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(git_empty.clone(), AgentDefinition::builtin())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::clone(&bridge))
-                .with_capabilities(caps.clone())
-                .build()
-        });
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &git_empty,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: true,
+            },
+        )
+        .with_tools(&bridge)
+        .with_capabilities(caps)
+        .compile();
         cases.push(MatrixCase {
             name: "09_builder_primary_deferred_tools_hidden_and_bridge",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: git_empty.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 10: builder remote primary ACP, explicit git root override, agents_md = false
+    // 10: compiler remote primary ACP, explicit git root override, agents_md = false
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Acp;
-        def.agents_md = false;
-        let bridge = Arc::new(ToolBridge::mvp());
+        let profile = PromptProfile::default()
+            .with_interaction_mode(InteractionMode::Acp)
+            .with_agents_md(false);
+        let bridge = ToolBridge::mvp();
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
             role_name: "default".to_string(),
@@ -1564,42 +1604,55 @@ fn prompt_v1_render_matrix() {
             ..Default::default()
         };
         let remote_cwd = PathBuf::from("/remote/workspace/app");
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(remote_cwd.clone(), def.clone())
-                .with_remote_workspace()
-                .with_workspace_git_root(Some(PathBuf::from("/remote/workspace")))
-                .tools(Arc::clone(&bridge))
-                .with_capabilities(caps.clone())
-                .build()
-        });
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &remote_cwd,
+                date: fixed_date,
+                shell: &unknown_shell,
+                remote_workspace: true,
+                is_git_repo: true,
+            },
+        )
+        .with_tools(&bridge)
+        .with_capabilities(caps)
+        .compile();
+        assert_eq!(bundle.initial_agents_text, None);
         cases.push(MatrixCase {
             name: "10_builder_remote_primary_acp_git_override_no_agents",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: "/remote/workspace/app".to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 11: builder remote primary Interactive, non-Git, empty AGENTS.md
+    // 11: compiler remote primary Interactive, non-Git, empty AGENTS.md
     {
+        let profile = PromptProfile::default();
         let remote_cwd = PathBuf::from("/remote/non_git");
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(remote_cwd.clone(), AgentDefinition::builtin())
-                .with_remote_workspace()
-                .with_workspace_git_root(None)
-                .build()
-        });
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &remote_cwd,
+                date: fixed_date,
+                shell: &unknown_shell,
+                remote_workspace: true,
+                is_git_repo: false,
+            },
+        )
+        .compile();
+        assert_eq!(bundle.initial_agents_text.as_deref(), Some(""));
         cases.push(MatrixCase {
             name: "11_builder_remote_primary_interactive_non_git_empty_agents",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: "/remote/non_git".to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    let subagent_bridge = Arc::new(ToolBridge::mvp().with_can_background_bash(false));
+    let subagent_bridge = ToolBridge::mvp().with_can_background_bash(false);
     let base_subagent_caps = agent::AgentCapabilities {
         self_path: "/root/worker".to_string(),
         role_name: "custom_sub".to_string(),
@@ -1618,35 +1671,41 @@ fn prompt_v1_render_matrix() {
         ..Default::default()
     };
 
-    // 12: subagent Extend, Interactive, role_instructions, empty AGENTS.md
+    // 12: subagent Builtin, Interactive, role_instructions, empty AGENTS.md
     {
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(non_git.clone(), AgentDefinition::builtin())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::clone(&subagent_bridge))
-                .with_capabilities(base_subagent_caps.clone())
-                .build()
-        });
+        let profile = PromptProfile::default();
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &non_git,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: false,
+            },
+        )
+        .with_tools(&subagent_bridge)
+        .with_capabilities(base_subagent_caps.clone())
+        .compile();
         cases.push(MatrixCase {
             name: "12_builder_subagent_extend_interactive_with_role_instructions",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: non_git.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 13: subagent Extend ignores custom_system_prompt
+    // 13: subagent Extend ignores custom_system_prompt (Builtin base)
     {
         let mut def = AgentDefinition::builtin();
-        def.prompt_mode = agent::PromptMode::Extend;
+        def.prompt_mode = PromptMode::Extend;
         def.custom_system_prompt = Some("Ignored custom prompt in extend mode.".to_string());
         let (built, local_date) = build_with_stable_date(|| {
             AgentBuilder::new(non_git.clone(), def.clone())
                 .with_session_home(Some(empty_home.clone()))
                 .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::clone(&subagent_bridge))
+                .tools(Arc::new(ToolBridge::mvp().with_can_background_bash(false)))
                 .with_capabilities(base_subagent_caps.clone())
                 .build()
         });
@@ -1659,11 +1718,12 @@ fn prompt_v1_render_matrix() {
         });
     }
 
-    // 14: subagent Extend, Headless, delegating with output schema, agents_md = false
+    // 14: subagent Builtin, Headless, delegating with output schema, agents_md = false
     {
-        let mut def = AgentDefinition::builtin();
-        def.interaction_mode = agent::InteractionMode::Headless;
-        def.agents_md = false;
+        let profile = PromptProfile::default()
+            .with_interaction_mode(InteractionMode::Headless)
+            .with_agents_md(false);
+        let mvp_bridge = ToolBridge::mvp();
         let caps = agent::AgentCapabilities {
             self_path: "/root/lead".to_string(),
             role_name: "lead".to_string(),
@@ -1683,61 +1743,119 @@ fn prompt_v1_render_matrix() {
             available_roles: primary_roles,
             available_models: models,
         };
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(non_git.clone(), def.clone())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .with_capabilities(caps.clone())
-                .build()
-        });
+        let bundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &non_git,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: false,
+            },
+        )
+        .with_tools(&mvp_bridge)
+        .with_capabilities(caps)
+        .compile();
         cases.push(MatrixCase {
             name: "14_builder_subagent_extend_headless_delegating",
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: non_git.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
 
-    // 15..19: subagent Full body variants with non-empty role_instructions
-    for (name, custom_prompt) in [
-        ("15_builder_subagent_full_missing_custom_prompt", None),
-        (
-            "16_builder_subagent_full_empty_custom_prompt",
-            Some(String::new()),
-        ),
+    // 15..19: subagent Custom body variants with non-empty role_instructions
+    let mut custom_variant_outputs: std::collections::BTreeMap<&'static str, String> =
+        std::collections::BTreeMap::new();
+    for (name, custom_body) in [
+        ("15_builder_subagent_full_missing_custom_prompt", ""),
+        ("16_builder_subagent_full_empty_custom_prompt", ""),
         (
             "17_builder_subagent_full_whitespace_custom_prompt",
-            Some("   \n\t  ".to_string()),
+            "   \n\t  ",
         ),
         (
             "18_builder_subagent_full_matching_role_instructions",
-            Some("  Follow strict audit checklist.\n".to_string()),
+            "  Follow strict audit checklist.\n",
         ),
         (
             "19_builder_subagent_full_different_role_instructions",
-            Some("  Custom full subagent prompt.\n".to_string()),
+            "  Custom full subagent prompt.\n",
         ),
     ] {
-        let mut def = AgentDefinition::builtin();
-        def.prompt_mode = agent::PromptMode::Full;
-        def.custom_system_prompt = custom_prompt;
-        let (built, local_date) = build_with_stable_date(|| {
-            AgentBuilder::new(non_git.clone(), def.clone())
-                .with_session_home(Some(empty_home.clone()))
-                .with_user_dir(Some(empty_user_dir.clone()))
-                .tools(Arc::clone(&subagent_bridge))
-                .with_capabilities(base_subagent_caps.clone())
-                .build()
-        });
+        let profile =
+            PromptProfile::default().with_base(SystemPromptBase::Custom(custom_body.to_string()));
+        let bundle: PromptBundle = PromptCompiler::new(
+            &profile,
+            PromptEnvironment {
+                cwd: &non_git,
+                date: fixed_date,
+                shell: resolved_shell,
+                remote_workspace: false,
+                is_git_repo: false,
+            },
+        )
+        .with_tools(&subagent_bridge)
+        .with_capabilities(base_subagent_caps.clone())
+        .compile();
+        custom_variant_outputs.insert(name, bundle.system_prompt.clone());
         cases.push(MatrixCase {
             name,
-            system: built.system_prompt,
-            env: built.environment_context,
+            system: bundle.system_prompt,
+            env: bundle.environment_context,
             cwd_display: non_git.display().to_string(),
-            local_date,
+            local_date: "2026-08-18".to_string(),
         });
     }
+
+    // Explicit section order comparisons so any section shift is caught immediately.
+    let empty_custom = &custom_variant_outputs["16_builder_subagent_full_empty_custom_prompt"];
+    assert_eq!(
+        empty_custom,
+        &custom_variant_outputs["17_builder_subagent_full_whitespace_custom_prompt"]
+    );
+    assert!(
+        empty_custom.starts_with("## Host Security Invariants\n"),
+        "Custom(\"\") must start directly with Host Security Invariants:\n{empty_custom}"
+    );
+    let pos_sec_empty = empty_custom.find("## Host Security Invariants").unwrap();
+    let pos_agents_empty = empty_custom.find("# AGENTS.md").unwrap();
+    let pos_caps_empty = empty_custom.find("# Agent Capabilities").unwrap();
+    let pos_role_empty = empty_custom.find("## Role Instructions").unwrap();
+    assert!(pos_sec_empty < pos_agents_empty);
+    assert!(pos_agents_empty < pos_caps_empty);
+    assert!(pos_caps_empty < pos_role_empty);
+
+    let matching_custom =
+        &custom_variant_outputs["18_builder_subagent_full_matching_role_instructions"];
+    assert!(
+        matching_custom
+            .starts_with("Follow strict audit checklist.\n\n## Host Security Invariants"),
+        "matching custom body must precede Host Security Invariants:\n{matching_custom}"
+    );
+    assert!(
+        !matching_custom.contains("## Role Instructions"),
+        "matching custom body must omit duplicate Role Instructions:\n{matching_custom}"
+    );
+    let pos_sec_match = matching_custom.find("## Host Security Invariants").unwrap();
+    let pos_agents_match = matching_custom.find("# AGENTS.md").unwrap();
+    let pos_caps_match = matching_custom.find("# Agent Capabilities").unwrap();
+    assert!(pos_sec_match < pos_agents_match && pos_agents_match < pos_caps_match);
+
+    let diff_custom =
+        &custom_variant_outputs["19_builder_subagent_full_different_role_instructions"];
+    assert!(
+        diff_custom.starts_with("Custom full subagent prompt.\n\n## Host Security Invariants"),
+        "non-matching custom body must precede Host Security Invariants:\n{diff_custom}"
+    );
+    let pos_sec_diff = diff_custom.find("## Host Security Invariants").unwrap();
+    let pos_agents_diff = diff_custom.find("# AGENTS.md").unwrap();
+    let pos_caps_diff = diff_custom.find("# Agent Capabilities").unwrap();
+    let pos_role_diff = diff_custom.find("## Role Instructions").unwrap();
+    assert!(pos_sec_diff < pos_agents_diff);
+    assert!(pos_agents_diff < pos_caps_diff);
+    assert!(pos_caps_diff < pos_role_diff);
 
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -1776,4 +1894,115 @@ fn prompt_v1_render_matrix() {
             expected_env
         );
     }
+}
+
+#[test]
+fn prompt_compiler_capabilities_only_and_bridge_read_only() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
+    let shell = tools::BackendShell::Unknown;
+    let profile = PromptProfile::default();
+
+    // Capabilities only (without .with_tools): must NOT intersect with ToolBridge::mvp().
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "spawn_agent".to_string(),
+            "send_agent_message".to_string(),
+        ]),
+        deferred_tools: BTreeSet::new(),
+        can_background_bash: false,
+        max_resident_subagents: 2,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+        ..Default::default()
+    };
+    let caps_only = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: true,
+            is_git_repo: false,
+        },
+    )
+    .with_capabilities(caps.clone())
+    .compile();
+    assert!(
+        caps_only
+            .system_prompt
+            .contains("- Can delegate subagents: yes"),
+        "capabilities-only compiler path must preserve spawn_agent:\n{}",
+        caps_only.system_prompt
+    );
+    assert!(
+        caps_only
+            .system_prompt
+            .contains("# Multi-Agent Coordination"),
+        "{}",
+        caps_only.system_prompt
+    );
+    assert_eq!(caps_only.initial_agents_text.as_deref(), Some(""));
+
+    // Explicit ToolBridge passed to PromptCompiler must remain unseeded / read-only.
+    let unseeded_bridge = ToolBridge::mvp();
+    assert!(unseeded_bridge.initial_agents_md_paths().is_none());
+    let with_bridge = PromptCompiler::new(
+        &profile,
+        PromptEnvironment {
+            cwd: tmp.path(),
+            date,
+            shell: &shell,
+            remote_workspace: false,
+            is_git_repo: false,
+        },
+    )
+    .with_tools(&unseeded_bridge)
+    .with_capabilities(caps)
+    .compile();
+    assert!(
+        with_bridge
+            .system_prompt
+            .contains("- Can delegate subagents: no"),
+        "compiler with MVP bridge must intersect out spawn_agent:\n{}",
+        with_bridge.system_prompt
+    );
+    assert!(
+        unseeded_bridge.initial_agents_md_paths().is_none(),
+        "PromptCompiler must not mutate or seed ToolBridge"
+    );
+}
+
+#[test]
+fn agent_role_prompt_base_derives_custom_only_for_none_and_full() {
+    use tools::ForkTurns;
+
+    let mut role = agent::AgentRole {
+        name: "custom".to_string(),
+        description: "desc".to_string(),
+        instructions: "Role body.".to_string(),
+        prompt_mode: Some(PromptMode::Full),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        role.prompt_base(ForkTurns::None),
+        SystemPromptBase::Custom("Role body.".to_string())
+    );
+    assert_eq!(role.prompt_base(ForkTurns::All), SystemPromptBase::Builtin);
+
+    role.prompt_mode = Some(PromptMode::Extend);
+    assert_eq!(role.prompt_base(ForkTurns::None), SystemPromptBase::Builtin);
+    assert_eq!(role.prompt_base(ForkTurns::All), SystemPromptBase::Builtin);
+
+    role.prompt_mode = None;
+    assert_eq!(role.prompt_base(ForkTurns::None), SystemPromptBase::Builtin);
+    assert_eq!(role.prompt_base(ForkTurns::All), SystemPromptBase::Builtin);
 }

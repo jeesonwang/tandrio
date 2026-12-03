@@ -5,8 +5,8 @@ use chrono::NaiveDate;
 use tempfile::tempdir;
 
 use agent::{
-    render_skill_catalog, render_system_prompt, AgentBuilder, AgentDefinition, SKILL_CATALOG_BEGIN,
-    SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
+    render_skill_catalog, render_system_prompt, AgentBuilder, AgentDefinition, PromptProfile,
+    SKILL_CATALOG_BEGIN, SKILL_CATALOG_DISABLED, SKILL_CATALOG_END,
 };
 use skills::{discover, DiscoveryRoots, SkillError, SkillsConfig, MAX_SKILL_DESCRIPTION_CHARS};
 
@@ -44,7 +44,7 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
         "SECRET_BODY do the review",
     );
     let now = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
-    let rendered = render_system_prompt(tmp.path(), &AgentDefinition::builtin(), now);
+    let rendered = render_system_prompt(tmp.path(), &PromptProfile::default(), now);
     assert!(
         !rendered.contains(&format!("{SKILL_CATALOG_BEGIN}\n")),
         "initial renderer must not bake the catalog: {rendered}"
