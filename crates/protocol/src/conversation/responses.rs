@@ -15,6 +15,8 @@ pub fn encode_responses_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
+    let mut body = json!({"model": req.model, "stream": true});
+    let mark_breakpoints = super::apply_openai_prompt_cache(req, ApiBackend::Responses, &mut body)?;
     let normalized = super::normalize_notices(&req.items)?;
     let items = normalized.as_ref();
     let mut instructions = String::new();
@@ -169,12 +171,11 @@ pub fn encode_responses_with_options(
         }
     }
 
-    let mut body = json!({
-        "model": req.model,
-        "stream": true,
-        "instructions": instructions,
-        "input": input,
-    });
+    if mark_breakpoints {
+        apply_prompt_cache_breakpoints(&mut input);
+    }
+    body["instructions"] = Value::String(instructions);
+    body["input"] = Value::Array(input);
     if !req.tools.is_empty() {
         body["tools"] = json!(req
             .tools
@@ -195,15 +196,6 @@ pub fn encode_responses_with_options(
     if let Some(max_tokens) = max_completion_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
-    if req.provider_scope.backend.forwards_prompt_cache_key() {
-        if let Some(key) = req
-            .prompt_cache_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-        {
-            body["prompt_cache_key"] = json!(key);
-        }
-    }
     let reasoning_active =
         matches!(&req.reasoning, ReasoningRequest::Effort(effort) if !effort.eq_ignore_ascii_case("none"));
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
@@ -216,6 +208,30 @@ pub fn encode_responses_with_options(
     }
     super::charge_encoded_value(&body)?;
     Ok(body)
+}
+
+fn apply_prompt_cache_breakpoints(input: &mut [Value]) {
+    const CACHEABLE_TYPES: &[&str] = &["input_text", "input_image", "input_file"];
+    for index in 0..input.len() {
+        let (field, text_type) = match input[index]["type"].as_str() {
+            Some("message")
+                if matches!(input[index]["role"].as_str(), Some("user" | "developer")) =>
+            {
+                ("content", None)
+            }
+            Some("function_call_output")
+                if !input
+                    .get(index + 1)
+                    .is_some_and(|next| next["type"] == "function_call_output") =>
+            {
+                ("output", Some("input_text"))
+            }
+            _ => continue,
+        };
+        if let Some(content) = input[index].get_mut(field) {
+            super::mark_prompt_cache_breakpoint(content, text_type, CACHEABLE_TYPES);
+        }
+    }
 }
 
 fn responses_user_content(user: &UserItem) -> Result<Vec<Value>, ProviderStateError> {

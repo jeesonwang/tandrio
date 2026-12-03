@@ -174,7 +174,12 @@ pub fn encode_messages_with_options(
             body["temperature"] = json!(temperature.as_f32());
         }
     }
-    apply_cache_control(&mut body);
+    if req
+        .prompt_cache_options
+        .is_none_or(|options| options.enabled && options.apply_messages_cache_control)
+    {
+        apply_cache_control(&mut body);
+    }
     super::charge_encoded_value(&body)?;
     Ok(body)
 }

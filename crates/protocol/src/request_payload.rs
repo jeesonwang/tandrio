@@ -327,6 +327,44 @@ impl RequestBuilder {
         self.retire_bytes(retired);
         Ok(())
     }
+    /// Attach cache controls, admitting replacement strings before copying them.
+    pub fn set_prompt_cache(
+        &mut self,
+        key: Option<&str>,
+        session_id: Option<&str>,
+        options: crate::PromptCacheWireOptions,
+    ) -> Result<(), BudgetExceeded> {
+        let replace_key = self.prompt_cache_key.as_deref() != key;
+        let replace_session_id = self.prompt_cache_session_id.as_deref() != session_id;
+        if replace_key || replace_session_id {
+            let key_bytes = key.filter(|_| replace_key).map_or(0, str::len);
+            let session_bytes = session_id
+                .filter(|_| replace_session_id)
+                .map_or(0, str::len);
+            self.admit(0, key_bytes.saturating_add(session_bytes))?;
+            let request = &mut self.allocation.request;
+            let mut retired = 0usize;
+            if replace_key {
+                retired = request
+                    .prompt_cache_key
+                    .as_ref()
+                    .map_or(0, String::capacity);
+                request.prompt_cache_key = key.map(str::to_owned);
+            }
+            if replace_session_id {
+                retired = retired.saturating_add(
+                    request
+                        .prompt_cache_session_id
+                        .as_ref()
+                        .map_or(0, String::capacity),
+                );
+                request.prompt_cache_session_id = session_id.map(str::to_owned);
+            }
+            self.retire_bytes(retired);
+        }
+        self.allocation.request.prompt_cache_options = Some(options);
+        Ok(())
+    }
     pub fn set_reasoning_effort(
         &mut self,
         effort: &str,
@@ -488,6 +526,11 @@ fn request_bytes(r: &ConversationRequest, copy: bool) -> usize {
         .saturating_add(text(&r.model, copy))
         .saturating_add(scope_bytes(&r.provider_scope, copy))
         .saturating_add(r.prompt_cache_key.as_ref().map_or(0, |s| text(s, copy)))
+        .saturating_add(
+            r.prompt_cache_session_id
+                .as_ref()
+                .map_or(0, |s| text(s, copy)),
+        )
         .saturating_add(r.image_root.as_ref().map_or(0, |p| {
             if copy {
                 p.as_os_str().len()
@@ -555,6 +598,65 @@ mod tests {
             "equal-capacity route replacement must not accumulate retired request strings"
         );
         drop(builder);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod prompt_cache_budget_tests {
+    use super::*;
+    use crate::{ApiBackend, PromptCacheWireOptions};
+
+    #[test]
+    fn pc_wire_budget() {
+        let req = ConversationRequest::new(
+            ProviderScope::new(ApiBackend::Responses, "aa", "m"),
+            vec![],
+            vec![],
+        );
+        let base = request_bytes(&req, false);
+        let key = "old-key";
+        let session = "old-session";
+        let available = base + key.len() + session.len() + 8;
+        let budget = ContentBudget::new(4, available);
+        let mut builder = RequestBuilder::adopt(req, Some(&budget)).unwrap();
+        let options = PromptCacheWireOptions {
+            enabled: true,
+            send_prompt_cache_key: true,
+            apply_messages_cache_control: false,
+            openai_breakpoints: None,
+        };
+        builder
+            .set_prompt_cache(Some(key), Some(session), options)
+            .unwrap();
+        let before = budget.snapshot();
+        assert_eq!(before.bytes, base + key.len() + session.len());
+
+        let mut disabled = options;
+        disabled.enabled = false;
+        assert!(builder
+            .set_prompt_cache(
+                Some("replacement-key"),
+                Some("replacement-session"),
+                disabled
+            )
+            .is_err());
+        assert_eq!(builder.prompt_cache_key.as_deref(), Some(key));
+        assert_eq!(builder.prompt_cache_session_id.as_deref(), Some(session));
+        assert_eq!(builder.prompt_cache_options, Some(options));
+        assert_eq!(budget.snapshot(), before);
+
+        builder
+            .set_prompt_cache(Some("new"), Some("id"), disabled)
+            .unwrap();
+        assert_eq!(budget.snapshot().bytes, base + 3 + 2);
+        let request = builder.freeze();
+        assert_eq!(request.prompt_cache_key.as_deref(), Some("new"));
+        assert_eq!(request.prompt_cache_session_id.as_deref(), Some("id"));
+        assert_eq!(request.prompt_cache_options, Some(disabled));
+        assert_eq!(request_bytes(&request, true), base + 3 + 2);
+        assert_eq!(request_bytes(&request, false), base + 3 + 2);
+        drop(request);
         assert_eq!(budget.snapshot().bytes, 0);
     }
 }

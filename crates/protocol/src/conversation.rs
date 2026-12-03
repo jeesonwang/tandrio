@@ -2,10 +2,14 @@ use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::client_content::ClientMessageMeta;
 use crate::image::ImageRef;
-use crate::ApiBackend;
+use crate::{
+    normalize_prompt_cache_key, resolve_openai_options, ApiBackend, PromptCacheBreakpoint,
+    PromptCacheMode, PromptCacheWireOptions,
+};
 
 pub mod chat_completions;
 pub mod messages;
@@ -568,9 +572,15 @@ pub struct ConversationRequest {
     pub tools: Vec<ToolSpec>,
     pub model: String,
     pub provider_scope: ProviderScope,
-    /// Sticky routing key for prompt-cache reuse. Only the Responses mapping sends it.
+    /// Sticky routing key for prompt-cache reuse on supported endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Per-request identity for a configured session header.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub prompt_cache_session_id: Option<String>,
+    /// Provider body controls set by the calling application.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub prompt_cache_options: Option<PromptCacheWireOptions>,
     /// Live turns keep Auto (omitted on the wire). Compact sets None with tools attached.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub tool_choice: ToolChoice,
@@ -609,6 +619,8 @@ impl ConversationRequest {
             model: provider_scope.model.clone(),
             provider_scope,
             prompt_cache_key: None,
+            prompt_cache_session_id: None,
+            prompt_cache_options: None,
             tool_choice: ToolChoice::Auto,
             image_root: None,
             reasoning: ReasoningRequest::Omit,
@@ -636,6 +648,79 @@ impl ConversationRequest {
     pub fn with_temperature(mut self, temperature: Temperature) -> Self {
         self.temperature = Some(temperature);
         self
+    }
+}
+
+// A concrete OpenAI option set already implies breakpoint support. Revalidate
+// its mode and TTL against the encoder the caller actually selected.
+fn apply_openai_prompt_cache(
+    req: &ConversationRequest,
+    backend: ApiBackend,
+    body: &mut Value,
+) -> Result<bool, ProviderStateError> {
+    let (send_key, openai) = match req.prompt_cache_options {
+        Some(wire) => {
+            let openai = match wire.openai_breakpoints {
+                Some(options) => resolve_openai_options(
+                    backend,
+                    true,
+                    Some(options.mode),
+                    Some(options.ttl),
+                    Some(options.breakpoint),
+                )?,
+                None => None,
+            };
+            if !wire.enabled {
+                return Ok(false);
+            }
+            (wire.send_prompt_cache_key, openai)
+        }
+        None => (
+            backend.forwards_prompt_cache_key()
+                && req.provider_scope.backend.forwards_prompt_cache_key(),
+            None,
+        ),
+    };
+    if send_key {
+        if let Some(key) = req
+            .prompt_cache_key
+            .as_deref()
+            .and_then(normalize_prompt_cache_key)
+        {
+            body["prompt_cache_key"] = Value::String(key);
+        }
+    }
+    let Some(openai) = openai else {
+        return Ok(false);
+    };
+    body["prompt_cache_options"] = json!({"mode": openai.mode, "ttl": openai.ttl});
+    Ok(
+        openai.mode == PromptCacheMode::Explicit
+            && openai.breakpoint == PromptCacheBreakpoint::Auto,
+    )
+}
+
+// Retain every eligible boundary in replayed history so earlier cache entries
+// stay discoverable. The provider applies its own per-request write limit.
+fn mark_prompt_cache_breakpoint(
+    content: &mut Value,
+    text_type: Option<&str>,
+    cacheable_types: &[&str],
+) {
+    if let Some(text_type) = text_type.filter(|_| content.is_string()) {
+        let mut block = json!({"type": text_type});
+        block["text"] = content.take();
+        *content = Value::Array(vec![block]);
+    }
+    let last = content.as_array_mut().and_then(|parts| {
+        parts.iter_mut().rev().find(|part| {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| cacheable_types.contains(&kind))
+        })
+    });
+    if let Some(block) = last {
+        block["prompt_cache_breakpoint"] = json!({"mode": PromptCacheMode::Explicit});
     }
 }
 
