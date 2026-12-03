@@ -315,6 +315,28 @@ pub(crate) fn is_provider_output_item(item: &ConversationItem) -> bool {
     )
 }
 
+/// The two committed, model-independent prompt cache lineages of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_prompt_cache_key: Option<String>,
+}
+
+impl CacheLineage {
+    /// Inherit the source's ordinary lineage and copy its committed shared lineage.
+    pub fn for_history_fork(&self, source_id: Option<&str>) -> Self {
+        Self {
+            inherited_prompt_cache_key: self
+                .inherited_prompt_cache_key
+                .clone()
+                .or_else(|| source_id.map(str::to_owned)),
+            task_prompt_cache_key: self.task_prompt_cache_key.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub schema_version: u32,
@@ -330,6 +352,8 @@ pub struct SessionMeta {
     pub notice_seq_high_water: u64,
     #[serde(default)]
     pub notice_receipts: BTreeMap<String, u64>,
+    #[serde(flatten)]
+    pub cache_lineage: CacheLineage,
 }
 
 impl SessionMeta {
@@ -342,7 +366,13 @@ impl SessionMeta {
             history_epoch: 0,
             notice_seq_high_water: 0,
             notice_receipts: BTreeMap::new(),
+            cache_lineage: CacheLineage::default(),
         }
+    }
+
+    pub(crate) fn with_cache_lineage(mut self, cache_lineage: CacheLineage) -> Self {
+        self.cache_lineage = cache_lineage;
+        self
     }
 
     pub fn with_notice_state(
@@ -469,9 +499,9 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         file.write_all(&bytes)?;
         file.flush()?;
     }
-    std::fs::rename(&tmp, path)?;
-    persist::tighten_file_mode(path)?;
-    Ok(())
+    // The temporary inode already has the private mode. Once rename
+    // publishes it, report success so callers can commit their in-memory state.
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

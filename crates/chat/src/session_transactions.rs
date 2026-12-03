@@ -2908,10 +2908,22 @@ async fn prepare_history_copy(
         .await?;
     }
 
-    if let Some(mut meta) = crate::usage::read_meta(&crate::usage::meta_path_for(source))? {
-        meta.notice_receipts.clear();
-        crate::usage::write_meta_file(&crate::usage::meta_path_for(staged), &meta)?;
+    let mut meta =
+        crate::usage::read_meta(&crate::usage::meta_path_for(source))?.unwrap_or_else(|| {
+            crate::usage::SessionMeta::new(
+                crate::rewind::next_index_from_items(output_items).max(1),
+                output_items.len() as u64,
+                crate::usage::TokenLedger::reseeded_for_items(output_items),
+            )
+        });
+    meta.notice_receipts.clear();
+    if meta.schema_version == crate::persist::META_SCHEMA_VERSION {
+        let source_stem = source.file_stem().and_then(|stem| stem.to_str());
+        meta.cache_lineage = meta.cache_lineage.for_history_fork(source_stem);
+    } else {
+        meta.cache_lineage = Default::default();
     }
+    crate::usage::write_meta_file(&crate::usage::meta_path_for(staged), &meta)?;
     Ok(mappings)
 }
 
@@ -3244,6 +3256,88 @@ mod task21_bounded_read_tests {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(SessionTransactions::read_owned_file_reserved(&link, None).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_history_fork() {
+        for (source_meta, expected_ordinary, expected_shared) in [
+            (None, "src", None),
+            (Some((None, Some("family"))), "src", Some("family")),
+            (
+                Some((Some("original"), Some("family"))),
+                "original",
+                Some("family"),
+            ),
+            (Some((Some("original"), None)), "original", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("src.jsonl");
+            let target = dir.path().join("dst.jsonl");
+            let staged = dir.path().join("staged.jsonl");
+            let chat = crate::ChatStateHandle::spawn(source.clone(), "sys".into())
+                .await
+                .unwrap();
+            chat.push_item(ConversationItem::user("hi")).await.unwrap();
+            chat.shutdown_history().await.unwrap();
+            if let Some((ordinary, shared)) = source_meta {
+                std::fs::write(
+                    crate::usage::meta_path_for(&source),
+                    serde_json::to_vec(&serde_json::json!({
+                        "schema_version": crate::persist::META_SCHEMA_VERSION,
+                        "next_prompt_index": 2,
+                        "jsonl_item_count": 2,
+                        "notice_receipts": {"source-receipt": 1},
+                        "inherited_prompt_cache_key": ordinary,
+                        "task_prompt_cache_key": shared
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+
+            let mut items = crate::persist::read_jsonl_transcript(&source)
+                .unwrap()
+                .items;
+            let plan =
+                ForkCopyPlan::new(&source, &target, &protocol::ForkTree::default(), None).unwrap();
+            let workspace =
+                protocol::WorkspaceIdentity::new("test".into(), dir.path().into(), vec![]).unwrap();
+            prepare_history_copy(
+                HistoryCopyPaths {
+                    source: &source,
+                    staged: &staged,
+                    path: &target,
+                },
+                ForkIds {
+                    source_id: "src",
+                    target_id: "dst",
+                },
+                &workspace,
+                &mut items,
+                &[],
+                &plan,
+            )
+            .await
+            .unwrap();
+
+            let sidecar: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(crate::usage::meta_path_for(&staged)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sidecar["inherited_prompt_cache_key"], expected_ordinary);
+            assert_eq!(
+                sidecar
+                    .get("task_prompt_cache_key")
+                    .and_then(serde_json::Value::as_str),
+                expected_shared
+            );
+            assert_eq!(sidecar["notice_receipts"], serde_json::json!({}));
+            assert_eq!(sidecar["jsonl_item_count"], 2);
+            if source_meta.is_none() {
+                assert_eq!(sidecar["usage"]["usage_anchor_item_count"], 2);
+            }
+            assert!(!crate::usage::meta_path_for(&target).exists());
         }
     }
 

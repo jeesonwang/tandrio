@@ -23,8 +23,8 @@ use crate::usage::{
     read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
 use crate::{
-    retained_compaction_summary, ChatError, ChatResult, CommittedCompaction, CompactCommitBudget,
-    CompactSnapshot, RequestAnchor,
+    retained_compaction_summary, CacheLineage, ChatError, ChatResult, CommittedCompaction,
+    CompactCommitBudget, CompactSnapshot, RequestAnchor,
 };
 
 struct ReapHistoryWriter {
@@ -224,6 +224,37 @@ impl Drop for WriterSupervisor {
     }
 }
 
+/// A process-local shared cache candidate for a single logical session.
+#[derive(Clone)]
+pub struct PendingTaskCacheKey(Arc<Mutex<Option<String>>>);
+
+impl PendingTaskCacheKey {
+    /// Retain a candidate until the session writer commits it to metadata.
+    pub fn new(raw: String) -> Self {
+        Self(Arc::new(Mutex::new(Some(raw))))
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn consume(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+#[derive(Default)]
+struct MetaWriteState {
+    dirty: bool,
+    cache_lineage: CacheLineage,
+}
+
 pub(crate) struct WriterInitialState {
     pub(crate) items: HistoryItems,
     pub(crate) rewind_history: HistoryItems,
@@ -231,6 +262,7 @@ pub(crate) struct WriterInitialState {
     pub(crate) next_prompt_index: u64,
     pub(crate) history_epoch: u64,
     pub(crate) notices: NoticeBook,
+    pub(crate) cache_lineage: CacheLineage,
 }
 
 /// Move a file-backed writer onto its own thread. The lease is acquired by the
@@ -671,13 +703,18 @@ pub(crate) async fn run(
         mut next_prompt_index,
         mut history_epoch,
         mut notices,
+        cache_lineage,
     } = state;
     let mut deleting = false;
     let mut failed: Option<String> = None;
     let mut pending_native: Option<
         Arc<tokio::sync::Mutex<crate::native_append::NativeAppendState>>,
     > = None;
-    let mut meta_dirty = false;
+    let mut meta_state = MetaWriteState {
+        cache_lineage,
+        ..Default::default()
+    };
+    let mut pending_task_cache_key = None;
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = RequestExtension::default();
     let mut compact_revision = 0u64;
@@ -1035,7 +1072,7 @@ pub(crate) async fn run(
                         &mut next_prompt_index,
                         history_epoch,
                         &notices,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         item,
                         prepared,
                         meta,
@@ -1216,7 +1253,7 @@ pub(crate) async fn run(
                         &items,
                         &ledger,
                         next_prompt_index,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         history_epoch,
                         &notices,
                     )?;
@@ -1368,7 +1405,7 @@ pub(crate) async fn run(
                                 &mut items,
                                 &ledger,
                                 &mut failed,
-                                &mut meta_dirty,
+                                &mut meta_state,
                                 &rewind_pause,
                                 &mut history_epoch,
                                 &notices,
@@ -1394,7 +1431,7 @@ pub(crate) async fn run(
                     &mut items,
                     &ledger,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
                     &notices,
@@ -1422,7 +1459,7 @@ pub(crate) async fn run(
                         &mut items,
                         &mut ledger,
                         &mut failed,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         &rewind_pause,
                         history_epoch,
                         &notices,
@@ -1450,7 +1487,7 @@ pub(crate) async fn run(
                         &mut items,
                         &previous_ledger,
                         &mut failed,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         &rewind_pause,
                         &mut history_epoch,
                         &notices,
@@ -1480,7 +1517,7 @@ pub(crate) async fn run(
                     &mut ledger,
                     next_prompt_index,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     history_epoch,
                     &notices,
@@ -1488,6 +1525,101 @@ pub(crate) async fn run(
                     &extension_context,
                     &boundary,
                 ));
+            }
+            ChatCommand::CacheLineage { reply } => {
+                let _ = reply.send(snapshot(&failed, || meta_state.cache_lineage.clone()));
+            }
+            ChatCommand::InitCacheLineage {
+                inherited,
+                candidate,
+                reply,
+            } => {
+                let result = (|| {
+                    cache_lineage_mutation_allowed(
+                        &persistence,
+                        &failed,
+                        &rewind_pause,
+                        pending_native.is_some(),
+                    )?;
+                    if meta_state.cache_lineage != inherited {
+                        if meta_state.cache_lineage != CacheLineage::default() {
+                            return Err(ChatError::ConcurrentMutation);
+                        }
+                        meta_state.write(
+                            &persistence,
+                            items.len() as u64,
+                            &ledger,
+                            next_prompt_index,
+                            history_epoch,
+                            &notices,
+                            Some(inherited),
+                        )?;
+                    }
+                    pending_task_cache_key = candidate;
+                    Ok(())
+                })();
+                let _ = reply.send(result);
+            }
+            ChatCommand::AttachPendingTaskCacheKey { candidate, reply } => {
+                let result = cache_lineage_mutation_allowed(
+                    &persistence,
+                    &failed,
+                    &rewind_pause,
+                    pending_native.is_some(),
+                )
+                .map(|()| pending_task_cache_key = Some(candidate));
+                let _ = reply.send(result);
+            }
+            ChatCommand::ResolveCacheLineage {
+                shared,
+                promote,
+                reply,
+            } => {
+                let result = (|| {
+                    snapshot(&failed, || ())?;
+                    let saved = &meta_state.cache_lineage;
+                    if let Some(key) = saved.task_prompt_cache_key.as_ref().filter(|_| shared) {
+                        return Ok(Some(key.clone()));
+                    }
+                    // The shared slot is unlocked before starting disk I/O.
+                    let promotion = pending_task_cache_key
+                        .as_ref()
+                        .filter(|_| shared && promote)
+                        .and_then(|candidate| candidate.get().map(|key| (candidate, key)));
+                    if let Some((candidate, key)) = promotion {
+                        cache_lineage_mutation_allowed(
+                            &persistence,
+                            &failed,
+                            &rewind_pause,
+                            pending_native.is_some(),
+                        )?;
+                        if persistence.session_path().is_none() {
+                            return Err(ChatError::PersistenceFailed(
+                                "shared cache lineage needs a persistent session".into(),
+                            ));
+                        }
+                        let next = CacheLineage {
+                            inherited_prompt_cache_key: saved.inherited_prompt_cache_key.clone(),
+                            task_prompt_cache_key: Some(key.clone()),
+                        };
+                        meta_state.write(
+                            &persistence,
+                            items.len() as u64,
+                            &ledger,
+                            next_prompt_index,
+                            history_epoch,
+                            &notices,
+                            Some(next),
+                        )?;
+                        candidate.consume();
+                        return Ok(Some(key));
+                    }
+                    Ok(saved
+                        .inherited_prompt_cache_key
+                        .clone()
+                        .or_else(|| persistence.session_path().and_then(crate::session_file_id)))
+                })();
+                let _ = reply.send(result);
             }
             ChatCommand::UsageSnapshot { reply } => {
                 let _ = reply.send(snapshot(&failed, || ledger.clone()));
@@ -1499,7 +1631,7 @@ pub(crate) async fn run(
                     &mut ledger,
                     next_prompt_index,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     history_epoch,
                     &notices,
@@ -1513,7 +1645,7 @@ pub(crate) async fn run(
                     &mut ledger,
                     next_prompt_index,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     history_epoch,
                     &notices,
@@ -1526,7 +1658,7 @@ pub(crate) async fn run(
                     &ledger,
                     &mut next_prompt_index,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     history_epoch,
                     &notices,
@@ -1549,6 +1681,7 @@ pub(crate) async fn run(
                         &mut rewind_pause,
                         history_epoch,
                         &notices,
+                        &meta_state.cache_lineage,
                         next,
                         next_ledger,
                         txn_id,
@@ -1598,7 +1731,7 @@ pub(crate) async fn run(
                         &mut items,
                         &mut ledger,
                         &mut failed,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         &rewind_pause,
                         &mut notices,
                         next_prompt_index,
@@ -1615,7 +1748,7 @@ pub(crate) async fn run(
                         &mut items,
                         &mut ledger,
                         &mut failed,
-                        &mut meta_dirty,
+                        &mut meta_state,
                         &rewind_pause,
                         &mut notices,
                         next_prompt_index,
@@ -1650,7 +1783,7 @@ pub(crate) async fn run(
                     &mut items,
                     &mut ledger,
                     &mut failed,
-                    &mut meta_dirty,
+                    &mut meta_state,
                     &rewind_pause,
                     &mut history_epoch,
                     &notices,
@@ -1696,7 +1829,7 @@ pub(crate) async fn run(
                             &mut items,
                             &mut ledger,
                             &mut failed,
-                            &mut meta_dirty,
+                            &mut meta_state,
                             &rewind_pause,
                             next_prompt_index,
                             history_epoch,
@@ -1983,7 +2116,7 @@ async fn append_client_user(
     next_prompt_index: &mut u64,
     history_epoch: u64,
     notices: &NoticeBook,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     mut item: UserItem,
     mut prepared: PreparedContent,
     mut meta: ClientMessageMeta,
@@ -2028,7 +2161,7 @@ async fn append_client_user(
             ledger,
             next_prompt_index,
             failed,
-            meta_dirty,
+            meta_state,
             rewind_pause,
             history_epoch,
             notices,
@@ -2550,7 +2683,7 @@ async fn update_system_prompt_impl(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
@@ -2585,7 +2718,7 @@ async fn update_system_prompt_impl(
                         items,
                         ledger,
                         next_prompt_index,
-                        meta_dirty,
+                        meta_state,
                         history_epoch,
                         notices,
                     );
@@ -2625,7 +2758,7 @@ async fn replace(
     items: &mut HistoryItems,
     ledger: &TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
     notices: &NoticeBook,
@@ -2655,7 +2788,7 @@ async fn replace(
                 items,
                 ledger,
                 next_prompt_index,
-                meta_dirty,
+                meta_state,
                 *history_epoch,
                 notices,
             );
@@ -2851,7 +2984,7 @@ fn record_usage(
     ledger: &mut TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
@@ -2873,7 +3006,7 @@ fn record_usage(
         items,
         ledger,
         next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     );
@@ -2887,7 +3020,7 @@ fn reseed_after_compaction(
     ledger: &mut TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
@@ -2905,7 +3038,7 @@ fn reseed_after_compaction(
         items,
         ledger,
         next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     );
@@ -2919,7 +3052,7 @@ fn reseed_for_rewind(
     ledger: &mut TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
@@ -2932,7 +3065,7 @@ fn reseed_for_rewind(
         items,
         ledger,
         next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     );
@@ -2946,7 +3079,7 @@ fn reserve_prompt_index(
     ledger: &TokenLedger,
     next_prompt_index: &mut u64,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
@@ -2960,7 +3093,7 @@ fn reserve_prompt_index(
         items,
         ledger,
         *next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     ) {
@@ -3041,6 +3174,7 @@ async fn prepare_rewind(
     rewind_pause: &mut Option<RewindPause>,
     history_epoch: u64,
     notices: &NoticeBook,
+    cache_lineage: &CacheLineage,
     new_items: Vec<ConversationItem>,
     new_ledger: TokenLedger,
     txn_id: String,
@@ -3105,7 +3239,8 @@ async fn prepare_rewind(
         new_items.len() as u64,
         new_ledger.clone(),
     )
-    .with_notice_state(next_epoch, notices.high_water, notices.receipts.clone());
+    .with_notice_state(next_epoch, notices.high_water, notices.receipts.clone())
+    .with_cache_lineage(cache_lineage.clone());
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
         &persist::rewind_history_path(&path),
@@ -3399,34 +3534,75 @@ fn sidecar_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn cache_lineage_mutation_allowed(
+    persistence: &ChatPersistence,
+    failed: &Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    pending_native: bool,
+) -> ChatResult<()> {
+    snapshot(failed, || ())?;
+    rewind_blocked(rewind_pause)?;
+    if pending_native {
+        return Err(ChatError::ConcurrentMutation);
+    }
+    if let Some(path) = persistence.session_path() {
+        crate::session_transactions::check_session_admission(path)?;
+    }
+    Ok(())
+}
+
 fn persist_meta(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
     ledger: &TokenLedger,
     next_prompt_index: u64,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     history_epoch: u64,
     notices: &NoticeBook,
 ) -> std::io::Result<()> {
-    let Some(path) = persistence.session_path() else {
-        return Ok(());
-    };
-    let meta = SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone())
-        .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone());
-    match write_meta_atomic(&meta_path_for(path), &meta) {
-        Ok(()) => {
-            *meta_dirty = false;
-            Ok(())
+    meta_state.write(
+        persistence,
+        items.len() as u64,
+        ledger,
+        next_prompt_index,
+        history_epoch,
+        notices,
+        None,
+    )
+}
+
+impl MetaWriteState {
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        persistence: &ChatPersistence,
+        item_count: u64,
+        ledger: &TokenLedger,
+        next_prompt_index: u64,
+        history_epoch: u64,
+        notices: &NoticeBook,
+        new_lineage: Option<CacheLineage>,
+    ) -> std::io::Result<()> {
+        if let Some(path) = persistence.session_path() {
+            let lineage = new_lineage.as_ref().unwrap_or(&self.cache_lineage);
+            let meta = SessionMeta::new(next_prompt_index, item_count, ledger.clone())
+                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_cache_lineage(lineage.clone());
+            if let Err(error) = write_meta_atomic(&meta_path_for(path), &meta) {
+                tracing::error!(
+                    error = %error,
+                    already_dirty = self.dirty,
+                    "failed to persist session meta sidecar"
+                );
+                self.dirty = true;
+                return Err(error);
+            }
+            self.dirty = false;
         }
-        Err(error) => {
-            tracing::error!(
-                error = %error,
-                already_dirty = *meta_dirty,
-                "failed to persist session meta sidecar"
-            );
-            *meta_dirty = true;
-            Err(error)
+        if let Some(lineage) = new_lineage {
+            self.cache_lineage = lineage;
         }
+        Ok(())
     }
 }
 
@@ -3694,7 +3870,7 @@ async fn append_background_task_notice(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     notices: &mut NoticeBook,
     next_prompt_index: u64,
@@ -3723,7 +3899,7 @@ async fn append_background_task_notice(
         items,
         ledger,
         next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     )?;
@@ -3736,7 +3912,7 @@ async fn append_agent_message(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     notices: &mut NoticeBook,
     next_prompt_index: u64,
@@ -3795,7 +3971,7 @@ async fn append_agent_message(
         items,
         ledger,
         next_prompt_index,
-        meta_dirty,
+        meta_state,
         history_epoch,
         notices,
     )?;
@@ -3815,7 +3991,7 @@ async fn commit_sample(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     next_prompt_index: u64,
     history_epoch: u64,
@@ -3963,7 +4139,7 @@ async fn commit_sample(
             items,
             ledger,
             next_prompt_index,
-            meta_dirty,
+            meta_state,
             history_epoch,
             notices,
         ) {
@@ -4092,7 +4268,7 @@ async fn commit_compact(
     items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
-    meta_dirty: &mut bool,
+    meta_state: &mut MetaWriteState,
     rewind_pause: &Option<RewindPause>,
     history_epoch: &mut u64,
     notices: &NoticeBook,
@@ -4156,7 +4332,7 @@ async fn commit_compact(
                 items,
                 ledger,
                 next_prompt_index,
-                meta_dirty,
+                meta_state,
                 *history_epoch,
                 notices,
             );
@@ -5004,7 +5180,7 @@ mod idle_native_display_identity_tests {
             ..Default::default()
         };
         let mut failed = None;
-        let mut meta_dirty = false;
+        let mut meta_state = super::MetaWriteState::default();
         let rewind_pause = None;
         let notices = super::NoticeBook::default();
         let mut boundary = crate::model_context::ModelContextBoundary::default();
@@ -5013,7 +5189,7 @@ mod idle_native_display_identity_tests {
             &mut items,
             &mut ledger,
             &mut failed,
-            &mut meta_dirty,
+            &mut meta_state,
             &rewind_pause,
             0,
             &notices,

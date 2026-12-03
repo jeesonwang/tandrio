@@ -15,7 +15,10 @@ use crate::images::SessionImageStore;
 use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{self, NoticeBook, TokenLedger};
-use crate::{actor, ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
+use crate::{
+    actor, CacheLineage, ChatError, ChatResult, CompactCommitBudget, CompactSnapshot,
+    PendingTaskCacheKey, RequestAnchor,
+};
 
 pub struct RouteUsageAdmission {
     pub context: crate::HistorySnapshot,
@@ -317,6 +320,7 @@ impl ChatStateHandle {
                             1,
                             0,
                             NoticeBook::default(),
+                            CacheLineage::default(),
                             Some(lease),
                             budget,
                         )
@@ -399,6 +403,7 @@ impl ChatStateHandle {
                         next_prompt_index,
                         0,
                         notices,
+                        CacheLineage::default(),
                         Some(lease),
                         None,
                     )
@@ -514,7 +519,7 @@ impl ChatStateHandle {
                             &mut tool_batches,
                             &mut tool_result_bindings,
                         );
-                        let (ledger, meta_next, mut history_epoch, notices) =
+                        let (ledger, meta_next, mut history_epoch, notices, cache_lineage) =
                             load_validated_ledger(&path, &items);
                         if let Some(wm) = watermark.as_mut() {
                             history_epoch = history_epoch.max(wm.history_epoch);
@@ -584,6 +589,7 @@ impl ChatStateHandle {
                             meta_next,
                             history_epoch,
                             &notices,
+                            &cache_lineage,
                         )
                         .await?;
                         crate::catalog::backfill_manifest_on_open(&path, None, &items)?;
@@ -612,6 +618,7 @@ impl ChatStateHandle {
                             next_prompt_index,
                             history_epoch,
                             notices,
+                            cache_lineage,
                             Some(lease),
                             budget,
                         )
@@ -646,6 +653,7 @@ impl ChatStateHandle {
             1,
             0,
             NoticeBook::default(),
+            CacheLineage::default(),
             None,
             None,
         )
@@ -664,6 +672,7 @@ impl ChatStateHandle {
         next_prompt_index: u64,
         history_epoch: u64,
         notices: NoticeBook,
+        cache_lineage: CacheLineage,
         lease: Option<SessionWriteLease>,
         budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
@@ -709,6 +718,7 @@ impl ChatStateHandle {
             next_prompt_index,
             history_epoch,
             notices,
+            cache_lineage,
         };
         let supervisor = match lease {
             Some(lease) => Some(actor::spawn_supervised(lease, persistence, state, cmd_rx).await?),
@@ -1431,6 +1441,61 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Return the committed lineages for history forks.
+    pub async fn cache_lineage(&self) -> ChatResult<CacheLineage> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::CacheLineage { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Install a new session's inherited lineages and optional in-memory candidate.
+    pub async fn init_cache_lineage(
+        &self,
+        inherited: CacheLineage,
+        candidate: Option<PendingTaskCacheKey>,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::InitCacheLineage {
+                inherited,
+                candidate,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Reattach a candidate retained for this session across a warm runtime reload.
+    pub async fn attach_pending_task_cache_key(
+        &self,
+        candidate: PendingTaskCacheKey,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AttachPendingTaskCacheKey { candidate, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Resolve a raw lineage for this route, optionally committing a shared candidate.
+    pub async fn resolve_cache_lineage(
+        &self,
+        shared: bool,
+        promote: bool,
+    ) -> ChatResult<Option<String>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ResolveCacheLineage {
+                shared,
+                promote,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn usage_snapshot(&self) -> ChatResult<TokenLedger> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -1549,11 +1614,17 @@ impl ChatStateHandle {
 fn load_validated_ledger(
     path: &Path,
     items: &[ConversationItem],
-) -> (TokenLedger, u64, u64, NoticeBook) {
+) -> (TokenLedger, u64, u64, NoticeBook, CacheLineage) {
     let fallback = || {
         let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
         let (notices, _) = usage::reconcile_notice_book(&meta, items);
-        (TokenLedger::default(), 1, 0, notices)
+        (
+            TokenLedger::default(),
+            1,
+            0,
+            notices,
+            CacheLineage::default(),
+        )
     };
     let meta_path = usage::meta_path_for(path);
     match usage::read_meta(&meta_path) {
@@ -1584,7 +1655,7 @@ fn load_validated_ledger(
                     meta_items = meta.jsonl_item_count,
                     anchor = meta.usage.usage_anchor_item_count,
                     jsonl_items = item_count,
-                    "session meta item count or usage anchor is ahead of JSONL; keeping notice receipts"
+                    "session meta item count or usage anchor is ahead of JSONL; discarding the context baseline"
                 );
                 let (notices, _) = usage::reconcile_notice_book(&meta, items);
                 return (
@@ -1592,6 +1663,7 @@ fn load_validated_ledger(
                     meta.next_prompt_index.max(1),
                     meta.history_epoch,
                     notices,
+                    meta.cache_lineage,
                 );
             }
             let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
@@ -1611,6 +1683,7 @@ fn load_validated_ledger(
                 meta.next_prompt_index.max(1),
                 meta.history_epoch,
                 notices,
+                meta.cache_lineage,
             )
         }
     }
@@ -1623,6 +1696,7 @@ async fn reconcile_prompt_index(
     meta_next: u64,
     history_epoch: u64,
     notices: &usage::NoticeBook,
+    cache_lineage: &CacheLineage,
 ) -> ChatResult<u64> {
     let jsonl_next = crate::rewind::next_index_from_items(items);
     let rewind_path = crate::rewind::rewind_points_path(path);
@@ -1641,13 +1715,12 @@ async fn reconcile_prompt_index(
     let rewind_next = crate::rewind::next_index_from_points(&points);
     let next = meta_next.max(jsonl_next).max(rewind_next).max(1);
     if next != meta_next {
-        if let Err(error) =
-            usage::write_meta_atomic(
-                &usage::meta_path_for(path),
-                &usage::SessionMeta::new(next, items.len() as u64, ledger.clone())
-                    .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone()),
-            )
-        {
+        if let Err(error) = usage::write_meta_atomic(
+            &usage::meta_path_for(path),
+            &usage::SessionMeta::new(next, items.len() as u64, ledger.clone())
+                .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone())
+                .with_cache_lineage(cache_lineage.clone()),
+        ) {
             tracing::warn!(error = %error, "failed to persist reconciled prompt index");
         }
     }
@@ -1838,6 +1911,381 @@ mod tests {
             completeness: UsageCompleteness::Complete,
             ..Default::default()
         }
+    }
+
+    fn pc_lineage() -> crate::CacheLineage {
+        crate::CacheLineage {
+            inherited_prompt_cache_key: Some("parent-session".into()),
+            task_prompt_cache_key: None,
+        }
+    }
+
+    fn pc_lineage_meta_fault(path: &std::path::Path) -> std::path::PathBuf {
+        // The regular metadata writer opens this temporary pathname before
+        // replacing the sidecar. A directory fails only that write.
+        let tmp = usage::meta_path_for(path).with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_old_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+        let meta = usage::meta_path_for(&path);
+        for sidecar in [
+            None,
+            Some(format!(
+                r#"{{"schema_version":{},"next_prompt_index":1,"jsonl_item_count":1}}"#,
+                persist::META_SCHEMA_VERSION
+            )),
+            Some("{not-json".into()),
+            Some(format!(
+                r#"{{"schema_version":{},"inherited_prompt_cache_key":"unsafe","task_prompt_cache_key":"unsafe"}}"#,
+                persist::META_SCHEMA_VERSION + 1
+            )),
+        ] {
+            if let Some(sidecar) = sidecar {
+                std::fs::write(&meta, sidecar).unwrap();
+            }
+            let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                loaded.cache_lineage().await.unwrap(),
+                crate::CacheLineage::default()
+            );
+            for shared in [false, true] {
+                assert_eq!(
+                    loaded
+                        .resolve_cache_lineage(shared, true)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("session")
+                );
+            }
+            loaded.shutdown_history().await.unwrap();
+        }
+
+        let memory = ChatStateHandle::spawn_with_writer(
+            "memory.jsonl".into(),
+            tokio::io::sink(),
+            "sys".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            memory.resolve_cache_lineage(false, false).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_promote_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let pending = crate::PendingTaskCacheKey::new("family".into());
+        chat.init_cache_lineage(crate::CacheLineage::default(), Some(pending.clone()))
+            .await
+            .unwrap();
+        assert!(!usage::meta_path_for(&path).exists());
+        for (shared, promote) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(
+                chat.resolve_cache_lineage(shared, promote)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("child")
+            );
+        }
+
+        chat.init_cache_lineage(pc_lineage(), Some(pending.clone()))
+            .await
+            .unwrap();
+        let meta = usage::meta_path_for(&path);
+        let before = std::fs::read(&meta).unwrap();
+        let fault = pc_lineage_meta_fault(&path);
+        assert!(chat.resolve_cache_lineage(true, true).await.is_err());
+        assert_eq!(chat.cache_lineage().await.unwrap(), pc_lineage());
+        assert_eq!(std::fs::read(&meta).unwrap(), before);
+        assert_eq!(
+            chat.resolve_cache_lineage(true, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("parent-session")
+        );
+
+        // Simulate a hot restore of the same logical session. The retained
+        // handle must still work after the first actor's failed promotion.
+        chat.shutdown_history().await.unwrap();
+        std::fs::remove_dir(&fault).unwrap();
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        // A cold restore cannot recover an uncommitted candidate from disk.
+        assert_eq!(
+            chat.resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("parent-session")
+        );
+        chat.attach_pending_task_cache_key(pending.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+        assert_eq!(
+            chat.resolve_cache_lineage(false, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("parent-session")
+        );
+        assert_eq!(
+            chat.resolve_cache_lineage(true, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+
+        // A repeated shared request reads the committed value without writing.
+        let fault = pc_lineage_meta_fault(&path);
+        assert_eq!(
+            chat.resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+        std::fs::remove_dir(&fault).unwrap();
+        chat.shutdown_history().await.unwrap();
+        let reopened = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .resolve_cache_lineage(true, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+
+        // All clones of the slot see the successful consumption.
+        let probe = ChatStateHandle::spawn(dir.path().join("probe.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        probe.attach_pending_task_cache_key(pending).await.unwrap();
+        assert_eq!(
+            probe
+                .resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("probe")
+        );
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_compaction_meta_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.init_cache_lineage(
+            pc_lineage(),
+            Some(crate::PendingTaskCacheKey::new("family".into())),
+        )
+        .await
+        .unwrap();
+        chat.resolve_cache_lineage(true, true).await.unwrap();
+        chat.push_item(ConversationItem::user("before compact"))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant("response", Vec::new()))
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(1_000)))
+            .await
+            .unwrap();
+
+        let snapshot = chat.snapshot_for_compact().await.unwrap();
+        let meta = usage::meta_path_for(&path);
+        let before = std::fs::read(&meta).unwrap();
+        let fault = pc_lineage_meta_fault(&path);
+        let compacted = chat
+            .commit_compact(
+                snapshot,
+                vec![ConversationItem::system("sys")],
+                crate::CompactCommitBudget {
+                    context_window: 100_000,
+                    estimate: std::sync::Arc::new(|_| 100),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(compacted.items.len(), 1);
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(std::fs::read(&meta).unwrap(), before);
+        std::fs::remove_dir(&fault).unwrap();
+
+        // Confirm both stale fields against the actual shortened history.
+        let saved = usage::read_meta(&meta).unwrap().unwrap();
+        assert!(saved.jsonl_item_count > compacted.items.len() as u64);
+        assert!(saved.usage.usage_anchor_item_count > compacted.items.len() as u64);
+        let reopened = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert_eq!(reopened.items().await.unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .resolve_cache_lineage(false, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("parent-session")
+        );
+        assert_eq!(
+            reopened
+                .resolve_cache_lineage(true, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+        assert_eq!(
+            reopened.usage_snapshot().await.unwrap().authoritative_total,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_rewind_transactions() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.init_cache_lineage(
+            pc_lineage(),
+            Some(crate::PendingTaskCacheKey::new("family".into())),
+        )
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u1", 1))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u2", 2))
+            .await
+            .unwrap();
+        let retained = chat.items().await.unwrap()[..2].to_vec();
+        let reseeded = TokenLedger::reseeded_for_items(&retained);
+
+        let meta = usage::meta_path_for(&path);
+        let before = std::fs::read(&meta).unwrap();
+        let aborted = chat
+            .prepare_rewind(retained.clone(), reseeded.clone(), "abort".into())
+            .await
+            .unwrap();
+        assert!(chat.resolve_cache_lineage(true, true).await.is_err());
+        aborted.abort().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+        assert_eq!(std::fs::read(&meta).unwrap(), before);
+
+        assert_eq!(
+            chat.resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+        // A regular metadata write also keeps both lineages.
+        chat.reserve_prompt_index().await.unwrap();
+        let expected = crate::CacheLineage {
+            inherited_prompt_cache_key: Some("parent-session".into()),
+            task_prompt_cache_key: Some("family".into()),
+        };
+        assert_eq!(
+            usage::read_meta(&meta).unwrap().unwrap().cache_lineage,
+            expected
+        );
+        let guard = chat
+            .prepare_rewind(retained, reseeded, "commit".into())
+            .await
+            .unwrap();
+        let staged = usage::read_meta(guard.meta_tmp()).unwrap().unwrap();
+        assert_eq!(staged.cache_lineage, expected);
+        let mut txn = crate::rewind_txn::prepare_rewind_transaction(
+            &path,
+            dir.path(),
+            "commit".into(),
+            2,
+            &[],
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(crate::rewind::RewindPhase::Applying)
+            .await
+            .unwrap();
+        guard.commit().await.unwrap();
+        txn.note_session_artifacts_applied();
+        txn.finish_committed().await.unwrap();
+
+        chat.shutdown_history().await.unwrap();
+        let reopened = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        assert_eq!(reopened.items().await.unwrap().len(), 2);
+        assert_eq!(reopened.cache_lineage().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn pc_lineage_startup_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let saved = crate::CacheLineage {
+            inherited_prompt_cache_key: Some("parent-session".into()),
+            task_prompt_cache_key: Some("family".into()),
+        };
+        chat.init_cache_lineage(saved.clone(), None).await.unwrap();
+        chat.push_item(ConversationItem::indexed_user("input", 7))
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+
+        let meta = usage::meta_path_for(&path);
+        assert_eq!(
+            usage::read_meta(&meta).unwrap().unwrap().next_prompt_index,
+            1
+        );
+        let reopened = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let repaired = usage::read_meta(&meta).unwrap().unwrap();
+        assert_eq!(repaired.next_prompt_index, 8);
+        assert_eq!(reopened.cache_lineage().await.unwrap(), saved);
+        assert_eq!(repaired.cache_lineage, saved);
     }
 
     #[tokio::test]
