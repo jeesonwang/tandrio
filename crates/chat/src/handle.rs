@@ -2103,6 +2103,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pc_lineage_promote_cleans_temp_on_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.init_cache_lineage(
+            crate::CacheLineage::default(),
+            Some(crate::PendingTaskCacheKey::new("family".into())),
+        )
+        .await
+        .unwrap();
+
+        let meta = usage::meta_path_for(&path);
+        let tmp = meta.with_extension("json.tmp");
+        // Block the destination after temporary file creation and writing.
+        std::fs::create_dir(&meta).unwrap();
+        assert!(chat.resolve_cache_lineage(true, true).await.is_err());
+        assert!(meta.is_dir());
+        assert!(
+            !tmp.exists(),
+            "failed rename left an unpublished lineage on disk"
+        );
+        assert_eq!(
+            chat.cache_lineage().await.unwrap(),
+            crate::CacheLineage::default()
+        );
+
+        std::fs::remove_dir(&meta).unwrap();
+        assert_eq!(
+            chat.resolve_cache_lineage(true, true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("family")
+        );
+        let saved = usage::read_meta(&meta).unwrap().unwrap();
+        assert_eq!(
+            saved.cache_lineage.task_prompt_cache_key.as_deref(),
+            Some("family")
+        );
+    }
+
+    #[tokio::test]
     async fn pc_lineage_compaction_meta_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("child.jsonl");

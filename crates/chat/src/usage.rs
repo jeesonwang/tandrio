@@ -493,15 +493,18 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         path.with_file_name(name)
     };
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-    {
+    let staged = {
         use std::io::Write;
         let mut file = persist::open_private_create_sync(&tmp)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
-    }
+        file.write_all(&bytes).and_then(|()| file.flush())
+    };
     // The temporary inode already has the private mode. Once rename
     // publishes it, report success so callers can commit their in-memory state.
-    std::fs::rename(&tmp, path)
+    let result = staged.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
