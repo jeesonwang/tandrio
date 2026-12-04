@@ -152,6 +152,7 @@ struct App {
 enum HelperBackendError {
     Plain {
         kind: BackendErrorKind,
+        #[cfg(any(test, feature = "test-support"))]
         message: &'static str,
     },
     Existing(Box<BackendError>),
@@ -159,32 +160,28 @@ enum HelperBackendError {
 
 #[cfg(unix)]
 impl HelperBackendError {
-    fn denied(message: &'static str) -> Self {
+    fn plain(kind: BackendErrorKind, _message: &'static str) -> Self {
         Self::Plain {
-            kind: BackendErrorKind::Denied,
-            message,
+            kind,
+            #[cfg(any(test, feature = "test-support"))]
+            message: _message,
         }
+    }
+
+    fn denied(message: &'static str) -> Self {
+        Self::plain(BackendErrorKind::Denied, message)
     }
 
     fn not_found(message: &'static str) -> Self {
-        Self::Plain {
-            kind: BackendErrorKind::NotFound,
-            message,
-        }
+        Self::plain(BackendErrorKind::NotFound, message)
     }
 
     fn io(message: &'static str) -> Self {
-        Self::Plain {
-            kind: BackendErrorKind::Io,
-            message,
-        }
+        Self::plain(BackendErrorKind::Io, message)
     }
 
     fn unsupported(message: &'static str) -> Self {
-        Self::Plain {
-            kind: BackendErrorKind::Unsupported,
-            message,
-        }
+        Self::plain(BackendErrorKind::Unsupported, message)
     }
 
     fn kind(&self) -> BackendErrorKind {
@@ -194,6 +191,7 @@ impl HelperBackendError {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn into_message(self) -> String {
         match self {
             Self::Plain { message, .. } => message.into(),
@@ -1467,7 +1465,7 @@ pub fn helper_signal_targets(pid: i32) -> Vec<i32> {
     targets
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub fn helper_recorded_pid(recorded: Option<i32>, pid_file_contents: &str) -> Option<i32> {
     let _ = pid_file_contents;
     spawn_group(recorded)
@@ -1518,7 +1516,7 @@ fn sh_quote(path: &Path) -> String {
 }
 
 /// Reap one in-memory job through release, EOF, parent death, and lost-lease cleanup.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
     let dir = root.join("jobs").join(token);
     let mut jobs = HashMap::new();
@@ -1553,7 +1551,7 @@ pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
     let _ = app.cleanup_token(token);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
     let app = App {
         root: root.to_path_buf(),

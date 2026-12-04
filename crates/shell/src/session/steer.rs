@@ -1,7 +1,10 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 
 use protocol::{ConversationItem, UserItem};
-use tokio::sync::{mpsc, oneshot, Notify};
+#[cfg(any(test, feature = "test-support"))]
+use tokio::sync::Notify;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{SessionCommand, SteerResolveReason, TurnKey};
@@ -23,6 +26,7 @@ pub fn steer_reminder(note: &str) -> String {
     format!("{note}\n\n{UNFINISHED_TASKS_REMINDER}")
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct InjectTestPause {
     pub after_lease: Option<Arc<Notify>>,
@@ -32,14 +36,28 @@ pub struct InjectTestPause {
     pub resume: Arc<Notify>,
 }
 
-pub(crate) async fn await_inject_pause(
-    ctx: &TurnCtx,
-    select: impl Fn(&InjectTestPause) -> Option<Arc<Notify>>,
-) {
+#[derive(Clone, Copy)]
+pub(crate) enum InjectPausePoint {
+    EmptyLease,
+    Lease,
+    Persist,
+    Usage,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn await_inject_pause(ctx: &TurnCtx, point: InjectPausePoint) {
     let (started, resume) = {
-        let guard = ctx.inject_pause.lock().expect("inject pause");
+        let guard = ctx.test_hooks.inject_pause.lock().expect("inject pause");
         match guard.as_ref() {
-            Some(pause) => (select(pause), Some(pause.resume.clone())),
+            Some(pause) => {
+                let target = match point {
+                    InjectPausePoint::EmptyLease => &pause.after_empty_lease,
+                    InjectPausePoint::Lease => &pause.after_lease,
+                    InjectPausePoint::Persist => &pause.after_persist,
+                    InjectPausePoint::Usage => &pause.after_usage,
+                };
+                (target.clone(), Some(pause.resume.clone()))
+            }
             None => (None, None),
         }
     };
@@ -51,6 +69,10 @@ pub(crate) async fn await_inject_pause(
         resume.notified().await;
     }
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) async fn await_inject_pause(_ctx: &TurnCtx, _point: InjectPausePoint) {}
 
 struct SteerLeaseGuard {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
@@ -129,7 +151,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
     };
     if lease.items.is_empty() {
         if fire_empty_pause {
-            await_inject_pause(ctx, |pause| pause.after_empty_lease.clone()).await;
+            await_inject_pause(ctx, InjectPausePoint::EmptyLease).await;
         }
         return Ok(false);
     }
@@ -138,7 +160,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
     // No await separates receiving the grant and installing the execution
     // guard. After this transfer only that guard resolves success/error/cancel.
     lease.handoff_to_execution_guard();
-    await_inject_pause(ctx, |pause| pause.after_lease.clone()).await;
+    await_inject_pause(ctx, InjectPausePoint::Lease).await;
 
     for item in lease.items {
         if cancel.is_cancelled() {
@@ -173,7 +195,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
         {
             Ok(()) => {
                 guard.mark_persisted(item.prompt_id);
-                await_inject_pause(ctx, |pause| pause.after_persist.clone()).await;
+                await_inject_pause(ctx, InjectPausePoint::Persist).await;
             }
             Err(error) => {
                 guard.resolve(SteerResolveReason::PersistenceError);

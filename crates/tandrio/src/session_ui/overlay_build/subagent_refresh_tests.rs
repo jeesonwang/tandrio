@@ -92,7 +92,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     .unwrap()
     .with_sampler_override(scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0)
     .with_child_sampler_factory(|_| scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0);
-    let route = wiring.active_route.clone().unwrap();
+    let route = wiring.routing().active_route.clone().unwrap();
     let mut status = status_for(&route);
     let sampler = sampler_config_from_route(&route, 60).unwrap();
     let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -336,7 +336,7 @@ async fn model_refresh_process_endpoint_override_remains_ephemeral() {
         )
         .unwrap()
         .with_sampler_override(scripted_handle(vec![]).0);
-        let route = wiring.active_route.clone().unwrap();
+        let route = wiring.routing().active_route.clone().unwrap();
         let sampler = sampler_config_from_route(&route, 60).unwrap();
         let mut status = status_for(&route);
         let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -415,7 +415,7 @@ command = "/original-mcp-command"
         ])])
         .0,
     );
-    let route = wiring.active_route.clone().unwrap();
+    let route = wiring.routing().active_route.clone().unwrap();
     let sampler = sampler_config_from_route(&route, 60).unwrap();
     let mut status = status_for(&route);
     let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -767,7 +767,7 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
             });
         scripted_handle(batch).0
     });
-    let route = wiring.active_route.clone().unwrap();
+    let route = wiring.routing().active_route.clone().unwrap();
     let sampler = sampler_config_from_route(&route, 60).unwrap();
     let mut status = status_for(&route);
     let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -929,7 +929,7 @@ models = [
                 created.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let route = wiring.active_route.clone().unwrap();
+        let route = wiring.routing().active_route.clone().unwrap();
         let mut status = status_for(&route);
         let sampler = sampler_config_from_route(&route, 60).unwrap();
         let mut memory = RouteMemory::from_wiring(&wiring, &sampler);

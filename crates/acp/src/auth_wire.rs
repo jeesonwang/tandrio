@@ -1,9 +1,12 @@
 //! Typed authenticate, logout, and provider handlers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
 
 use agent_client_protocol::schema::{v1, v2};
 use agent_client_protocol::{Error, RequestCancellation};
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::Notify;
 
 use crate::gateway::GatewayInner;
@@ -38,18 +41,21 @@ pub trait TerminalAuthHandoff: Send + Sync {
     fn revoke(&self) -> Result<(), TerminalAuthHandoffError>;
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct AuthCommitGate {
     pub entered: Arc<Notify>,
     pub release: Arc<Notify>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn commit_gate() -> &'static Mutex<Option<Arc<AuthCommitGate>>> {
     static GATE: std::sync::OnceLock<Mutex<Option<Arc<AuthCommitGate>>>> =
         std::sync::OnceLock::new();
     GATE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn arm_auth_commit_gate() -> Arc<AuthCommitGate> {
     let gate = Arc::new(AuthCommitGate {
@@ -60,6 +66,7 @@ pub fn arm_auth_commit_gate() -> Arc<AuthCommitGate> {
     gate
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn allow_commit(cancel: &RequestCancellation) -> bool {
     let gate = commit_gate().lock().expect("auth commit gate").take();
     let Some(gate) = gate else {
@@ -70,6 +77,12 @@ async fn allow_commit(cancel: &RequestCancellation) -> bool {
         _ = gate.release.notified() => !cancel.is_cancelled(),
         _ = cancel.cancelled() => false,
     }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+async fn allow_commit(cancel: &RequestCancellation) -> bool {
+    !cancel.is_cancelled()
 }
 
 fn cancelled() -> Error {

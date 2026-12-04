@@ -6,9 +6,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+#[cfg(any(test, feature = "test-support"))]
+use std::task::Waker;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agent_client_protocol::{
@@ -31,6 +35,7 @@ pub struct WriteTicket {
 }
 
 /// SDK-internal queue and dispatch counts. Not the outer writer buffer.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportBudgetSnapshot {
     /// Messages sitting in an SDK queue or batch aggregate.
@@ -71,8 +76,10 @@ pub enum WriteReceipt {
 struct State {
     termination: Option<TransportTermination>,
     limit_bytes: usize,
+    #[cfg(any(test, feature = "test-support"))]
     queued_items: usize,
     queued_bytes: usize,
+    #[cfg(any(test, feature = "test-support"))]
     active_dispatches: usize,
     next_token: u64,
     next_outbox: u64,
@@ -85,6 +92,7 @@ struct State {
     responses: HashMap<String, VecDeque<Pending>>,
     others: VecDeque<Pending>,
     tokens: HashMap<u64, AdmitKind>,
+    #[cfg(any(test, feature = "test-support"))]
     written: Vec<WriteTicket>,
     flush_of: HashMap<u64, u64>,
     response_flush: HashMap<String, u64>,
@@ -99,13 +107,18 @@ struct State {
 
 struct ControlInner {
     state: Mutex<State>,
+    #[cfg(any(test, feature = "test-support"))]
     paused: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
     accepted: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
     waker: Mutex<Option<Waker>>,
     flushed: tokio::sync::Notify,
     progress_epoch: AtomicU64,
     progress: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-support"))]
     ready: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-support"))]
     resume: tokio::sync::Notify,
 }
 
@@ -302,8 +315,10 @@ impl SdkTransportControl {
                 state: Mutex::new(State {
                     termination: None,
                     limit_bytes,
+                    #[cfg(any(test, feature = "test-support"))]
                     queued_items: 0,
                     queued_bytes: 0,
+                    #[cfg(any(test, feature = "test-support"))]
                     active_dispatches: 0,
                     next_token: 1,
                     next_outbox: 1,
@@ -314,6 +329,7 @@ impl SdkTransportControl {
                     responses: HashMap::new(),
                     others: VecDeque::new(),
                     tokens: HashMap::new(),
+                    #[cfg(any(test, feature = "test-support"))]
                     written: Vec::new(),
                     flush_of: HashMap::new(),
                     response_flush: HashMap::new(),
@@ -323,13 +339,18 @@ impl SdkTransportControl {
                     next_raw: 1,
                     raw_holds: HashMap::new(),
                 }),
+                #[cfg(any(test, feature = "test-support"))]
                 paused: AtomicBool::new(false),
+                #[cfg(any(test, feature = "test-support"))]
                 accepted: AtomicUsize::new(0),
+                #[cfg(any(test, feature = "test-support"))]
                 waker: Mutex::new(None),
                 flushed: tokio::sync::Notify::new(),
                 progress_epoch: AtomicU64::new(0),
                 progress: tokio::sync::Notify::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 ready: tokio::sync::Notify::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 resume: tokio::sync::Notify::new(),
             }),
         }
@@ -358,12 +379,14 @@ impl SdkTransportControl {
 
     /// Hold the physical writer. Bytes accepted before this call are cleared
     /// from [`TransportBudgetSnapshot::wrapper_accepted_bytes`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pause_writer(&self) {
         self.inner.accepted.store(0, Ordering::SeqCst);
         self.inner.paused.store(true, Ordering::SeqCst);
     }
 
     /// Let the physical writer accept bytes and unblock a paused handler.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn resume_writer(&self) {
         self.inner.paused.store(false, Ordering::SeqCst);
         if let Some(waker) = self.inner.waker.lock().expect("writer waker").take() {
@@ -372,10 +395,20 @@ impl SdkTransportControl {
         self.inner.resume.notify_one();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_paused(&self) -> bool {
         self.inner.paused.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn internal_queued_bytes(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .queued_bytes
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn snapshot(&self) -> TransportBudgetSnapshot {
         let state = self.inner.state.lock().expect("transport budget");
         TransportBudgetSnapshot {
@@ -584,14 +617,17 @@ impl SdkTransportControl {
     }
 
     /// The handler has queued its paused notification and is still inside dispatch.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_ready(&self) {
         self.inner.ready.notify_one();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn wait_ready(&self) {
         self.inner.ready.notified().await;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn wait_resumed(&self) {
         self.inner.resume.notified().await;
     }
@@ -605,17 +641,38 @@ impl SdkTransportControl {
             .contains_key(&ticket.id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn note_accepted(&self, bytes: usize) {
         self.inner.accepted.fetch_add(bytes, Ordering::SeqCst);
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    pub(crate) fn note_accepted(&self, _bytes: usize) {}
 
     fn physical_progress(&self) -> PhysicalProgress {
         PhysicalProgress(Arc::downgrade(&self.inner))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn writer_paused(&self) -> bool {
+        self.is_paused()
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn writer_paused(&self) -> bool {
+        false
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn register_waker(&self, waker: &Waker) {
         *self.inner.waker.lock().expect("writer waker") = Some(waker.clone());
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    pub(crate) fn register_waker(&self, _waker: &std::task::Waker) {}
 }
 
 fn admit_state(
@@ -643,7 +700,10 @@ fn admit_state(
         state.next_ticket += 1;
         ticket
     });
-    state.queued_items += 1;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        state.queued_items += 1;
+    }
     state.queued_bytes += bytes;
     let mut pending = Pending {
         receipt,
@@ -783,15 +843,21 @@ impl TransportBudgetHook for ControlInner {
     }
 
     fn begin_dispatch(&self) {
-        self.state
-            .lock()
-            .expect("transport budget")
-            .active_dispatches += 1;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.state
+                .lock()
+                .expect("transport budget")
+                .active_dispatches += 1;
+        }
     }
 
     fn end_dispatch(&self) {
-        let mut state = self.state.lock().expect("transport budget");
-        state.active_dispatches = state.active_dispatches.saturating_sub(1);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut state = self.state.lock().expect("transport budget");
+            state.active_dispatches = state.active_dispatches.saturating_sub(1);
+        }
     }
 
     fn exact_notifications(&self) -> bool {
@@ -871,13 +937,17 @@ fn take_token(queue: &mut VecDeque<Pending>, token: u64) -> Option<Pending> {
 }
 
 fn release_queued(state: &mut State, bytes: usize) {
-    state.queued_items = state.queued_items.saturating_sub(1);
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        state.queued_items = state.queued_items.saturating_sub(1);
+    }
     state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
 }
 
 fn finish_pending(state: &mut State, pending: Pending, flush: u64) {
     release_pending(state, &pending);
     state.flush_of.insert(pending.ticket.id, flush);
+    #[cfg(any(test, feature = "test-support"))]
     state.written.push(pending.ticket);
 }
 
@@ -1106,7 +1176,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWrite<W> {
         if this.idle_expired() {
             return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
         }
-        if this.control.is_paused() {
+        if this.control.writer_paused() {
             if let Err(error) = this.ensure_idle_timer() {
                 return Poll::Ready(Err(error));
             }
@@ -1146,7 +1216,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWrite<W> {
         if this.idle_expired() {
             return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
         }
-        if this.control.is_paused() {
+        if this.control.writer_paused() {
             if let Err(error) = this.ensure_idle_timer() {
                 return Poll::Ready(Err(error));
             }
@@ -1171,7 +1241,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWrite<W> {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.control.is_paused() {
+        if this.control.writer_paused() {
             this.control.register_waker(cx.waker());
             return Poll::Pending;
         }

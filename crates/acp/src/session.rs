@@ -300,6 +300,7 @@ struct SessionInner {
     close_changed: Notify,
     subagents: Mutex<Option<Arc<crate::subagents::SubagentProjection>>>,
     consumer_failure: Mutex<Option<ProtocolError>>,
+    #[cfg(any(test, feature = "test-support"))]
     consumer_failure_event: Mutex<Option<&'static str>>,
     consumer_transport_pending: AtomicBool,
     failed_consumer: tokio::sync::Mutex<Option<FailedConsumer>>,
@@ -333,7 +334,9 @@ struct SessionInner {
     v1_local_drained_probe: Mutex<Option<(usize, oneshot::Sender<()>)>>,
     #[cfg(all(test, feature = "test-local-accepted"))]
     v1_local_end_probe: Mutex<Option<Arc<AtomicBool>>>,
+    #[cfg(any(test, feature = "test-support"))]
     v1_barrier_entries: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
     v2_written_window_entries: AtomicU64,
     history_displays: Mutex<HistoryDisplays>,
     history_before_assistant: AtomicU64,
@@ -580,6 +583,7 @@ impl SessionCell {
     pub(crate) fn owns_handle(&self, handle: &Arc<SessionHandle>) -> bool {
         Arc::ptr_eq(&self.inner.handle, handle)
     }
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn consumer_failure_event_for_test(&self) -> Option<&'static str> {
         *self
@@ -589,6 +593,7 @@ impl SessionCell {
             .expect("consumer failure event")
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn config_retry_cursor_for_test(&self) -> (u64, u16) {
         *self
@@ -598,6 +603,7 @@ impl SessionCell {
             .expect("config emit cursor")
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn holds_unwritten_config_for_test(&self, revision: u64) -> bool {
         let failed = self.inner.failed_consumer.lock().await;
@@ -613,6 +619,7 @@ impl SessionCell {
     }
 
     /// Test witness for the actual failed event and its still-owned source token.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn holds_unwritten_text_for_test(&self, text: &str) -> bool {
         fn matches_text(event: &SessionEvent, text: &str) -> bool {
@@ -635,6 +642,7 @@ impl SessionCell {
     }
 
     /// Actual v2 translator storage, including its paid terminal replay cache.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn v2_projection_retained_bytes_for_test(&self) -> usize {
         self.inner
@@ -645,12 +653,14 @@ impl SessionCell {
     }
 
     /// Number of actual v1 output barriers entered by the active consumer.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn v1_barrier_entries_for_test(&self) -> u64 {
         self.inner.v1_barrier_entries.load(Ordering::SeqCst)
     }
 
     /// Number of live root windows that entered the v2 output barrier.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn v2_written_window_entries_for_test(&self) -> u64 {
         self.inner.v2_written_window_entries.load(Ordering::SeqCst)
@@ -1316,6 +1326,7 @@ impl SessionCell {
                 close_changed: Notify::new(),
                 subagents: Mutex::new(None),
                 consumer_failure: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
                 consumer_failure_event: Mutex::new(None),
                 consumer_transport_pending: AtomicBool::new(false),
                 failed_consumer: tokio::sync::Mutex::new(None),
@@ -1349,7 +1360,9 @@ impl SessionCell {
                 v1_local_drained_probe: Mutex::new(None),
                 #[cfg(all(test, feature = "test-local-accepted"))]
                 v1_local_end_probe: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
                 v1_barrier_entries: AtomicU64::new(0),
+                #[cfg(any(test, feature = "test-support"))]
                 v2_written_window_entries: AtomicU64::new(0),
                 history_displays: Mutex::new((None, None)),
                 history_before_assistant: AtomicU64::new(0),
@@ -2784,6 +2797,7 @@ impl SessionCell {
                                 // are flushed, but need not wait for the whole turn. A
                                 // bounded written window also lets a paused output reader
                                 // acquire budget before it can finish the command.
+                                #[cfg(any(test, feature = "test-support"))]
                                 inner
                                     .v2_written_window_entries
                                     .fetch_add(1, Ordering::SeqCst);
@@ -2994,6 +3008,7 @@ impl SessionCell {
                         _ => None,
                     };
                     if let Some(receipt) = barrier {
+                        #[cfg(any(test, feature = "test-support"))]
                         self.inner.v1_barrier_entries.fetch_add(1, Ordering::SeqCst);
                         if let Err(error) = self.inner.links.outbox.barrier(&tickets).await {
                             receipt.abandon();
@@ -5960,6 +5975,7 @@ fn close_interaction_permit(inner: &SessionInner) {
 
 /// Dedupe direct idle updates against the same actor event retained for the
 /// next prompt. Emission and the claim share one short synchronous lock.
+#[cfg(any(test, feature = "test-support"))]
 fn consumer_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::SubagentTranscript { event, .. } => match event.as_ref() {
@@ -5980,9 +5996,28 @@ fn consumer_event_kind(event: &SessionEvent) -> &'static str {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn consumer_fault_for_event(inner: &SessionInner, error: ProtocolError, event: &SessionEvent) {
     consumer_fault_inner(inner, error, Some(consumer_event_kind(event)));
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn consumer_fault_for_event(inner: &SessionInner, error: ProtocolError, _event: &SessionEvent) {
+    consumer_fault_inner(inner, error, None);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn record_consumer_failure_event(inner: &SessionInner, event: Option<&'static str>) {
+    *inner
+        .consumer_failure_event
+        .lock()
+        .expect("consumer failure event") = event;
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn record_consumer_failure_event(_inner: &SessionInner, _event: Option<&'static str>) {}
 
 fn consumer_fault(inner: &SessionInner, error: ProtocolError) {
     consumer_fault_inner(inner, error, None);
@@ -5991,10 +6026,7 @@ fn consumer_fault(inner: &SessionInner, error: ProtocolError) {
 fn consumer_fault_inner(inner: &SessionInner, error: ProtocolError, event: Option<&'static str>) {
     let mut failure = inner.consumer_failure.lock().expect("consumer failure");
     if failure.is_none() {
-        *inner
-            .consumer_failure_event
-            .lock()
-            .expect("consumer failure event") = event;
+        record_consumer_failure_event(inner, event);
         *failure = Some(error);
     }
     drop(failure);

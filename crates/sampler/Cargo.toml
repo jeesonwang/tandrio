@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 test-util = []
+test-support = ["test-util"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -28,4 +29,4 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = { workspace = true }
 wiremock = { workspace = true }
-sampler = { path = ".", features = ["test-util"] }
+sampler = { path = ".", features = ["test-support"] }

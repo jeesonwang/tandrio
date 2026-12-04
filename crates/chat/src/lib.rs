@@ -39,9 +39,10 @@ pub use changes::{
     changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
     write_changes_bytes_atomic,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use client_content::fault as client_insert_fault;
 pub use client_content::{
-    fault as client_insert_fault, ClientContentStore, PreparedContent, PromptAccepted,
-    PromptInsertError, StagedContent,
+    ClientContentStore, PreparedContent, PromptAccepted, PromptInsertError, StagedContent,
 };
 pub use compact::{
     assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
@@ -53,16 +54,17 @@ pub use compact::{
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle, RouteUsageAdmission};
 pub use images::{image_dir_for, SessionImageStore, StagedImages};
-pub use lease::{
-    arm_writer_pause_for_test, session_write_lock_path, SessionWriteLease, WriterPause,
-    WriterPauseGate,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use lease::{arm_writer_pause_for_test, WriterPause, WriterPauseGate};
+pub use lease::{session_write_lock_path, SessionWriteLease};
+#[cfg(any(test, feature = "test-support"))]
 pub use persist::fault as persist_fault;
 pub use persist::{
     append_route_item, ensure_private_session_dir, fill_missing_tool_results,
     history_writer_scratch_bytes, remove_session_artifacts, rewind_history_path,
     session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use projection::fault as projection_fault;
 pub use projection::{
     projection_path, projection_replay_bound, PreparedPublicAppend, ProjectionAssociationLookup,

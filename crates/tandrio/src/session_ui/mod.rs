@@ -241,8 +241,8 @@ pub async fn run_session_ui_with_input_options(
             factory,
             config_path,
             follow_up_behavior,
-            wiring.skill_user_dir,
-            wiring.skill_home,
+            wiring.extensions().skill_user_dir.clone(),
+            wiring.extensions().skill_home.clone(),
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
@@ -282,8 +282,8 @@ pub async fn run_session_ui_with_input_options(
             factory,
             config_path,
             follow_up_behavior,
-            wiring.skill_user_dir,
-            wiring.skill_home,
+            wiring.extensions().skill_user_dir.clone(),
+            wiring.extensions().skill_home.clone(),
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
@@ -2052,9 +2052,11 @@ id = "gpt-5"
                 ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
             )
             .unwrap();
-            let sampler =
-                shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 85)
-                    .unwrap();
+            let sampler = shell::sampler_config_from_route(
+                wiring.routing().active_route.as_ref().unwrap(),
+                85,
+            )
+            .unwrap();
             let mut memory = RouteMemory::install(&mut wiring, &sampler);
             let (permission, _) = InteractivePermission::pair();
             let factory = host_session_factory(

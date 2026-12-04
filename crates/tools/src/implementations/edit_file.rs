@@ -180,7 +180,7 @@ impl Tool for EditFileTool {
         let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
         let token = ctx.observe_change_before(&path).await;
-        let mut write_result = match ctx
+        let write_result = match ctx
             .commit_text(&path, &new, WritePrecondition::CheckRevision(revision))
             .await
         {
@@ -246,9 +246,7 @@ impl Tool for EditFileTool {
                 Err(std::io::Error::other(err.user_message()))
             }
         };
-        if let Some(fault) = crate::changes::take_write_fault(&path) {
-            write_result = fault(write_result);
-        }
+        let write_result = crate::changes::apply_write_fault(&path, write_result);
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {

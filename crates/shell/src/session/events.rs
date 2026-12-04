@@ -3348,6 +3348,7 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn frozen_test_sender(&self) -> Option<SessionEventSender> {
         let policy = self
             .shared

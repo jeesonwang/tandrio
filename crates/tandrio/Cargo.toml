@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 default-run = "tandrio"
 
+[features]
+test-support = ["acp/test-support", "shell/test-support", "chat/test-support", "tools/test-support", "sampler/test-support"]
+
 [[bin]]
 name = "tandrio"
 path = "src/main.rs"
@@ -77,6 +80,6 @@ arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
 image = { workspace = true }
 
 [dev-dependencies]
+tandrio = { path = ".", features = ["test-support"] }
 wiremock.workspace = true
-sampler = { path = "../sampler", features = ["test-util"] }
 tempfile = { workspace = true }

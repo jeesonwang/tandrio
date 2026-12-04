@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, feature = "test-support"))]
 use super::RewindRecheckHold;
 
 use chat::rewind::{
@@ -57,6 +58,7 @@ pub struct RewindState {
     subagent_meta: Mutex<SubagentTaintMeta>,
     open_agents: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
     admission: Mutex<Option<RewindAdmission>>,
+    #[cfg(any(test, feature = "test-support"))]
     recheck_hold: Mutex<Option<RewindRecheckHold>>,
 }
 
@@ -71,6 +73,7 @@ impl RewindState {
             subagent_meta: Mutex::new(SubagentTaintMeta::default()),
             open_agents: Mutex::new(Arc::new(|| false)),
             admission: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             recheck_hold: Mutex::new(None),
         }
     }
@@ -92,10 +95,12 @@ impl RewindState {
         self.admission.lock().expect("rewind admission").clone()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_recheck_hold(&self, hold: Option<RewindRecheckHold>) {
         *self.recheck_hold.lock().expect("recheck hold") = hold;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn wait_recheck_hold(&self) {
         let hold = self.recheck_hold.lock().expect("recheck hold").clone();
         if let Some(hold) = hold {
@@ -103,6 +108,10 @@ impl RewindState {
             hold.release.notified().await;
         }
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    pub(crate) async fn wait_recheck_hold(&self) {}
 
     pub(crate) fn range_has_subagent(&self, points: &[RewindPoint], target: u64) -> bool {
         if points.iter().any(|point| subagent_in_point(point, target)) {

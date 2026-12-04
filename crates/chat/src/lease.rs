@@ -1,7 +1,13 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(unix, test, feature = "test-support"))]
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
 use crate::ChatError;
@@ -188,6 +194,7 @@ pub fn session_write_lock_path(session: &Path) -> PathBuf {
     session.with_file_name(name)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WriterPause {
     NativeAppend,
@@ -213,16 +220,19 @@ pub enum WriterPause {
     ImageUnlinkComplete,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct PauseShared {
     entered: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub struct WriterPauseGate {
     shared: PauseShared,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl WriterPauseGate {
     pub async fn wait_entered(&self) {
         while !self.shared.entered.load(Ordering::SeqCst) {
@@ -237,6 +247,7 @@ impl WriterPauseGate {
 
 /// Test seam. Production writers call [`pause_if_armed`] and continue when no
 /// gate is armed for that exact session path.
+#[cfg(any(test, feature = "test-support"))]
 pub fn arm_writer_pause_for_test(session: &Path, point: WriterPause) -> WriterPauseGate {
     let shared = PauseShared {
         entered: Arc::new(AtomicBool::new(false)),
@@ -249,6 +260,7 @@ pub fn arm_writer_pause_for_test(session: &Path, point: WriterPause) -> WriterPa
     WriterPauseGate { shared }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn pause_if_armed(session: &Path, point: WriterPause) {
     let shared = gates()
         .lock()
@@ -264,6 +276,7 @@ pub(crate) async fn pause_if_armed(session: &Path, point: WriterPause) {
 }
 
 /// A real direct writer can block here without involving the caller runtime.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn pause_if_armed_blocking(session: &Path, point: WriterPause) {
     let shared = gates()
         .lock()
@@ -277,7 +290,49 @@ pub(crate) fn pause_if_armed_blocking(session: &Path, point: WriterPause) {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn gates() -> &'static Mutex<HashMap<(PathBuf, WriterPause), PauseShared>> {
     static GATES: OnceLock<Mutex<HashMap<(PathBuf, WriterPause), PauseShared>>> = OnceLock::new();
     GATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+macro_rules! define_async_pause_hook {
+    ($fn_name:ident, $variant:ident) => {
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) async fn $fn_name(session: &Path) {
+            pause_if_armed(session, WriterPause::$variant).await;
+        }
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        #[inline(always)]
+        pub(crate) async fn $fn_name(_session: &Path) {}
+    };
+}
+
+macro_rules! define_blocking_pause_hook {
+    ($fn_name:ident, $variant:ident) => {
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn $fn_name(session: &Path) {
+            pause_if_armed_blocking(session, WriterPause::$variant);
+        }
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        #[inline(always)]
+        pub(crate) fn $fn_name(_session: &Path) {}
+    };
+}
+
+define_async_pause_hook!(pause_native_append, NativeAppend);
+define_async_pause_hook!(pause_native_append_result, NativeAppendResult);
+define_async_pause_hook!(pause_recovery_repair, RecoveryRepair);
+define_async_pause_hook!(pause_rewind, Rewind);
+define_async_pause_hook!(pause_rewrite, Rewrite);
+define_async_pause_hook!(pause_rewrite_after_precondition, RewriteAfterPrecondition);
+define_async_pause_hook!(pause_rewrite_after_admission, RewriteAfterAdmission);
+define_async_pause_hook!(pause_waiting_writer_installed, WaitingWriterInstalled);
+define_blocking_pause_hook!(pause_history_write, HistoryWrite);
+define_blocking_pause_hook!(pause_history_stream_write, HistoryStreamWrite);
+define_blocking_pause_hook!(pause_history_temp_flush, HistoryTempFlush);
+define_blocking_pause_hook!(pause_history_bootstrap, HistoryBootstrap);
+define_blocking_pause_hook!(pause_history_close, HistoryClose);
+define_blocking_pause_hook!(pause_history_join, HistoryJoin);

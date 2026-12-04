@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
@@ -24,4 +27,5 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+chat = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }

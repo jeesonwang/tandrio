@@ -15,31 +15,38 @@ pub use aux_model::{
 pub use extensions::{
     build_turn_extension_context, skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot,
 };
-pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBackends};
+pub use host::{
+    AgentHost, ExtensionWiring, HostError, PromptStartupWiring, RouteWiring, RuntimeWiring,
+    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceWiring,
+};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
-    clamp_retained_thinking, config_save_fault, fail_next_compaction_identity,
-    format_runtime_compaction_reminder, initialize_empty_changes_ledger, interjection_reminder,
-    merge_pending_transition, route_snapshot_from_sampler, sampler_config_from_route,
-    script_compaction_notify_faults, session_event_channel, AgentEventCorrelation,
-    AgentInboxDrainer, CacheUsageSnapshot, ChangesError, ChangesLedger, ChildCompletionAdmission,
-    ClientPromptReceipts, ClientSubmission, CommittedConfig, CompactPolicy, CompactionNotifyFault,
-    CompactionSummaryOp, CompactionTerminal, DeleteError, DeliveryProof, DeliveryProofKind,
-    DeliveryState, EventDeliveryPolicy, EventPresentation, EventProcessingAdmission,
-    EventProcessingEstimate, EventRetainedOwner, EventWriteToken, ExtensionOperationKind,
-    ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot,
-    InjectTestPause, NextAgentTurn, OutputBarrierReceipt, PendingTurnTransition, PermissionMode,
-    PresentationAssociation, PresentationSource, QueuePreviews, QueuedKind, QueuedPromptView,
-    RestoredQueueItem, RewindRecheckHold, RewindReport, RewindState, RewindTestHold, RouteSnapshot,
-    RunningTurn, SessionCommand, SessionConfigChange, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionHandle, SessionOperation, SessionTaskCoordinator, SessionTaskRecord,
-    SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason, StopCause,
-    SubagentAcceptSendHold, SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation,
+    clamp_retained_thinking, format_runtime_compaction_reminder, initialize_empty_changes_ledger,
+    interjection_reminder, merge_pending_transition, route_snapshot_from_sampler,
+    sampler_config_from_route, session_event_channel, AgentEventCorrelation, AgentInboxDrainer,
+    CacheUsageSnapshot, ChangesError, ChangesLedger, ChildCompletionAdmission,
+    ClientPromptReceipts, ClientSubmission, CommittedConfig, CompactPolicy, CompactionSummaryOp,
+    CompactionTerminal, DeleteError, DeliveryProof, DeliveryProofKind, DeliveryState,
+    EventDeliveryPolicy, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
+    EventRetainedOwner, EventWriteToken, ExtensionOperationKind, ExtensionOps,
+    ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, NextAgentTurn,
+    OutputBarrierReceipt, PendingTurnTransition, PermissionMode, PresentationAssociation,
+    PresentationSource, QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem,
+    RewindReport, RewindState, RouteSnapshot, RunningTurn, SessionCommand, SessionConfigChange,
+    SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
+    SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SteerLease, SteerPayload,
+    SteerResolveReason, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation,
     SubmittedResourcesReload, SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx,
     TurnKey, TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
     CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use session::{
+    config_save_fault, fail_next_compaction_identity, script_compaction_notify_faults,
+    CompactionNotifyFault, InjectTestPause, RewindRecheckHold, RewindTestHold,
+    SubagentAcceptSendHold, TurnTestHooks,
 };
 pub use skills::{
     DiscoverySource, SkillDiagnostic, SkillInfo, SkillSourceEntry, SkillSourceError, SkillsConfig,
@@ -51,11 +58,13 @@ pub use subagents::{
     ChildPermissionHandle, ChildSessionConfig, ChildSessionFactory, ConfigRef, ConfigSourceRef,
     CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
     PersistedSessionPolicy, ProviderOrigin, ProvisionalTaintGuard, ReloadConfigError,
-    ReloadRequest, SessionCheckpointTaint, SpawnPause, SpawnRequest, SpawnTestGate, SubagentBoot,
-    SubagentOrigins, SubagentStore, TurnEffectKey, TurnEffectKind, TurnEffectRecord,
-    TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, WaitTestHooks, AGENT_RECORD_VERSION,
-    DEFAULT_MAX_RESIDENT_SUBAGENTS, SUBAGENT_TAINT_REASON,
+    ReloadRequest, SessionCheckpointTaint, SpawnRequest, SubagentBoot, SubagentOrigins,
+    SubagentStore, TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder,
+    TurnEffectState, UserCheckpointTaint, AGENT_RECORD_VERSION, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    SUBAGENT_TAINT_REASON,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use subagents::{SpawnPause, SpawnTestGate, WaitTestHooks};
 pub use tools::{
     AgentControl, AgentSnapshot, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
     TreeCleanupReport, WaitBounds,

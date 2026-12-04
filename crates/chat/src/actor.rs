@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
-use crate::client_content::{
-    self, fault as client_fault, PreparedContent, PromptAccepted, PromptInsertError,
-};
+use crate::client_content::{self, PreparedContent, PromptAccepted, PromptInsertError};
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::history_items::HistoryItems;
 use crate::lease::SessionWriteLease;
@@ -50,7 +48,7 @@ impl WriterReaper {
         if let Some(reaper) = existing.as_ref() {
             return Ok(Arc::clone(reaper));
         }
-        if persist::fault::take_fail_history_reaper_start() {
+        if persist::take_fail_history_reaper_start() {
             return Err(ChatError::PersistenceFailed(
                 "injected history reaper thread creation failure".into(),
             ));
@@ -181,10 +179,7 @@ impl WriterSupervisor {
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
             {
-                crate::lease::pause_if_armed_blocking(
-                    lease.session_path(),
-                    crate::lease::WriterPause::HistoryJoin,
-                );
+                crate::lease::pause_history_join(lease.session_path());
             }
         }
         let joined = join.map(|join| join.join());
@@ -285,7 +280,7 @@ pub(crate) async fn spawn_supervised(
         use tokio::io::AsyncWriteExt;
         writer.flush().await?;
         writer.sync_data().await?;
-        if persist::fault::take_fail_history_sync(path) {
+        if persist::take_fail_history_sync(path) {
             return Err(std::io::Error::other("injected history bootstrap sync failure").into());
         }
         writer.prepare_history_append(path)?;
@@ -467,7 +462,7 @@ impl ChatPersistence {
                 if *prepend_record_separator {
                     writer.write_all(b"\n").await?;
                 }
-                if persist::fault::take_short_append(path) {
+                if persist::take_short_append(path) {
                     writer
                         .write_all(&encoded.line[..encoded.line.len() / 2])
                         .await?;
@@ -475,10 +470,7 @@ impl ChatPersistence {
                     return Err(ChatError::Io(std::io::Error::other("injected short write")));
                 }
                 writer.write_all(&encoded.line).await?;
-                crate::lease::pause_if_armed_blocking(
-                    path,
-                    crate::lease::WriterPause::HistoryWrite,
-                );
+                crate::lease::pause_history_write(path);
                 writer.flush().await?;
                 *prepend_record_separator = false;
                 writer.mark_raw_tail_sealed();
@@ -521,7 +513,7 @@ impl ChatPersistence {
                 prepend_record_separator,
                 ..
             } => {
-                if persist::fault::take_short_append(path) {
+                if persist::take_short_append(path) {
                     return persist::write_file_short_item_with_binding(
                         writer,
                         item,
@@ -622,14 +614,10 @@ impl ChatPersistence {
                 *prepend_record_separator = false;
                 if let Some(replacement) = replacement {
                     *writer = replacement;
-                    crate::lease::pause_if_armed(
-                        path,
-                        crate::lease::WriterPause::WaitingWriterInstalled,
-                    )
-                    .await;
+                    crate::lease::pause_waiting_writer_installed(path).await;
                     return Ok(());
                 }
-                if persist::fault::take_fail_reopen_after_rewrite(path) {
+                if persist::take_fail_reopen_after_rewrite(path) {
                     return Err(BatchRewriteError::Committed(
                         ChatError::PersistenceFailed("injected reopen after rewrite".into()),
                         rewritten_tail,
@@ -658,7 +646,7 @@ impl ChatPersistence {
     ) -> ChatResult<()> {
         match self {
             Self::File { path, writer, .. } => {
-                if persist::fault::take_fail_reopen_after_rewrite(path) {
+                if persist::take_fail_reopen_after_rewrite(path) {
                     return Err(ChatError::PersistenceFailed(
                         "injected reopen after rewrite".into(),
                     ));
@@ -878,7 +866,7 @@ pub(crate) async fn run(
                     persistence.flush_sync().await.and_then(|()| {
                         if let Some(message) = persistence
                             .session_path()
-                            .and_then(persist::fault::take_fail_history_close)
+                            .and_then(persist::take_fail_history_close)
                         {
                             Err(std::io::Error::other(message).into())
                         } else {
@@ -889,10 +877,7 @@ pub(crate) async fn run(
                 let stop = result.is_ok();
                 if stop {
                     if let Some(path) = persistence.session_path() {
-                        crate::lease::pause_if_armed_blocking(
-                            path,
-                            crate::lease::WriterPause::HistoryClose,
-                        );
+                        crate::lease::pause_history_close(path);
                     }
                     close_and_drain_close_waiters(&mut cmd_rx);
                     let _ = reply.send(result);
@@ -929,11 +914,7 @@ pub(crate) async fn run(
                     let result = match &mut persistence {
                         ChatPersistence::File { path, writer, .. } => {
                             use tokio::io::AsyncWriteExt;
-                            crate::lease::pause_if_armed(
-                                path,
-                                crate::lease::WriterPause::NativeAppend,
-                            )
-                            .await;
+                            crate::lease::pause_native_append(path).await;
                             match writer.flush().await {
                                 Ok(()) => match writer.metadata().await {
                                     Ok(metadata) => {
@@ -987,11 +968,7 @@ pub(crate) async fn run(
                     }
                 };
                 if let Some(path) = persistence.session_path() {
-                    crate::lease::pause_if_armed(
-                        path,
-                        crate::lease::WriterPause::NativeAppendResult,
-                    )
-                    .await;
+                    crate::lease::pause_native_append_result(path).await;
                 }
                 drop(original);
                 drop(request);
@@ -2066,7 +2043,7 @@ async fn append_route(
     snapshot(failed, || ())?;
     if persistence
         .session_path()
-        .is_some_and(persist::fault::take_fail_route_save)
+        .is_some_and(persist::take_fail_route_save)
     {
         return Err(ChatError::PersistenceFailed(
             "injected route save failure before write".into(),
@@ -2155,7 +2132,7 @@ async fn append_client_user(
     if meta.message_id.trim().is_empty() || meta.content_ref != *prepared.content_ref() {
         return Err(client_content::reject_uncommitted(prepared));
     }
-    if client_fault::take(&session_path, client_fault::InsertPoint::Append) {
+    if client_content::take_append_fault(&session_path) {
         return Err(client_content::reject_uncommitted(prepared));
     }
     if item.prompt_index.is_none() {
@@ -2215,7 +2192,7 @@ async fn append_client_user(
         let _ = prepared.disarm();
         return Err(PromptInsertError::CommitUnknown);
     }
-    if client_fault::take(&session_path, client_fault::InsertPoint::Flush) {
+    if client_content::take_flush_fault(&session_path) {
         *failed = Some("injected client content flush failure".into());
         let _ = prepared.disarm();
         return Err(PromptInsertError::CommitUnknown);
@@ -2234,12 +2211,12 @@ async fn append_client_user(
                 )));
     }
     items.push_prepared(stored_prepared);
-    if client_fault::take(&session_path, client_fault::InsertPoint::Receipt) {
+    if client_content::take_receipt_fault(&session_path) {
         *failed = Some("injected client content receipt failure".into());
         let _ = prepared.disarm();
         return Err(PromptInsertError::CommitUnknown);
     }
-    client_fault::pause_after_prefix(&session_path).await;
+    client_content::pause_after_prefix(&session_path).await;
     let _ = prepared.confirm_committed();
     Ok(PromptAccepted {
         message_id: message_id.clone(),
@@ -3196,7 +3173,7 @@ async fn prepare_rewind(
             attach_prefix_identities(&merged, &mut new_items)?;
         }
     }
-    crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
+    crate::lease::pause_rewind(&path).await;
     persistence.flush_sync().await?;
     let next_epoch = history_epoch.saturating_add(1);
     let ChatPersistence::File {

@@ -209,6 +209,7 @@ pub struct ShellSessionFactory {
     permission_mode: shell::PermissionMode,
     subagents: bool,
     small_model: shell::SmallModelRoute,
+    #[cfg(any(test, feature = "test-support"))]
     files_backend: Option<Arc<dyn tools::FileBackend>>,
     access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
     aux_access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
@@ -226,6 +227,7 @@ impl ShellSessionFactory {
             permission_mode: shell::PermissionMode::Default,
             subagents: false,
             small_model: shell::SmallModelRoute::Unconfigured,
+            #[cfg(any(test, feature = "test-support"))]
             files_backend: None,
             access_slot: Arc::new(Mutex::new(None)),
             aux_access_slot: Arc::new(Mutex::new(None)),
@@ -304,9 +306,22 @@ impl ShellSessionFactory {
     }
 
     /// Override session file backend (for remote workspace integration tests).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_files_backend(mut self, files: Arc<dyn tools::FileBackend>) -> Self {
         self.files_backend = Some(files);
         self
+    }
+
+    fn session_files(&self, bindings: &SessionBindings) -> AcpResult<Arc<dyn tools::FileBackend>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(files) = &self.files_backend {
+            return Ok(Arc::clone(files));
+        }
+        select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )
     }
 }
 
@@ -331,14 +346,7 @@ impl SessionFactory for ShellSessionFactory {
             ));
         }
         self.catalog(&start.context).await?;
-        let files = match self.files_backend.clone() {
-            Some(files) => files,
-            None => select_file_backend(
-                bindings.fs_caps.clone(),
-                &bindings.workspace,
-                bindings.workspace_mcp.clone(),
-            )?,
-        };
+        let files = self.session_files(bindings)?;
         if files.authority() == "native" {
             for root in bindings.workspace.roots() {
                 if !root.is_dir() {
@@ -396,14 +404,7 @@ impl SessionFactory for ShellSessionFactory {
                 route.model_id.clone(),
             );
         }
-        let files = match self.files_backend.clone() {
-            Some(files) => files,
-            None => select_file_backend(
-                bindings.fs_caps.clone(),
-                &bindings.workspace,
-                bindings.workspace_mcp.clone(),
-            )?,
-        };
+        let files = self.session_files(&bindings)?;
         let mut tool_backends = bindings.backends.clone();
         tool_backends.files = files;
         let mut wiring = SessionWiring::new(scope.provider_scope.clone())
@@ -479,27 +480,27 @@ impl SessionFactory for ShellSessionFactory {
         wiring = wiring
             .with_small_model(small_model)
             .with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
-        wiring.routes = self.catalog(&start.context).await?;
-        if let Some(route) = self.route.clone() {
-            if !wiring
-                .routes
-                .iter()
-                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
-            {
-                wiring.routes.push(route.clone());
+        let routes = self.catalog(&start.context).await?;
+        {
+            let routing = wiring.routing_mut();
+            routing.routes = routes;
+            if let Some(route) = self.route.clone() {
+                if !routing.routes.iter().any(|item| {
+                    item.route_name == route.route_name && item.model_id == route.model_id
+                }) {
+                    routing.routes.push(route.clone());
+                }
+                routing.startup_route = Some(route.clone());
+                routing.active_route = Some(route.clone());
+                routing.live_route = Some(Arc::new(Mutex::new(route)));
+                routing.persist_new_route = true;
             }
-            wiring.startup_route = Some(route.clone());
-            wiring.active_route = Some(route.clone());
-            wiring.live_route = Some(Arc::new(Mutex::new(route)));
-            wiring.persist_new_route = true;
-        }
-        for route in &self.extra_routes {
-            if !wiring
-                .routes
-                .iter()
-                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
-            {
-                wiring.routes.push(route.clone());
+            for route in &self.extra_routes {
+                if !routing.routes.iter().any(|item| {
+                    item.route_name == route.route_name && item.model_id == route.model_id
+                }) {
+                    routing.routes.push(route.clone());
+                }
             }
         }
         wiring = wiring

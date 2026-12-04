@@ -1,7 +1,13 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use chat::{
@@ -81,18 +87,29 @@ pub enum CompactFailKind {
 }
 
 /// Injected failure for one compaction lifecycle send. Empty script entries pass through.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionNotifyFault {
     Budget,
     Closed,
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactionNotifyFault {
+    Budget,
+    Closed,
+}
+
+#[cfg(any(test, feature = "test-support"))]
 static NOTIFY_SCRIPTS: LazyLock<Mutex<HashMap<String, VecDeque<Option<CompactionNotifyFault>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(any(test, feature = "test-support"))]
 static IDENTITY_FAULTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Test seam. Compaction lifecycle sends for `session_id` use this script, then real delivery resumes.
 /// An empty script clears that session only, so parallel tests cannot pop each other's faults.
+#[cfg(any(test, feature = "test-support"))]
 pub fn script_compaction_notify_faults(
     session_id: &str,
     script: Vec<Option<CompactionNotifyFault>>,
@@ -108,10 +125,12 @@ pub fn script_compaction_notify_faults(
 }
 
 /// Test seam. The next `display_id(Compaction)` allocations fail before a lifecycle starts.
+#[cfg(any(test, feature = "test-support"))]
 pub fn fail_next_compaction_identity(count: usize) {
     IDENTITY_FAULTS.store(count, Ordering::SeqCst);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn scripted_notify_fault(session_id: &str) -> Result<(), CompactionNotifyFault> {
     let mut scripts = NOTIFY_SCRIPTS
         .lock()
@@ -129,12 +148,25 @@ fn scripted_notify_fault(session_id: &str) -> Result<(), CompactionNotifyFault> 
     }
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn scripted_notify_fault(_session_id: &str) -> Result<(), CompactionNotifyFault> {
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn consume_identity_fault() -> bool {
     IDENTITY_FAULTS
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
             count.checked_sub(1)
         })
         .is_ok()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn consume_identity_fault() -> bool {
+    false
 }
 
 pub(crate) enum CompactOutcome {
@@ -3877,7 +3909,7 @@ mod tests {
         endpoint.prompt_cache.supports_prompt_cache_key = true;
         endpoint.prompt_cache.session_header = Some("x-session".into());
         sampler
-            .update_endpoint_scoped(endpoint, test_wiring().provider_scope)
+            .update_endpoint_scoped(endpoint, test_wiring().routing().provider_scope.clone())
             .unwrap();
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().into(),
@@ -5274,7 +5306,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             extensions: super::super::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: TurnCtx::idle_inject_pause(),
+            test_hooks: super::super::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -5285,7 +5317,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: super::super::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,

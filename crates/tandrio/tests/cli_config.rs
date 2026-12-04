@@ -2443,9 +2443,9 @@ description = "Unrestricted tools"
         ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
     )
     .unwrap();
-    assert_eq!(wiring.max_resident_subagents, 2);
-    assert_eq!(wiring.wait_bounds, cfg.wait_bounds);
-    assert!(wiring.role_catalog.get("auditor").is_some());
+    assert_eq!(wiring.subagents().max_resident_subagents, 2);
+    assert_eq!(wiring.subagents().wait_bounds, cfg.wait_bounds);
+    assert!(wiring.subagents().role_catalog.get("auditor").is_some());
 
     for invalid_role in [
         "[subagents.roles.\"\"]\ndescription = \"empty\"",
@@ -2541,7 +2541,7 @@ fn tools_config_table_parses_modes_eager_and_rejects_invalid_entries() {
             ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
         )
         .unwrap();
-        assert_eq!(wiring.tools_config, cfg.tools);
+        assert_eq!(wiring.workspace_config().tools_config, cfg.tools);
     }
 
     let empty_eager_toml = "api_key = \"test-key\"\n\n[tools]\nmode = \"auto\"\neager = []\n";

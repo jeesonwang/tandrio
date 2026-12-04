@@ -218,6 +218,7 @@ impl EventProcessingAdmission {
     }
 
     /// Number of source claims still owned by a queue or consumer.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn pending_claims_for_test(&self) -> usize {
         self.retained

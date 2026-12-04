@@ -1891,6 +1891,7 @@ pub async fn execute_tool_calls(
     execute_tool_calls_with_batch(calls, None, ctx, cancel, tools).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn call_is_automatic_for_test(
     call: &ToolCall,
@@ -1903,6 +1904,7 @@ pub fn call_is_automatic_for_test(
     Ok(admission.automatic(ctx, &admission.effective_name))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub async fn preflight_automatic_only_for_test(
     call: &ToolCall,
@@ -6795,7 +6797,7 @@ pub(super) mod tests {
             cwd,
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -6806,7 +6808,6 @@ pub(super) mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,

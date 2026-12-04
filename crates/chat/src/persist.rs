@@ -305,7 +305,7 @@ fn subagent_dir_for(session_path: &Path) -> Option<PathBuf> {
 }
 
 async fn remove_subagent_tree(path: &Path) -> io::Result<()> {
-    if fault::take_fail_remove(path) {
+    if take_fail_remove(path) {
         return Err(io::Error::other("injected remove failure"));
     }
     // `symlink_metadata` on the leaf still follows an intermediate `subagents`
@@ -348,7 +348,7 @@ async fn remove_dir_nofollow(path: &Path, descendant_depth: Option<usize>) -> io
         {
             continue;
         }
-        if fault::take_fail_remove(&child) {
+        if take_fail_remove(&child) {
             return Err(io::Error::other("injected remove failure"));
         }
         let meta = tokio::fs::symlink_metadata(&child).await?;
@@ -2014,32 +2014,16 @@ async fn write_file_serializable<T: Serialize + ?Sized>(
             }
             fn flush(&mut self) -> io::Result<()> {
                 if self.len != 0 {
-                    fault::HISTORY_STREAM_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(failure) = fault::take_stream_failure(self.path) {
-                        match failure {
-                            fault::StreamFailure::Partial | fault::StreamFailure::Panic => {
-                                self.file.write_all(&self.buffer[..(self.len / 2).max(1)])?;
-                                crate::lease::pause_if_armed_blocking(
-                                    self.path,
-                                    crate::lease::WriterPause::HistoryStreamWrite,
-                                );
-                                if matches!(failure, fault::StreamFailure::Panic) {
-                                    panic!("injected history IO panic");
-                                }
-                                return Err(io::Error::other("injected stream partial write"));
-                            }
-                            fault::StreamFailure::Flush => {
-                                self.file.write_all(&self.buffer[..self.len])?;
-                                self.file.flush()?;
-                                return Err(io::Error::other("injected stream flush failure"));
-                            }
-                        }
+                    observe_history_stream_write();
+                    if let Some(result) = maybe_inject_stream_write_failure(
+                        self.path,
+                        self.file,
+                        &self.buffer[..self.len],
+                    ) {
+                        return result;
                     }
                     self.file.write_all(&self.buffer[..self.len])?;
-                    crate::lease::pause_if_armed_blocking(
-                        self.path,
-                        crate::lease::WriterPause::HistoryStreamWrite,
-                    );
+                    crate::lease::pause_history_stream_write(self.path);
                     self.len = 0;
                 }
                 self.file.flush()
@@ -2441,7 +2425,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
         // subsequent reopen fails. Open and fund the exact replacement inode
         // before admission and rename; the handle follows the atomic rename.
         let replacement = if admit.is_some() {
-            if fault::take_fail_waiting_preopen(path) {
+            if take_fail_waiting_preopen(path) {
                 return Err(ChatError::PersistenceFailed(
                     "injected waiting writer preparation failure".into(),
                 ));
@@ -2450,17 +2434,16 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
         } else {
             None
         };
-        crate::lease::pause_if_armed(path, crate::lease::WriterPause::Rewrite).await;
+        crate::lease::pause_rewrite(path).await;
         if precondition.is_some_and(|check| {
             !std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or(false)
         }) {
             return Err(ChatError::PreconditionRejected);
         }
         if precondition.is_some() {
-            crate::lease::pause_if_armed(path, crate::lease::WriterPause::RewriteAfterPrecondition)
-                .await;
+            crate::lease::pause_rewrite_after_precondition(path).await;
         }
-        if fault::take_fail_atomic_replace(path) {
+        if take_fail_atomic_replace(path) {
             return Err(ChatError::PersistenceFailed(
                 "injected atomic replace failure".into(),
             ));
@@ -2484,8 +2467,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
             return Err(ChatError::PreconditionRejected);
         }
         if admit.is_some() {
-            crate::lease::pause_if_armed(path, crate::lease::WriterPause::RewriteAfterAdmission)
-                .await;
+            crate::lease::pause_rewrite_after_admission(path).await;
         }
         if let Some(commit) = commit {
             let from = tmp.clone();
@@ -2657,7 +2639,7 @@ async fn write_jsonl_raw_into_v4(
         .map(|(source, span)| span.copy(source, &mut file))
         .transpose()?;
     file.flush().await?;
-    crate::lease::pause_if_armed_blocking(path, crate::lease::WriterPause::HistoryTempFlush);
+    crate::lease::pause_history_temp_flush(path);
     file.sync_data().await?;
     tighten_file_mode(path)?;
     Ok(written_tail)
@@ -2723,7 +2705,7 @@ fn write_private_stream_atomic_impl(
             file.sync_all()?;
         }
         tighten_file_mode(&tmp)?;
-        if fault::take_fail_atomic_replace(path) {
+        if take_fail_atomic_replace(path) {
             return Err(io::Error::other("injected atomic replace failure"));
         }
         #[cfg(target_os = "macos")]
@@ -2817,6 +2799,7 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     dir.sync_all()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn check_parent_sync_fault(path: &Path) -> io::Result<()> {
     if fault::take_fail_parent_sync(path) {
         return Err(io::Error::other("injected parent directory sync failure"));
@@ -2824,6 +2807,109 @@ fn check_parent_sync_fault(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn check_parent_sync_fault(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+macro_rules! define_path_fault_check {
+    ($fn_name:ident) => {
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn $fn_name(path: &Path) -> bool {
+            fault::$fn_name(path)
+        }
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        #[inline(always)]
+        pub(crate) fn $fn_name(_path: &Path) -> bool {
+            false
+        }
+    };
+}
+
+define_path_fault_check!(take_fail_history_sync);
+define_path_fault_check!(take_short_append);
+define_path_fault_check!(take_fail_reopen_after_rewrite);
+define_path_fault_check!(take_fail_route_save);
+define_path_fault_check!(take_fail_remove);
+define_path_fault_check!(take_fail_waiting_preopen);
+define_path_fault_check!(take_fail_atomic_replace);
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn take_fail_history_reaper_start() -> bool {
+    fault::take_fail_history_reaper_start()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn take_fail_history_reaper_start() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn take_fail_history_close(path: &Path) -> Option<&'static str> {
+    fault::take_fail_history_close(path)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn take_fail_history_close(_path: &Path) -> Option<&'static str> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn observe_history_stream_write() {
+    fault::HISTORY_STREAM_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn observe_history_stream_write() {}
+
+#[cfg(any(test, feature = "test-support"))]
+fn maybe_inject_stream_write_failure(
+    path: &Path,
+    file: &mut std::fs::File,
+    bytes: &[u8],
+) -> Option<io::Result<()>> {
+    use std::io::Write;
+    let failure = fault::take_stream_failure(path)?;
+    let result = match failure {
+        fault::StreamFailure::Partial | fault::StreamFailure::Panic => {
+            if let Err(err) = file.write_all(&bytes[..(bytes.len() / 2).max(1)]) {
+                return Some(Err(err));
+            }
+            crate::lease::pause_history_stream_write(path);
+            if matches!(failure, fault::StreamFailure::Panic) {
+                panic!("injected history IO panic");
+            }
+            Err(io::Error::other("injected stream partial write"))
+        }
+        fault::StreamFailure::Flush => {
+            if let Err(err) = file.write_all(bytes) {
+                return Some(Err(err));
+            }
+            if let Err(err) = file.flush() {
+                return Some(Err(err));
+            }
+            Err(io::Error::other("injected stream flush failure"))
+        }
+    };
+    Some(result)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn maybe_inject_stream_write_failure(
+    _path: &Path,
+    _file: &mut std::fs::File,
+    _bytes: &[u8],
+) -> Option<io::Result<()>> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;

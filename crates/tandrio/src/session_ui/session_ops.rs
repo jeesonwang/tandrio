@@ -480,7 +480,7 @@ pub(crate) fn retarget_wiring_policy(
     raw_writable_roots: &[PathBuf],
 ) -> Result<(), String> {
     if target_cwd != default_cwd {
-        wiring.policy.writable_roots =
+        wiring.workspace_config_mut().policy.writable_roots =
             crate::config::resolve_writable_roots(target_cwd, raw_writable_roots)
                 .map_err(|err| err.to_string())?;
     }
@@ -512,11 +512,14 @@ pub(crate) fn host_session_factory(
             let sampler = sampler_config_from_route(&config.chosen, percent)?;
             let mut wiring = wiring;
             retarget_wiring_policy(&mut wiring, &default_cwd, &target_cwd, &raw_writable_roots)?;
-            wiring.routes = config.routes.clone();
-            wiring.default_thinking_level = config.default_thinking_level;
-            wiring.startup_route = Some(config.startup);
-            wiring.live_route = Some(memory.live.clone());
-            wiring.active_route = Some(config.chosen);
+            {
+                let routing = wiring.routing_mut();
+                routing.routes = config.routes.clone();
+                routing.default_thinking_level = config.default_thinking_level;
+                routing.startup_route = Some(config.startup);
+                routing.live_route = Some(memory.live.clone());
+                routing.active_route = Some(config.chosen);
+            }
             wiring = wiring
                 .with_subagent_origins(config.origins)
                 .with_permission_mode(shell::PermissionMode::Default);
@@ -1340,12 +1343,12 @@ mod tests {
             "test",
             "gpt-5",
         ));
-        wiring.policy.writable_roots =
+        wiring.workspace_config_mut().policy.writable_roots =
             crate::config::resolve_writable_roots(&old_cwd, &raw).unwrap();
 
         super::retarget_wiring_policy(&mut wiring, &old_cwd, &new_cwd, &raw).unwrap();
         assert_eq!(
-            wiring.policy.writable_roots,
+            wiring.workspace_config().policy.writable_roots,
             vec![new_cwd.join("sub"), abs_extra]
         );
     }

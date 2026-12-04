@@ -56,11 +56,21 @@ pub async fn generate_session_title(
     items: &[ConversationItem],
     cancel: &CancellationToken,
 ) -> Option<String> {
-    generate_session_title_with_timeout(router, items, DEFAULT_TITLE_TIMEOUT, cancel).await
+    generate_session_title_inner(router, items, DEFAULT_TITLE_TIMEOUT, cancel).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub async fn generate_session_title_with_timeout(
+    router: &AuxModelRouter,
+    items: &[ConversationItem],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    generate_session_title_inner(router, items, timeout, cancel).await
+}
+
+async fn generate_session_title_inner(
     router: &AuxModelRouter,
     items: &[ConversationItem],
     timeout: Duration,

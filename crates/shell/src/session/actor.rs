@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::PromptProfile;
@@ -25,15 +25,18 @@ use super::route_bind::{
     memory_from_parts, publish_effort_level, publish_in_effect, publish_live,
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
-use super::steer::await_inject_pause;
+use super::steer::{await_inject_pause, InjectPausePoint};
 use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnCancel, TurnFinished, TurnStart};
+#[cfg(any(test, feature = "test-support"))]
+use super::{ActorTestHooks, SubagentAcceptSendHold};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, ForkSnapshot, LiveRouteConfig, QueuedKind,
     QueuedPromptView, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
     RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation,
-    SessionStopHook, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
-    TurnOutcome, TurnRequest,
+    SessionStopHook, TurnCtx, TurnOutcome, TurnRequest,
 };
+#[cfg(test)]
+use super::{ShutdownTestHold, TurnTestHooks};
 use crate::subagents::{
     default_child_role, definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef,
     CredentialRef, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
@@ -195,11 +198,8 @@ pub(crate) struct SessionActor {
     catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
     startup_provider_origin: Option<ProviderOrigin>,
     live_config: Option<LiveRouteConfig>,
-    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-    shutdown_hold_epoch: Arc<AtomicU64>,
-    fired_hold_epoch: Option<(u64, Option<String>)>,
-    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks: ActorTestHooks,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_with_report_replies:
@@ -254,9 +254,6 @@ impl SessionActor {
         mcp_servers: BTreeMap<String, McpServerConfig>,
         reload_seed: Option<PersistedChildConfig>,
         origins: SubagentOrigins,
-        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-        subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-        accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
         hub: SessionHub,
         task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     ) -> Self {
@@ -302,11 +299,8 @@ impl SessionActor {
             catalog_provider_origins,
             startup_provider_origin,
             live_config: None,
-            shutdown_test_hold,
-            shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
-            fired_hold_epoch: None,
-            subagent_taint_hold,
-            accept_send_hold,
+            #[cfg(any(test, feature = "test-support"))]
+            test_hooks: ActorTestHooks::default(),
             hub,
             shutdown_replies: Vec::new(),
             shutdown_with_report_replies: Vec::new(),
@@ -359,8 +353,9 @@ impl SessionActor {
         self
     }
 
-    pub(crate) fn with_shutdown_hold_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
-        self.shutdown_hold_epoch = epoch;
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_test_hooks(mut self, test_hooks: ActorTestHooks) -> Self {
+        self.test_hooks = test_hooks;
         self
     }
 
@@ -1977,19 +1972,7 @@ impl SessionActor {
         let Some(mut lease) = self.active_leases.remove(&lease_id) else {
             return false;
         };
-        let hold = self
-            .hub
-            .steer_resolve_hold
-            .lock()
-            .expect("steer resolve hold")
-            .take();
-        if let Some((started, release)) = hold {
-            let released = release.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            started.notify_one();
-            released.await;
-        }
+        self.hub.wait_steer_resolve_hold().await;
         let target = &lease.target;
         let persisted: std::collections::HashSet<String> =
             persisted_prompt_ids.into_iter().collect();
@@ -3859,7 +3842,7 @@ impl SessionActor {
             }
         }
         self.turn_ctx.emit_usage().await;
-        await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
+        await_inject_pause(&self.turn_ctx, InjectPausePoint::Usage).await;
         self.phase = CoreTurnPhase::CommittingConfig;
         self.committing_prompt = Some(run.prompt_id.clone());
         // Submissions queued during the completion await still belong to the
@@ -4323,17 +4306,8 @@ impl SessionActor {
         mut respond_to: oneshot::Sender<Result<u64, String>>,
     ) {
         if !rollback {
-            let hold = self
-                .subagent_taint_hold
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(hold) = hold {
-                hold.started.notify_one();
-                tokio::select! {
-                    _ = hold.release.notified() => {}
-                    _ = respond_to.closed() => return,
-                }
+            if !self.wait_subagent_taint_hold(&mut respond_to).await {
+                return;
             }
             // The manager dropped the receiver before this mark. Do not apply it.
             if respond_to.is_closed() {
@@ -4360,8 +4334,40 @@ impl SessionActor {
         let _ = respond_to.send(Ok(0));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    async fn wait_subagent_taint_hold(
+        &self,
+        respond_to: &mut oneshot::Sender<Result<u64, String>>,
+    ) -> bool {
+        let hold = self
+            .test_hooks
+            .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+            tokio::select! {
+                _ = hold.release.notified() => {}
+                _ = respond_to.closed() => return false,
+            }
+        }
+        true
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn wait_subagent_taint_hold(
+        &self,
+        _respond_to: &mut oneshot::Sender<Result<u64, String>>,
+    ) -> bool {
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn notify_subagent_accept_for_test(&self) {
         let hold = self
+            .test_hooks
             .subagent_taint_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4379,6 +4385,41 @@ impl SessionActor {
         let _ = respond_to.send(TurnOutcome::Cancelled);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    async fn acquire_accept_send_hold(&self) -> Option<SubagentAcceptSendHold> {
+        let hold = self
+            .test_hooks
+            .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = &hold {
+            let release = hold.release.notified();
+            tokio::pin!(release);
+            hold.reached.notify_one();
+            release.await;
+        }
+        hold
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn acquire_accept_send_hold(&self) -> Option<()> {
+        None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn notify_accept_send_cancelled(hold: Option<SubagentAcceptSendHold>) {
+        if let Some(hold) = &hold {
+            hold.sent.notify_one();
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn notify_accept_send_cancelled(_hold: Option<()>) {}
+
+    #[cfg(any(test, feature = "test-support"))]
     async fn deliver_subagent_accept(
         &self,
         accept: oneshot::Sender<Result<String, String>>,
@@ -4404,6 +4445,17 @@ impl SessionActor {
             self.notify_subagent_accept_for_test();
         }
         sent
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn deliver_subagent_accept(
+        &self,
+        accept: oneshot::Sender<Result<String, String>>,
+        accepted_id: String,
+        _hold: Option<()>,
+    ) -> bool {
+        accept.send(Ok(accepted_id)).is_ok()
     }
 
     async fn admit_subagent_prompt(
@@ -4462,21 +4514,9 @@ impl SessionActor {
         } else {
             prompt_id.clone()
         };
-        let hold = self
-            .accept_send_hold
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(hold) = &hold {
-            let release = hold.release.notified();
-            tokio::pin!(release);
-            hold.reached.notify_one();
-            release.await;
-        }
+        let hold = self.acquire_accept_send_hold().await;
         if accept.is_closed() {
-            if let Some(hold) = &hold {
-                hold.sent.notify_one();
-            }
+            Self::notify_accept_send_cancelled(hold);
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
         }
@@ -4978,31 +5018,43 @@ impl SessionActor {
         }
     }
 
-    async fn shutdown_session(&mut self) -> bool {
-        if self.shutdown_finished {
-            return true;
-        }
-        self.turn_ctx.bridge.tasks.close_admissions();
-        let hold_epoch = self.shutdown_hold_epoch.load(Ordering::SeqCst);
+    #[cfg(any(test, feature = "test-support"))]
+    async fn take_shutdown_test_failure(&mut self) -> Option<String> {
+        let hold_epoch = self.test_hooks.shutdown_hold_epoch.load(Ordering::SeqCst);
         let hold = self
+            .test_hooks
             .shutdown_test_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let mut failure = match (&self.fired_hold_epoch, hold) {
+        match (&self.test_hooks.fired_hold_epoch, hold) {
             (Some((prev_epoch, prev_err)), _) if *prev_epoch == hold_epoch => prev_err.clone(),
             (_, Some(hold)) => {
                 hold.started.notify_one();
                 hold.release.notified().await;
                 let err = hold.fail_with;
-                self.fired_hold_epoch = Some((hold_epoch, err.clone()));
+                self.test_hooks.fired_hold_epoch = Some((hold_epoch, err.clone()));
                 err
             }
             (_, None) => {
-                self.fired_hold_epoch = Some((hold_epoch, None));
+                self.test_hooks.fired_hold_epoch = Some((hold_epoch, None));
                 None
             }
-        };
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn take_shutdown_test_failure(&mut self) -> Option<String> {
+        None
+    }
+
+    async fn shutdown_session(&mut self) -> bool {
+        if self.shutdown_finished {
+            return true;
+        }
+        self.turn_ctx.bridge.tasks.close_admissions();
+        let mut failure = self.take_shutdown_test_failure().await;
         if !self.local_teardown_done {
             self.fail_queue(TurnOutcome::Cancelled);
             self.publish_queue_state();
@@ -8685,8 +8737,10 @@ fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
     let hold = ctx
+        .test_hooks
         .rewind_test_hold
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -8696,6 +8750,10 @@ async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
         hold.release.notified().await;
     }
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+async fn await_rewind_test_hold(_ctx: &super::TurnCtx) {}
 
 fn is_user_queued_request(request: &TurnRequest) -> bool {
     matches!(
@@ -9868,7 +9926,7 @@ mod tests {
             compact: super::super::CompactPolicy::new(),
             extensions: super::super::ExtensionOps::disabled(),
             cmd_tx: cmd_tx.clone(),
-            inject_pause: TurnCtx::idle_inject_pause(),
+            test_hooks: TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -9879,7 +9937,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: super::super::INTERJECTION_NOTE,
             resume_queue_after_cancel: true,
             changes: None,
@@ -9925,9 +9982,6 @@ mod tests {
             BTreeMap::new(),
             None,
             SubagentOrigins::default(),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
             SessionHub::new(),
             task_event_rx,
         );
@@ -10139,7 +10193,7 @@ mod tests {
             compact: super::super::CompactPolicy::new(),
             extensions: super::super::ExtensionOps::disabled(),
             cmd_tx: cmd_tx.clone(),
-            inject_pause: TurnCtx::idle_inject_pause(),
+            test_hooks: TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -10150,7 +10204,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: super::super::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,
@@ -10189,9 +10242,6 @@ mod tests {
             BTreeMap::new(),
             None,
             SubagentOrigins::default(),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
             SessionHub::new(),
             task_event_rx,
         );
@@ -10279,7 +10329,7 @@ mod tests {
             compact: super::super::CompactPolicy::new(),
             extensions: super::super::ExtensionOps::disabled(),
             cmd_tx: cmd_tx.clone(),
-            inject_pause: TurnCtx::idle_inject_pause(),
+            test_hooks: TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -10290,7 +10340,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: super::super::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,
@@ -10329,9 +10378,6 @@ mod tests {
             BTreeMap::new(),
             None,
             SubagentOrigins::default(),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
             SessionHub::new(),
             task_event_rx,
         );
@@ -10473,7 +10519,10 @@ mod tests {
             compact: super::super::CompactPolicy::new(),
             extensions: super::super::ExtensionOps::disabled(),
             cmd_tx: cmd_tx.clone(),
-            inject_pause: TurnCtx::idle_inject_pause(),
+            test_hooks: TurnTestHooks {
+                rewind_test_hold,
+                ..Default::default()
+            },
             accepts_images: true,
             routes,
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -10484,7 +10533,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold,
             steer_note: super::super::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,
@@ -10523,12 +10571,13 @@ mod tests {
             BTreeMap::new(),
             None,
             origins,
-            shutdown_test_hold,
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
             SessionHub::new(),
             task_event_rx,
-        );
+        )
+        .with_test_hooks(ActorTestHooks {
+            shutdown_test_hold,
+            ..Default::default()
+        });
         (actor, cmd_tx, rewind, probe, event_rx)
     }
 

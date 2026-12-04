@@ -3588,7 +3588,7 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
             )]),
         ],
         |w| {
-            let mut p = w.policy.clone();
+            let mut p = w.workspace_config().policy.clone();
             p.writable_roots.push(home.clone());
             w.with_policy(p)
                 .with_skill_roots(Some(user_dir.clone()), Some(home.clone()), None)

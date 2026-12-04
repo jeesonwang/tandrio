@@ -522,9 +522,10 @@ fn host_with_policy_survives_provider_scope_overwrite() {
         bash_enforcement: tools::BashEnforcement::Unrestricted,
         sandbox_available: false,
     });
-    wiring.provider_scope = ProviderScope::new(ApiBackend::Messages, "anthropic", "claude");
-    assert!(wiring.policy.enforce_workspace_boundary);
-    assert!(wiring.policy.bash_verdict().is_none());
+    wiring.routing_mut().provider_scope =
+        ProviderScope::new(ApiBackend::Messages, "anthropic", "claude");
+    assert!(wiring.workspace_config().policy.enforce_workspace_boundary);
+    assert!(wiring.workspace_config().policy.bash_verdict().is_none());
 }
 
 #[tokio::test]

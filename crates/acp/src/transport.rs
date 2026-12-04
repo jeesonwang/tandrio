@@ -333,7 +333,7 @@ impl OutboxState {
                         reservation.control,
                         extra,
                         &self.limits,
-                        self.control.snapshot().internal_queued_bytes,
+                        self.control.internal_queued_bytes(),
                     )
                 {
                     return Err(agent_client_protocol::Error::internal_error()
@@ -347,7 +347,7 @@ impl OutboxState {
                 1,
                 bytes,
                 &self.limits,
-                self.control.snapshot().internal_queued_bytes,
+                self.control.internal_queued_bytes(),
             ) {
                 return Err(
                     agent_client_protocol::Error::internal_error().data("outbound budget exceeded")
@@ -1857,6 +1857,7 @@ impl OrderedOutbox {
     }
 
     /// Exact remaining data-item admission capacity, including reservations.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn notification_slots_for_test(&self) -> usize {
         let items = self.state.items.lock().expect("outbox items");
@@ -1871,7 +1872,7 @@ impl OrderedOutbox {
         let items = self.state.items.lock().expect("outbox items");
         items
             .reserved_bytes
-            .saturating_add(self.state.control.snapshot().internal_queued_bytes)
+            .saturating_add(self.state.control.internal_queued_bytes())
     }
 
     pub fn remembered_response(&self, id: &str) -> Option<WriteTicket> {
@@ -1927,7 +1928,7 @@ impl OrderedOutbox {
             _ => ReserveKind::Reply,
         };
         let mut items = self.state.items.lock().expect("outbox items");
-        let inner_bytes = self.state.control.snapshot().internal_queued_bytes;
+        let inner_bytes = self.state.control.internal_queued_bytes();
         if !items.fits(control, 1, bytes, &self.state.limits, inner_bytes) {
             return Err(ProtocolError::internal("outbound budget exceeded"));
         }

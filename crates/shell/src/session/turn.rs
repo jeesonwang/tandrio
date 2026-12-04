@@ -40,11 +40,26 @@ use super::{
     TurnPreparation, TurnRequest,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 static NEXT_TURN_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// The next turn worker panics once. Integration tests use this; production never arms it.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn arm_next_turn_panic() {
     NEXT_TURN_PANIC.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_armed_turn_panic(request: &TurnRequest) -> bool {
+    matches!(request, TurnRequest::Prompt { text, .. } if text == "__task27_panic__")
+        && NEXT_TURN_PANIC.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_armed_turn_panic(_request: &TurnRequest) -> bool {
+    false
 }
 
 struct ClearTurn {
@@ -771,10 +786,12 @@ async fn resolve_turn_thinking_override(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 static AUTO_TITLE_DONE_SIGNALS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Notify>>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn register_auto_title_done_signal(
     session_path: std::path::PathBuf,
@@ -788,6 +805,7 @@ pub fn register_auto_title_done_signal(
     notify
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn notify_auto_title_done(session_path: &std::path::Path) {
     let notify = AUTO_TITLE_DONE_SIGNALS.get().and_then(|map| {
         map.lock()
@@ -798,6 +816,10 @@ fn notify_auto_title_done(session_path: &std::path::Path) {
         notify.notify_one();
     }
 }
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn notify_auto_title_done(_session_path: &std::path::Path) {}
 
 async fn maybe_spawn_auto_title(ctx: &TurnCtx) {
     if !ctx.auto_title_enabled {
@@ -2635,10 +2657,8 @@ pub(crate) fn spawn_turn_supervisor(
         if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
             panic!("test panic");
         }
-        if let TurnRequest::Prompt { text, .. } = &request {
-            if text == "__task27_panic__" && NEXT_TURN_PANIC.swap(false, Ordering::SeqCst) {
-                panic!("armed turn panic");
-            }
+        if take_armed_turn_panic(&request) {
+            panic!("armed turn panic");
         }
         match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
             PrepareOutcome::Ready => {}
@@ -4146,7 +4166,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -4157,7 +4177,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: true,
             changes: None,
@@ -4375,7 +4394,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -4386,7 +4405,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
             resume_queue_after_cancel: true,
             changes: None,
@@ -4535,7 +4553,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -4546,7 +4564,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
             resume_queue_after_cancel: true,
             changes: None,
@@ -4677,7 +4694,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -4688,7 +4705,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,
@@ -5021,7 +5037,7 @@ mod tests {
                 compact: crate::session::CompactPolicy::new(),
                 extensions: crate::session::ExtensionOps::disabled(),
                 cmd_tx,
-                inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+                test_hooks: crate::session::TurnTestHooks::default(),
                 accepts_images: true,
                 routes: Vec::new(),
                 default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -5032,7 +5048,6 @@ mod tests {
                 sampling_blocked: false,
                 startup_route: None,
                 live_route: None,
-                rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
                 steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
                 resume_queue_after_cancel: true,
                 changes: None,
@@ -5217,7 +5232,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -5228,7 +5243,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
             changes: None,
@@ -5490,7 +5504,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -5501,7 +5515,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: true,
             changes: None,
@@ -5637,7 +5650,7 @@ mod tests {
             compact: crate::session::CompactPolicy::new(),
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
-            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            test_hooks: crate::session::TurnTestHooks::default(),
             accepts_images: true,
             routes: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -5648,7 +5661,6 @@ mod tests {
             sampling_blocked: false,
             startup_route: None,
             live_route: None,
-            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: true,
             changes: None,

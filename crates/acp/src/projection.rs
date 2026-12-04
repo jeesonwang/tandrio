@@ -1,137 +1,207 @@
 //! Public history projection excludes provider state and internal context.
 
 mod packed_terminal;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+use std::sync::Mutex;
 
 use crate::ProtocolFlavor;
 use base64::Engine;
 use serde_json::{json, Value};
 
-/// Test-only. Production never calls this, so appends succeed.
-#[doc(hidden)]
-pub fn fail_next_journal_appends(session: &Path, count: usize) {
-    journal_append_faults()
-        .lock()
-        .expect("journal append faults")
-        .insert(session.to_path_buf(), count);
-    neutral_journal_faults()
-        .lock()
-        .expect("neutral journal faults")
-        .insert(session.to_path_buf(), (0, count));
-}
+#[cfg(any(test, feature = "test-support"))]
+mod fault {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
 
-/// Fault only the prepared row carrying this text; unrelated startup rows drain.
-#[doc(hidden)]
-pub fn fail_journal_appends_with_text(session: &Path, text: String, count: usize) {
-    let mut faults = text_journal_faults().lock().expect("text journal faults");
-    if count == 0 {
-        faults.remove(session);
-    } else {
-        faults.insert(session.to_path_buf(), (text, count));
-    }
-}
-fn text_journal_faults() -> &'static Mutex<HashMap<PathBuf, (String, usize)>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (String, usize)>>> = OnceLock::new();
-    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn payload_contains_text(value: &Value, text: &str) -> bool {
-    match value {
-        Value::String(s) => s.contains(text),
-        Value::Array(values) => values.iter().any(|v| payload_contains_text(v, text)),
-        Value::Object(values) => values.values().any(|v| payload_contains_text(v, text)),
-        _ => false,
-    }
-}
-fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
-    let mut faults = text_journal_faults().lock().expect("text journal faults");
-    let Some((text, remaining)) = faults.get_mut(session) else {
-        return false;
-    };
-    if !payload_contains_text(payload, text) {
-        return false;
-    }
-    *remaining -= 1;
-    if *remaining == 0 {
-        faults.remove(session);
-    }
-    true
-}
-fn has_pending_text_journal_fault(session: &Path, payload: &Value) -> bool {
-    text_journal_faults()
-        .lock()
-        .expect("text journal faults")
-        .get(session)
-        .is_some_and(|(text, remaining)| *remaining > 0 && payload_contains_text(payload, text))
-}
-fn has_pending_journal_append_fault(session: &Path) -> bool {
-    journal_append_faults()
-        .lock()
-        .expect("journal append faults")
-        .get(session)
-        .is_some_and(|left| *left > 0)
-}
+    use serde_json::Value;
 
-fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, (usize, usize)>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (usize, usize)>>> = OnceLock::new();
-    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+    /// Test-only. Production never calls this, so appends succeed.
+    #[doc(hidden)]
+    pub fn fail_next_journal_appends(session: &Path, count: usize) {
+        journal_append_faults()
+            .lock()
+            .expect("journal append faults")
+            .insert(session.to_path_buf(), count);
+        neutral_journal_faults()
+            .lock()
+            .expect("neutral journal faults")
+            .insert(session.to_path_buf(), (0, count));
+    }
 
-pub(crate) fn consume_neutral_journal_fault(session: &Path) -> bool {
-    let mut faults = neutral_journal_faults()
-        .lock()
-        .expect("neutral journal faults");
-    let Some((skip, left)) = faults.get_mut(session) else {
-        return false;
-    };
-    if *skip > 0 {
-        *skip -= 1;
-        return false;
+    /// Fault only the prepared row carrying this text; unrelated startup rows drain.
+    #[doc(hidden)]
+    pub fn fail_journal_appends_with_text(session: &Path, text: String, count: usize) {
+        let mut faults = text_journal_faults().lock().expect("text journal faults");
+        if count == 0 {
+            faults.remove(session);
+        } else {
+            faults.insert(session.to_path_buf(), (text, count));
+        }
     }
-    if *left == 0 {
-        faults.remove(session);
-        return false;
+    pub(super) fn text_journal_faults() -> &'static Mutex<HashMap<PathBuf, (String, usize)>> {
+        static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (String, usize)>>> = OnceLock::new();
+        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
-    *left -= 1;
-    if *left == 0 {
-        faults.remove(session);
+    fn payload_contains_text(value: &Value, text: &str) -> bool {
+        match value {
+            Value::String(s) => s.contains(text),
+            Value::Array(values) => values.iter().any(|v| payload_contains_text(v, text)),
+            Value::Object(values) => values.values().any(|v| payload_contains_text(v, text)),
+            _ => false,
+        }
     }
-    true
+    pub(super) fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
+        let mut faults = text_journal_faults().lock().expect("text journal faults");
+        let Some((text, remaining)) = faults.get_mut(session) else {
+            return false;
+        };
+        if !payload_contains_text(payload, text) {
+            return false;
+        }
+        *remaining -= 1;
+        if *remaining == 0 {
+            faults.remove(session);
+        }
+        true
+    }
+    pub(super) fn has_pending_text_journal_fault(session: &Path, payload: &Value) -> bool {
+        text_journal_faults()
+            .lock()
+            .expect("text journal faults")
+            .get(session)
+            .is_some_and(|(text, remaining)| *remaining > 0 && payload_contains_text(payload, text))
+    }
+    pub(super) fn has_pending_journal_append_fault(session: &Path) -> bool {
+        journal_append_faults()
+            .lock()
+            .expect("journal append faults")
+            .get(session)
+            .is_some_and(|left| *left > 0)
+    }
+
+    fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, (usize, usize)>> {
+        static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (usize, usize)>>> = OnceLock::new();
+        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn consume_neutral_journal_fault(session: &Path) -> bool {
+        let mut faults = neutral_journal_faults()
+            .lock()
+            .expect("neutral journal faults");
+        let Some((skip, left)) = faults.get_mut(session) else {
+            return false;
+        };
+        if *skip > 0 {
+            *skip -= 1;
+            return false;
+        }
+        if *left == 0 {
+            faults.remove(session);
+            return false;
+        }
+        *left -= 1;
+        if *left == 0 {
+            faults.remove(session);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_neutral_append_after(session: &Path, successful: usize) {
+        neutral_journal_faults()
+            .lock()
+            .expect("neutral journal faults")
+            .insert(session.to_path_buf(), (successful, 1));
+    }
+
+    /// Test seam. The next fallback assistant commits fail instead of being skipped.
+    pub fn fail_next_fallback_commits(session: &Path, count: usize) {
+        fallback_commit_faults()
+            .lock()
+            .expect("fallback commit faults")
+            .insert(session.to_path_buf(), count);
+    }
+
+    fn fallback_commit_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn consume_fallback_commit_fault(session: &Path) -> bool {
+        take_fault(fallback_commit_faults(), session)
+    }
+
+    fn journal_append_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn consume_journal_append_fault(session: &Path) -> bool {
+        take_fault(journal_append_faults(), session)
+    }
+
+    fn take_fault(faults: &Mutex<HashMap<PathBuf, usize>>, session: &Path) -> bool {
+        let mut faults = faults.lock().expect("journal append faults");
+        let Some(left) = faults.get_mut(session) else {
+            return false;
+        };
+        if *left == 0 {
+            faults.remove(session);
+            return false;
+        }
+        *left -= 1;
+        if *left == 0 {
+            faults.remove(session);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn fail_neutral_append_after(session: &Path, successful: usize) {
-    neutral_journal_faults()
-        .lock()
-        .expect("neutral journal faults")
-        .insert(session.to_path_buf(), (successful, 1));
-}
+pub(crate) use fault::fail_neutral_append_after;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use fault::{
+    consume_fallback_commit_fault, consume_journal_append_fault, consume_neutral_journal_fault,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use fault::{
+    fail_journal_appends_with_text, fail_next_fallback_commits, fail_next_journal_appends,
+};
+#[cfg(any(test, feature = "test-support"))]
+use fault::{
+    has_pending_journal_append_fault, has_pending_text_journal_fault, take_text_journal_fault,
+};
 
-/// Test seam. The next fallback assistant commits fail instead of being skipped.
-pub fn fail_next_fallback_commits(session: &Path, count: usize) {
-    fallback_commit_faults()
-        .lock()
-        .expect("fallback commit faults")
-        .insert(session.to_path_buf(), count);
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_text_journal_fault(_session: &Path, _payload: &Value) -> bool {
+    false
 }
-
-fn fallback_commit_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn has_pending_text_journal_fault(_session: &Path, _payload: &Value) -> bool {
+    false
 }
-
-pub(crate) fn consume_fallback_commit_fault(session: &Path) -> bool {
-    take_fault(fallback_commit_faults(), session)
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn has_pending_journal_append_fault(_session: &Path) -> bool {
+    false
 }
-
-fn journal_append_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn consume_neutral_journal_fault(_session: &Path) -> bool {
+    false
 }
-
-pub(crate) fn consume_journal_append_fault(session: &Path) -> bool {
-    take_journal_append_fault(session)
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn consume_fallback_commit_fault(_session: &Path) -> bool {
+    false
+}
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn consume_journal_append_fault(_session: &Path) -> bool {
+    false
 }
 
 /// Fully prepared before notify; moving this owner into the queue cannot fail.
@@ -480,26 +550,6 @@ fn workspace_error(_: chat::ChatError) -> crate::ProtocolError {
     crate::ProtocolError::internal("history append workspace budget exhausted")
 }
 
-fn take_journal_append_fault(session: &Path) -> bool {
-    take_fault(journal_append_faults(), session)
-}
-
-fn take_fault(faults: &Mutex<HashMap<PathBuf, usize>>, session: &Path) -> bool {
-    let mut faults = faults.lock().expect("journal append faults");
-    let Some(left) = faults.get_mut(session) else {
-        return false;
-    };
-    if *left == 0 {
-        faults.remove(session);
-        return false;
-    }
-    *left -= 1;
-    if *left == 0 {
-        faults.remove(session);
-    }
-    true
-}
-
 /// Internal association only: `turn_id` is never part of a wire update.
 pub(crate) struct ReplayRecord {
     pub turn_id: Option<String>,
@@ -600,7 +650,7 @@ pub(crate) fn append_at_position(
     } else if kind == "user_message_chunk" {
         public_update["content"] = text("");
     }
-    if take_journal_append_fault(session) {
+    if consume_journal_append_fault(session) {
         return Err(crate::ProtocolError::internal(
             "injected history projection failure",
         ));
@@ -1611,7 +1661,7 @@ mod tests {
 
     #[tokio::test]
     async fn journal_queue_keeps_failed_suffix_and_reservations_until_retry() {
-        struct ClearTextFault(PathBuf);
+        struct ClearTextFault(std::path::PathBuf);
         impl Drop for ClearTextFault {
             fn drop(&mut self) {
                 fail_journal_appends_with_text(&self.0, String::new(), 0);
@@ -1685,7 +1735,7 @@ mod tests {
         let _fault_reset = ClearTextFault(session.clone());
         assert!(!queue.flush(&session), "the second row must fail once");
         assert!(
-            !text_journal_faults()
+            !fault::text_journal_faults()
                 .lock()
                 .expect("text journal faults")
                 .contains_key(&session),

@@ -76,7 +76,7 @@ pub(crate) async fn save(
     };
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
-        let fault = config_save_fault::take(&path);
+        let fault = take_save_fault(&path);
         let target = sidecar(&path);
         let tmp = target.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
         let bytes =
@@ -92,16 +92,9 @@ pub(crate) async fn save(
             let mut file = options.open(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            if let Some(pause) = fault.pause {
-                pause.started.notify_one();
-                let (mutex, cv) = &*pause.gate;
-                let mut released = mutex.lock().unwrap();
-                while !*released {
-                    released = cv.wait(released).unwrap();
-                }
-            }
+            fault.wait_before_rename();
             std::fs::rename(&tmp, &target)?;
-            let directory_sync = if fault.fail_dir_sync {
+            let directory_sync = if fault.fail_directory_sync() {
                 Err(std::io::Error::other("injected directory sync failure"))
             } else if let Some(parent) = target.parent() {
                 std::fs::File::open(parent).and_then(|directory| directory.sync_all())
@@ -125,7 +118,33 @@ pub(crate) async fn save(
     .map_err(|_| "configuration save failed".to_string())?
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn take_save_fault(path: &std::path::Path) -> config_save_fault::Fault {
+    config_save_fault::take(path)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+struct DisabledSaveFault;
+
+#[cfg(not(any(test, feature = "test-support")))]
+impl DisabledSaveFault {
+    #[inline(always)]
+    fn wait_before_rename(&self) {}
+
+    #[inline(always)]
+    fn fail_directory_sync(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_save_fault(_path: &std::path::Path) -> DisabledSaveFault {
+    DisabledSaveFault
+}
+
 /// Deterministic configuration persistence faults for lifecycle regression tests.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod config_save_fault {
     use std::{
@@ -152,6 +171,21 @@ pub mod config_save_fault {
     pub(crate) struct Fault {
         pub pause: Option<Pause>,
         pub fail_dir_sync: bool,
+    }
+    impl Fault {
+        pub(crate) fn wait_before_rename(&self) {
+            if let Some(pause) = &self.pause {
+                pause.started.notify_one();
+                let (mutex, cv) = &*pause.gate;
+                let mut released = mutex.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+        }
+        pub(crate) fn fail_directory_sync(&self) -> bool {
+            self.fail_dir_sync
+        }
     }
     fn faults() -> &'static Mutex<HashMap<PathBuf, Fault>> {
         static FAULTS: OnceLock<Mutex<HashMap<PathBuf, Fault>>> = OnceLock::new();

@@ -12310,8 +12310,8 @@ high = "high"
         .with_route_slots(live_route.clone(), live_slot)
         .with_active_route(live_route.clone())
         .with_sampler_override(empty_sampler);
-    empty_wiring.routes = vec![live_route.clone()];
-    empty_wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    empty_wiring.routing_mut().routes = vec![live_route.clone()];
+    empty_wiring.routing_mut().default_thinking_level = protocol::ThinkingLevel::High;
     let empty_route_memory = super::session_ui::RouteMemory::install(&mut empty_wiring, &sampler);
     let (empty_perm, _empty_asks) = InteractivePermission::pair();
     let empty_handle = AgentHost::new_session_with_max_turns(
@@ -12402,8 +12402,8 @@ high = "high"
         .with_route_slots(live_route.clone(), live_slot)
         .with_active_route(live_route.clone())
         .with_sampler_override(sampler_handle);
-    wiring.routes = vec![live_route.clone()];
-    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    wiring.routing_mut().routes = vec![live_route.clone()];
+    wiring.routing_mut().default_thinking_level = protocol::ThinkingLevel::High;
     let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
     let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
@@ -12625,8 +12625,8 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
         .with_permission_mode(shell::PermissionMode::Auto)
         .with_restore_persisted_permission_mode(false)
         .with_sampler_override(sampler_handle);
-    wiring.routes = vec![cfg_route];
-    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    wiring.routing_mut().routes = vec![cfg_route];
+    wiring.routing_mut().default_thinking_level = protocol::ThinkingLevel::High;
     let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
     let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
@@ -12796,8 +12796,8 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
         .with_route_slots(cfg_route.clone(), live_slot)
         .with_active_route(cfg_route.clone())
         .with_sampler_override(sampler_handle);
-    wiring.routes = vec![cfg_route];
-    wiring.default_thinking_level = protocol::ThinkingLevel::High;
+    wiring.routing_mut().routes = vec![cfg_route];
+    wiring.routing_mut().default_thinking_level = protocol::ThinkingLevel::High;
     let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
     let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(

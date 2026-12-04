@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 test-local-accepted = ["agent-client-protocol/test-task-drop", "shell/test-local-accepted"]
+test-support = ["shell/test-support", "chat/test-support", "tools/test-support", "sampler/test-support"]
 
 [dependencies]
 agent = { path = "../agent" }
@@ -46,7 +47,7 @@ tokio-util = { workspace = true }
 tools = { path = "../tools" }
 
 [dev-dependencies]
-sampler = { path = "../sampler", features = ["test-util"] }
+acp = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }

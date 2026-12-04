@@ -19,10 +19,14 @@ use protocol::ThinkingLevel;
 
 use super::client_prompt::ClientSubmission;
 use super::{
-    ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, InjectTestPause,
-    ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold, RouteCatalogOrigins,
-    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub,
-    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, ParentInputWatch, RewindState,
+    RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
+    SessionHub, SubscribeError, TurnOutcome,
+};
+#[cfg(any(test, feature = "test-support"))]
+use super::{
+    InjectTestPause, RewindRecheckHold, RewindTestHold, ShutdownTestHold, SubagentAcceptSendHold,
+    SubagentTaintTestHold,
 };
 use crate::subagents::{AgentTreeManager, ChildSessionConfig};
 
@@ -691,20 +695,19 @@ pub struct SessionHandle {
     extensions: ExtensionOps,
     bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
-    inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
-    rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    turn_hooks: super::TurnTestHooks,
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     effort_auto: Arc<AtomicBool>,
-    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-    shutdown_hold_epoch: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    actor_hooks: super::ActorTestHooks,
     events: Option<super::WeakSessionEventSender>,
     rewind: Option<Arc<RewindState>>,
     subagents_enabled: bool,
-    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     cleanup_coordinator: Arc<TreeCleanupCoordinator>,
     receipt_timeout_nanos: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
     cleanup_timeout_nanos: Arc<AtomicU64>,
     changes: Option<Arc<super::ChangesLedger>>,
     turn_gate: Arc<()>,
@@ -933,13 +936,19 @@ impl SessionHandle {
         let receipt_timeout_nanos = Arc::new(AtomicU64::new(
             DEFAULT_HANDLE_RECEIPT_TIMEOUT.as_nanos() as u64,
         ));
+        #[cfg(any(test, feature = "test-support"))]
         let cleanup_timeout_nanos = Arc::new(AtomicU64::new(
             DEFAULT_HANDLE_CLEANUP_TIMEOUT.as_nanos() as u64,
         ));
         let cleanup_coordinator = TreeCleanupCoordinator::new(
             cmd_tx.clone(),
             session_path.clone(),
+            #[cfg(any(test, feature = "test-support"))]
             Arc::clone(&cleanup_timeout_nanos),
+            #[cfg(not(any(test, feature = "test-support")))]
+            Arc::new(AtomicU64::new(
+                DEFAULT_HANDLE_CLEANUP_TIMEOUT.as_nanos() as u64
+            )),
         );
         Self {
             residency: Mutex::new(ResidentHold(None)),
@@ -953,20 +962,19 @@ impl SessionHandle {
             extensions: ExtensionOps::disabled(),
             bridge: None,
             chat: None,
-            inject_pause: Arc::new(Mutex::new(None)),
-            rewind_test_hold: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            turn_hooks: super::TurnTestHooks::default(),
             live_route: None,
             effort_auto: Arc::new(AtomicBool::new(false)),
-            shutdown_test_hold: Arc::new(Mutex::new(None)),
-            shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            actor_hooks: super::ActorTestHooks::default(),
             events: None,
             rewind: None,
             subagents_enabled: true,
-            subagent_taint_hold: Arc::new(Mutex::new(None)),
-            accept_send_hold: Arc::new(Mutex::new(None)),
             hub: SessionHub::new(),
             cleanup_coordinator,
             receipt_timeout_nanos,
+            #[cfg(any(test, feature = "test-support"))]
             cleanup_timeout_nanos,
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
@@ -1043,15 +1051,18 @@ impl SessionHandle {
         &self.cleanup_coordinator
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_receipt_timeout(mut self, timeout: Duration) -> Self {
         self.set_receipt_timeout(timeout);
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_receipt_timeout(&mut self, timeout: Duration) {
         self.set_receipt_timeout_for_test(timeout);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_receipt_timeout_for_test(&self, timeout: Duration) {
         let nanos = timeout.as_nanos().min(u64::MAX as u128) as u64;
         self.receipt_timeout_nanos.store(nanos, Ordering::Release);
@@ -1190,15 +1201,14 @@ impl SessionHandle {
         rx
     }
 
-    pub(crate) fn with_inject_pause(
-        mut self,
-        inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
-    ) -> Self {
-        self.inject_pause = inject_pause;
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_turn_test_hooks(mut self, hooks: super::TurnTestHooks) -> Self {
+        self.turn_hooks = hooks;
         self
     }
 
     /// One-shot integration fixture barrier at the actual receipt producer.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_steer_resolve_test_hold(
         &self,
@@ -1212,22 +1222,21 @@ impl SessionHandle {
             .expect("steer resolve hold") = Some((started, release));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_inject_test_pause(&self, pause: Option<InjectTestPause>) {
-        *self.inject_pause.lock().expect("inject pause") = pause;
+        *self.turn_hooks.inject_pause.lock().expect("inject pause") = pause;
     }
 
-    pub(crate) fn with_rewind_test_hold(
-        mut self,
-        rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
-    ) -> Self {
-        self.rewind_test_hold = rewind_test_hold;
-        self
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
-        *self.rewind_test_hold.lock().expect("rewind hold") = hold;
+        *self
+            .turn_hooks
+            .rewind_test_hold
+            .lock()
+            .expect("rewind hold") = hold;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_rewind_recheck_hold(&self, hold: Option<RewindRecheckHold>) {
         if let Some(rewind) = &self.rewind {
             rewind.set_recheck_hold(hold);
@@ -1238,6 +1247,7 @@ impl SessionHandle {
         self.rewind.clone()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn begin_idle_checkpoint_for_test(&self, prompt_index: u64) {
         if let Some(rewind) = &self.rewind {
@@ -1259,27 +1269,28 @@ impl SessionHandle {
         self.effort_auto.load(Ordering::Acquire)
     }
 
-    pub(crate) fn with_shutdown_test_hold(
-        mut self,
-        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-    ) -> Self {
-        self.shutdown_test_hold = shutdown_test_hold;
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_actor_test_hooks(mut self, hooks: super::ActorTestHooks) -> Self {
+        self.actor_hooks = hooks;
         self
     }
 
-    pub(crate) fn with_shutdown_hold_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
-        self.shutdown_hold_epoch = epoch;
-        self
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_shutdown_test_hold(&self, hold: Option<ShutdownTestHold>) {
-        *self.shutdown_test_hold.lock().expect("shutdown hold") = hold;
-        self.shutdown_hold_epoch.fetch_add(1, Ordering::SeqCst);
+        *self
+            .actor_hooks
+            .shutdown_test_hold
+            .lock()
+            .expect("shutdown hold") = hold;
+        self.actor_hooks
+            .shutdown_hold_epoch
+            .fetch_add(1, Ordering::SeqCst);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn shutdown_test_hold_clearer(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let hold = Arc::clone(&self.shutdown_test_hold);
-        let epoch = Arc::clone(&self.shutdown_hold_epoch);
+        let hold = Arc::clone(&self.actor_hooks.shutdown_test_hold);
+        let epoch = Arc::clone(&self.actor_hooks.shutdown_hold_epoch);
         Arc::new(move || {
             *hold.lock().expect("shutdown hold") = None;
             epoch.fetch_add(1, Ordering::SeqCst);
@@ -1301,31 +1312,19 @@ impl SessionHandle {
         self
     }
 
-    pub(crate) fn with_subagent_taint_hold(
-        mut self,
-        hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-    ) -> Self {
-        self.subagent_taint_hold = hold;
-        self
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_subagent_taint_test_hold(&self, hold: Option<SubagentTaintTestHold>) {
         *self
+            .actor_hooks
             .subagent_taint_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }
 
-    pub(crate) fn with_subagent_accept_send_hold(
-        mut self,
-        hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
-    ) -> Self {
-        self.accept_send_hold = hold;
-        self
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_subagent_accept_send_hold(&self, hold: Option<SubagentAcceptSendHold>) {
         *self
+            .actor_hooks
             .accept_send_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
@@ -1512,6 +1511,7 @@ impl SessionHandle {
     }
     /// Integration-test producer access; no receiver is created and the current
     /// event provenance is frozen in the returned sender.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn frozen_event_sender_for_test(&self) -> Option<SessionEventSender> {
         self.events.as_ref()?.frozen_test_sender()
@@ -1899,6 +1899,7 @@ impl SessionHandle {
         self.hub.cancel_immediate_turn();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn immediate_turn_cancelled_for_test(&self) -> bool {
         self.hub.immediate_turn_cancelled()

@@ -21,6 +21,7 @@ mod client_fs;
 mod client_terminal;
 mod config;
 mod content;
+#[cfg(any(test, feature = "test-support"))]
 pub use config::reject_next_config_update_for;
 pub use config::{
     legacy_model_change, legacy_model_id, legacy_model_selection, ConfigCapabilities, ConfigView,
@@ -48,11 +49,15 @@ mod stdio;
 pub use stdio::StdioCleanupStatus;
 mod subagents;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
+#[cfg(any(test, feature = "test-support"))]
 pub use subagents::script_child_notify_faults;
 mod projection;
+#[cfg(any(test, feature = "test-support"))]
 pub use projection::fail_journal_appends_with_text;
+#[cfg(any(test, feature = "test-support"))]
 pub use projection::{fail_next_fallback_commits, fail_next_journal_appends};
 pub use session_catalog::{SessionCatalogService, SessionPage};
+#[cfg(feature = "test-support")]
 pub use shell::{
     fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
 };
@@ -80,7 +85,9 @@ pub use protocol::{response_flush_key, ProtocolFlavor};
 pub use resources::{
     CleanupReport, OwnedResource, ResourceCleanupError, ResourceId, ResourceLease, ResourceRegistry,
 };
-pub use sdk_transport::{GatedWrite, SdkTransportControl, TransportBudgetSnapshot, WriteTicket};
+#[cfg(any(test, feature = "test-support"))]
+pub use sdk_transport::TransportBudgetSnapshot;
+pub use sdk_transport::{GatedWrite, SdkTransportControl, WriteTicket};
 pub use session::{RuntimeSession, SessionCell};
 pub use session_lifecycle::SessionLifecycleService;
 pub use transport::{
@@ -97,10 +104,11 @@ pub use auth::{
     AuthError, ConnectionAuth, CredentialSource, CredentialState, ListedProvider,
     CONFIGURED_CREDENTIALS,
 };
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use auth_wire::{
-    arm_auth_commit_gate, AuthCommitGate, TerminalAuthHandoff, TerminalAuthHandoffError,
-};
+pub use auth_wire::{arm_auth_commit_gate, AuthCommitGate};
+#[doc(hidden)]
+pub use auth_wire::{TerminalAuthHandoff, TerminalAuthHandoffError};
 pub use providers::{
     map_wire_api, wire_api_label, ProviderOverlay, PublicProvider, REDACTED_BASE_URL,
 };

@@ -1270,6 +1270,7 @@ pub(crate) struct FundedJournal {
 
 type FundedReplay = (Vec<(DisplayRecord, bool)>, protocol::ContentReservation);
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -1296,6 +1297,17 @@ pub mod fault {
             true
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_reserve_failure(journal_path: &Path) -> bool {
+    fault::take_reserve_failure(journal_path)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_reserve_failure(_journal_path: &Path) -> bool {
+    false
 }
 
 impl ProjectionJournal {
@@ -1462,7 +1474,7 @@ impl ProjectionJournal {
         kind: DisplayKind,
         source: DisplaySource,
     ) -> ChatResult<()> {
-        if fault::take_reserve_failure(&self.path) {
+        if take_reserve_failure(&self.path) {
             return Err(ChatError::Io(std::io::Error::other(
                 "injected projection reserve failure",
             )));
@@ -1489,7 +1501,7 @@ impl ProjectionJournal {
         source: DisplaySource,
         payload: Value,
     ) -> ChatResult<()> {
-        if fault::take_reserve_failure(&self.path) {
+        if take_reserve_failure(&self.path) {
             return Err(ChatError::Io(std::io::Error::other(
                 "injected projection reserve failure",
             )));

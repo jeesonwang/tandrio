@@ -51,15 +51,15 @@ fn load_wiring(path: &Path, cwd: &Path) -> SessionWiring {
 }
 
 fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
-    let route = wiring.active_route.as_ref().unwrap();
+    let route = wiring.routing().active_route.as_ref().unwrap();
     let origin = &wiring.subagent_origins().providers[&route.route_name];
     let role = shell::default_child_role();
     let saved = PersistedChildConfig {
         version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_prompt_profile(&PromptProfile::default()),
-        policy: PersistedSessionPolicy::from_policy(&wiring.policy),
-        skills: wiring.skills.clone(),
+        policy: PersistedSessionPolicy::from_policy(&wiring.workspace_config().policy),
+        skills: wiring.extensions().skills.clone(),
         discovery_roots: skills::DiscoveryRoots {
             cwd: cwd.to_path_buf(),
             ..Default::default()
@@ -73,7 +73,7 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
         role_name: role.name,
         role_instructions: role.instructions,
         effective_tool_scope: tools::ToolScope::All,
-        tools_config: wiring.tools_config.clone(),
+        tools_config: wiring.workspace_config().tools_config.clone(),
         can_delegate: role.can_delegate,
         can_background_bash: role.can_background_bash,
         fork_turns: tools::ForkTurns::None,
@@ -93,7 +93,8 @@ async fn root(
     parent_path: PathBuf,
 ) -> (SessionHandle, ScriptedProbe) {
     let sampler_config =
-        shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
+        shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 60)
+            .unwrap();
     let (sampler, probe) = scripted_handle(vec![
         ScriptedResponse::HangUntilCancel,
         ScriptedResponse::HangUntilCancel,
@@ -140,7 +141,7 @@ fn mcp_fixture(cwd: &Path, http: bool, enabled: bool) -> (SessionWiring, String)
     )
     .unwrap();
     let wiring = load_wiring(&path, cwd);
-    assert_eq!(wiring.mcp_servers.len(), 1);
+    assert_eq!(wiring.extensions().mcp_servers.len(), 1);
     assert_eq!(wiring.subagent_origins().mcp.len(), 1);
     (wiring, key)
 }
@@ -1019,8 +1020,8 @@ can_background_bash = false
     std::fs::write(&config_path, &initial_toml).unwrap();
 
     let wiring = load_wiring(&config_path, tmp.path());
-    assert_eq!(wiring.max_resident_subagents, 2);
-    let scoped_role = wiring.role_catalog.get("scoped").unwrap();
+    assert_eq!(wiring.subagents().max_resident_subagents, 2);
+    let scoped_role = wiring.subagents().role_catalog.get("scoped").unwrap();
     assert!(!scoped_role.can_background_bash);
 
     let approval_entered = Arc::new(Notify::new());
@@ -1102,7 +1103,8 @@ can_background_bash = false
         ])));
 
     let sampler_config =
-        shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
+        shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 60)
+            .unwrap();
     let (root_sampler, _probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
     let child_scripts = Arc::clone(&scripts);
     let child_count = Arc::new(AtomicUsize::new(0));
@@ -1810,7 +1812,8 @@ fork_turns = "all"
                 Some(isolated_config_dir.to_path_buf()),
             );
         let sampler_cfg =
-            shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 85).unwrap();
+            shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 85)
+                .unwrap();
         (wiring, sampler_cfg)
     }
 
@@ -2751,7 +2754,13 @@ async fn pc_route_cold_reload() {
             assert!(sampler.prompt_cache.shared_prompt_cache);
             assert_eq!(
                 sampler.prompt_cache,
-                fresh.active_route.as_ref().unwrap().endpoint.prompt_cache
+                fresh
+                    .routing()
+                    .active_route
+                    .as_ref()
+                    .unwrap()
+                    .endpoint
+                    .prompt_cache
             );
         }
         let resolver = old.child_config_resolver().unwrap();
@@ -2843,8 +2852,11 @@ async fn pc_request_cold_first_http() {
                 seed_completed_record(tmp.path(), serde_json::from_value(saved).unwrap());
             std::fs::write(&path, format!("prompt_cache=false\n{provider}")).unwrap();
             let wiring = load_wiring(&path, tmp.path());
-            let cfg = shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60)
-                .unwrap();
+            let cfg = shell::sampler_config_from_route(
+                wiring.routing().active_route.as_ref().unwrap(),
+                60,
+            )
+            .unwrap();
             let (root_sampler, _) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
             let handle = AgentHost::new_session(
                 tmp.path().into(),
@@ -2937,7 +2949,8 @@ async fn guarded_history_fork_cache_case(rotated: &str, earlier_pin: &str, earli
         Some(earlier_header)
     );
     let mut public_config =
-        shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
+        shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 60)
+            .unwrap();
 
     // The already-projected wiring retains the earlier pin. The guarded source
     // reloads the current endpoint for the turn, including its changed pin and credential.

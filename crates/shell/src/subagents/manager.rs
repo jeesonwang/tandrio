@@ -4,7 +4,9 @@ use std::future::Future;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -32,9 +34,11 @@ use super::config::{
 use super::control_slot::AgentControlSlot;
 use super::control_view::{self, AgentControlView};
 use super::factory::{
-    remove_staged_artifacts_sync, ChildSessionFactory, ReloadRequest, SpawnPause, SpawnRequest,
-    SpawnTestGate, StagedChildArtifacts,
+    remove_staged_artifacts_sync, ChildSessionFactory, ReloadRequest, SpawnRequest,
+    StagedChildArtifacts,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::factory::{SpawnPause, SpawnTestGate};
 use super::fork;
 use super::inbox::{ActivityEvent, DeliveryTiming};
 use super::store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
@@ -64,6 +68,7 @@ pub const DEFAULT_WAIT_COALESCE_MS: u64 = 1_500;
 mod tests;
 
 /// Test gates for `wait`. `SpawnTestGate::pause_at` is ignored.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub struct WaitTestHooks {
     pub timeout_fire: Option<Arc<Notify>>,
@@ -76,12 +81,174 @@ pub struct WaitTestHooks {
     pub on_timeout_before_recheck: Option<SpawnTestGate>,
     pub coalesce_ms: Option<u64>,
 }
+
+#[cfg(any(test, feature = "test-support"))]
+type ActiveWaitHooks = WaitTestHooks;
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[derive(Clone, Default)]
+struct ActiveWaitHooks;
+
+#[cfg(any(test, feature = "test-support"))]
+impl WaitTestHooks {
+    async fn park_after_subscribe(
+        &self,
+        cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        if let Some(ref gate) = self.after_subscribe_before_recheck {
+            park_wait_gate(gate, cancel, barrier_cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn park_after_recheck(
+        &self,
+        cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        if let Some(ref gate) = self.after_recheck_before_park {
+            park_wait_gate(gate, cancel, barrier_cancel).await?;
+        }
+        Ok(())
+    }
+
+    fn notify_parked(&self) {
+        if let Some(ref parked) = self.parked {
+            parked.notify_one();
+        }
+    }
+
+    async fn await_timeout(&self, deadline: tokio::time::Instant) {
+        match self.timeout_fire {
+            Some(ref fire) => fire.notified().await,
+            None => tokio::time::sleep_until(deadline).await,
+        }
+    }
+
+    async fn park_on_timeout(
+        &self,
+        cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        if let Some(ref gate) = self.on_timeout_before_recheck {
+            park_wait_gate(gate, cancel, barrier_cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn park_before_claim(
+        &self,
+        cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        if let Some(ref gate) = self.before_claim {
+            park_wait_gate(gate, cancel, barrier_cancel).await?;
+        }
+        Ok(())
+    }
+
+    fn coalesce_ms(&self) -> u64 {
+        self.coalesce_ms.unwrap_or(DEFAULT_WAIT_COALESCE_MS)
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+impl ActiveWaitHooks {
+    #[inline(always)]
+    async fn park_after_subscribe(
+        &self,
+        _cancel: &CancellationToken,
+        _barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    async fn park_after_recheck(
+        &self,
+        _cancel: &CancellationToken,
+        _barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn notify_parked(&self) {}
+
+    #[inline(always)]
+    async fn await_timeout(&self, deadline: tokio::time::Instant) {
+        tokio::time::sleep_until(deadline).await;
+    }
+
+    #[inline(always)]
+    async fn park_on_timeout(
+        &self,
+        _cancel: &CancellationToken,
+        _barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    async fn park_before_claim(
+        &self,
+        _cancel: &CancellationToken,
+        _barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn coalesce_ms(&self) -> u64 {
+        DEFAULT_WAIT_COALESCE_MS
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn active_wait_hooks(shared: &SharedTree) -> ActiveWaitHooks {
+    shared
+        .wait_hooks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn active_wait_hooks(_shared: &SharedTree) -> ActiveWaitHooks {
+    ActiveWaitHooks
+}
+
+#[derive(Clone, Copy)]
+enum ManagerPausePoint {
+    BeforeTaint,
+    AfterActorCreated,
+    BeforeInitialSubmit,
+    BeforeAcceptObserve,
+    AfterAcceptBeforeCommit,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ManagerPausePoint {
+    fn as_spawn_pause(self) -> SpawnPause {
+        match self {
+            Self::BeforeTaint => SpawnPause::BeforeTaint,
+            Self::AfterActorCreated => SpawnPause::AfterActorCreated,
+            Self::BeforeInitialSubmit => SpawnPause::BeforeInitialSubmit,
+            Self::BeforeAcceptObserve => SpawnPause::BeforeAcceptObserve,
+            Self::AfterAcceptBeforeCommit => SpawnPause::AfterAcceptBeforeCommit,
+        }
+    }
+}
+
 fn utc_now() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn park_wait_gate(
     gate: &SpawnTestGate,
     cancel: &CancellationToken,
@@ -495,8 +662,11 @@ struct SharedTree {
     closing_history: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
     child_control_factory: Mutex<Option<ChildControlFactory>>,
+    #[cfg(any(test, feature = "test-support"))]
     test_gate: Mutex<Option<SpawnTestGate>>,
+    #[cfg(any(test, feature = "test-support"))]
     drain_gate: Mutex<Option<(Option<String>, SpawnTestGate)>>,
+    #[cfg(any(test, feature = "test-support"))]
     terminal_route_gate: Mutex<Option<SpawnTestGate>>,
     abandoned_teardowns: AbandonedTeardownCollector,
     #[cfg(test)]
@@ -507,6 +677,7 @@ struct SharedTree {
     interrupt_gate: Mutex<Option<SpawnTestGate>>,
     #[cfg(test)]
     inject_note_drain_error: Mutex<Option<String>>,
+    #[cfg(any(test, feature = "test-support"))]
     wait_hooks: Mutex<WaitTestHooks>,
 }
 
@@ -1816,7 +1987,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             Arc::clone(&node.drain_lock)
         };
         let _drain_guard = drain_lock.lock().await;
-        park_scoped_gate(&shared.drain_gate, &session_id).await;
+        park_drain_gate(&shared, &session_id).await;
         let _ = check_live_runtime()?;
 
         #[cfg(test)]
@@ -2126,8 +2297,11 @@ impl AgentTreeManager {
             closing_history: Mutex::new(HashMap::new()),
             live_root_policy,
             child_control_factory: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             test_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             drain_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             terminal_route_gate: Mutex::new(None),
             abandoned_teardowns: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -2138,6 +2312,7 @@ impl AgentTreeManager {
             interrupt_gate: Mutex::new(None),
             #[cfg(test)]
             inject_note_drain_error: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             wait_hooks: Mutex::new(WaitTestHooks::default()),
         });
 
@@ -2295,6 +2470,7 @@ impl AgentTreeManager {
             .and_then(|live| live.caller_taint.clone())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .shared
@@ -2303,6 +2479,7 @@ impl AgentTreeManager {
             .unwrap_or_else(|p| p.into_inner()) = gate;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_drain_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .shared
@@ -2311,6 +2488,7 @@ impl AgentTreeManager {
             .unwrap_or_else(|p| p.into_inner()) = gate.map(|g| (None, g));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_drain_gate_for(&self, session_id: &str, gate: Option<SpawnTestGate>) {
         *self
             .shared
@@ -2319,6 +2497,7 @@ impl AgentTreeManager {
             .unwrap_or_else(|p| p.into_inner()) = gate.map(|g| (Some(session_id.to_string()), g));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_terminal_route_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .shared
@@ -2398,6 +2577,7 @@ impl AgentTreeManager {
             .is_some_and(|entry| entry.early_terminal.is_some())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_wait_hooks(&self, hooks: WaitTestHooks) {
         *self
             .shared
@@ -2502,6 +2682,7 @@ impl AgentTreeManager {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn mark_node_shutdown_for_test(&self, session_id: &str) {
         let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -2598,6 +2779,7 @@ impl AgentTreeManager {
         (rec_reason, restored.undelivered_result_reason)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_child_inject_test_pause(
         &self,
         session_id: &str,
@@ -3129,7 +3311,7 @@ impl AgentTreeManager {
         };
 
         if let Err(err) = self
-            .pause_gate(SpawnPause::BeforeTaint, cancel, &barrier_cancel)
+            .pause_gate(ManagerPausePoint::BeforeTaint, cancel, &barrier_cancel)
             .await
         {
             drop(exec_permit);
@@ -3466,7 +3648,11 @@ impl AgentTreeManager {
         pending.set_accept_pending(accept_rx, ctx.clone());
 
         if let Err(err) = self
-            .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, &barrier_cancel)
+            .pause_gate(
+                ManagerPausePoint::BeforeAcceptObserve,
+                cancel,
+                &barrier_cancel,
+            )
             .await
         {
             if matches!(pending.probe_accept(true), AcceptProbeVerdict::Accepted) {
@@ -3533,7 +3719,7 @@ impl AgentTreeManager {
         post_accept_err: Option<SubagentError>,
     ) -> Result<AgentSpawnResult, SubagentError> {
         pending.accepted_before_commit = true;
-        self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
+        self.park_gate_uninterruptible(ManagerPausePoint::AfterAcceptBeforeCommit)
             .await;
 
         let pre_commit_shutting_down = {
@@ -3908,7 +4094,7 @@ impl AgentTreeManager {
                         result: send_result.clone(),
                     },
                 );
-                self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
+                self.park_gate_uninterruptible(ManagerPausePoint::AfterAcceptBeforeCommit)
                     .await;
                 Ok(pending.commit_now().await)
             }
@@ -3946,7 +4132,11 @@ impl AgentTreeManager {
                 );
 
                 if let Err(err) = self
-                    .pause_gate(SpawnPause::BeforeInitialSubmit, cancel, &barrier_cancel)
+                    .pause_gate(
+                        ManagerPausePoint::BeforeInitialSubmit,
+                        cancel,
+                        &barrier_cancel,
+                    )
                     .await
                 {
                     pending.rollback_now(err.clone(), false).await;
@@ -3974,7 +4164,11 @@ impl AgentTreeManager {
                 pending.set_accept_rx(accept_rx);
 
                 if let Err(err) = self
-                    .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, &barrier_cancel)
+                    .pause_gate(
+                        ManagerPausePoint::BeforeAcceptObserve,
+                        cancel,
+                        &barrier_cancel,
+                    )
                     .await
                 {
                     match pending.probe_and_mark_accept(true) {
@@ -4113,7 +4307,7 @@ impl AgentTreeManager {
                 );
                 pending.set_accepted_before_commit(true, send_result.clone());
 
-                self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
+                self.park_gate_uninterruptible(ManagerPausePoint::AfterAcceptBeforeCommit)
                     .await;
                 let committed = pending.commit_now().await;
                 if let Some(err) = post_accept_err {
@@ -4309,7 +4503,11 @@ impl AgentTreeManager {
             );
 
             if let Err(err) = self
-                .pause_gate(SpawnPause::BeforeInitialSubmit, cancel, barrier_cancel)
+                .pause_gate(
+                    ManagerPausePoint::BeforeInitialSubmit,
+                    cancel,
+                    barrier_cancel,
+                )
                 .await
             {
                 let _ = pending.resolve_idle_note_now(err.clone(), false).await;
@@ -4340,7 +4538,11 @@ impl AgentTreeManager {
             pending.set_accept_rx(accept_rx);
 
             if let Err(err) = self
-                .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, barrier_cancel)
+                .pause_gate(
+                    ManagerPausePoint::BeforeAcceptObserve,
+                    cancel,
+                    barrier_cancel,
+                )
                 .await
             {
                 match pending.probe_and_mark_accept(!is_target_root) {
@@ -4502,7 +4704,7 @@ impl AgentTreeManager {
             )
         };
 
-        self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
+        self.park_gate_uninterruptible(ManagerPausePoint::AfterAcceptBeforeCommit)
             .await;
         Ok(pending.commit_now().await)
     }
@@ -4822,7 +5024,7 @@ impl AgentTreeManager {
         }
 
         if let Err(err) = self
-            .pause_gate(SpawnPause::AfterActorCreated, cancel, barrier_cancel)
+            .pause_gate(ManagerPausePoint::AfterActorCreated, cancel, barrier_cancel)
             .await
         {
             reload_guard.rollback_now().await;
@@ -4913,7 +5115,7 @@ impl AgentTreeManager {
                 summary: String,
                 max_seq: u64,
                 activity_woke: bool,
-                hooks: WaitTestHooks,
+                hooks: ActiveWaitHooks,
             },
         }
 
@@ -4939,15 +5141,8 @@ impl AgentTreeManager {
                     parent_notified.as_mut().enable();
                 }
 
-                let hooks = self
-                    .shared
-                    .wait_hooks
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                if let Some(ref gate) = hooks.after_subscribe_before_recheck {
-                    park_wait_gate(gate, cancel, &barrier_cancel).await?;
-                }
+                let hooks = active_wait_hooks(&self.shared);
+                hooks.park_after_subscribe(cancel, &barrier_cancel).await?;
 
                 if is_root && parent_input.is_pending() {
                     WaitLoopOutcome::Interrupted
@@ -4955,7 +5150,7 @@ impl AgentTreeManager {
                     let peeked = peek_wait_activity_bounded(
                         &self.shared,
                         caller_session_id,
-                        hooks.before_claim.as_ref(),
+                        &hooks,
                         None,
                         cancel,
                         &barrier_cancel,
@@ -4973,19 +5168,10 @@ impl AgentTreeManager {
                     } else if tokio::time::Instant::now() >= deadline {
                         WaitLoopOutcome::TimedOut
                     } else {
-                        if let Some(ref gate) = hooks.after_recheck_before_park {
-                            park_wait_gate(gate, cancel, &barrier_cancel).await?;
-                        }
-                        if let Some(ref parked) = hooks.parked {
-                            parked.notify_one();
-                        }
+                        hooks.park_after_recheck(cancel, &barrier_cancel).await?;
+                        hooks.notify_parked();
 
-                        let timeout_fut = async {
-                            match hooks.timeout_fire {
-                                Some(ref fire) => fire.notified().await,
-                                None => tokio::time::sleep_until(deadline).await,
-                            }
-                        };
+                        let timeout_fut = hooks.await_timeout(deadline);
 
                         tokio::select! {
                             biased;
@@ -5006,16 +5192,14 @@ impl AgentTreeManager {
                                 hooks,
                             },
                             _ = timeout_fut => {
-                                if let Some(ref gate) = hooks.on_timeout_before_recheck {
-                                    park_wait_gate(gate, cancel, &barrier_cancel).await?;
-                                }
+                                hooks.park_on_timeout(cancel, &barrier_cancel).await?;
                                 if is_root && parent_input.is_pending() {
                                     WaitLoopOutcome::Interrupted
                                 } else {
                                     let peeked = peek_wait_activity_bounded(
                                         &self.shared,
                                         caller_session_id,
-                                        hooks.before_claim.as_ref(),
+                                        &hooks,
                                         None,
                                         cancel,
                                         &barrier_cancel,
@@ -5091,7 +5275,7 @@ impl AgentTreeManager {
                                     && !(is_root && parent_input.is_pending())
                                     && has_running
                                     && tokio::time::Instant::now() < deadline,
-                                hooks.coalesce_ms.unwrap_or(DEFAULT_WAIT_COALESCE_MS),
+                                hooks.coalesce_ms(),
                             )
                         }
                     };
@@ -5172,7 +5356,7 @@ impl AgentTreeManager {
                         let peeked = peek_wait_activity_bounded(
                             &self.shared,
                             caller_session_id,
-                            hooks.before_claim.as_ref(),
+                            &hooks,
                             seq_cap,
                             cancel,
                             &barrier_cancel,
@@ -6575,12 +6759,14 @@ impl AgentTreeManager {
             .await
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     async fn pause_gate(
         &self,
-        phase: SpawnPause,
+        phase: ManagerPausePoint,
         cancel: &CancellationToken,
         barrier_cancel: &CancellationToken,
     ) -> Result<(), SubagentError> {
+        let phase = phase.as_spawn_pause();
         let gate = self
             .shared
             .test_gate
@@ -6607,7 +6793,20 @@ impl AgentTreeManager {
         }
     }
 
-    async fn park_gate_uninterruptible(&self, phase: SpawnPause) {
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn pause_gate(
+        &self,
+        _phase: ManagerPausePoint,
+        _cancel: &CancellationToken,
+        _barrier_cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn park_gate_uninterruptible(&self, phase: ManagerPausePoint) {
+        let phase = phase.as_spawn_pause();
         let gate = self
             .shared
             .test_gate
@@ -6627,6 +6826,10 @@ impl AgentTreeManager {
         gate.entered.notify_one();
         release.await;
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn park_gate_uninterruptible(&self, _phase: ManagerPausePoint) {}
 
     pub async fn association(
         &self,
@@ -6856,6 +7059,7 @@ impl AgentTreeManager {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn park_optional_gate(slot: &Mutex<Option<SpawnTestGate>>) {
     let gate = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let Some(gate) = gate else {
@@ -6869,6 +7073,7 @@ async fn park_optional_gate(slot: &Mutex<Option<SpawnTestGate>>) {
     release.await;
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn park_scoped_gate(slot: &Mutex<Option<(Option<String>, SpawnTestGate)>>, session_id: &str) {
     let gate = {
         let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -6888,6 +7093,24 @@ async fn park_scoped_gate(slot: &Mutex<Option<(Option<String>, SpawnTestGate)>>,
     gate.entered.notify_waiters();
     release.await;
 }
+
+#[cfg(any(test, feature = "test-support"))]
+async fn park_drain_gate(shared: &SharedTree, session_id: &str) {
+    park_scoped_gate(&shared.drain_gate, session_id).await;
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+async fn park_drain_gate(_shared: &SharedTree, _session_id: &str) {}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn park_terminal_route_gate(shared: &SharedTree) {
+    park_optional_gate(&shared.terminal_route_gate).await;
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+async fn park_terminal_route_gate(_shared: &SharedTree) {}
 
 struct TreeBarrierScope {
     shared: Arc<SharedTree>,
@@ -7712,7 +7935,7 @@ async fn route_turn_terminal_shared(
     message: Option<String>,
     truncated: bool,
 ) {
-    park_optional_gate(&shared.terminal_route_gate).await;
+    park_terminal_route_gate(shared).await;
     let raw_text = message.unwrap_or_default();
     let output_check = if status == AgentTurnStatus::Completed {
         let schema_and_role = {
@@ -9073,7 +9296,7 @@ fn select_wait_batch(
 async fn peek_wait_activity_bounded(
     shared: &Arc<SharedTree>,
     caller_session_id: &str,
-    before_claim: Option<&SpawnTestGate>,
+    hooks: &ActiveWaitHooks,
     max_seq_cap: Option<u64>,
     cancel: &CancellationToken,
     barrier_cancel: &CancellationToken,
@@ -9088,9 +9311,7 @@ async fn peek_wait_activity_bounded(
     if !has_unobserved {
         return Ok(Vec::new());
     }
-    if let Some(gate) = before_claim {
-        park_wait_gate(gate, cancel, barrier_cancel).await?;
-    }
+    hooks.park_before_claim(cancel, barrier_cancel).await?;
     let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
     select_wait_batch(&state, caller_session_id, max_seq_cap)
 }
