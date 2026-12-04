@@ -6625,6 +6625,9 @@ impl SessionActor {
             Err(err) => report.errors.push(err),
         }
 
+        if report.errors.is_empty() {
+            sampler::invalidate_header_commands();
+        }
         let _ = op.respond_to.send(report.format_outcome());
         for fork_tx in op.deferred_fork_snapshots {
             self.answer_fork_snapshot(fork_tx).await;

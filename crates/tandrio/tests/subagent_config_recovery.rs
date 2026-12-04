@@ -3056,3 +3056,170 @@ async fn guarded_history_fork_cache_case(rotated: &str, earlier_pin: &str, earli
     );
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headers_subagent_recovery_matches_catalog() {
+    fn cmd_runs(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    async fn check_case(
+        toml_body: &str,
+        model_flag: &str,
+        count_file: &Path,
+        expect_omitted_cache_key: Option<&str>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, toml_body).unwrap();
+
+        let cli = Cli::try_parse_from(["tandrio", "--model", model_flag]).unwrap();
+        let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &cfg_path).unwrap();
+        let wiring = session_wiring_from_app_config(
+            &cfg,
+            tmp.path(),
+            ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+        )
+        .unwrap();
+        let saved = disk_snapshot(&wiring, tmp.path());
+        if let Some(secret_key) = expect_omitted_cache_key {
+            assert!(
+                saved.route.prompt_cache_overrides.is_none(),
+                "Config route with non-empty headers and prompt_cache_key must omit cache overrides on disk"
+            );
+            let disk_json =
+                std::fs::read_to_string(tmp.path().join("creation-config.json")).unwrap();
+            assert!(
+                !disk_json.contains(secret_key),
+                "prompt cache key must not leak to creation-config.json"
+            );
+        }
+        assert_eq!(cmd_runs(count_file), 0, "snapshot must not run commands");
+
+        let restored = wiring
+            .child_config_resolver()
+            .unwrap()
+            .resolve(&saved)
+            .await
+            .expect("cold recovery must succeed");
+        assert_eq!(restored.route.endpoint.headers, cfg.headers);
+        assert_eq!(
+            restored.route.endpoint.header_values,
+            sampler::HeaderValues::Config
+        );
+        if let Some(secret_key) = expect_omitted_cache_key {
+            assert_eq!(
+                restored
+                    .route
+                    .endpoint
+                    .prompt_cache_overrides
+                    .prompt_cache_key
+                    .as_deref(),
+                Some(secret_key)
+            );
+        }
+        assert_eq!(
+            cmd_runs(count_file),
+            0,
+            "cold recovery must remain lazy and never run header commands"
+        );
+    }
+
+    let cmd_dir = tempfile::tempdir().unwrap();
+    let count_file = cmd_dir.path().join("recovery.count");
+    let cmd = format!(
+        "!sh -c 'echo x >> {} && echo cmd-secret'",
+        count_file.display()
+    );
+
+    // 1. Named provider with whitespace/duplicate model IDs and trailing invalid same-named entries.
+    let named_toml = format!(
+        r#"
+[[providers]]
+id = "named"
+api = "responses"
+base_url = "https://named.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = {{ "X-Prov" = "p-val", "X-Override" = "from-prov", "X-Cmd" = "{cmd}" }}
+
+[[providers.models]]
+id = " dup-m "
+headers = {{ "x-override" = "first", "X-First-Only" = "stale" }}
+
+[[providers.models]]
+id = "dup-m"
+prompt_cache_key = "named-cache-secret"
+prompt_cache_session_header = "x-named-session"
+headers = {{ "x-override" = "second-wins", "X-Second" = "2" }}
+
+[[providers.models]]
+id = " dup-m "
+headers = {{ "bad name" = "invalid" }}
+
+[[providers.models]]
+id = " r-m "
+headers = {{ "x-override" = "valid-r" }}
+
+[[providers.models]]
+id = "r-m"
+reasoning = true
+"#
+    );
+    check_case(
+        &named_toml,
+        "named/dup-m",
+        &count_file,
+        Some("named-cache-secret"),
+    )
+    .await;
+    check_case(&named_toml, "named/r-m", &count_file, None).await;
+
+    // 2. Top-level implicit provider with explicit [[models]] (whitespace, duplicates, trailing invalid).
+    let top_toml = format!(
+        r#"
+api = "responses"
+base_url = "https://top.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = {{ "X-Top" = "t-val", "X-Override" = "from-top", "X-Cmd" = "{cmd}" }}
+
+[[models]]
+id = " top-m "
+headers = {{ "x-override" = "top-first", "X-Old" = "old" }}
+
+[[models]]
+id = "top-m"
+prompt_cache_key = "top-cache-secret"
+headers = {{ "x-override" = "top-second-wins", "X-Model" = "m" }}
+
+[[models]]
+id = " top-m "
+headers = {{ "bad name" = "nope" }}
+"#
+    );
+    check_case(&top_toml, "top-m", &count_file, Some("top-cache-secret")).await;
+    check_case(&top_toml, "unlisted-top", &count_file, None).await;
+
+    // 3. Top-level synthetic model (no [[models]] table).
+    let synth_toml = format!(
+        r#"
+api = "responses"
+base_url = "https://synth.example/v1"
+auth_scheme = "none"
+model_discovery = false
+model = "synth-m"
+prompt_cache_key = "synth-cache-secret"
+headers = {{ "X-Synth" = "s-val", "X-Cmd" = "{cmd}" }}
+"#
+    );
+    check_case(
+        &synth_toml,
+        "synth-m",
+        &count_file,
+        Some("synth-cache-secret"),
+    )
+    .await;
+}

@@ -518,6 +518,7 @@ fn apply_overlay(route: &mut RouteSnapshot, context: &FactoryContext) {
     }
     route.endpoint.base_url = overlay.base_url.clone();
     route.endpoint.headers = overlay.headers.pairs().to_vec();
+    route.endpoint.header_values = sampler::HeaderValues::Literal;
     route.endpoint.model_discovery = false;
     route.endpoint.models_url = None;
     route.endpoint.models_inherit_request_config = false;
@@ -661,6 +662,7 @@ fn child_sampler(config: &ChildSessionConfig, access: Arc<dyn SamplingAccess>) -
     built.provider_scope = ProviderScope::new(built.api_backend, provider, built.model.clone());
     built.api_key = None;
     built.headers.clear();
+    built.header_values = sampler::HeaderValues::Literal;
     built.query_params.clear();
     SamplerHandle::spawn_with_access(built, access)
 }
@@ -1342,7 +1344,7 @@ fn print_acp_config_error(error: &crate::config::ConfigError) {
         ConfigError::BadApi(_) => "invalid API backend",
         ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
         ConfigError::BadHeader(_) => "invalid header",
-        ConfigError::MissingApiKey | ConfigError::MissingEnvVar { .. } => "missing credentials",
+        ConfigError::MissingApiKey => "missing credentials",
         ConfigError::BadPermissionRule(_) => "invalid permission rule",
         ConfigError::BadWritableRoot(_) => "invalid writable root",
         ConfigError::BadSubagentConfig(_) => "invalid subagent configuration",
@@ -1362,7 +1364,7 @@ mod small_model_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use acp::{ConnectionId, ProviderOverlaySnapshot, ServerLimits};
+    use acp::{ConnectionId, CredentialSource, ProviderOverlaySnapshot, ServerLimits};
     use clap::Parser;
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1384,7 +1386,22 @@ mod small_model_tests {
 
     struct MockRequest {
         auth_header: Option<String>,
+        headers: Vec<String>,
         body: String,
+    }
+
+    impl MockRequest {
+        fn header(&self, name: &str) -> Option<String> {
+            let prefix = format!("{}:", name.to_ascii_lowercase());
+            self.headers.iter().find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with(&prefix) {
+                    line.split_once(':').map(|(_, v)| v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        }
     }
 
     struct MockServer {
@@ -1447,6 +1464,7 @@ mod small_model_tests {
                 .iter()
                 .map(|r| MockRequest {
                     auth_header: r.auth_header.clone(),
+                    headers: r.headers.clone(),
                     body: r.body.clone(),
                 })
                 .collect()
@@ -1531,6 +1549,7 @@ mod small_model_tests {
         server.hits.fetch_add(1, Ordering::SeqCst);
         server.requests.lock().unwrap().push(MockRequest {
             auth_header,
+            headers,
             body: String::from_utf8_lossy(&body).into_owned(),
         });
         let sse = server
@@ -2444,6 +2463,285 @@ model = "alt-small"
         assert!(
             matches!(small, SmallModelRoute::UnavailableInConnection { ref provider, ref model } if provider == "alt" && model == "alt-small"),
             "overridden small_model provider without discovered models must be UnavailableInConnection: {small:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headers_acp_overlay_stays_literal() {
+        struct LocalEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl LocalEnvGuard {
+            fn set(vars: &[(&'static str, &str)]) -> Self {
+                let mut prev = Vec::with_capacity(vars.len());
+                for &(k, v) in vars {
+                    prev.push((k, std::env::var_os(k)));
+                    std::env::set_var(k, v);
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for LocalEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        const LOCAL_PROV_ENV: &str = "TANDRIO_T4_ACP_LOCAL_PROV_ENV";
+        const OVERLAY_ENV: &str = "TANDRIO_T4_ACP_OVERLAY_ENV";
+        let _env_guard = LocalEnvGuard::set(&[
+            (LOCAL_PROV_ENV, "expanded-local-prov"),
+            (OVERLAY_ENV, "expanded-overlay-secret"),
+        ]);
+
+        let mock = MockServer::spawn([text_sse("overlay-literal-ok")]).await;
+        let work_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let cmd_dir = tempfile::tempdir().unwrap();
+        let count_file = cmd_dir.path().join("count");
+        let overlay_cmd = format!(
+            "!sh -c 'echo x >> {} && echo executed-cmd'",
+            count_file.display()
+        );
+
+        let config_file = state_dir.path().join(".tandrio/config.toml");
+        std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        let toml = format!(
+            r#"
+provider = "main"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "https://local-source.invalid/v1"
+auth_scheme = "bearer"
+api_key = "LOCAL_API_KEY_CANARY"
+model_discovery = false
+headers = {{ "X-Local-Prov" = "{LOCAL_PROV_ENV}", "X-Shared" = "from-provider" }}
+
+[[providers.models]]
+id = "m1"
+headers = {{ "x-shared" = "from-model", "X-Local-Model" = "LOCAL_MODEL_CANARY" }}
+"#
+        );
+        std::fs::write(&config_file, toml).unwrap();
+
+        let cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
+        let cfg =
+            load_startup_config(&cli, &EnvSnapshot::default(), Some(state_dir.path())).unwrap();
+        let factory = Arc::new(TandrioSessionFactory::new(
+            cfg.clone(),
+            acp::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            },
+            native_profile(),
+            PermissionMode::Auto,
+            None,
+            SkillPaths {
+                user_dir: None,
+                home: Some(state_dir.path().to_path_buf()),
+                config_dir: config_file.parent().map(Path::to_path_buf),
+            },
+        ));
+        let gw = Gateway::new(
+            factory.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage: acp::SessionStorageLayout {
+                    root: state_dir.path().to_path_buf(),
+                },
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let source = Arc::new(AppCredentialSource::new(
+            Some(config_file.clone()),
+            cli.clone(),
+        ));
+        let auth = gw
+            .install_auth(source.clone(), "main")
+            .expect("install_auth");
+        factory.install_auth(auth.clone());
+        factory.install_sampling_access(auth.clone());
+        auth.login(acp::CONFIGURED_CREDENTIALS).expect("login");
+
+        // 1. Local config source generates HeaderValues::Config routes with merged headers.
+        let local_scope = ProviderScope::new(protocol::ApiBackend::ChatCompletions, "main", "m1");
+        let local_sampler = source
+            .reload("main")
+            .unwrap()
+            .sampler_config(&local_scope)
+            .unwrap();
+        assert_eq!(local_sampler.header_values, sampler::HeaderValues::Config);
+        assert_eq!(
+            local_sampler.headers,
+            vec![
+                ("X-Local-Prov".to_string(), LOCAL_PROV_ENV.to_string()),
+                ("x-shared".to_string(), "from-model".to_string()),
+                (
+                    "X-Local-Model".to_string(),
+                    "LOCAL_MODEL_CANARY".to_string()
+                ),
+            ]
+        );
+        let local_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: ProviderOverlaySnapshot::default(),
+            auth_generation: 1,
+        };
+        let local_routes = factory.projected_routes(&local_ctx);
+        assert_eq!(
+            local_routes[0].endpoint.header_values,
+            sampler::HeaderValues::Config
+        );
+
+        // 2. Apply ACP overlay containing a counting command and env-var-named header.
+        let overlay_headers = vec![
+            ("X-Overlay-Cmd".to_string(), overlay_cmd.clone()),
+            ("X-Overlay-Env".to_string(), OVERLAY_ENV.to_string()),
+        ];
+        auth.replace_provider(
+            "main",
+            "chat_completions",
+            &mock.url,
+            overlay_headers.clone(),
+        )
+        .unwrap();
+
+        let snapshot = gw.catalog().snapshot();
+        let overlaid_state = source
+            .reload_with_overlay("main", snapshot.overrides.get("main"))
+            .unwrap();
+        let overlaid_sampler = overlaid_state.sampler_config(&local_scope).unwrap();
+        assert_eq!(
+            overlaid_sampler.header_values,
+            sampler::HeaderValues::Literal
+        );
+        assert_eq!(overlaid_sampler.headers, overlay_headers);
+        assert!(
+            !overlaid_sampler
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-local-model")
+                    || k.eq_ignore_ascii_case("x-local-prov")
+                    || k.eq_ignore_ascii_case("x-shared")
+                    || v == "LOCAL_MODEL_CANARY"),
+            "model/provider local headers must not leak into overlay endpoint: {:?}",
+            overlaid_sampler.headers
+        );
+
+        let overlay_ctx = FactoryContext {
+            connection: ConnectionId::fresh(),
+            providers: snapshot.clone(),
+            auth_generation: 1,
+        };
+        let projected_routes = factory.projected_routes(&overlay_ctx);
+        assert_eq!(
+            projected_routes[0].endpoint.header_values,
+            sampler::HeaderValues::Literal
+        );
+
+        // Direct apply_overlay on a Config route carrying model headers must reset both headers and mode.
+        let mut route_with_model_headers = local_routes[0].clone();
+        route_with_model_headers.endpoint.headers = local_sampler.headers.clone();
+        route_with_model_headers.endpoint.header_values = sampler::HeaderValues::Config;
+        apply_overlay(&mut route_with_model_headers, &overlay_ctx);
+        assert_eq!(
+            route_with_model_headers.endpoint.header_values,
+            sampler::HeaderValues::Literal
+        );
+        assert_eq!(route_with_model_headers.endpoint.headers, overlay_headers);
+
+        // 3. Send an actual request through the ACP-backed session and inspect wire headers.
+        let startup = factory
+            .startup_route(&overlay_ctx, &projected_routes)
+            .unwrap();
+        let scope = scope_for_route(&startup, cfg.auto_compact_threshold_percent).unwrap();
+        assert_eq!(scope.header_values, sampler::HeaderValues::Literal);
+        let policy = crate::session_wiring_from_app_config(
+            &cfg,
+            work_dir.path(),
+            scope.provider_scope.clone(),
+        )
+        .unwrap();
+        let wiring = policy
+            .with_storage(chat::SessionStorageLayout {
+                root: state_dir.path().to_path_buf(),
+            })
+            .with_sampling_access(auth.clone())
+            .with_sampler_override(SamplerHandle::spawn_with_access(
+                scope.clone(),
+                auth.clone(),
+            ))
+            .with_permission_mode(PermissionMode::Auto);
+        let handle = AgentHost::new_session_in_workspace(
+            protocol::WorkspaceIdentity::new(
+                "native".into(),
+                work_dir.path().to_path_buf(),
+                vec![],
+            )
+            .unwrap(),
+            scope,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+        let mut events = handle.subscribe().unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "acp-overlay-1".into(),
+            text: "hi".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut turn_outcome = None;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "turn timed out");
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Some(shell::SessionEvent::TurnEnded { outcome, .. })) => {
+                    turn_outcome = Some(outcome);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert!(
+            matches!(turn_outcome, Some(shell::TurnOutcome::Completed { .. })),
+            "expected completed turn, got: {turn_outcome:?}"
+        );
+        let _ = handle.shutdown().await;
+
+        assert_eq!(mock.primary_request_count(), 1);
+        let reqs = mock.requests();
+        assert!(!reqs.is_empty());
+        for req in &reqs {
+            assert_eq!(
+                req.header("x-overlay-cmd").as_deref(),
+                Some(overlay_cmd.as_str())
+            );
+            assert_eq!(req.header("x-overlay-env").as_deref(), Some(OVERLAY_ENV));
+            assert!(req.header("x-local-model").is_none());
+            assert!(req.header("x-local-prov").is_none());
+            assert!(req.header("x-shared").is_none());
+        }
+        assert!(
+            !count_file.exists(),
+            "literal ACP overlay must never execute header commands"
         );
     }
 }

@@ -529,6 +529,11 @@ pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: Toast
     }
 }
 
+struct ReloadedCatalog {
+    origins: BTreeMap<String, ProviderOrigin>,
+    preserved_route_headers: Option<(Vec<(String, String)>, sampler::HeaderValues)>,
+}
+
 #[cfg(test)]
 pub(crate) fn reload_model_catalog(
     path: Option<&Path>,
@@ -547,7 +552,7 @@ fn reload_model_catalog_with_origins(
     inputs: &ProcessEndpointInputs,
     active: Option<&shell::RouteSnapshot>,
     view: &mut dyn SessionView,
-) -> Option<BTreeMap<String, ProviderOrigin>> {
+) -> Option<ReloadedCatalog> {
     let cli = inputs.cli();
     let env = inputs.env();
     let current_only = || {
@@ -556,6 +561,7 @@ fn reload_model_catalog_with_origins(
         let mut cli = cli.clone();
         cli.model = Some(current_model.to_owned());
         let mut fallback = current_only_catalog(current_model);
+        let mut preserved = None;
         if let Some(route) = active {
             let e = &route.endpoint;
             fallback.prompt_cache_enabled = catalog.prompt_cache_enabled;
@@ -586,12 +592,13 @@ fn reload_model_catalog_with_origins(
                 .max_completion_tokens_overridden
                 .then_some(e.max_completion_tokens);
             m.parallel_tool_calls = route.parallel_tool_calls;
+            preserved = Some((e.headers.clone(), e.header_values));
         } else if let Ok(loaded) = load_process_catalog(None, &cli, &env) {
             fallback = loaded;
         }
         let catalog = fallback;
         let origins = provider_origins_from_catalog(None, None, &catalog, &env, &cli);
-        (catalog, origins)
+        (catalog, origins, preserved)
     };
     let loaded = match path {
         None => Ok(current_only()),
@@ -607,18 +614,21 @@ fn reload_model_catalog_with_origins(
                         &env,
                         &cli,
                     );
-                    (catalog, origins)
+                    (catalog, origins, None)
                 })
                 .map_err(|err| err.to_string()),
         },
     };
     match loaded {
-        Ok((loaded, origins)) => {
+        Ok((loaded, origins, preserved_route_headers)) => {
             for warning in &loaded.warnings {
                 model_notice(view, warning);
             }
             *catalog = loaded;
-            Some(origins)
+            Some(ReloadedCatalog {
+                origins,
+                preserved_route_headers,
+            })
         }
         Err(err) => {
             model_notice(view, &format!("config.toml: {err}"));
@@ -675,7 +685,7 @@ pub(crate) async fn handle_model_command(
     match id {
         None => {
             let inputs = memory.endpoint_inputs.clone();
-            let origins = reload_model_catalog_with_origins(
+            let reloaded = reload_model_catalog_with_origins(
                 config_path,
                 &status.model_id,
                 catalog,
@@ -683,8 +693,14 @@ pub(crate) async fn handle_model_command(
                 Some(&memory.configuration_for_call(false).chosen),
                 view,
             );
-            if let Some(origins) = origins {
+            if let Some(reloaded) = reloaded {
                 let mut routes = route_snapshots_from_catalog(catalog);
+                if let Some((headers, header_values)) = reloaded.preserved_route_headers {
+                    if let Some(route) = routes.first_mut() {
+                        route.endpoint.headers = headers;
+                        route.endpoint.header_values = header_values;
+                    }
+                }
                 preserve_startup_windows(&mut routes, &memory.startup, &inputs);
                 let default_level = catalog.default_thinking_level;
                 if let Err(err) = handle
@@ -692,7 +708,7 @@ pub(crate) async fn handle_model_command(
                         routes.clone(),
                         default_level,
                         memory.route_catalog_origins(
-                            origins.clone(),
+                            reloaded.origins.clone(),
                             None,
                             Some(catalog.prompt_cache_enabled),
                         ),
@@ -702,10 +718,11 @@ pub(crate) async fn handle_model_command(
                     model_notice(view, &format!("failed to update routes: {err}"));
                     return;
                 }
+                sampler::invalidate_header_commands();
                 memory.set_catalog_with_provider_origins(
                     routes,
                     default_level,
-                    origins,
+                    reloaded.origins,
                     catalog.prompt_cache_enabled,
                 );
                 status.prompt_cache_enabled = memory

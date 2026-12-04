@@ -597,7 +597,7 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         api_backend,
         auth_scheme: AuthScheme::None,
         headers,
-        header_values: Default::default(),
+        header_values: sampler::HeaderValues::Literal,
         query_params: Vec::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         context_window_overridden: false,
@@ -683,6 +683,7 @@ pub(crate) fn route_snapshot_for(
     route.model_id = model.to_string();
     route.endpoint.model = model.to_string();
     route.endpoint.headers = overlay.headers.pairs().to_vec();
+    route.endpoint.header_values = sampler::HeaderValues::Literal;
     Ok(route)
 }
 
@@ -700,7 +701,7 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             api_backend,
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
-            header_values: Default::default(),
+            header_values: sampler::HeaderValues::Literal,
             query_params: Vec::new(),
             model: "tandrio".into(),
             context_window: DEFAULT_CONTEXT_WINDOW,

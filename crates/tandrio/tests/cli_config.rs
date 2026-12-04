@@ -1355,7 +1355,7 @@ id = "envy"
 api = "chat_completions"
 base_url = "https://envy.example/v1"
 api_key_env = "TANDRIO_TASK6_KEY"
-extra_headers = { "x-tenant" = "header-secret-value" }
+headers = { "x-tenant" = "header-secret-value" }
 query_params = { "token" = "query-secret-value" }
 
 [[providers.models]]
@@ -1682,6 +1682,10 @@ async fn subagent_config_sources() {
     assert_ne!(resolved.route.endpoint.context_window, 111111);
     assert_eq!(resolved.route.endpoint.api_key.as_deref(), Some(ENV_V1));
     assert_eq!(resolved.route.endpoint.base_url, "https://envy.example/v1");
+    assert_eq!(
+        resolved.route.endpoint.header_values,
+        sampler::HeaderValues::Config
+    );
     assert!(resolved
         .route
         .endpoint
@@ -1985,7 +1989,7 @@ api = "chat_completions"
 base_url = "https://top.example/v1"
 api_key = "sk-test-secret"
 model = "top-model"
-env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
+headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
 "#;
     let top_path = write_startup_file(top_home.path(), top_text);
     let top = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
@@ -2039,10 +2043,23 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         top_resolved.route.endpoint.api_key.as_deref(),
         Some("sk-test-secret")
     );
+    assert_eq!(
+        top_resolved.route.endpoint.header_values,
+        sampler::HeaderValues::Config
+    );
     assert!(top_resolved
         .route
         .endpoint
         .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
+    let resolved_v1 = sampler::resolve_request_headers(
+        &top_resolved.route.endpoint.headers,
+        top_resolved.route.endpoint.header_values,
+    )
+    .await;
+    assert!(resolved_v1
+        .pairs
         .iter()
         .any(|(name, value)| name == "x-env" && value == "hdr-secret-v1"));
     env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v2");
@@ -2050,10 +2067,23 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         .resolve(&top_saved)
         .await
         .expect("rotated header");
+    assert_eq!(
+        top_rotated.route.endpoint.header_values,
+        sampler::HeaderValues::Config
+    );
     assert!(top_rotated
         .route
         .endpoint
         .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
+    let resolved_v2 = sampler::resolve_request_headers(
+        &top_rotated.route.endpoint.headers,
+        top_rotated.route.endpoint.header_values,
+    )
+    .await;
+    assert!(resolved_v2
+        .pairs
         .iter()
         .any(|(name, value)| name == "x-env" && value == "hdr-secret-v2"));
     let top_again = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
@@ -2068,8 +2098,19 @@ env_http_headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         top_origin.config_ref.revision
     );
     env_guard.unset("TANDRIO_TASK6_HEADER");
-    let top_missing = top_resolver.resolve(&top_saved).await.unwrap_err();
-    assert_eq!(top_missing, ReloadConfigError::CredentialMissing);
+    let top_unset = top_resolver
+        .resolve(&top_saved)
+        .await
+        .expect("unset header env stays literal fallback at request boundary");
+    let resolved_unset = sampler::resolve_request_headers(
+        &top_unset.route.endpoint.headers,
+        top_unset.route.endpoint.header_values,
+    )
+    .await;
+    assert!(resolved_unset
+        .pairs
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
     env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
     let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
     std::fs::write(&top_path, top_model).unwrap();

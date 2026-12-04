@@ -267,7 +267,7 @@ async fn real_source_overlay_replaces_all_headers_and_shared_disable_never_falls
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let env = EnvVar::new("ENV_HEADER_CANARY");
-    let text=format!("{}extra_headers={{x-old='SOURCE_HEADER_CANARY'}}\nenv_http_headers={{x-env='{}'}}\nquery_params={{token='QUERY_CANARY'}}\n{}",named("alpha","SOURCE_KEY_CANARY",&old_url),env.0,named("beta","OTHER_KEY_CANARY","https://other.example/v1"));
+    let text=format!("{}headers={{x-old='SOURCE_HEADER_CANARY',x-env='{}'}}\nquery_params={{token='QUERY_CANARY'}}\n{}",named("alpha","SOURCE_KEY_CANARY",&old_url),env.0,named("beta","OTHER_KEY_CANARY","https://other.example/v1"));
     std::fs::write(&path, &text).unwrap();
     let source = Arc::new(loader(&path, None));
     let catalog = Arc::new(CatalogAccess::default());
@@ -729,7 +729,7 @@ fn fix1_overlay_accepts(text: &str, id: &str) {
 }
 #[test]
 fn fix1_inline_provider_array_accepts_complete_overlay() {
-    fix1_overlay_accepts("providers=[{id='alpha',base_url='https://original.invalid/v1',api_key='SOURCE_CANARY',extra_headers={xold='OLD_HEADER_CANARY'},query_params={token='OLD_QUERY_CANARY'},models_url='https://old-models.invalid/v1',models=[{id='m'}]}]", "alpha");
+    fix1_overlay_accepts("providers=[{id='alpha',base_url='https://original.invalid/v1',api_key='SOURCE_CANARY',headers={xold='OLD_HEADER_CANARY'},query_params={token='OLD_QUERY_CANARY'},models_url='https://old-models.invalid/v1',models=[{id='m'}]}]", "alpha");
 }
 #[test]
 fn fix1_implicit_default_with_named_accepts_complete_overlay() {
@@ -841,7 +841,7 @@ fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stay
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join(".tandrio/config.toml");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\napi=\"messages\"\nbase_url=\"https://example.invalid/v1\"\napi_key_env=\"TANDRIO_TASK2_ABSENT\"\nenv_http_headers={X-Auth=\"TANDRIO_TASK2_HEADER_ABSENT\"}\nmodels=[{id=\"m\",context_window=12345,max_completion_tokens=456}]\n").unwrap();
+    std::fs::write(&path, "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\napi=\"messages\"\nbase_url=\"https://example.invalid/v1\"\napi_key_env=\"TANDRIO_TASK2_ABSENT\"\nheaders={X-Auth=\"TANDRIO_TASK2_HEADER_ABSENT\"}\nmodels=[{id=\"m\",context_window=12345,max_completion_tokens=456}]\n").unwrap();
     let acp_cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
     let cfg =
         tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path())).unwrap();
@@ -1024,7 +1024,7 @@ fn pc_review_invalid_raw_source_blocks_discovery_fallback() {
 #[test]
 fn pc_review_cache_warning_redacts_credential_colliding_model() {
     let secret = "ordinary-Mango-123";
-    let text=format!("[[providers]]\nid='msg'\napi='messages'\nauth_scheme='none'\nbase_url='https://gateway.invalid'\nextra_headers={{x-private='{secret}'}}\nprompt_cache_mode='explicit'\nmodels=[{{id='{secret}'}}]");
+    let text=format!("[[providers]]\nid='msg'\napi='messages'\nauth_scheme='none'\nbase_url='https://gateway.invalid'\nheaders={{x-private='{secret}'}}\nprompt_cache_mode='explicit'\nmodels=[{{id='{secret}'}}]");
     let c = tandrio::load_config(&cli(), &EnvSnapshot::default(), Some(&text)).unwrap();
     let (_dir, source) = fix1_source(&text);
     #[derive(Clone, Default)]

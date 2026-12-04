@@ -171,7 +171,7 @@ impl CredentialSource for AppCredentialSource {
                 api_backend: cfg.api,
                 auth_scheme: cfg.auth,
                 headers: cfg.headers,
-                header_values: Default::default(),
+                header_values: sampler::HeaderValues::Config,
                 query_params: cfg.query_params,
                 context_window: cfg.context_window,
                 context_window_overridden: cfg.context_window_overridden,
@@ -202,6 +202,7 @@ impl CredentialSource for AppCredentialSource {
                 config.api_key = None;
                 config.auth_scheme = protocol::AuthScheme::None;
                 config.headers = overlay.headers.pairs().to_vec();
+                config.header_values = sampler::HeaderValues::Literal;
                 config.query_params.clear();
                 config.models_url = None;
                 config.models_inherit_request_config = false;
@@ -411,6 +412,7 @@ impl SelectedSource {
         for field in [
             "api_key",
             "api_key_env",
+            "headers",
             "extra_headers",
             "env_http_headers",
             "query_params",
@@ -431,15 +433,14 @@ impl SelectedSource {
             .iter()
             .map(|(name, value)| (name.clone(), toml::Value::String(value.clone())))
             .collect();
-        table.insert("extra_headers".into(), toml::Value::Table(headers));
+        table.insert("headers".into(), toml::Value::Table(headers));
         Ok(())
     }
 }
 
 fn config_error(error: crate::config::ConfigError) -> AuthError {
     match error {
-        crate::config::ConfigError::MissingApiKey
-        | crate::config::ConfigError::MissingEnvVar { .. } => AuthError::AuthRequired,
+        crate::config::ConfigError::MissingApiKey => AuthError::AuthRequired,
         _ => AuthError::InvalidConfiguration,
     }
 }

@@ -182,8 +182,8 @@ pub(crate) fn route_snapshot_for_model(
             api_key: provider.api_key.clone(),
             api_backend: provider.api,
             auth_scheme: provider.auth,
-            headers: provider.headers.clone(),
-            header_values: Default::default(),
+            headers: config::merge_headers(&provider.headers, &model.headers),
+            header_values: sampler::HeaderValues::Config,
             query_params: provider.query_params.clone(),
             model: model.id.clone(),
             context_window,
@@ -270,8 +270,8 @@ fn catalog_route_snapshot(
             api_key: provider.api_key.clone(),
             api_backend: provider.api,
             auth_scheme: provider.auth,
-            headers: provider.headers.clone(),
-            header_values: Default::default(),
+            headers: config::merge_headers(&provider.headers, &model.headers),
+            header_values: sampler::HeaderValues::Config,
             query_params: provider.query_params.clone(),
             model: model.id.clone(),
             context_window,
@@ -305,7 +305,7 @@ fn startup_route_from_config(cfg: &AppConfig) -> RouteSnapshot {
             api_backend: cfg.api,
             auth_scheme: cfg.auth,
             headers: cfg.headers.clone(),
-            header_values: Default::default(),
+            header_values: sampler::HeaderValues::Config,
             query_params: cfg.query_params.clone(),
             model: cfg.model.clone(),
             context_window: cfg.context_window,
@@ -438,7 +438,7 @@ async fn run_with_tracing(
         api_backend: cfg.api,
         auth_scheme: cfg.auth,
         headers: cfg.headers,
-        header_values: Default::default(),
+        header_values: sampler::HeaderValues::Config,
         query_params: cfg.query_params,
         context_window: cfg.context_window,
         context_window_overridden: cfg.context_window_overridden,
@@ -587,5 +587,340 @@ mod cli_auto_tests {
         assert!(headless_perm.auto_approve());
         assert!(!headless_perm.bypass());
         assert!(!headless_perm.accept_edits());
+    }
+}
+
+#[cfg(test)]
+mod header_route_tests {
+    use super::*;
+    use clap::Parser;
+    use sampler::{scripted_handle, HeaderValues, ScriptedResponse};
+    use shell::sampler_config_from_route;
+    use std::collections::BTreeMap;
+    use tools::AtomicPermission;
+
+    use crate::session_ui::{handle_model_command, RouteMemory, StatusSnapshot};
+    use crate::tui::NullView;
+    use crate::ui::PromptQueueView;
+
+    fn status_for(route: &RouteSnapshot, small_model: SmallModelRoute) -> StatusSnapshot {
+        StatusSnapshot {
+            model: route.model_id.clone(),
+            route_name: route.route_name.clone(),
+            model_id: route.model_id.clone(),
+            reasoning: route.reasoning,
+            thinking: route.startup_thinking,
+            effort_auto: false,
+            thinking_map: route.thinking_map.clone(),
+            accepts_images: route.endpoint.accepts_images,
+            max_completion_tokens: route.endpoint.max_completion_tokens,
+            used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: route.endpoint.prompt_cache.enabled,
+            context_window: route.endpoint.context_window,
+            auto_compact_threshold_percent: 85,
+            base_url: route.endpoint.base_url.clone(),
+            small_model,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headers_catalog_and_small_model_routes_merge_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let initial = r#"
+provider = "relay"
+model = "m1"
+
+[[providers]]
+id = "relay"
+api = "chat_completions"
+base_url = "https://relay.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = { "X-Provider" = "p-val", "X-Override" = "from-provider" }
+
+[[providers.models]]
+id = "m1"
+headers = { "x-override" = "from-m1", "X-M1" = "only-m1" }
+
+[[providers.models]]
+id = "m2"
+headers = { "x-override" = "from-m2", "X-M2" = "only-m2" }
+
+[small_model]
+provider = "relay"
+model = "m2"
+"#;
+        std::fs::write(&cfg_path, initial).unwrap();
+
+        let cli = Cli::try_parse_from(["tandrio"]).unwrap();
+        let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &cfg_path).unwrap();
+
+        let expected_m1 = vec![
+            ("x-override".to_string(), "from-m1".to_string()),
+            ("X-Provider".to_string(), "p-val".to_string()),
+            ("X-M1".to_string(), "only-m1".to_string()),
+        ];
+        let expected_m2 = vec![
+            ("x-override".to_string(), "from-m2".to_string()),
+            ("X-Provider".to_string(), "p-val".to_string()),
+            ("X-M2".to_string(), "only-m2".to_string()),
+        ];
+
+        // 1. Startup route, catalog_route_snapshot, and [small_model] merge headers and use Config mode.
+        let startup = startup_route_from_config(&cfg);
+        assert_eq!(startup.endpoint.header_values, HeaderValues::Config);
+        assert_eq!(startup.endpoint.headers, expected_m1);
+
+        let relay = &cfg.catalog.providers[0];
+        let cat_m1 = catalog_route_snapshot(&cfg, relay, &relay.models[0], true);
+        let cat_m2 = catalog_route_snapshot(&cfg, relay, &relay.models[1], false);
+        assert_eq!(cat_m1.endpoint.header_values, HeaderValues::Config);
+        assert_eq!(cat_m1.endpoint.headers, expected_m1);
+        assert_eq!(cat_m2.endpoint.header_values, HeaderValues::Config);
+        assert_eq!(cat_m2.endpoint.headers, expected_m2);
+
+        let small_route = cfg.small_model.clone().expect("small_model configured");
+        assert_eq!(small_route.route_name, "relay");
+        assert_eq!(small_route.model_id, "m2");
+        assert_eq!(small_route.endpoint.header_values, HeaderValues::Config);
+        assert_eq!(small_route.endpoint.headers, expected_m2);
+
+        // 2. Rebuild catalog via /model and switch to m2.
+        let mut catalog = cfg.catalog.clone();
+        let wiring = session_wiring_from_app_config(
+            &cfg,
+            dir.path(),
+            ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+        )
+        .unwrap()
+        .with_sampler_override(scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0);
+        let route = wiring.routing().active_route.clone().unwrap();
+        let sampler = sampler_config_from_route(&route, 85).unwrap();
+        assert_eq!(sampler.header_values, HeaderValues::Config);
+        assert_eq!(sampler.headers, expected_m1);
+
+        let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
+        memory.endpoint_inputs = ProcessEndpointInputs::from_startup(&cli, &EnvSnapshot::default());
+        let mut status = status_for(&route, wiring.small_model().clone());
+        let parent_path = dir.path().join("parent.jsonl");
+        std::fs::write(&parent_path, "").unwrap();
+        let handle = AgentHost::new_session(
+            dir.path().to_path_buf(),
+            sampler,
+            Arc::new(AtomicPermission::deny_by_default()),
+            Some(parent_path),
+            wiring,
+        )
+        .await
+        .unwrap();
+
+        let updated = r#"
+provider = "relay"
+model = "m1"
+
+[[providers]]
+id = "relay"
+api = "chat_completions"
+base_url = "https://relay.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = { "X-Provider" = "p-reloaded", "X-Override" = "from-provider" }
+
+[[providers.models]]
+id = "m1"
+headers = { "x-override" = "from-m1", "X-M1" = "only-m1" }
+
+[[providers.models]]
+id = "m2"
+headers = { "x-override" = "from-m2-reloaded", "X-M2" = "only-m2", "X-Extra" = "new" }
+"#;
+        std::fs::write(&cfg_path, updated).unwrap();
+        let mut view = NullView::default();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(&cfg_path),
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        handle_model_command(
+            &handle,
+            Some("relay/m2".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(&cfg_path),
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+
+        let expected_m2_reloaded = vec![
+            ("x-override".to_string(), "from-m2-reloaded".to_string()),
+            ("X-Provider".to_string(), "p-reloaded".to_string()),
+            ("X-Extra".to_string(), "new".to_string()),
+            ("X-M2".to_string(), "only-m2".to_string()),
+        ];
+        let switched_snap = handle.snapshot_for_subagent().await.unwrap();
+        assert_eq!(switched_snap.route.model_id, "m2");
+        assert_eq!(
+            switched_snap.route.endpoint.header_values,
+            HeaderValues::Config
+        );
+        assert_eq!(switched_snap.route.endpoint.headers, expected_m2_reloaded);
+        assert_eq!(
+            memory.configuration_for_call(false).chosen.endpoint.headers,
+            expected_m2_reloaded
+        );
+        assert_eq!(
+            memory
+                .configuration_for_call(false)
+                .chosen
+                .endpoint
+                .header_values,
+            HeaderValues::Config
+        );
+
+        // 3a. Removing config triggers current-only fallback keeping Config mode and m2's headers.
+        std::fs::remove_file(&cfg_path).unwrap();
+        handle_model_command(
+            &handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(&cfg_path),
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        let fallback_routes = memory.routes();
+        assert_eq!(fallback_routes.len(), 1);
+        assert_eq!(
+            fallback_routes[0].endpoint.header_values,
+            HeaderValues::Config
+        );
+        assert_eq!(fallback_routes[0].endpoint.headers, expected_m2_reloaded);
+        let after_fallback = handle.snapshot_for_subagent().await.unwrap();
+        assert_eq!(
+            after_fallback.route.endpoint.header_values,
+            HeaderValues::Config
+        );
+        assert_eq!(after_fallback.route.endpoint.headers, expected_m2_reloaded);
+        let _ = handle.shutdown().await;
+
+        // 3b. Current-only fallback with a Literal active route preserves raw headers and Literal mode.
+        let lit_dir = tempfile::tempdir().unwrap();
+        let missing_cfg = lit_dir.path().join("missing.toml");
+        let literal_headers = vec![
+            ("X-Raw".to_string(), "!echo must-not-run".to_string()),
+            ("X-Env".to_string(), "TANDRIO_UNSET_VAR".to_string()),
+        ];
+        let lit_scope = ProviderScope::new(ApiBackend::ChatCompletions, "acp-overlay", "overlay-m");
+        let lit_route = RouteSnapshot {
+            route_name: "acp-overlay".into(),
+            model_id: "overlay-m".into(),
+            endpoint: EndpointUpdate {
+                base_url: "https://overlay.example/v1".into(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: literal_headers.clone(),
+                header_values: HeaderValues::Literal,
+                query_params: Vec::new(),
+                model: "overlay-m".into(),
+                context_window: 128_000,
+                max_completion_tokens: 4096,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
+                include_stream_options: false,
+                accepts_images: false,
+            },
+            parallel_tool_calls: None,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        };
+        let lit_sampler = sampler_config_from_route(&lit_route, 85).unwrap();
+        let lit_live = Arc::new(Mutex::new(lit_route.clone()));
+        let lit_wiring = SessionWiring::new(lit_scope)
+            .with_storage(chat::SessionStorageLayout {
+                root: lit_dir.path().join("storage"),
+            })
+            .with_route_catalog(vec![lit_route.clone()], protocol::ThinkingLevel::Medium)
+            .with_route_slots(lit_route.clone(), lit_live)
+            .with_active_route(lit_route.clone())
+            .with_sampler_override(scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0);
+        let mut lit_memory = RouteMemory::from_wiring(&lit_wiring, &lit_sampler);
+        let mut lit_status = status_for(&lit_route, SmallModelRoute::Unconfigured);
+        let mut lit_catalog = ProviderCatalog {
+            prompt_cache_enabled: true,
+            providers: Vec::new(),
+            warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
+        };
+        let lit_handle = AgentHost::new_session(
+            lit_dir.path().to_path_buf(),
+            lit_sampler,
+            Arc::new(AtomicPermission::deny_by_default()),
+            None,
+            lit_wiring,
+        )
+        .await
+        .unwrap();
+        handle_model_command(
+            &lit_handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            &None,
+            Some(&missing_cfg),
+            &mut lit_catalog,
+            &mut lit_memory,
+            &mut lit_status,
+            &mut view,
+        )
+        .await;
+        let lit_routes = lit_memory.routes();
+        assert_eq!(lit_routes.len(), 1);
+        assert_eq!(lit_routes[0].endpoint.header_values, HeaderValues::Literal);
+        assert_eq!(lit_routes[0].endpoint.headers, literal_headers);
+        let lit_after = lit_handle.config_snapshot().await.unwrap();
+        assert_eq!(
+            lit_after.route.endpoint.header_values,
+            HeaderValues::Literal
+        );
+        assert_eq!(lit_after.route.endpoint.headers, literal_headers);
+        let _ = lit_handle.shutdown().await;
     }
 }

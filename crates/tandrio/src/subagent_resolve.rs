@@ -15,7 +15,8 @@ use tools::SessionPolicy;
 
 use crate::cli::Cli;
 use crate::config::{
-    config_path, resolve_header_maps, AppConfig, ConfigError, EnvSnapshot, ProviderCatalog,
+    config_path, headers_from_map, merge_headers, AppConfig, CatalogFile, ConfigError, EnvSnapshot,
+    ProviderCatalog,
 };
 
 /// Load config the way `run` does. A file that was actually read keeps its path
@@ -206,7 +207,9 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             return Err(ReloadConfigError::CredentialMissing);
         }
         let base_url = view_str(view, "base_url").unwrap_or_else(|| saved.route.base_url.clone());
-        let headers = resolved_headers(view)?;
+        let source = crate::config::cache_source(Some(&provider_loaded.text))
+            .map_err(|_| ReloadConfigError::ConfigChanged)?;
+        let headers = resolved_headers(&source, view, &provider_id, &saved.route.model_id)?;
         let query_params = view_map(view, "query_params").into_iter().collect();
         let models_url = view_str(view, "models_url");
         let models_inherit_request_config =
@@ -235,9 +238,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             .clone();
         let local = match &saved.route.prompt_cache_overrides {
             Some(local) => local.clone(),
-            None => crate::config::cache_source(Some(&provider_loaded.text))
-                .map_err(|_| ReloadConfigError::ConfigChanged)?
-                .local(&provider_id, &route.model_id),
+            None => source.local(&provider_id, &route.model_id),
         };
         route.endpoint.prompt_cache = crate::config::resolve_prompt_cache(
             global,
@@ -320,6 +321,7 @@ const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
     "base_url",
     "api_key",
     "auth_scheme",
+    "headers",
     "extra_headers",
     "query_params",
     "env_http_headers",
@@ -722,14 +724,28 @@ fn expanded_api_key(
     }
 }
 
-fn resolved_headers(view: ProviderView<'_>) -> Result<Vec<(String, String)>, ReloadConfigError> {
-    let extra = view_map(view, "extra_headers");
-    let from_env = view_map(view, "env_http_headers");
-    match resolve_header_maps(&extra, &from_env) {
-        Ok(headers) => Ok(headers),
-        Err(ConfigError::MissingEnvVar { .. }) => Err(ReloadConfigError::CredentialMissing),
-        Err(_) => Err(ReloadConfigError::ConfigChanged),
+fn resolved_headers(
+    source: &CatalogFile,
+    view: ProviderView<'_>,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Vec<(String, String)>, ReloadConfigError> {
+    let provider_map = view_map_with_mode(view, "headers", true)?;
+    let provider_headers =
+        headers_from_map(&provider_map).map_err(|_| ReloadConfigError::ConfigChanged)?;
+    let (_, models, raw_count) = source
+        .parsed_models_for(provider_id, model_id)
+        .ok_or(ReloadConfigError::ConfigChanged)?;
+    if raw_count > 0 && models.is_empty() {
+        return Err(ReloadConfigError::ConfigChanged);
     }
+    let model_discovery = view_bool(view, "model_discovery").unwrap_or(true);
+    let model_headers = match models.iter().find(|model| model.id == model_id) {
+        Some(model) => model.headers.as_slice(),
+        None if provider_id == "default" || model_discovery => &[],
+        None => return Err(ReloadConfigError::ConfigChanged),
+    };
+    Ok(merge_headers(&provider_headers, model_headers))
 }
 
 #[derive(Clone, Copy)]
@@ -769,13 +785,21 @@ fn view_str(view: ProviderView<'_>, key: &str) -> Option<String> {
 }
 
 fn view_map(view: ProviderView<'_>, key: &str) -> BTreeMap<String, String> {
+    view_map_with_mode(view, key, false).unwrap_or_default()
+}
+
+fn view_map_with_mode(
+    view: ProviderView<'_>,
+    key: &str,
+    strict: bool,
+) -> Result<BTreeMap<String, String>, ReloadConfigError> {
     match view {
-        ProviderView::Table(table) => map_from_item(table.get(key)),
+        ProviderView::Table(table) => map_from_item(table.get(key), strict),
         ProviderView::Inline(table) => match table.get(key) {
-            Some(value) => map_from_value(value),
-            None => BTreeMap::new(),
+            Some(value) => map_from_value(value, strict),
+            None => Ok(BTreeMap::new()),
         },
-        ProviderView::Top(doc) => map_from_item(doc.get(key)),
+        ProviderView::Top(doc) => map_from_item(doc.get(key), strict),
     }
 }
 
@@ -912,40 +936,59 @@ fn nonempty_item_str(item: &Item) -> Option<String> {
         .map(str::to_string)
 }
 
-fn map_from_item(item: Option<&Item>) -> BTreeMap<String, String> {
+fn map_from_item(
+    item: Option<&Item>,
+    strict: bool,
+) -> Result<BTreeMap<String, String>, ReloadConfigError> {
     let Some(item) = item else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
     if let Some(table) = item.as_inline_table() {
-        return map_from_inline(table);
+        return map_from_inline(table, strict);
     }
     if let Some(table) = item.as_table() {
-        let mut pairs = BTreeMap::new();
-        for (key, value) in table.iter() {
-            if let Some(text) = value.as_str() {
+        return collect_string_entries(table.iter().map(|(k, v)| (k, v.as_str())), strict);
+    }
+    if strict {
+        Err(ReloadConfigError::ConfigChanged)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+fn map_from_value(
+    value: &Value,
+    strict: bool,
+) -> Result<BTreeMap<String, String>, ReloadConfigError> {
+    match value.as_inline_table() {
+        Some(table) => map_from_inline(table, strict),
+        None if strict => Err(ReloadConfigError::ConfigChanged),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn map_from_inline(
+    table: &InlineTable,
+    strict: bool,
+) -> Result<BTreeMap<String, String>, ReloadConfigError> {
+    collect_string_entries(table.iter().map(|(k, v)| (k, v.as_str())), strict)
+}
+
+fn collect_string_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    strict: bool,
+) -> Result<BTreeMap<String, String>, ReloadConfigError> {
+    let mut pairs = BTreeMap::new();
+    for (key, value) in entries {
+        match value {
+            Some(text) => {
                 pairs.insert(key.to_string(), text.to_string());
             }
-        }
-        return pairs;
-    }
-    BTreeMap::new()
-}
-
-fn map_from_value(value: &Value) -> BTreeMap<String, String> {
-    match value.as_inline_table() {
-        Some(table) => map_from_inline(table),
-        None => BTreeMap::new(),
-    }
-}
-
-fn map_from_inline(table: &InlineTable) -> BTreeMap<String, String> {
-    let mut pairs = BTreeMap::new();
-    for (key, value) in table.iter() {
-        if let Some(text) = value.as_str() {
-            pairs.insert(key.to_string(), text.to_string());
+            None if strict => return Err(ReloadConfigError::ConfigChanged),
+            None => {}
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 fn route_from_parts(
@@ -966,7 +1009,7 @@ fn route_from_parts(
             api_backend: route.api_backend,
             auth_scheme: route.auth_scheme,
             headers,
-            header_values: Default::default(),
+            header_values: sampler::HeaderValues::Config,
             query_params,
             model: route.model_id.clone(),
             context_window: route.context_window,
@@ -1057,6 +1100,129 @@ mod tests {
         assert_eq!(route.parallel_tool_calls, None);
         assert_eq!(route.endpoint.parallel_tool_calls, None);
         assert!(!route.endpoint.parallel_tool_calls_overridden);
+        assert_eq!(route.endpoint.header_values, sampler::HeaderValues::Config);
+    }
+
+    #[test]
+    fn headers_resolved_headers_maps_invalid_raw_config_to_config_changed() {
+        let valid_text = r#"
+[[providers]]
+id = "p"
+api = "chat_completions"
+base_url = "https://p.example/v1"
+auth_scheme = "none"
+headers = { "X-Ok" = "1" }
+[[providers.models]]
+id = "m1"
+"#;
+        let source = crate::config::cache_source(Some(valid_text)).unwrap();
+        let doc = valid_text.parse::<ImDocument<String>>().unwrap();
+        let view = provider_view(&doc, "p").unwrap();
+        assert_eq!(
+            resolved_headers(&source, view, "p", "m1").unwrap(),
+            vec![("X-Ok".to_string(), "1".to_string())]
+        );
+        // Discovered/unlisted model inherits provider headers when model_discovery defaults to true.
+        assert_eq!(
+            resolved_headers(&source, view, "p", "discovered-model").unwrap(),
+            vec![("X-Ok".to_string(), "1".to_string())]
+        );
+        // Unlisted named model with model_discovery = false maps to ConfigChanged.
+        let closed_text = r#"
+[[providers]]
+id = "p"
+api = "chat_completions"
+base_url = "https://p.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = { "X-Ok" = "1" }
+[[providers.models]]
+id = "m1"
+"#;
+        let closed_source = crate::config::cache_source(Some(closed_text)).unwrap();
+        let closed_doc = closed_text.parse::<ImDocument<String>>().unwrap();
+        let closed_view = provider_view(&closed_doc, "p").unwrap();
+        assert_eq!(
+            resolved_headers(&closed_source, closed_view, "p", "missing-model"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
+        // All-invalid models on provider maps to ConfigChanged.
+        let invalid_models_text = r#"
+[[providers]]
+id = "p"
+api = "chat_completions"
+base_url = "https://p.example/v1"
+auth_scheme = "none"
+headers = { "X-Ok" = "1" }
+[[providers.models]]
+id = "m1"
+headers = { "bad model hdr" = "1" }
+"#;
+        let invalid_models_source = crate::config::cache_source(Some(invalid_models_text)).unwrap();
+        let invalid_models_doc = invalid_models_text.parse::<ImDocument<String>>().unwrap();
+        let invalid_models_view = provider_view(&invalid_models_doc, "p").unwrap();
+        assert_eq!(
+            resolved_headers(&invalid_models_source, invalid_models_view, "p", "m1"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
+        // Missing named provider in CatalogFile maps to ConfigChanged.
+        assert_eq!(
+            resolved_headers(&source, view, "other", "m1"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
+
+        // Invalid header name on provider maps to ConfigChanged.
+        let bad_name = r#"
+[[providers]]
+id = "p"
+api = "chat_completions"
+base_url = "https://p.example/v1"
+auth_scheme = "none"
+headers = { "bad name" = "1" }
+[[providers.models]]
+id = "m1"
+"#;
+        let source_bad_name = crate::config::cache_source(Some(bad_name)).unwrap();
+        let doc_bad_name = bad_name.parse::<ImDocument<String>>().unwrap();
+        let view_bad_name = provider_view(&doc_bad_name, "p").unwrap();
+        assert_eq!(
+            resolved_headers(&source_bad_name, view_bad_name, "p", "m1"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
+
+        // Non-string header value maps to ConfigChanged.
+        let bad_val = r#"
+[[providers]]
+id = "p"
+api = "chat_completions"
+base_url = "https://p.example/v1"
+auth_scheme = "none"
+headers = { "X-Num" = 42 }
+[[providers.models]]
+id = "m1"
+"#;
+        let source_bad_val = crate::config::cache_source(Some(bad_val)).unwrap();
+        let doc_bad_val = bad_val.parse::<ImDocument<String>>().unwrap();
+        let view_bad_val = provider_view(&doc_bad_val, "p").unwrap();
+        assert_eq!(
+            resolved_headers(&source_bad_val, view_bad_val, "p", "m1"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
+
+        // Top-level default provider with non-table headers maps to ConfigChanged.
+        let bad_top = r#"
+api = "chat_completions"
+base_url = "https://top.example/v1"
+auth_scheme = "none"
+headers = "not-a-table"
+"#;
+        assert!(crate::config::cache_source(Some(bad_top)).is_err());
+        let doc_bad_top = bad_top.parse::<ImDocument<String>>().unwrap();
+        let view_bad_top = provider_view(&doc_bad_top, "default").unwrap();
+        assert_eq!(
+            resolved_headers(&CatalogFile::default(), view_bad_top, "default", "gpt-5"),
+            Err(ReloadConfigError::ConfigChanged)
+        );
     }
 
     #[tokio::test]

@@ -325,7 +325,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             write_config(state.path(), &mock.url, key);
             let config_file = state.path().join(".tandrio/config.toml");
             let mut config = std::fs::read_to_string(&config_file).unwrap();
-            config.push_str(&format!("\n[extra_headers]\nx-fixture-private = \"{header}\"\n[query_params]\ncredential = \"{query}\"\n"));
+            config.push_str(&format!("\n[headers]\nx-fixture-private = \"{header}\"\n[query_params]\ncredential = \"{query}\"\n"));
             std::fs::write(&config_file, config).unwrap();
             let mut agent = Agent::spawn(&bin, state.path());
             let params = if version == 1 {

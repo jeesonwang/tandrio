@@ -352,10 +352,6 @@ pub enum ConfigError {
     BadAuthScheme(String),
     #[error("invalid header: {0}")]
     BadHeader(String),
-    #[error(
-        "env_http_headers: environment variable {var} for header {header} is not set or is empty"
-    )]
-    MissingEnvVar { header: String, var: String },
     #[error("invalid permission rule: {0}")]
     BadPermissionRule(String),
     #[error("invalid writable root: {0}")]
@@ -559,7 +555,7 @@ struct SubagentRoleFileConfig {
 }
 
 #[derive(Clone, Default, Deserialize)]
-struct ModelFileEntry {
+pub(crate) struct ModelFileEntry {
     #[serde(flatten)]
     cache: PromptCacheOverrides,
     #[serde(default)]
@@ -579,18 +575,18 @@ struct ModelFileEntry {
 }
 
 #[derive(Default, Deserialize)]
-struct ProviderFile {
+pub(crate) struct ProviderFile {
     #[serde(flatten)]
     cache: PromptCacheOverrides,
     #[serde(default)]
-    id: String,
+    pub(crate) id: String,
     api: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
     auth_scheme: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -598,7 +594,7 @@ struct ProviderFile {
     models_inherit_request_config: Option<bool>,
     include_stream_options: Option<bool>,
     #[serde(default)]
-    models: Vec<ModelFileEntry>,
+    pub(crate) models: Vec<ModelFileEntry>,
 }
 
 #[derive(Default, Deserialize)]
@@ -610,9 +606,9 @@ pub(crate) struct CatalogFile {
     base_url: Option<String>,
     api_key: Option<String>,
     #[serde(default)]
-    models: Vec<ModelFileEntry>,
+    pub(crate) models: Vec<ModelFileEntry>,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub(crate) headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -623,7 +619,7 @@ pub(crate) struct CatalogFile {
     max_completion_tokens: Option<u32>,
     default_thinking_level: Option<toml::Value>,
     #[serde(default)]
-    providers: Vec<ProviderFile>,
+    pub(crate) providers: Vec<ProviderFile>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1363,27 +1359,44 @@ impl CatalogFile {
     }
 
     pub(crate) fn local(&self, provider_id: &str, model_id: &str) -> PromptCacheOverrides {
-        let (provider, models) = if provider_id == "default" {
+        let Some((provider, models, _)) = self.parsed_models_for(provider_id, model_id) else {
+            return PromptCacheOverrides::default();
+        };
+        match models.iter().find(|model| model.id == model_id) {
+            Some(model) => merge_cache_overrides(&provider, &model.prompt_cache_overrides),
+            None => provider,
+        }
+    }
+
+    pub(crate) fn parsed_models_for(
+        &self,
+        provider_id: &str,
+        implicit_model_id: &str,
+    ) -> Option<(PromptCacheOverrides, Vec<ModelCapabilities>, usize)> {
+        let (provider, raw_models, implicit) = if provider_id == "default" {
             (
                 PromptCacheOverrides {
                     prompt_cache: None,
                     ..self.cache.clone()
                 },
                 &self.models,
+                true,
             )
         } else if let Some(provider) = self.providers.iter().find(|p| p.id == provider_id) {
-            (provider.cache.clone(), &provider.models)
+            (provider.cache.clone(), &provider.models, false)
         } else {
-            return PromptCacheOverrides::default();
+            return None;
         };
-        match models
-            .iter()
-            .rev()
-            .find(|model| model.id.trim() == model_id)
-        {
-            Some(model) => merge_cache_overrides(&provider, &model.cache),
-            None => provider,
-        }
+        let mut warnings = Vec::new();
+        let models = parse_provider_models(
+            raw_models.clone(),
+            provider_id,
+            implicit,
+            implicit,
+            implicit_model_id,
+            &mut warnings,
+        );
+        Some((provider, models, raw_models.len()))
     }
 }
 
@@ -1767,7 +1780,7 @@ fn resolved_api_key(
     nonempty(implicit_env_key)
 }
 
-fn parse_provider_models(
+pub(crate) fn parse_provider_models(
     models: Vec<ModelFileEntry>,
     provider_id: &str,
     images_when_input_omitted: bool,
@@ -3729,50 +3742,6 @@ pub(crate) fn merge_headers(
     headers
 }
 
-/// Merge `extra_headers` with `env_http_headers` (header name -> env var
-/// name), validating every name and value. Nothing is silently dropped.
-pub(crate) fn resolve_header_maps(
-    extra_headers: &BTreeMap<String, String>,
-    env_http_headers: &BTreeMap<String, String>,
-) -> Result<Vec<(String, String)>, ConfigError> {
-    resolve_header_maps_with_policy(
-        extra_headers,
-        env_http_headers,
-        CredentialPolicy::RequireCredentials,
-    )
-}
-
-pub(crate) fn resolve_header_maps_with_policy(
-    extra_headers: &BTreeMap<String, String>,
-    env_http_headers: &BTreeMap<String, String>,
-    policy: CredentialPolicy,
-) -> Result<Vec<(String, String)>, ConfigError> {
-    let mut headers = Vec::new();
-    for (name, value) in extra_headers {
-        validate_header(name, value).map_err(ConfigError::BadHeader)?;
-        upsert_header(&mut headers, name.clone(), value.clone());
-    }
-    for (name, env_var) in env_http_headers {
-        // Validate the name even when the secret environment value is absent.
-        validate_header(name, "").map_err(ConfigError::BadHeader)?;
-        let value = std::env::var(env_var)
-            .ok()
-            .and_then(|value| nonempty(Some(&value)));
-        let Some(value) = value else {
-            if !policy.requires_credentials() {
-                continue;
-            }
-            return Err(ConfigError::MissingEnvVar {
-                header: name.clone(),
-                var: env_var.clone(),
-            });
-        };
-        validate_header(name, &value).map_err(ConfigError::BadHeader)?;
-        upsert_header(&mut headers, name.clone(), value);
-    }
-    Ok(headers)
-}
-
 fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
     if let Some(existing) = headers
         .iter_mut()
@@ -3810,10 +3779,6 @@ pub fn print_config_error(err: &ConfigError) {
         }
         ConfigError::BadHeader(detail) => {
             eprintln!("invalid header: {detail}");
-        }
-        ConfigError::MissingEnvVar { header, var } => {
-            eprintln!("environment variable {var} for header {header} is not set or is empty");
-            eprintln!("env_http_headers values must name an environment variable that is set and non-empty");
         }
         ConfigError::BadPermissionRule(detail) => {
             eprintln!("invalid permission rule: {detail}");

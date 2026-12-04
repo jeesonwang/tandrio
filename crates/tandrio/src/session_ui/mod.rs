@@ -3612,3 +3612,388 @@ fn pc_observe_overlay() {
     stats.last_input_tokens = Some(0);
     assert!(format_cache_usage(true, stats).starts_with("last 0/0 (—)"));
 }
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "mutates process-wide header command cache; run in dedicated process"]
+async fn headers_reload_invalidates_committed_changes_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use acp::CredentialSource;
+    use clap::Parser;
+    use protocol::{ApiBackend, ProviderScope};
+    use sampler::{resolve_request_headers, scripted_handle, HeaderValues, ScriptedResponse};
+    use shell::sampler_config_from_route;
+    use tokio::time::timeout;
+    use tools::AtomicPermission;
+
+    use crate::acp_auth::AppCredentialSource;
+    use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
+    use crate::permission_ui::InteractivePermission;
+    use crate::tui::NullView;
+    use crate::ui::PromptQueueView;
+    use crate::{load_config_from_path, session_wiring_from_app_config, Cli, EnvSnapshot};
+
+    struct PermGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for PermGuard {
+        fn drop(&mut self) {
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    fn runs(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "initial agents\n").unwrap();
+
+    let user_dir = tmp.path().join("user");
+    let skills_dir = user_dir.join("skills");
+    std::fs::create_dir_all(skills_dir.join("good-skill")).unwrap();
+    std::fs::write(
+        skills_dir.join("good-skill/SKILL.md"),
+        "---\nname: good-skill\ndescription: Good skill\n---\nBody\n",
+    )
+    .unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    let valid_toml = r#"
+provider = "a"
+model = "a-model"
+
+[[providers]]
+id = "a"
+api = "chat_completions"
+base_url = "https://a.example/v1"
+auth_scheme = "none"
+model_discovery = false
+models = [{ id = "a-model" }]
+"#;
+    std::fs::write(&cfg_path, valid_toml).unwrap();
+
+    let cli = Cli::try_parse_from(["tandrio"]).unwrap();
+    let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &cfg_path).unwrap();
+    let mut wiring = session_wiring_from_app_config(
+        &cfg,
+        &ws,
+        ProviderScope::new(ApiBackend::ChatCompletions, "a", "a-model"),
+    )
+    .unwrap()
+    .with_storage(chat::SessionStorageLayout {
+        root: tmp.path().join("storage"),
+    })
+    .with_skill_roots(Some(user_dir.clone()), None, None)
+    .with_sampler_override(scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0);
+    let active_route = wiring.routing().active_route.clone().unwrap();
+    let sampler = sampler_config_from_route(&active_route, 85).unwrap();
+    let route_memory = runtime::RouteMemory::install(&mut wiring, &sampler);
+    let (permission, _asks) = InteractivePermission::pair();
+    let factory = session_ops::host_session_factory(
+        ws.clone(),
+        route_memory.clone(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+        Arc::new(AtomicU8::new(85)),
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        sampler.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    let skills_cache = handle.skills_status();
+    let session_dir = handle.session_path().parent().unwrap().to_path_buf();
+    let mut rt = runtime::SessionRuntime {
+        handle,
+        permission,
+        factory,
+        config_path: Some(cfg_path.clone()),
+        skill_user_dir: Some(user_dir),
+        skill_home: None,
+        queue: PromptQueueView::default(),
+        active_ask: None,
+        queued_asks: std::collections::VecDeque::new(),
+        cancel_wait: None,
+        compact_rx: None,
+        rewind_rx: None,
+        mcp_rx: None,
+        mcp_cache: Vec::new(),
+        skills_rx: None,
+        skill_toggle_rx: None,
+        skills_cache,
+        reload_rx: None,
+        delete_rx: None,
+        pending_delete: false,
+        pending_rewind: None,
+        after_cancel: runtime::AfterCancel::None,
+        pending_line: None,
+        replace_phase: None,
+        status: runtime::StatusSnapshot {
+            model: "a-model".into(),
+            route_name: "a".into(),
+            model_id: "a-model".into(),
+            reasoning: false,
+            thinking: None,
+            effort_auto: false,
+            thinking_map: std::collections::BTreeMap::new(),
+            accepts_images: true,
+            max_completion_tokens: sampler.max_completion_tokens,
+            used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: true,
+            context_window: sampler.context_window,
+            auto_compact_threshold_percent: 85,
+            base_url: sampler.base_url.clone(),
+            small_model: shell::SmallModelRoute::Unconfigured,
+        },
+        catalog: cfg.catalog.clone(),
+        follow_up: FollowUpBehavior::Queue,
+        running_key: None,
+        echoed: std::collections::HashSet::new(),
+        reported_completed_tasks: std::collections::HashSet::new(),
+        startup_model: "a-model".into(),
+        startup_choices: vec!["a-model".into()],
+        startup_writes: Vec::new(),
+        images_omitted_noted: false,
+        theme: ThemePreference::Oscura,
+        run_edit: RunEditCards::Expanded,
+        show_timestamps: ShowTimestamps::On,
+        live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
+        route_memory,
+    };
+
+    let cmd_dir = tempfile::tempdir().unwrap();
+    let ok_count = cmd_dir.path().join("ok.count");
+    let fail_count = cmd_dir.path().join("fail.count");
+    let ok_raw = vec![(
+        "X-Ok".to_string(),
+        format!("!sh -c 'echo x >> {} && echo ok-val'", ok_count.display()),
+    )];
+    let fail_raw = vec![(
+        "X-Fail".to_string(),
+        format!("!sh -c 'echo x >> {} && exit 1'", fail_count.display()),
+    )];
+
+    sampler::invalidate_header_commands();
+    let warmed = resolve_request_headers(&ok_raw, HeaderValues::Config).await;
+    assert_eq!(
+        warmed.pairs,
+        vec![("X-Ok".to_string(), "ok-val".to_string())]
+    );
+    assert_eq!(runs(&ok_count), 1);
+    let cached = resolve_request_headers(&ok_raw, HeaderValues::Config).await;
+    assert_eq!(cached.pairs, warmed.pairs);
+    assert_eq!(runs(&ok_count), 1);
+
+    let failed = resolve_request_headers(&fail_raw, HeaderValues::Config).await;
+    assert!(failed.pairs.is_empty());
+    assert_eq!(runs(&fail_count), 1);
+    let backed_off = resolve_request_headers(&fail_raw, HeaderValues::Config).await;
+    assert!(backed_off.pairs.is_empty());
+    assert_eq!(runs(&fail_count), 1);
+
+    let mut view = NullView::default();
+
+    // 1. /settings must preserve both command cache and failure backoff.
+    assert!(rt
+        .handle_line("/settings".into(), &mut view)
+        .await
+        .is_none());
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 1);
+    assert_eq!(runs(&fail_count), 1);
+
+    // 2. ACP provider enumeration must preserve cache and backoff.
+    let acp_cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
+    let acp_source = AppCredentialSource::new(Some(cfg_path.clone()), acp_cli);
+    assert_eq!(acp_source.known_providers().unwrap(), vec!["a"]);
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 1);
+    assert_eq!(runs(&fail_count), 1);
+
+    // 3. Invalid catalog on /model must preserve cache and backoff.
+    std::fs::write(&cfg_path, "[[[ invalid toml").unwrap();
+    assert!(rt.handle_line("/model".into(), &mut view).await.is_none());
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 1);
+    assert_eq!(runs(&fail_count), 1);
+    std::fs::write(&cfg_path, valid_toml).unwrap();
+
+    // 4. Failed /reload must preserve cache and backoff.
+    std::fs::write(ws.join("AGENTS.md"), "failed-agents-v2\n").unwrap();
+    {
+        let _perm = PermGuard {
+            path: session_dir.clone(),
+            mode: 0o755,
+        };
+        std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(rt.handle_line("/reload".into(), &mut view).await.is_none());
+        let reload_rx = rt.reload_rx.take().expect("/reload rx");
+        let outcome = timeout(Duration::from_secs(5), reload_rx)
+            .await
+            .expect("/reload timeout")
+            .expect("reload channel");
+        assert!(outcome.is_err(), "expected failed reload: {outcome:?}");
+    }
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 1);
+    assert_eq!(runs(&fail_count), 1);
+
+    // 5. Partial-failure /reload (AGENTS.md commits, skill read fails) must preserve cache and backoff.
+    std::fs::create_dir_all(skills_dir.join("bad-skill")).unwrap();
+    let bad_skill = skills_dir.join("bad-skill/SKILL.md");
+    std::fs::write(&bad_skill, "---\nname: bad-skill\ndescription: Bad\n---\n").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "partial-agents-v2\n").unwrap();
+    {
+        let _perm = PermGuard {
+            path: bad_skill.clone(),
+            mode: 0o644,
+        };
+        std::fs::set_permissions(&bad_skill, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(rt.handle_line("/reload".into(), &mut view).await.is_none());
+        let reload_rx = rt.reload_rx.take().expect("partial /reload rx");
+        let outcome = timeout(Duration::from_secs(5), reload_rx)
+            .await
+            .expect("partial /reload timeout")
+            .expect("partial reload channel");
+        let summary = outcome.expect("partial reload returns Ok with partial errors");
+        assert!(
+            summary.contains("AGENTS.md") && summary.contains("partial errors:"),
+            "expected partial-failure reload summary, got: {summary}"
+        );
+    }
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 1);
+    assert_eq!(runs(&fail_count), 1);
+
+    // 6. Committed /model catalog replacement invalidates both cache and failure backoff.
+    let updated_toml = r#"
+provider = "a"
+model = "a-model"
+
+[[providers]]
+id = "a"
+api = "chat_completions"
+base_url = "https://a.example/v1"
+auth_scheme = "none"
+model_discovery = false
+models = [{ id = "a-model" }, { id = "a-model-2" }]
+"#;
+    std::fs::write(&cfg_path, updated_toml).unwrap();
+    assert!(rt.handle_line("/model".into(), &mut view).await.is_none());
+    assert_eq!(rt.catalog.providers[0].models.len(), 2);
+
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert_eq!(runs(&ok_count), 2);
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&fail_count), 2);
+    // Re-warmed values remain cached until the next committed change.
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&ok_count), 2);
+    assert_eq!(runs(&fail_count), 2);
+
+    // 7. Clean /reload without errors invalidates both cache and failure backoff.
+    std::fs::remove_dir_all(skills_dir.join("bad-skill")).unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "clean-agents-v3\n").unwrap();
+    assert!(rt.handle_line("/reload".into(), &mut view).await.is_none());
+    let reload_rx = rt.reload_rx.take().expect("clean /reload rx");
+    let summary = timeout(Duration::from_secs(5), reload_rx)
+        .await
+        .expect("clean /reload timeout")
+        .expect("clean reload channel")
+        .expect("clean reload succeeds");
+    assert!(summary.contains("AGENTS.md"), "{summary}");
+    assert!(!summary.contains("partial errors:"), "{summary}");
+
+    assert_eq!(
+        resolve_request_headers(&ok_raw, HeaderValues::Config)
+            .await
+            .pairs,
+        warmed.pairs
+    );
+    assert_eq!(runs(&ok_count), 3);
+    assert!(resolve_request_headers(&fail_raw, HeaderValues::Config)
+        .await
+        .pairs
+        .is_empty());
+    assert_eq!(runs(&fail_count), 3);
+
+    let _ = rt.handle.shutdown().await;
+}
