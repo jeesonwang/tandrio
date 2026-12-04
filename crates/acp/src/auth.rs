@@ -626,24 +626,21 @@ impl ConnectionAuth {
             Ok(models) => Some(models),
         };
         let mut routes = Vec::new();
-        let mut staged_grant = None;
+        // A gateway may serve inference without implementing model discovery.
+        // Validate the configured models before publishing any part of the overlay.
+        let configured = match self.source.reload_with_overlay(id, Some(&overlay)) {
+            Ok(found) if found.provider_id == id => Some(found),
+            Ok(_) => return Err(AuthError::InvalidConfiguration),
+            Err(AuthError::InvalidProvider) => None,
+            Err(AuthError::AuthRequired) if !extend_grant || self.absent_from_source(id)? => None,
+            Err(err) => return Err(err),
+        };
         let mut ids = Vec::new();
         let discovered = if let Some(models) = models {
             ids = models.iter().map(|model| model.id.clone()).collect();
             let credentials = discovered_credentials(self.source.as_ref(), id, &overlay, models)?;
-            if extend_grant {
-                staged_grant = Some(match self.source.reload_with_overlay(id, Some(&overlay)) {
-                    Ok(found) if found.provider_id == id => found,
-                    Ok(_) => return Err(AuthError::InvalidConfiguration),
-                    Err(AuthError::InvalidProvider) => credentials.clone(),
-                    Err(AuthError::AuthRequired) if self.absent_from_source(id)? => {
-                        credentials.clone()
-                    }
-                    Err(err) => return Err(err),
-                });
-            }
             for model in &ids {
-                let config = staged_grant
+                let config = configured
                     .as_ref()
                     .and_then(|state| state.models.get(model))
                     .or_else(|| credentials.models.get(model))
@@ -677,6 +674,11 @@ impl ConnectionAuth {
         state.holds.insert(id.to_owned(), holds);
         state.pending.insert(id.to_owned());
         state.aux_scopes.retain(|(provider, _)| provider != id);
+        let staged_grant = if extend_grant && discovered.is_some() {
+            configured.or_else(|| discovered.clone())
+        } else {
+            None
+        };
         if let Some(credentials) = discovered {
             state.discovered.insert(id.to_owned(), credentials);
         } else {

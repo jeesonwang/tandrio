@@ -1614,3 +1614,56 @@ fn delta_only_refusal_stream_preserves_text_and_provider_refusal() {
     assert_eq!(response.stop_reason, Some(StopReason::ProviderRefusal));
     assert_eq!(response.text(), "Cannot comply.");
 }
+
+#[tokio::test]
+async fn named_native_binding_replays_and_returns_reasoning_in_the_endpoint_scope() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server);
+    let scope = config.provider_scope.clone();
+    config.provider_scope.provider_id = "named-provider".into();
+    let completed =
+        format!(r#"{{"type":"response.completed","response":{{"output":[{LEXICAL_REASONING}]}}}}"#);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(sse_events(&[("response.completed", &completed)])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(config);
+    let binding = handle
+        .bind_native_turn()
+        .await
+        .unwrap()
+        .for_context(&scope)
+        .unwrap();
+    let parent_item = ConversationItem::Reasoning(protocol::ReasoningItem {
+        scope: scope.clone(),
+        encrypted: Some("parent-state".into()),
+        id: Some("rs_parent".into()),
+        text: None,
+        raw: None,
+        duration_ms: None,
+    });
+    let request = ConversationRequest::new(
+        scope.clone(),
+        vec![parent_item, ConversationItem::user("continue")],
+        vec![],
+    );
+    let mut events = handle.subscribe();
+    handle
+        .submit_bound_turn(binding, "fork".into(), request.into(), None)
+        .unwrap();
+    let events = collect_until_terminal(&mut events).await;
+    let Some(SamplingEvent::Completed { response, .. }) = events.last() else {
+        panic!("expected completed response: {events:?}");
+    };
+    assert!(matches!(&response.items[0], ConversationItem::Reasoning(item) if item.scope == scope));
+    let posts = server.received_requests().await.unwrap();
+    assert_eq!(
+        posts[0].body_json::<serde_json::Value>().unwrap()["input"][0]["encrypted_content"],
+        "parent-state"
+    );
+}

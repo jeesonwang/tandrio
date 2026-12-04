@@ -1844,3 +1844,35 @@ async fn pc_final_same_origin_and_unidentified_redirects_follow() {
         );
     }
 }
+
+#[tokio::test]
+async fn session_header_preserves_transport_defaults() {
+    for name in ["Host", "Content-Length", "Accept"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = cfg(&server);
+        config.prompt_cache.enabled = true;
+        config.prompt_cache.session_header = Some(name.into());
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        let mut request = req();
+        request.prompt_cache_session_id = Some("synthetic-session".into());
+        handle.submit("transport-collision".into(), request);
+        collect_until_terminal(&mut events).await;
+        let posts = server.received_requests().await.unwrap();
+        let post = &posts[0];
+        assert_eq!(
+            post.headers["host"].to_str().unwrap(),
+            server.address().to_string()
+        );
+        assert_eq!(
+            post.headers["content-length"].to_str().unwrap(),
+            post.body.len().to_string()
+        );
+        assert_eq!(post.headers["accept"], "*/*");
+    }
+}

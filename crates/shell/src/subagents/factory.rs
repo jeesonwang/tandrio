@@ -1109,7 +1109,7 @@ impl ChildSessionFactory {
                     config.auto_compact_threshold_percent,
                 )
                 .map_err(HostError::Resume)?;
-                if !config.route.route_name.is_empty() {
+                if self.sampling_access.is_some() && !config.route.route_name.is_empty() {
                     built.provider_scope = protocol::ProviderScope::new(
                         built.api_backend,
                         config.route.route_name.clone(),

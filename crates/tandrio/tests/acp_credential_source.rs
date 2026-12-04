@@ -1070,7 +1070,7 @@ async fn pc_review_cache_rejected_install_leaves_old_overlay_and_grant() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let serve = tokio::spawn(async move {
-        for _ in 0..2 {
+        for status in ["200 OK", "200 OK", "404 Not Found", "404 Not Found"] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 1024];
             assert!(socket.read(&mut buf).await.unwrap() > 0);
@@ -1078,7 +1078,7 @@ async fn pc_review_cache_rejected_install_leaves_old_overlay_and_grant() {
             socket
                 .write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -1100,15 +1100,30 @@ async fn pc_review_cache_rejected_install_leaves_old_overlay_and_grant() {
         .unwrap();
     auth.login(CONFIGURED_CREDENTIALS).unwrap();
     let generation = auth.generation();
-    assert_eq!(
-        auth.install_endpoint("alpha", "chat_completions", &format!("{base}/new"), vec![])
+    let scope = ProviderScope::new(ApiBackend::Responses, "alpha", "m");
+    for suffix in ["bad-with-discovery", "bad-without-discovery"] {
+        assert_eq!(
+            auth.install_endpoint(
+                "alpha",
+                "chat_completions",
+                &format!("{base}/{suffix}"),
+                vec![]
+            )
             .await,
-        Err(AuthError::InvalidConfiguration)
-    );
-    assert_eq!(catalog.snapshot().overrides["alpha"].base_url, old);
-    assert_eq!(catalog.snapshot().models["alpha"], ["m"]);
-    assert_eq!(auth.generation(), generation);
-    auth.begin_turn(&ProviderScope::new(ApiBackend::Responses, "alpha", "m"))
-        .unwrap();
+            Err(AuthError::InvalidConfiguration)
+        );
+        assert_eq!(catalog.snapshot().overrides["alpha"].base_url, old);
+        assert_eq!(catalog.snapshot().models["alpha"], ["m"]);
+        assert_eq!(auth.generation(), generation);
+        auth.begin_turn(&scope).unwrap();
+    }
+    let valid = format!("{base}/valid-without-discovery");
+    assert!(auth
+        .install_endpoint("alpha", "responses", &valid, vec![])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(catalog.snapshot().overrides["alpha"].base_url, valid);
+    auth.begin_turn(&scope).unwrap();
     serve.await.unwrap();
 }

@@ -183,16 +183,15 @@ impl NativeTurnBinding {
     }
 
     /// Verify that the history was prepared for the selected execution endpoint.
-    pub fn for_context(self, scope: &ProviderScope) -> Result<Self, SamplingAccessError> {
+    pub fn for_context(mut self, scope: &ProviderScope) -> Result<Self, SamplingAccessError> {
         #[cfg(feature = "test-util")]
         if self.scripted_default {
             // A script with no installed endpoint replays the caller's supplied fixture scope.
-            let mut binding = self;
-            let config = Arc::make_mut(&mut binding.config);
+            let config = Arc::make_mut(&mut self.config);
             config.model = scope.model.clone();
             config.api_backend = scope.backend;
             config.provider_scope = scope.clone();
-            return Ok(binding);
+            return Ok(self);
         }
         if self.replay_scope() != scope {
             // Native children prepare history against the endpoint fingerprint, while
@@ -207,6 +206,8 @@ impl NativeTurnBinding {
             if &origin != scope {
                 return Err(SamplingAccessError::ScopeMismatch);
             }
+            // Encode history and tag the streamed response with the same verified identity.
+            Arc::make_mut(&mut self.config).provider_scope = origin;
         }
         Ok(self)
     }

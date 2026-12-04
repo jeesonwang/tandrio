@@ -1196,3 +1196,113 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
     );
     assert_eq!(tiny_budget.snapshot().bytes, 0);
 }
+
+#[tokio::test]
+async fn keyed_one_shot_redirects_only_to_the_same_origin() {
+    let origin = MockServer::start().await;
+    let other = MockServer::start().await;
+    let config = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
+    let mut request = request_for(config.provider_scope.clone(), "classify", Temperature::ZERO);
+    request.prompt_cache_key = Some("fixture-key".into());
+    request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+        enabled: true,
+        send_prompt_cache_key: true,
+        apply_messages_cache_control: false,
+        openai_breakpoints: None,
+    });
+    let cancel = CancellationToken::new();
+    let timeout = Duration::from_secs(5);
+    let error = complete_once(
+        &reqwest::Client::new(),
+        &config,
+        &request,
+        128,
+        timeout,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        OneShotSamplingError::Sampling(SamplingError::Config { .. })
+    ));
+    assert!(origin.received_requests().await.unwrap().is_empty());
+
+    for status in [303, 307, 308] {
+        let redirect = ResponseTemplate::new(status)
+            .insert_header("location", format!("{}/redirected", other.uri()).as_str());
+        Mock::given(path("/chat/completions"))
+            .respond_with(redirect)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let result = if status == 308 {
+            let sampler = OneShotSampler::guarded(
+                shared_sampling_client(),
+                Source::new(config.clone()),
+                None,
+            );
+            let permit = sampler.begin_turn(&config.provider_scope).unwrap();
+            sampler
+                .complete_once_with_permit(&permit, request.clone(), 128, timeout, &cancel)
+                .await
+        } else {
+            complete_once(
+                shared_sampling_client(),
+                &config,
+                &request,
+                128,
+                timeout,
+                &cancel,
+            )
+            .await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, OneShotSamplingError::Sampling(SamplingError::Api {status: code, ..}) if code == status)
+        );
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/redirected"))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/redirected"))
+        .and(header("x-transport", "custom"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-transport",
+        reqwest::header::HeaderValue::from_static("custom"),
+    );
+    let client = sampler::SamplingHttpClient::from_builder(
+        reqwest::Client::builder().default_headers(headers),
+    )
+    .unwrap();
+    assert_eq!(
+        OneShotSampler::native(client)
+            .complete_once_native(&config, &request, 128, timeout, &cancel)
+            .await
+            .unwrap()
+            .text(),
+        "ok"
+    );
+    let requests = origin.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .last()
+            .unwrap()
+            .body_json::<serde_json::Value>()
+            .unwrap()["prompt_cache_key"],
+        "fixture-key"
+    );
+}

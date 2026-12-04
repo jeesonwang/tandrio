@@ -1213,11 +1213,28 @@ async fn send_encoded(
                         message: "invalid prompt cache session header".into(),
                     }));
                 };
-                http.headers_mut().entry(name).or_insert_with(|| {
-                    same_origin_only = true;
-                    reqwest::header::HeaderValue::from_str(&id)
-                        .expect("normalized printable ASCII session id")
-                });
+                // HTTP can add its routing and framing headers after this map is built.
+                if !matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                        | "expect"
+                        | "proxy-connection"
+                        | "accept"
+                        | "accept-encoding"
+                        | "proxy-authorization"
+                ) {
+                    http.headers_mut().entry(name).or_insert_with(|| {
+                        same_origin_only = true;
+                        reqwest::header::HeaderValue::from_str(&id)
+                            .expect("normalized printable ASCII session id")
+                    });
+                }
             }
         }
         let (response, redirect) = tokio::select! {
@@ -1237,12 +1254,9 @@ async fn send_encoded(
 
         let status = response.status().as_u16();
         if redirect == crate::client::RedirectOutcome::Blocked {
-            return Err(AttemptOutcome::Fatal(SamplingError::Api {
-                status,
-                message: "cross-origin redirect blocked for an identified cache request".into(),
-                error_code: None,
-                should_retry: None,
-            }));
+            return Err(AttemptOutcome::Fatal(
+                crate::client::blocked_redirect_error(status),
+            ));
         }
         let redirected = redirect == crate::client::RedirectOutcome::Followed;
         if status == 200 {
