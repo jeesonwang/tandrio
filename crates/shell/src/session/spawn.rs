@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::actor::SessionActor;
 use super::turn::TurnFinished;
-use super::{
-    SessionCommand, SessionEventReceiver, SessionHandle, SessionHub, ShutdownTestHold,
-    SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
-};
+#[cfg(any(test, feature = "test-support"))]
+use super::ActorTestHooks;
+use super::{SessionCommand, SessionEventReceiver, SessionHandle, SessionHub, TurnCtx};
 use crate::subagents::{PersistedChildConfig, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS};
 use agent::PromptProfile;
 use mcp::McpServerConfig;
@@ -25,10 +23,8 @@ pub(crate) struct PreparedSession {
     origins: SubagentOrigins,
     root_wait_bounds: tools::WaitBounds,
     root_max_resident_subagents: usize,
-    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-    shutdown_hold_epoch: Arc<AtomicU64>,
-    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_hooks: ActorTestHooks,
     hub: SessionHub,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     restore_persisted_permission_mode: bool,
@@ -76,13 +72,9 @@ pub(crate) fn prepare_session(
     let policy = turn_ctx.policy.clone();
     let extensions = turn_ctx.extensions.clone();
     let bridge = turn_ctx.bridge.clone();
-    let inject_pause = turn_ctx.inject_pause.clone();
-    let rewind_test_hold = turn_ctx.rewind_test_hold.clone();
     let live_route = turn_ctx.live_route.clone();
-    let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
-    let shutdown_hold_epoch = Arc::new(AtomicU64::new(0));
-    let subagent_taint_hold = Arc::new(Mutex::new(None::<SubagentTaintTestHold>));
-    let accept_send_hold = Arc::new(Mutex::new(None::<SubagentAcceptSendHold>));
+    #[cfg(any(test, feature = "test-support"))]
+    let actor_hooks = ActorTestHooks::default();
     let events = turn_ctx.events.clone();
     let rewind = Arc::clone(&turn_ctx.rewind);
     let hub = SessionHub::new();
@@ -98,17 +90,11 @@ pub(crate) fn prepare_session(
     .with_extensions(extensions)
     .with_bridge(bridge)
     .with_chat(chat)
-    .with_inject_pause(inject_pause)
-    .with_rewind_test_hold(rewind_test_hold)
     .with_live_route(live_route)
     .with_effort_auto(Arc::clone(&turn_ctx.effort_auto))
-    .with_shutdown_test_hold(Arc::clone(&shutdown_test_hold))
-    .with_shutdown_hold_epoch(Arc::clone(&shutdown_hold_epoch))
     .with_event_sender(events)
     .with_rewind(rewind)
     .with_subagents_enabled(subagents_enabled)
-    .with_subagent_taint_hold(Arc::clone(&subagent_taint_hold))
-    .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
     .with_hub(hub.clone())
     .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone())
@@ -121,6 +107,12 @@ pub(crate) fn prepare_session(
         turn_ctx.auto_title_enabled,
     )
     .with_role_catalog(Arc::clone(&turn_ctx.role_catalog));
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        handle = handle
+            .with_turn_test_hooks(turn_ctx.test_hooks.clone())
+            .with_actor_test_hooks(actor_hooks.clone());
+    }
     if let Some(workspace) = workspace {
         handle = handle
             .with_workspace(workspace.clone())
@@ -141,10 +133,8 @@ pub(crate) fn prepare_session(
         origins,
         root_wait_bounds: tools::WaitBounds::default(),
         root_max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
-        shutdown_test_hold,
-        shutdown_hold_epoch,
-        subagent_taint_hold,
-        accept_send_hold,
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks: actor_hooks,
         hub,
         task_event_rx,
         restore_persisted_permission_mode: true,
@@ -165,10 +155,8 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         origins,
         root_wait_bounds,
         root_max_resident_subagents,
-        shutdown_test_hold,
-        shutdown_hold_epoch,
-        subagent_taint_hold,
-        accept_send_hold,
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks,
         hub,
         task_event_rx,
         restore_persisted_permission_mode,
@@ -184,15 +172,13 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         mcp_servers,
         reload_seed,
         origins,
-        shutdown_test_hold,
-        subagent_taint_hold,
-        accept_send_hold,
         hub,
         task_event_rx,
     )
     .with_subagent_tree_config(root_wait_bounds, root_max_resident_subagents)
-    .with_shutdown_hold_epoch(shutdown_hold_epoch)
     .with_restore_persisted_permission_mode(restore_persisted_permission_mode);
+    #[cfg(any(test, feature = "test-support"))]
+    let actor = actor.with_test_hooks(test_hooks);
     tokio::spawn(actor.run());
     handle
 }

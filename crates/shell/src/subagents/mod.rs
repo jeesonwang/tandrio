@@ -21,9 +21,15 @@ pub use config::{
 };
 pub use control_slot::AgentControlSlot;
 pub use control_view::{child_control_for, root_control, AgentControlView};
-pub(crate) use factory::{ChildSamplerFactory, ChildSessionObserver};
-pub use factory::{ChildSessionFactory, ReloadRequest, SpawnPause, SpawnRequest, SpawnTestGate};
-pub use manager::{AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, WaitTestHooks};
+pub(crate) use factory::ChildSamplerFactory;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use factory::ChildSessionObserver;
+pub use factory::{ChildSessionFactory, ReloadRequest, SpawnRequest};
+#[cfg(any(test, feature = "test-support"))]
+pub use factory::{SpawnPause, SpawnTestGate};
+#[cfg(any(test, feature = "test-support"))]
+pub use manager::WaitTestHooks;
+pub use manager::{AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig};
 pub use permission::ChildPermissionHandle;
 pub use store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 pub use taint::{

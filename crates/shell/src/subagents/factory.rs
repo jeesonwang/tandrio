@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::RoleCatalog;
 use protocol::{ConversationItem, ThinkingLevel};
 use sampler::SamplerHandle;
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy, SubagentError};
@@ -28,6 +31,7 @@ use crate::host::{
 use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
 use crate::HostError;
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnPause {
     BeforeTaint,
@@ -55,6 +59,7 @@ pub enum SpawnPause {
     BeforeListMerge,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct SpawnTestGate {
     pub pause_at: SpawnPause,
@@ -63,6 +68,7 @@ pub struct SpawnTestGate {
     pub entered_count: Arc<AtomicUsize>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl SpawnTestGate {
     pub fn new(phase: SpawnPause) -> Self {
         Self {
@@ -76,6 +82,7 @@ impl SpawnTestGate {
 
 pub(crate) type ChildSamplerFactory =
     Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) type ChildSessionObserver = Arc<dyn Fn(&SessionHandle) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,10 +190,15 @@ pub struct ReloadRequest {
 
 struct FactoryHooks {
     sampler_factory: Mutex<Option<ChildSamplerFactory>>,
+    #[cfg(any(test, feature = "test-support"))]
     on_created: Mutex<Option<ChildSessionObserver>>,
+    #[cfg(any(test, feature = "test-support"))]
     create_count: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
     fail_remaining: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
     shutdown_before_return: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
     return_gate: Mutex<Option<SpawnTestGate>>,
 }
 
@@ -194,21 +206,28 @@ impl FactoryHooks {
     fn new() -> Self {
         Self {
             sampler_factory: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             on_created: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             create_count: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
             fail_remaining: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
             shutdown_before_return: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
             return_gate: Mutex::new(None),
         }
     }
 }
 
 /// Puts a child handle back into the supervisor slot if this future is dropped mid-await.
+#[cfg(any(test, feature = "test-support"))]
 struct ReturnToSlot {
     slot: Arc<Mutex<Option<SessionHandle>>>,
     handle: Option<SessionHandle>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for ReturnToSlot {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -434,6 +453,7 @@ impl ChildSessionFactory {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn on_created<F>(self, hook: F) -> Self
     where
         F: Fn(&SessionHandle) + Send + Sync + 'static,
@@ -446,20 +466,24 @@ impl ChildSessionFactory {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_count(&self) -> usize {
         self.hooks.create_count.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fail_next_creates(&self, count: usize) {
         self.hooks.fail_remaining.store(count, Ordering::SeqCst);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn shutdown_child_before_return(&self, enabled: bool) {
         self.hooks
             .shutdown_before_return
             .store(enabled, Ordering::SeqCst);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .hooks
@@ -495,7 +519,7 @@ impl ChildSessionFactory {
         staged_slot: Option<Arc<Mutex<Option<StagedChildArtifacts>>>>,
         parent_reads: Option<crate::session::file_read_history::ForkReadHistory>,
     ) -> Result<SpawnedChild, SubagentError> {
-        self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
+        self.record_create();
         if self.take_injected_failure() {
             return Err(SubagentError::Runtime(
                 "injected child create failure".into(),
@@ -770,20 +794,7 @@ impl ChildSessionFactory {
         files_guard.disarm();
 
         self.pause_before_return().await;
-        if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
-            let handle = slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            let parked = ReturnToSlot {
-                slot: Arc::clone(&slot),
-                handle,
-            };
-            if let Some(handle) = parked.handle.as_ref() {
-                handle.shutdown().await.map_err(SubagentError::Runtime)?;
-            }
-            drop(parked);
-        }
+        self.maybe_shutdown_child_before_return(&slot).await?;
 
         Ok(SpawnedChild {
             config: persisted_config,
@@ -834,6 +845,16 @@ impl ChildSessionFactory {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn record_create(&self) {
+        self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn record_create(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
     fn take_injected_failure(&self) -> bool {
         loop {
             let current = self.hooks.fail_remaining.load(Ordering::SeqCst);
@@ -851,6 +872,13 @@ impl ChildSessionFactory {
         }
     }
 
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn take_injected_failure(&self) -> bool {
+        false
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     async fn pause_before_return(&self) {
         let gate = self
             .hooks
@@ -867,6 +895,41 @@ impl ChildSessionFactory {
         gate.entered_count.fetch_add(1, Ordering::SeqCst);
         gate.entered.notify_one();
         gate.release.notified().await;
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn pause_before_return(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn maybe_shutdown_child_before_return(
+        &self,
+        slot: &Arc<Mutex<Option<SessionHandle>>>,
+    ) -> Result<(), SubagentError> {
+        if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
+            let handle = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let parked = ReturnToSlot {
+                slot: Arc::clone(slot),
+                handle,
+            };
+            if let Some(handle) = parked.handle.as_ref() {
+                handle.shutdown().await.map_err(SubagentError::Runtime)?;
+            }
+            drop(parked);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn maybe_shutdown_child_before_return(
+        &self,
+        _slot: &Arc<Mutex<Option<SessionHandle>>>,
+    ) -> Result<(), SubagentError> {
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1100,6 +1163,7 @@ impl ChildSessionFactory {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn notify_created(&self, handle: &SessionHandle) {
         if let Some(hook) = self
             .hooks
@@ -1111,6 +1175,10 @@ impl ChildSessionFactory {
             hook(handle);
         }
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn notify_created(&self, _handle: &SessionHandle) {}
 }
 
 #[cfg(test)]

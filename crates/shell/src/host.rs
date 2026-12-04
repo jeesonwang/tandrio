@@ -27,10 +27,12 @@ use tools::{
     AGENT_COORDINATION_TOOLS,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::subagents::ChildSessionObserver;
 use crate::subagents::{
     fork as subagent_fork, AgentControlSlot, AgentInboxDrainerSlot, AgentTreeManager,
     AgentTreeManagerConfig, CallerTaintSession, ChildConfigResolver, ChildSamplerFactory,
-    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot, SubagentOrigins,
+    ChildSessionConfig, ChildSessionFactory, SubagentBoot, SubagentOrigins,
     DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
@@ -61,6 +63,14 @@ pub struct SessionInheritance {
     pub budget: Option<Arc<protocol::ContentBudget>>,
     pub discovery: Option<Arc<dyn DiscoverySource>>,
     pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Default)]
+struct SessionWiringTestSeams {
+    prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
+    fail_subagent_bind: bool,
+    child_observer: Option<ChildSessionObserver>,
 }
 
 #[derive(Clone)]
@@ -106,11 +116,9 @@ pub struct SessionWiring {
     subagent_origins: SubagentOrigins,
     child_sampler_factory: Option<ChildSamplerFactory>,
     child_turn_admission: Option<crate::session::ChildTurnAdmission>,
-    child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
-    prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
-    /// Test seam. Production startup leaves this false.
-    fail_subagent_bind: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    test_seams: SessionWiringTestSeams,
     delivery_policy: EventDeliveryPolicy,
     workspace: Option<WorkspaceIdentity>,
     authorized_workspace: Option<WorkspaceIdentity>,
@@ -205,10 +213,9 @@ impl SessionWiring {
             subagent_origins: SubagentOrigins::default(),
             child_sampler_factory: None,
             child_turn_admission: None,
-            child_observer: None,
             sampler_override: Arc::new(Mutex::new(None)),
-            prepared_subagent_boot: Arc::new(Mutex::new(None)),
-            fail_subagent_bind: false,
+            #[cfg(any(test, feature = "test-support"))]
+            test_seams: SessionWiringTestSeams::default(),
             delivery_policy: EventDeliveryPolicy::Native,
             workspace: None,
             authorized_workspace: None,
@@ -331,8 +338,10 @@ impl SessionWiring {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_prepared_subagent_boot(self, boot: SubagentBoot) -> Self {
         *self
+            .test_seams
             .prepared_subagent_boot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
@@ -378,8 +387,9 @@ impl SessionWiring {
     }
 
     /// Force `bind_subagent_manager` to fail. The session must not start.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_fail_subagent_bind(mut self) -> Self {
-        self.fail_subagent_bind = true;
+        self.test_seams.fail_subagent_bind = true;
         self
     }
 
@@ -399,11 +409,12 @@ impl SessionWiring {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_child_observer<F>(mut self, observer: F) -> Self
     where
         F: Fn(&SessionHandle) + Send + Sync + 'static,
     {
-        self.child_observer = Some(Arc::new(observer));
+        self.test_seams.child_observer = Some(Arc::new(observer));
         self
     }
 
@@ -1175,7 +1186,8 @@ fn finish_session(
         compact: CompactPolicy::new(),
         extensions,
         cmd_tx: mpsc::unbounded_channel().0,
-        inject_pause: TurnCtx::idle_inject_pause(),
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks: crate::session::TurnTestHooks::default(),
         accepts_images: boot.state.accepts_images,
         routes: boot.routes,
         default_thinking_level: boot.default_thinking_level,
@@ -1186,7 +1198,6 @@ fn finish_session(
         sampling_blocked: boot.sampling_blocked,
         startup_route: boot.startup_route,
         live_route: boot.live_route,
-        rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
         changes,
@@ -1589,7 +1600,8 @@ fn finish_child_session_inner(
         compact: CompactPolicy::new(),
         extensions,
         cmd_tx: mpsc::unbounded_channel().0,
-        inject_pause: TurnCtx::idle_inject_pause(),
+        #[cfg(any(test, feature = "test-support"))]
+        test_hooks: crate::session::TurnTestHooks::default(),
         accepts_images: config.route.endpoint.accepts_images,
         routes,
         default_thinking_level: config.thinking_level.unwrap_or(ThinkingLevel::Medium),
@@ -1600,7 +1612,6 @@ fn finish_child_session_inner(
         sampling_blocked: false,
         startup_route: Some(config.route.clone()),
         live_route: Some(Arc::clone(&live_route)),
-        rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
         changes: child_wiring.changes,
@@ -2288,12 +2299,51 @@ fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
         .take()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn take_prepared_boot(wiring: &SessionWiring) -> Option<SubagentBoot> {
     wiring
+        .test_seams
         .prepared_subagent_boot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_prepared_boot(_wiring: &SessionWiring) -> Option<SubagentBoot> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn attach_child_observer(
+    mut factory: ChildSessionFactory,
+    wiring: &SessionWiring,
+) -> ChildSessionFactory {
+    if let Some(observe) = wiring.test_seams.child_observer.clone() {
+        factory = factory.on_created(move |child| observe(child));
+    }
+    factory
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn attach_child_observer(
+    factory: ChildSessionFactory,
+    _wiring: &SessionWiring,
+) -> ChildSessionFactory {
+    factory
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn should_fail_subagent_bind(wiring: &SessionWiring) -> bool {
+    wiring.test_seams.fail_subagent_bind
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn should_fail_subagent_bind(_wiring: &SessionWiring) -> bool {
+    false
 }
 
 fn build_child_factory_from_wiring(
@@ -2336,10 +2386,7 @@ fn build_child_factory_from_wiring(
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }
-    if let Some(observe) = wiring.child_observer.clone() {
-        factory = factory.on_created(move |child| observe(child));
-    }
-    factory
+    attach_child_observer(factory, wiring)
 }
 
 fn bind_agent_tree_manager(
@@ -2350,7 +2397,7 @@ fn bind_agent_tree_manager(
     slot: Arc<AgentControlSlot>,
     root_drainer_slot: Arc<AgentInboxDrainerSlot>,
 ) -> Result<(), HostError> {
-    if wiring.fail_subagent_bind {
+    if should_fail_subagent_bind(wiring) {
         return Err(HostError::Resume("subagent bind failed".into()));
     }
     let sessions_dir = boot.sessions_dir();

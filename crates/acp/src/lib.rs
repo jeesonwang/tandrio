@@ -53,6 +53,7 @@ mod projection;
 pub use projection::fail_journal_appends_with_text;
 pub use projection::{fail_next_fallback_commits, fail_next_journal_appends};
 pub use session_catalog::{SessionCatalogService, SessionPage};
+#[cfg(feature = "test-support")]
 pub use shell::{
     fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
 };

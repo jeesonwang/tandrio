@@ -44,11 +44,21 @@ pub async fn classify_difficulty(
     user_prompt: &str,
     cancel: &CancellationToken,
 ) -> Option<DifficultyLevel> {
-    classify_difficulty_with_timeout(router, user_prompt, DEFAULT_DIFFICULTY_TIMEOUT, cancel).await
+    classify_difficulty_inner(router, user_prompt, DEFAULT_DIFFICULTY_TIMEOUT, cancel).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub async fn classify_difficulty_with_timeout(
+    router: &AuxModelRouter,
+    user_prompt: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<DifficultyLevel> {
+    classify_difficulty_inner(router, user_prompt, timeout, cancel).await
+}
+
+async fn classify_difficulty_inner(
     router: &AuxModelRouter,
     user_prompt: &str,
     timeout: Duration,

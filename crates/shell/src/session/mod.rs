@@ -7,6 +7,7 @@ mod client_prompt;
 mod commands;
 mod compact;
 mod config_commit;
+#[cfg(any(test, feature = "test-support"))]
 pub use config_commit::config_save_fault;
 pub use config_commit::CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED;
 pub use config_commit::{CommittedConfig, PermissionMode, SessionConfigChange};
@@ -53,9 +54,12 @@ pub use commands::{
     SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use compact::{
-    fail_next_compaction_identity, format_runtime_compaction_reminder,
-    script_compaction_notify_faults, CompactionNotifyFault, COMPACTION_TERMINAL_UNDELIVERED,
+    fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
+};
+pub use compact::{
+    format_runtime_compaction_reminder, COMPACTION_TERMINAL_UNDELIVERED,
     SUMMARY_BUDGET_RESERVE_TOKENS,
 };
 pub use tools::ShutdownCleanupReport;
@@ -88,9 +92,10 @@ pub use route_bind::{
 #[cfg(test)]
 pub(crate) use spawn::spawn;
 pub(crate) use spawn::{prepare_session, start_prepared, PreparedSession};
+#[cfg(any(test, feature = "test-support"))]
+pub use steer::InjectTestPause;
 pub use steer::{
-    interjection_reminder, InjectTestPause, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
-    UNFINISHED_TASKS_REMINDER,
+    interjection_reminder, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE, UNFINISHED_TASKS_REMINDER,
 };
 pub use tasks::{
     DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
@@ -99,7 +104,9 @@ pub use tasks::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+#[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
@@ -118,6 +125,7 @@ pub type SharedSamplerEvents =
     Arc<tokio::sync::Mutex<tokio::sync::broadcast::Receiver<SamplingEvent>>>;
 
 /// Test gate observed at the start of a rewind, before the rewind transaction runs.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct RewindTestHold {
     pub started: Arc<Notify>,
@@ -125,6 +133,7 @@ pub struct RewindTestHold {
 }
 
 /// Test gate after rewind closes admission and before the subagent recheck.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct RewindRecheckHold {
     pub started: Arc<Notify>,
@@ -138,6 +147,7 @@ pub(crate) type SessionStopHook = Arc<
 >;
 
 /// Test gate observed at the start of shutdown, before cleanup replies.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct ShutdownTestHold {
     pub started: Arc<Notify>,
@@ -146,6 +156,7 @@ pub struct ShutdownTestHold {
 }
 
 /// Test gate observed inside `MarkSubagentTaint` before the open checkpoint is marked.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct SubagentTaintTestHold {
     pub started: Arc<Notify>,
@@ -153,6 +164,7 @@ pub struct SubagentTaintTestHold {
 }
 
 /// Blocks the child accept receipt until `release`. `reached` fires while the oneshot is empty.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct SubagentAcceptSendHold {
     /// Optional pause after the receipt, before the accepted turn starts.
@@ -160,6 +172,23 @@ pub struct SubagentAcceptSendHold {
     pub reached: Arc<Notify>,
     pub release: Arc<Notify>,
     pub sent: Arc<Notify>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Default)]
+pub struct TurnTestHooks {
+    pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Default)]
+pub(crate) struct ActorTestHooks {
+    pub(crate) shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    pub(crate) shutdown_hold_epoch: Arc<AtomicU64>,
+    pub(crate) fired_hold_epoch: Option<(u64, Option<String>)>,
+    pub(crate) subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    pub(crate) accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
 }
 
 /// Parent prompts that are queued and not yet leased for injection.
@@ -260,6 +289,7 @@ pub(crate) type ChildTurnAdmission =
     Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>;
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 type TurnEndedHook = Arc<dyn Fn(&str, &TurnOutcome) + Send + Sync>;
+#[cfg(any(test, feature = "test-support"))]
 type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
@@ -326,6 +356,7 @@ impl Drop for ImmediateTurnOwner {
 pub(crate) struct SessionHub {
     immediate_cancel: Arc<Mutex<Weak<ImmediateTurnCancel>>>,
     pub parent_input: Arc<ParentInputWatch>,
+    #[cfg(any(test, feature = "test-support"))]
     pub steer_resolve_hold: Arc<Mutex<Option<SteerResolveTestHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
@@ -360,6 +391,7 @@ impl SessionHub {
             owner.cancel();
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn immediate_turn_cancelled(&self) -> bool {
         self.immediate_cancel
             .lock()
@@ -368,10 +400,31 @@ impl SessionHub {
             .is_some_and(|owner| owner.token.is_cancelled())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn wait_steer_resolve_hold(&self) {
+        let hold = self
+            .steer_resolve_hold
+            .lock()
+            .expect("steer resolve hold")
+            .take();
+        if let Some((started, release)) = hold {
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            started.notify_one();
+            released.await;
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    pub(crate) async fn wait_steer_resolve_hold(&self) {}
+
     pub(crate) fn new() -> Self {
         Self {
             immediate_cancel: Arc::new(Mutex::new(Weak::new())),
             parent_input: Arc::new(ParentInputWatch::new()),
+            #[cfg(any(test, feature = "test-support"))]
             steer_resolve_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
@@ -427,8 +480,9 @@ pub struct TurnCtx {
     pub extensions: ExtensionOps,
     /// Session-command mailbox sender, cloned onto the turn worker for lease/resolve.
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
-    /// Per-session inject pause for tests. Production stays `None`.
-    pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    /// Per-session test hooks (inject pause / rewind hold). Absent in default production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_hooks: TurnTestHooks,
     /// Whether the active model route accepts image input.
     pub accepts_images: bool,
     /// Catalog the session may switch to. Does not retarget the sampler by itself.
@@ -446,7 +500,6 @@ pub struct TurnCtx {
     pub startup_route: Option<RouteSnapshot>,
     /// Process-wide slot `/new` reads. Confirmed switches, resume, rewind, and `/effort` update it.
     pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
-    pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     /// Prefix of a steer injected into the running segment.
     pub steer_note: &'static str,
     /// Child sessions start the next queued prompt after a cancel. Parents do not.
@@ -667,6 +720,7 @@ impl TurnCtx {
         Arc::new(Mutex::new(SessionTaskCoordinator::new()))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
         Arc::new(Mutex::new(None))
     }
@@ -675,6 +729,7 @@ impl TurnCtx {
         Arc::new(Mutex::new(None))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idle_rewind_hold() -> Arc<Mutex<Option<RewindTestHold>>> {
         Arc::new(Mutex::new(None))
     }
@@ -802,14 +857,20 @@ struct ExtensionOpsInner {
     skill_roots: Mutex<DiscoveryRoots>,
     discovery_source: Mutex<Option<Arc<dyn DiscoverySource>>>,
     has_enabled_mcp: bool,
+    #[cfg(any(test, feature = "test-support"))]
     hang_initialize: bool,
+    #[cfg(any(test, feature = "test-support"))]
     hang_refresh: bool,
+    #[cfg(any(test, feature = "test-support"))]
     fail_refresh: bool,
     epoch: AtomicU64,
     generation: AtomicU64,
     dirty: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
     initialize_started: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
     refresh_started: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
     wait_for_extensions: AtomicU64,
     in_flight_initialize: AtomicBool,
     in_flight_refresh: AtomicBool,
@@ -817,15 +878,24 @@ struct ExtensionOpsInner {
     operation_id: Mutex<Option<String>>,
     in_flight_kind: Mutex<Option<ExtensionOperationKind>>,
     progress: Notify,
+    #[cfg(any(test, feature = "test-support"))]
     release_initialize: Notify,
+    #[cfg(any(test, feature = "test-support"))]
     release_refresh: Notify,
     lifetime: CancellationToken,
+    #[cfg(any(test, feature = "test-support"))]
     replace_mcp_generations: Mutex<Vec<u64>>,
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     hang_skills_reload: AtomicBool,
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     skills_reload_released: AtomicBool,
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     skills_reload_lock: Mutex<()>,
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     skills_reload_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
     skills_reload_started: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
     skills_published: AtomicU64,
     skills_dirty: AtomicBool,
     skills_dirty_state: Mutex<(bool, u64)>,
@@ -838,56 +908,55 @@ pub struct ExtensionOps {
 
 impl ExtensionOps {
     pub fn disabled() -> Self {
-        Self::new(false, false, false)
+        Self::with_runtime(None, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn hanging_initialize() -> Self {
         Self::new(true, true, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enabled() -> Self {
         Self::new(true, false, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn hanging_refresh() -> Self {
         Self::new(true, false, true)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn failing_refresh() -> Self {
         Self::with_flags(true, false, false, true)
     }
 
     pub fn from_runtime(runtime: Arc<McpRuntime>) -> Self {
         let enabled = runtime.has_enabled_servers();
-        Self::with_runtime(Some(runtime), enabled, false, false, false)
+        Self::with_runtime(Some(runtime), enabled)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn new(has_enabled_mcp: bool, hang_initialize: bool, hang_refresh: bool) -> Self {
         Self::with_flags(has_enabled_mcp, hang_initialize, hang_refresh, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn with_flags(
         has_enabled_mcp: bool,
         hang_initialize: bool,
         hang_refresh: bool,
         fail_refresh: bool,
     ) -> Self {
-        Self::with_runtime(
-            None,
-            has_enabled_mcp,
-            hang_initialize,
-            hang_refresh,
-            fail_refresh,
-        )
+        let mut ops = Self::with_runtime(None, has_enabled_mcp);
+        let inner = Arc::get_mut(&mut ops.inner).expect("fresh ExtensionOps");
+        inner.hang_initialize = hang_initialize;
+        inner.hang_refresh = hang_refresh;
+        inner.fail_refresh = fail_refresh;
+        ops
     }
 
-    fn with_runtime(
-        runtime: Option<Arc<McpRuntime>>,
-        has_enabled_mcp: bool,
-        hang_initialize: bool,
-        hang_refresh: bool,
-        fail_refresh: bool,
-    ) -> Self {
+    fn with_runtime(runtime: Option<Arc<McpRuntime>>, has_enabled_mcp: bool) -> Self {
         Self {
             inner: Arc::new(ExtensionOpsInner {
                 runtime,
@@ -896,14 +965,20 @@ impl ExtensionOps {
                 skill_roots: Mutex::new(DiscoveryRoots::default()),
                 discovery_source: Mutex::new(None),
                 has_enabled_mcp,
-                hang_initialize,
-                hang_refresh,
-                fail_refresh,
+                #[cfg(any(test, feature = "test-support"))]
+                hang_initialize: false,
+                #[cfg(any(test, feature = "test-support"))]
+                hang_refresh: false,
+                #[cfg(any(test, feature = "test-support"))]
+                fail_refresh: false,
                 epoch: AtomicU64::new(1),
                 generation: AtomicU64::new(0),
                 dirty: AtomicBool::new(false),
+                #[cfg(any(test, feature = "test-support"))]
                 initialize_started: AtomicU64::new(0),
+                #[cfg(any(test, feature = "test-support"))]
                 refresh_started: AtomicU64::new(0),
+                #[cfg(any(test, feature = "test-support"))]
                 wait_for_extensions: AtomicU64::new(0),
                 in_flight_initialize: AtomicBool::new(false),
                 in_flight_refresh: AtomicBool::new(false),
@@ -911,15 +986,24 @@ impl ExtensionOps {
                 operation_id: Mutex::new(None),
                 in_flight_kind: Mutex::new(None),
                 progress: Notify::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 release_initialize: Notify::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 release_refresh: Notify::new(),
                 lifetime: CancellationToken::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 replace_mcp_generations: Mutex::new(Vec::new()),
+                #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
                 hang_skills_reload: AtomicBool::new(false),
+                #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
                 skills_reload_released: AtomicBool::new(false),
+                #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
                 skills_reload_lock: Mutex::new(()),
+                #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
                 skills_reload_cv: Condvar::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 skills_reload_started: AtomicU64::new(0),
+                #[cfg(any(test, feature = "test-support"))]
                 skills_published: AtomicU64::new(0),
                 skills_dirty: AtomicBool::new(false),
                 skills_dirty_state: Mutex::new((false, 0)),
@@ -927,12 +1011,14 @@ impl ExtensionOps {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn hanging_skills_reload() -> Self {
         let ops = Self::disabled();
         ops.inner.hang_skills_reload.store(true, Ordering::SeqCst);
         ops
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     pub fn release_skills_reload(&self) {
         let _guard = self.inner.skills_reload_lock.lock().expect("skills reload");
         self.inner
@@ -941,7 +1027,7 @@ impl ExtensionOps {
         self.inner.skills_reload_cv.notify_all();
     }
 
-    #[cfg(feature = "test-local-accepted")]
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
     #[doc(hidden)]
     pub fn pause_skills_reload_for_test(&self) {
         self.inner
@@ -950,10 +1036,12 @@ impl ExtensionOps {
         self.inner.hang_skills_reload.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn skills_reload_started(&self) -> u64 {
         self.inner.skills_reload_started.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn skills_published(&self) -> u64 {
         self.inner.skills_published.load(Ordering::SeqCst)
     }
@@ -1013,18 +1101,22 @@ impl ExtensionOps {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn initialize_started(&self) -> u64 {
         self.inner.initialize_started.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn refresh_started(&self) -> u64 {
         self.inner.refresh_started.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait_for_extensions_entered(&self) -> u64 {
         self.inner.wait_for_extensions.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mcp_replace_generations(&self) -> Vec<u64> {
         self.inner
             .replace_mcp_generations
@@ -1106,7 +1198,7 @@ impl ExtensionOps {
             self.inner
                 .in_flight_initialize
                 .store(true, Ordering::SeqCst);
-            self.inner.initialize_started.fetch_add(1, Ordering::SeqCst);
+            self.note_initialize_started();
         }
         if connecting {
             if let Some(runtime) = &self.inner.runtime {
@@ -1139,10 +1231,139 @@ impl ExtensionOps {
             || self.has_in_flight_extension_op()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn note_wait_for_extensions(&self) {
         self.inner
             .wait_for_extensions
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    pub(crate) fn note_wait_for_extensions(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_initialize_started(&self) {
+        self.inner.initialize_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn note_initialize_started(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_refresh_started(&self) {
+        self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn note_refresh_started(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_skills_reload_started(&self) {
+        self.inner
+            .skills_reload_started
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn note_skills_reload_started(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn note_skills_published(&self) {
+        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn note_skills_published(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn record_mcp_replace_generation(&self, generation: u64) {
+        self.inner
+            .replace_mcp_generations
+            .lock()
+            .expect("replace_mcp_generations")
+            .push(generation);
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    fn record_mcp_replace_generation(&self, _generation: u64) {}
+
+    #[cfg(any(test, feature = "test-support", feature = "test-local-accepted"))]
+    fn wait_skills_reload_gate(&self) {
+        if self.inner.hang_skills_reload.load(Ordering::SeqCst) {
+            let mut guard = self.inner.skills_reload_lock.lock().expect("skills reload");
+            while !self.inner.skills_reload_released.load(Ordering::SeqCst) {
+                guard = self
+                    .inner
+                    .skills_reload_cv
+                    .wait(guard)
+                    .expect("skills reload");
+            }
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support", feature = "test-local-accepted")))]
+    #[inline(always)]
+    fn wait_skills_reload_gate(&self) {}
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn await_test_initialize_hang(&self, cancel: &CancellationToken) -> Option<bool> {
+        if !self.inner.hang_initialize {
+            return None;
+        }
+        Some(tokio::select! {
+            _ = cancel.cancelled() => true,
+            _ = self.inner.lifetime.cancelled() => true,
+            _ = self.inner.release_initialize.notified() => false,
+        })
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn await_test_initialize_hang(&self, _cancel: &CancellationToken) -> Option<bool> {
+        None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn run_test_refresh_stub(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<Result<(), String>> {
+        if self.inner.fail_refresh {
+            let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
+            return Some(self.finish_refresh(if cancelled {
+                Err("cancelled".into())
+            } else {
+                Err("refresh failed".into())
+            }));
+        }
+        if self.inner.hang_refresh {
+            let cancelled = tokio::select! {
+                _ = cancel.cancelled() => true,
+                _ = self.inner.lifetime.cancelled() => true,
+                _ = self.inner.release_refresh.notified() => false,
+            };
+            return Some(self.finish_refresh(if cancelled {
+                Err("cancelled".into())
+            } else {
+                Ok(())
+            }));
+        }
+        None
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
+    async fn run_test_refresh_stub(
+        &self,
+        _cancel: &CancellationToken,
+    ) -> Option<Result<(), String>> {
+        None
     }
 
     pub(crate) fn start_refresh_if_dirty(&self) -> bool {
@@ -1156,7 +1377,7 @@ impl ExtensionOps {
             return false;
         }
         self.inner.in_flight_refresh.store(true, Ordering::SeqCst);
-        self.inner.refresh_started.fetch_add(1, Ordering::SeqCst);
+        self.note_refresh_started();
         true
     }
 
@@ -1166,7 +1387,7 @@ impl ExtensionOps {
 
     pub fn replace_skills(&self, catalog: Arc<SkillCatalog>) {
         *self.inner.skills.lock().expect("skills") = catalog;
-        self.inner.skills_published.fetch_add(1, Ordering::SeqCst);
+        self.note_skills_published();
     }
 
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) {
@@ -1233,19 +1454,8 @@ impl ExtensionOps {
     }
 
     pub fn reload_skills(&self) -> Result<Arc<SkillCatalog>, String> {
-        self.inner
-            .skills_reload_started
-            .fetch_add(1, Ordering::SeqCst);
-        if self.inner.hang_skills_reload.load(Ordering::SeqCst) {
-            let mut guard = self.inner.skills_reload_lock.lock().expect("skills reload");
-            while !self.inner.skills_reload_released.load(Ordering::SeqCst) {
-                guard = self
-                    .inner
-                    .skills_reload_cv
-                    .wait(guard)
-                    .expect("skills reload");
-            }
-        }
+        self.note_skills_reload_started();
+        self.wait_skills_reload_gate();
         if self.discovery_source().is_some() {
             return Err("discovery source must be awaited on the runtime".into());
         }
@@ -1264,9 +1474,7 @@ impl ExtensionOps {
         &self,
         cancel: &CancellationToken,
     ) -> Result<Arc<SkillCatalog>, String> {
-        self.inner
-            .skills_reload_started
-            .fetch_add(1, Ordering::SeqCst);
+        self.note_skills_reload_started();
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -1492,11 +1700,7 @@ impl ExtensionOps {
         }
         match bridge.replace_mcp_tools(snap.generation, snap.registrations) {
             Ok(()) => {
-                self.inner
-                    .replace_mcp_generations
-                    .lock()
-                    .expect("replace_mcp_generations")
-                    .push(snap.generation);
+                self.record_mcp_replace_generation(snap.generation);
             }
             Err(tools::RegistrationError::StaleGeneration { .. }) => {}
             Err(_) => {}
@@ -1561,14 +1765,9 @@ impl ExtensionOps {
                 .await
                 .map_err(|error| redact_status_error(&error.to_string()));
         }
-        let cancelled = if self.inner.hang_initialize {
-            tokio::select! {
-                _ = cancel.cancelled() => true,
-                _ = self.inner.lifetime.cancelled() => true,
-                _ = self.inner.release_initialize.notified() => false,
-            }
-        } else {
-            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
+        let cancelled = match self.await_test_initialize_hang(cancel).await {
+            Some(cancelled) => cancelled,
+            None => cancel.is_cancelled() || self.inner.lifetime.is_cancelled(),
         };
 
         if cancelled {
@@ -1600,23 +1799,10 @@ impl ExtensionOps {
             self.inner.progress.notify_waiters();
             return result;
         }
-        if self.inner.fail_refresh {
-            let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
-            return self.finish_refresh(if cancelled {
-                Err("cancelled".into())
-            } else {
-                Err("refresh failed".into())
-            });
+        if let Some(result) = self.run_test_refresh_stub(cancel).await {
+            return result;
         }
-        let cancelled = if self.inner.hang_refresh {
-            tokio::select! {
-                _ = cancel.cancelled() => true,
-                _ = self.inner.lifetime.cancelled() => true,
-                _ = self.inner.release_refresh.notified() => false,
-            }
-        } else {
-            cancel.is_cancelled() || self.inner.lifetime.is_cancelled()
-        };
+        let cancelled = cancel.is_cancelled() || self.inner.lifetime.is_cancelled();
         self.finish_refresh(if cancelled {
             Err("cancelled".into())
         } else {

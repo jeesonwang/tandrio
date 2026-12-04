@@ -105,12 +105,21 @@ pub enum ApprovalVerdict {
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalTimeouts {
     pub stage1_distinct: Duration,
     pub stage1_single: Duration,
     pub stage2_main: Duration,
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ApprovalTimeouts {
+    stage1_distinct: Duration,
+    stage1_single: Duration,
+    stage2_main: Duration,
 }
 
 impl Default for ApprovalTimeouts {
@@ -153,6 +162,7 @@ pub async fn classify_approval_for_session(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub async fn classify_approval_with_timeouts(
     router: &AuxModelRouter,
