@@ -477,27 +477,27 @@ impl SessionFactory for ShellSessionFactory {
         wiring = wiring
             .with_small_model(small_model)
             .with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
-        wiring.routes = self.catalog(&start.context).await?;
-        if let Some(route) = self.route.clone() {
-            if !wiring
-                .routes
-                .iter()
-                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
-            {
-                wiring.routes.push(route.clone());
+        let routes = self.catalog(&start.context).await?;
+        {
+            let routing = wiring.routing_mut();
+            routing.routes = routes;
+            if let Some(route) = self.route.clone() {
+                if !routing.routes.iter().any(|item| {
+                    item.route_name == route.route_name && item.model_id == route.model_id
+                }) {
+                    routing.routes.push(route.clone());
+                }
+                routing.startup_route = Some(route.clone());
+                routing.active_route = Some(route.clone());
+                routing.live_route = Some(Arc::new(Mutex::new(route)));
+                routing.persist_new_route = true;
             }
-            wiring.startup_route = Some(route.clone());
-            wiring.active_route = Some(route.clone());
-            wiring.live_route = Some(Arc::new(Mutex::new(route)));
-            wiring.persist_new_route = true;
-        }
-        for route in &self.extra_routes {
-            if !wiring
-                .routes
-                .iter()
-                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
-            {
-                wiring.routes.push(route.clone());
+            for route in &self.extra_routes {
+                if !routing.routes.iter().any(|item| {
+                    item.route_name == route.route_name && item.model_id == route.model_id
+                }) {
+                    routing.routes.push(route.clone());
+                }
             }
         }
         wiring = wiring

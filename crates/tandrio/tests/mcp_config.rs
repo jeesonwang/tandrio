@@ -310,7 +310,7 @@ async fn no_config_status_is_empty_and_spawn_count_is_zero() {
         ProviderScope::new(ApiBackend::ChatCompletions, "caller-scope", "gpt-5"),
     )
     .unwrap();
-    assert!(wiring.mcp_servers.is_empty());
+    assert!(wiring.extensions().mcp_servers.is_empty());
     let handle = spawn_host(cwd.clone(), wiring, None).await;
     let status = handle.mcp_status();
     assert!(status.is_empty(), "{status:?}");
@@ -325,7 +325,7 @@ async fn configured_session_status_is_connecting_ready_or_failed_before_prompt()
     let cwd = leak_tempdir();
     let log = cwd.join("calls.log");
     let wiring = wiring_from_toml(&fixture_toml(&log, None), &cwd);
-    assert_eq!(wiring.mcp_servers.len(), 1);
+    assert_eq!(wiring.extensions().mcp_servers.len(), 1);
     let handle = spawn_host(cwd, wiring, None).await;
     let status = handle.mcp_status();
     assert_eq!(status.len(), 1, "{status:?}");

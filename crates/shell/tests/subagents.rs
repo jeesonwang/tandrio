@@ -88,8 +88,8 @@ fn assert_session_flags() {
         "test",
         "startup-model",
     ));
-    assert!(wiring.subagents_enabled);
-    assert!(!wiring.with_subagents(false).subagents_enabled);
+    assert!(wiring.subagents().subagents_enabled);
+    assert!(!wiring.with_subagents(false).subagents().subagents_enabled);
 }
 
 async fn lifecycle_shutdown_and_snapshot() {

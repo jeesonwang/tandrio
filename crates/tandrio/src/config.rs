@@ -4077,9 +4077,15 @@ task_log_session_limit_mib = 100
             protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
         )
         .expect("session_wiring");
-        assert!(!wiring.background_task_auto_wake);
-        assert_eq!(wiring.task_log_limit_bytes, Some(10 * 1024 * 1024));
-        assert_eq!(wiring.session_log_limit_bytes, Some(100 * 1024 * 1024));
+        assert!(!wiring.runtime().background_task_auto_wake);
+        assert_eq!(
+            wiring.runtime().task_log_limit_bytes,
+            Some(10 * 1024 * 1024)
+        );
+        assert_eq!(
+            wiring.runtime().session_log_limit_bytes,
+            Some(100 * 1024 * 1024)
+        );
     }
 
     #[test]
@@ -5836,6 +5842,7 @@ id = "plain"
         .unwrap();
         let startup = |route_name: &str, model_id: &str| {
             let route = wiring
+                .routing()
                 .routes
                 .iter()
                 .find(|route| route.route_name == route_name && route.model_id == model_id)

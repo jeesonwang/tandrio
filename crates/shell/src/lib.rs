@@ -15,7 +15,10 @@ pub use aux_model::{
 pub use extensions::{
     build_turn_extension_context, skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot,
 };
-pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBackends};
+pub use host::{
+    AgentHost, ExtensionWiring, HostError, PromptStartupWiring, RouteWiring, RuntimeWiring,
+    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceWiring,
+};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{

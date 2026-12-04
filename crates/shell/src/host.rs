@@ -74,17 +74,29 @@ struct SessionWiringTestSeams {
 }
 
 #[derive(Clone)]
-pub struct SessionWiring {
-    resident_budget: Option<Arc<protocol::ContentBudget>>,
+pub struct PromptStartupWiring {
+    pub interaction_mode: agent::InteractionMode,
+    pub permission_mode: PermissionMode,
+    pub prompt_base: SystemPromptBase,
+    pub include_agents_md: bool,
+    pub restore_persisted_permission_mode: bool,
+}
+
+impl Default for PromptStartupWiring {
+    fn default() -> Self {
+        Self {
+            interaction_mode: agent::InteractionMode::Interactive,
+            permission_mode: PermissionMode::Default,
+            prompt_base: SystemPromptBase::Builtin,
+            include_agents_md: true,
+            restore_persisted_permission_mode: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RouteWiring {
     pub provider_scope: ProviderScope,
-    pub policy: SessionPolicy,
-    pub mcp_servers: BTreeMap<String, McpServerConfig>,
-    mcp_bindings: Vec<McpRuntimeBinding>,
-    pub extension_ops: ExtensionOps,
-    pub skills: SkillsConfig,
-    pub skill_user_dir: Option<PathBuf>,
-    pub skill_home: Option<PathBuf>,
-    pub skill_config_dir: Option<PathBuf>,
     /// Catalog consulted when a stored route is restored. Empty in tests.
     pub routes: Vec<RouteSnapshot>,
     pub default_thinking_level: ThinkingLevel,
@@ -96,169 +108,283 @@ pub struct SessionWiring {
     pub active_route: Option<RouteSnapshot>,
     /// New files append `active_route`. Resume never does.
     pub persist_new_route: bool,
-    /// Root sessions start enabled. Child sessions do not use this wiring.
-    pub subagents_enabled: bool,
-    pub task_log_limit_bytes: Option<u64>,
-    pub session_log_limit_bytes: Option<u64>,
-    pub background_task_auto_wake: bool,
-    pub max_resident_subagents: usize,
-    pub wait_bounds: WaitBounds,
-    pub role_catalog: RoleCatalog,
-    pub tool_scope: ToolScope,
-    pub tools_config: tools::ToolsConfig,
-    pub can_background_bash: bool,
-    pub interaction_mode: agent::InteractionMode,
-    pub permission_mode: PermissionMode,
-    pub prompt_base: SystemPromptBase,
-    pub include_agents_md: bool,
-    file_op_lock: Option<FileOpLock>,
-    child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
-    subagent_origins: SubagentOrigins,
-    child_sampler_factory: Option<ChildSamplerFactory>,
-    child_turn_admission: Option<crate::session::ChildTurnAdmission>,
-    sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    test_seams: SessionWiringTestSeams,
-    delivery_policy: EventDeliveryPolicy,
-    workspace: Option<WorkspaceIdentity>,
-    authorized_workspace: Option<WorkspaceIdentity>,
-    backends: Option<ToolBackends>,
-    storage: Option<chat::SessionStorageLayout>,
-    interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
-    mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
-    aux_sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
-    inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
-    small_model: crate::aux_model::SmallModelRoute,
-    aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
-    pub restore_persisted_permission_mode: bool,
+    sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
 }
 
-impl SessionWiring {
-    pub fn with_resident_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
-        self.resident_budget = Some(budget);
-        self
-    }
-
-    pub fn tool_scope(&self) -> &ToolScope {
-        &self.tool_scope
-    }
-
-    pub fn with_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
-        self.interaction_mode = mode;
-        self
-    }
-
-    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
-        self.permission_mode = mode;
-        self
-    }
-
-    /// Select the base template for the root session prompt.
-    pub fn with_prompt_base(mut self, base: SystemPromptBase) -> Self {
-        self.prompt_base = base;
-        self
-    }
-
-    /// Control whether workspace rules are injected into the system prompt.
-    pub fn with_agents_md(mut self, include: bool) -> Self {
-        self.include_agents_md = include;
-        self
-    }
-
-    /// Return the prompt configuration for this session startup.
-    pub fn prompt_profile(&self) -> PromptProfile {
-        PromptProfile {
-            base: self.prompt_base.clone(),
-            interaction_mode: self.interaction_mode,
-            include_agents_md: self.include_agents_md,
-        }
-    }
-
+impl RouteWiring {
     pub fn new(provider_scope: ProviderScope) -> Self {
         Self {
-            resident_budget: None,
             provider_scope,
-            policy: SessionPolicy::default(),
-            mcp_servers: BTreeMap::new(),
-            mcp_bindings: Vec::new(),
-            extension_ops: ExtensionOps::disabled(),
-            skills: SkillsConfig::default(),
-            skill_user_dir: None,
-            skill_home: None,
-            skill_config_dir: None,
             routes: Vec::new(),
             default_thinking_level: ThinkingLevel::Medium,
             startup_route: None,
             live_route: None,
             active_route: None,
             persist_new_route: false,
-            subagents_enabled: true,
-            task_log_limit_bytes: None,
-            session_log_limit_bytes: None,
-            background_task_auto_wake: true,
-            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
-            wait_bounds: WaitBounds::default(),
-            role_catalog: RoleCatalog::builtin(),
+            sampling_access: None,
+            disabled_providers: None,
+            sampler_override: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkspaceWiring {
+    pub policy: SessionPolicy,
+    pub tool_scope: ToolScope,
+    pub tools_config: tools::ToolsConfig,
+    pub can_background_bash: bool,
+    file_op_lock: Option<FileOpLock>,
+    workspace: Option<WorkspaceIdentity>,
+    authorized_workspace: Option<WorkspaceIdentity>,
+    backends: Option<ToolBackends>,
+    storage: Option<chat::SessionStorageLayout>,
+    interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
+}
+
+impl Default for WorkspaceWiring {
+    fn default() -> Self {
+        Self {
+            policy: SessionPolicy::default(),
             tool_scope: ToolScope::All,
             tools_config: tools::ToolsConfig::default(),
             can_background_bash: true,
-            interaction_mode: agent::InteractionMode::Interactive,
-            permission_mode: PermissionMode::Default,
-            prompt_base: SystemPromptBase::Builtin,
-            include_agents_md: true,
             file_op_lock: None,
-            child_config_resolver: None,
-            subagent_origins: SubagentOrigins::default(),
-            child_sampler_factory: None,
-            child_turn_admission: None,
-            sampler_override: Arc::new(Mutex::new(None)),
-            #[cfg(any(test, feature = "test-support"))]
-            test_seams: SessionWiringTestSeams::default(),
-            delivery_policy: EventDeliveryPolicy::Native,
             workspace: None,
             authorized_workspace: None,
             backends: None,
             storage: None,
             interaction: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ExtensionWiring {
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub extension_ops: ExtensionOps,
+    pub skills: SkillsConfig,
+    pub skill_user_dir: Option<PathBuf>,
+    pub skill_home: Option<PathBuf>,
+    pub skill_config_dir: Option<PathBuf>,
+    mcp_bindings: Vec<McpRuntimeBinding>,
+    mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
+}
+
+impl Default for ExtensionWiring {
+    fn default() -> Self {
+        Self {
+            mcp_servers: BTreeMap::new(),
+            extension_ops: ExtensionOps::disabled(),
+            skills: SkillsConfig::default(),
+            skill_user_dir: None,
+            skill_home: None,
+            skill_config_dir: None,
+            mcp_bindings: Vec::new(),
             mcp_interaction: None,
-            sampling_access: None,
-            aux_sampling_access: None,
-            disabled_providers: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SubagentWiring {
+    /// Root sessions start enabled. Child sessions do not use this wiring.
+    pub subagents_enabled: bool,
+    pub max_resident_subagents: usize,
+    pub wait_bounds: WaitBounds,
+    pub role_catalog: RoleCatalog,
+    child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
+    subagent_origins: SubagentOrigins,
+    child_sampler_factory: Option<ChildSamplerFactory>,
+    child_turn_admission: Option<crate::session::ChildTurnAdmission>,
+    inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+}
+
+impl Default for SubagentWiring {
+    fn default() -> Self {
+        Self {
+            subagents_enabled: true,
+            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            wait_bounds: WaitBounds::default(),
+            role_catalog: RoleCatalog::builtin(),
+            child_config_resolver: None,
+            subagent_origins: SubagentOrigins::default(),
+            child_sampler_factory: None,
+            child_turn_admission: None,
             inbox_drainer: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeWiring {
+    pub task_log_limit_bytes: Option<u64>,
+    pub session_log_limit_bytes: Option<u64>,
+    pub background_task_auto_wake: bool,
+    small_model: crate::aux_model::SmallModelRoute,
+    aux_sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
+    delivery_policy: EventDeliveryPolicy,
+    resident_budget: Option<Arc<protocol::ContentBudget>>,
+}
+
+impl Default for RuntimeWiring {
+    fn default() -> Self {
+        Self {
+            task_log_limit_bytes: None,
+            session_log_limit_bytes: None,
+            background_task_auto_wake: true,
             small_model: crate::aux_model::SmallModelRoute::Unconfigured,
+            aux_sampling_access: None,
             aux_llm_client: None,
-            restore_persisted_permission_mode: true,
+            delivery_policy: EventDeliveryPolicy::Native,
+            resident_budget: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionWiring {
+    prompt: PromptStartupWiring,
+    routing: RouteWiring,
+    workspace_config: WorkspaceWiring,
+    extensions: ExtensionWiring,
+    subagents: SubagentWiring,
+    runtime: RuntimeWiring,
+    #[cfg(any(test, feature = "test-support"))]
+    test_seams: SessionWiringTestSeams,
+}
+
+impl SessionWiring {
+    pub fn prompt(&self) -> &PromptStartupWiring {
+        &self.prompt
+    }
+
+    pub fn prompt_mut(&mut self) -> &mut PromptStartupWiring {
+        &mut self.prompt
+    }
+
+    pub fn routing(&self) -> &RouteWiring {
+        &self.routing
+    }
+
+    pub fn routing_mut(&mut self) -> &mut RouteWiring {
+        &mut self.routing
+    }
+
+    pub fn workspace_config(&self) -> &WorkspaceWiring {
+        &self.workspace_config
+    }
+
+    pub fn workspace_config_mut(&mut self) -> &mut WorkspaceWiring {
+        &mut self.workspace_config
+    }
+
+    pub fn extensions(&self) -> &ExtensionWiring {
+        &self.extensions
+    }
+
+    pub fn extensions_mut(&mut self) -> &mut ExtensionWiring {
+        &mut self.extensions
+    }
+
+    pub fn subagents(&self) -> &SubagentWiring {
+        &self.subagents
+    }
+
+    pub fn subagents_mut(&mut self) -> &mut SubagentWiring {
+        &mut self.subagents
+    }
+
+    pub fn runtime(&self) -> &RuntimeWiring {
+        &self.runtime
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut RuntimeWiring {
+        &mut self.runtime
+    }
+
+    pub fn with_resident_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
+        self.runtime.resident_budget = Some(budget);
+        self
+    }
+
+    pub fn tool_scope(&self) -> &ToolScope {
+        &self.workspace_config.tool_scope
+    }
+
+    pub fn with_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
+        self.prompt.interaction_mode = mode;
+        self
+    }
+
+    pub fn with_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.prompt.permission_mode = mode;
+        self
+    }
+
+    /// Select the base template for the root session prompt.
+    pub fn with_prompt_base(mut self, base: SystemPromptBase) -> Self {
+        self.prompt.prompt_base = base;
+        self
+    }
+
+    /// Control whether workspace rules are injected into the system prompt.
+    pub fn with_agents_md(mut self, include: bool) -> Self {
+        self.prompt.include_agents_md = include;
+        self
+    }
+
+    /// Return the prompt configuration for this session startup.
+    pub fn prompt_profile(&self) -> PromptProfile {
+        PromptProfile {
+            base: self.prompt.prompt_base.clone(),
+            interaction_mode: self.prompt.interaction_mode,
+            include_agents_md: self.prompt.include_agents_md,
+        }
+    }
+
+    pub fn new(provider_scope: ProviderScope) -> Self {
+        Self {
+            prompt: PromptStartupWiring::default(),
+            routing: RouteWiring::new(provider_scope),
+            workspace_config: WorkspaceWiring::default(),
+            extensions: ExtensionWiring::default(),
+            subagents: SubagentWiring::default(),
+            runtime: RuntimeWiring::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_seams: SessionWiringTestSeams::default(),
         }
     }
 
     pub fn with_restore_persisted_permission_mode(mut self, restore: bool) -> Self {
-        self.restore_persisted_permission_mode = restore;
+        self.prompt.restore_persisted_permission_mode = restore;
         self
     }
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
-        self.sampling_access = Some(access);
+        self.routing.sampling_access = Some(access);
         self
     }
 
     pub fn with_aux_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
-        self.aux_sampling_access = Some(access);
+        self.runtime.aux_sampling_access = Some(access);
         self
     }
 
     pub fn with_small_model(mut self, small_model: crate::aux_model::SmallModelRoute) -> Self {
-        self.small_model = small_model;
+        self.runtime.small_model = small_model;
         self
     }
 
     pub fn small_model(&self) -> &crate::aux_model::SmallModelRoute {
-        &self.small_model
+        &self.runtime.small_model
     }
 
     pub fn with_aux_llm_client(mut self, client: Arc<dyn crate::aux_model::AuxLlmClient>) -> Self {
-        self.aux_llm_client = Some(client);
+        self.runtime.aux_llm_client = Some(client);
         self
     }
 
@@ -266,12 +392,12 @@ impl SessionWiring {
     where
         F: Fn(&mut dyn FnMut(&std::collections::BTreeSet<String>)) + Send + Sync + 'static,
     {
-        self.disabled_providers = Some(Arc::new(providers));
+        self.routing.disabled_providers = Some(Arc::new(providers));
         self
     }
 
     pub fn with_mcp_interaction(mut self, interaction: Arc<dyn McpInteractionHandler>) -> Self {
-        self.mcp_interaction = Some(interaction);
+        self.extensions.mcp_interaction = Some(interaction);
         self
     }
 
@@ -279,62 +405,62 @@ impl SessionWiring {
         mut self,
         interaction: Arc<dyn tools::interaction::InteractionHandle>,
     ) -> Self {
-        self.interaction = Some(interaction);
+        self.workspace_config.interaction = Some(interaction);
         self
     }
 
     pub fn with_backends(mut self, workspace: WorkspaceIdentity, backends: ToolBackends) -> Self {
-        self.authorized_workspace = Some(workspace.clone());
-        self.workspace = Some(workspace);
-        self.backends = Some(backends);
+        self.workspace_config.authorized_workspace = Some(workspace.clone());
+        self.workspace_config.workspace = Some(workspace);
+        self.workspace_config.backends = Some(backends);
         self
     }
 
     pub fn with_storage(mut self, layout: chat::SessionStorageLayout) -> Self {
-        self.storage = Some(layout);
+        self.workspace_config.storage = Some(layout);
         self
     }
 
     pub fn backends(&self) -> Option<&ToolBackends> {
-        self.backends.as_ref()
+        self.workspace_config.backends.as_ref()
     }
 
     pub fn with_tools_config(mut self, tools_config: tools::ToolsConfig) -> Self {
-        self.tools_config = tools_config;
+        self.workspace_config.tools_config = tools_config;
         self
     }
 
     pub fn workspace(&self) -> Option<&WorkspaceIdentity> {
-        self.workspace.as_ref()
+        self.workspace_config.workspace.as_ref()
     }
 
     pub fn with_delivery_policy(mut self, policy: EventDeliveryPolicy) -> Self {
-        self.delivery_policy = policy;
+        self.runtime.delivery_policy = policy;
         self
     }
 
     pub fn with_max_resident_subagents(mut self, max_resident: usize) -> Self {
-        self.max_resident_subagents = max_resident;
+        self.subagents.max_resident_subagents = max_resident;
         self
     }
 
     pub fn with_wait_bounds(mut self, bounds: WaitBounds) -> Self {
-        self.wait_bounds = bounds;
+        self.subagents.wait_bounds = bounds;
         self
     }
 
     pub fn with_role_catalog(mut self, catalog: RoleCatalog) -> Self {
-        self.role_catalog = catalog;
+        self.subagents.role_catalog = catalog;
         self
     }
 
     pub fn with_tool_scope(mut self, scope: ToolScope) -> Self {
-        self.tool_scope = scope;
+        self.workspace_config.tool_scope = scope;
         self
     }
 
     pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
-        self.can_background_bash = enabled;
+        self.workspace_config.can_background_bash = enabled;
         self
     }
 
@@ -349,17 +475,17 @@ impl SessionWiring {
     }
 
     pub fn with_inbox_drainer(mut self, drainer: Arc<dyn AgentInboxDrainer>) -> Self {
-        self.inbox_drainer = Some(drainer);
+        self.subagents.inbox_drainer = Some(drainer);
         self
     }
 
     pub fn with_child_config_resolver(mut self, resolver: Arc<dyn ChildConfigResolver>) -> Self {
-        self.child_config_resolver = Some(resolver);
+        self.subagents.child_config_resolver = Some(resolver);
         self
     }
 
     pub fn with_background_task_auto_wake(mut self, enabled: bool) -> Self {
-        self.background_task_auto_wake = enabled;
+        self.runtime.background_task_auto_wake = enabled;
         self
     }
 
@@ -368,22 +494,22 @@ impl SessionWiring {
         task_limit_bytes: Option<u64>,
         session_limit_bytes: Option<u64>,
     ) -> Self {
-        self.task_log_limit_bytes = task_limit_bytes;
-        self.session_log_limit_bytes = session_limit_bytes;
+        self.runtime.task_log_limit_bytes = task_limit_bytes;
+        self.runtime.session_log_limit_bytes = session_limit_bytes;
         self
     }
 
     pub fn child_config_resolver(&self) -> Option<Arc<dyn ChildConfigResolver>> {
-        self.child_config_resolver.clone()
+        self.subagents.child_config_resolver.clone()
     }
 
     pub fn with_subagent_origins(mut self, origins: SubagentOrigins) -> Self {
-        self.subagent_origins = origins;
+        self.subagents.subagent_origins = origins;
         self
     }
 
     pub fn subagent_origins(&self) -> &SubagentOrigins {
-        &self.subagent_origins
+        &self.subagents.subagent_origins
     }
 
     /// Force `bind_subagent_manager` to fail. The session must not start.
@@ -397,7 +523,7 @@ impl SessionWiring {
     where
         F: Fn(&ProviderScope) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.child_turn_admission = Some(Arc::new(check));
+        self.subagents.child_turn_admission = Some(Arc::new(check));
         self
     }
 
@@ -405,7 +531,7 @@ impl SessionWiring {
     where
         F: Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync + 'static,
     {
-        self.child_sampler_factory = Some(Arc::new(factory));
+        self.subagents.child_sampler_factory = Some(Arc::new(factory));
         self
     }
 
@@ -420,6 +546,7 @@ impl SessionWiring {
 
     pub fn with_sampler_override(self, sampler: SamplerHandle) -> Self {
         *self
+            .routing
             .sampler_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sampler);
@@ -427,12 +554,12 @@ impl SessionWiring {
     }
 
     pub fn with_subagents(mut self, enabled: bool) -> Self {
-        self.subagents_enabled = enabled;
+        self.subagents.subagents_enabled = enabled;
         self
     }
 
     pub fn with_file_op_lock(mut self, lock: FileOpLock) -> Self {
-        self.file_op_lock = Some(lock);
+        self.workspace_config.file_op_lock = Some(lock);
         self
     }
 
@@ -441,8 +568,8 @@ impl SessionWiring {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
     ) -> Self {
-        self.routes = routes;
-        self.default_thinking_level = default_thinking_level;
+        self.routing.routes = routes;
+        self.routing.default_thinking_level = default_thinking_level;
         self
     }
 
@@ -451,44 +578,44 @@ impl SessionWiring {
         startup: RouteSnapshot,
         live: Arc<Mutex<RouteSnapshot>>,
     ) -> Self {
-        self.startup_route = Some(startup);
-        self.live_route = Some(live);
+        self.routing.startup_route = Some(startup);
+        self.routing.live_route = Some(live);
         self
     }
 
     pub fn with_active_route(mut self, route: RouteSnapshot) -> Self {
-        self.active_route = Some(route);
+        self.routing.active_route = Some(route);
         self
     }
 
     pub fn with_persisted_routes(mut self, persist: bool) -> Self {
-        self.persist_new_route = persist;
+        self.routing.persist_new_route = persist;
         self
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
-        self.policy = policy;
+        self.workspace_config.policy = policy;
         self
     }
 
     /// Session-scoped transports supplied by the host (for example MCP over ACP).
     pub fn with_mcp_bindings(mut self, bindings: Vec<McpRuntimeBinding>) -> Self {
-        self.mcp_bindings = bindings;
+        self.extensions.mcp_bindings = bindings;
         self
     }
 
     pub fn with_mcp_servers(mut self, mcp_servers: BTreeMap<String, McpServerConfig>) -> Self {
-        self.mcp_servers = mcp_servers;
+        self.extensions.mcp_servers = mcp_servers;
         self
     }
 
     pub fn with_extension_ops(mut self, extension_ops: ExtensionOps) -> Self {
-        self.extension_ops = extension_ops;
+        self.extensions.extension_ops = extension_ops;
         self
     }
 
     pub fn with_skills(mut self, skills: SkillsConfig) -> Self {
-        self.skills = skills;
+        self.extensions.skills = skills;
         self
     }
 
@@ -498,9 +625,9 @@ impl SessionWiring {
         skill_home: Option<PathBuf>,
         skill_config_dir: Option<PathBuf>,
     ) -> Self {
-        self.skill_user_dir = skill_user_dir;
-        self.skill_home = skill_home;
-        self.skill_config_dir = skill_config_dir;
+        self.extensions.skill_user_dir = skill_user_dir;
+        self.extensions.skill_home = skill_home;
+        self.extensions.skill_config_dir = skill_config_dir;
         self
     }
 }
@@ -723,42 +850,43 @@ fn build_prompt_and_bridge(
     extras: Option<AgentBuildExtras>,
 ) -> BuiltTools {
     let base_scope = if profile.interaction_mode == agent::InteractionMode::Headless {
-        wiring.tool_scope.without_tool("ask_user")
+        wiring.workspace_config.tool_scope.without_tool("ask_user")
     } else {
-        wiring.tool_scope.clone()
+        wiring.workspace_config.tool_scope.clone()
     };
-    let effective_can_bg = wiring.can_background_bash && base_scope.allows("bash");
+    let effective_can_bg = wiring.workspace_config.can_background_bash && base_scope.allows("bash");
     let narrowed_scope = subagent_fork::tighten_scope_for_max_resident(
         subagent_fork::tighten_scope_for_background_bash(base_scope, effective_can_bg),
-        wiring.max_resident_subagents,
+        wiring.subagents.max_resident_subagents,
     );
     let effective_scope = subagent_fork::complete_allowset_deferred_bridge(
         narrowed_scope,
         &ToolScope::All,
         &BTreeSet::new(),
-        &wiring.tools_config,
+        &wiring.workspace_config.tools_config,
         None,
     );
-    let backends = wiring.backends.as_ref();
+    let backends = wiring.workspace_config.backends.as_ref();
     let mut bridge = if let Some(backends) = backends {
         let commands = Arc::clone(&backends.commands);
         let files = Arc::clone(&backends.files);
         let lock = wiring
+            .workspace_config
             .file_op_lock
             .clone()
             .unwrap_or_else(|| workspace_mutations().lock_for(&files.authority()));
         ToolBridge::mvp_with(Some(files), commands, lock)
     } else {
         let mut bridge = ToolBridge::mvp();
-        if let Some(lock) = wiring.file_op_lock.clone() {
+        if let Some(lock) = wiring.workspace_config.file_op_lock.clone() {
             bridge = bridge.with_file_op_lock(lock);
         }
         bridge
     }
     .with_can_background_bash(effective_can_bg)
     .with_tool_scope(effective_scope.clone())
-    .with_tools_config(wiring.tools_config.clone());
-    if let Some(interaction) = wiring.interaction.clone() {
+    .with_tools_config(wiring.workspace_config.tools_config.clone());
+    if let Some(interaction) = wiring.workspace_config.interaction.clone() {
         bridge.set_interaction(interaction);
     }
     if let Some(slot) = agent_slot {
@@ -766,7 +894,7 @@ fn build_prompt_and_bridge(
             .iter()
             .any(|name| effective_scope.allows(name))
         {
-            bridge.register_agents(slot as Arc<dyn AgentControl>, wiring.wait_bounds);
+            bridge.register_agents(slot as Arc<dyn AgentControl>, wiring.subagents.wait_bounds);
         }
     }
     let bridge = Arc::new(bridge);
@@ -779,8 +907,8 @@ fn build_prompt_and_bridge(
         StartupAgentsInit {
             cwd: &cwd,
             profile: &profile,
-            user_dir: wiring.skill_user_dir.as_deref(),
-            session_home: wiring.skill_home.as_deref(),
+            user_dir: wiring.extensions.skill_user_dir.as_deref(),
+            session_home: wiring.extensions.skill_home.as_deref(),
             agents_text,
             agent_paths,
             workspace_git_root: None,
@@ -796,22 +924,30 @@ fn build_prompt_and_bridge(
     }
     let registered_tools: BTreeSet<String> = bridge.callable_tool_names();
     let deferred_tools: BTreeSet<String> = bridge.hidden_deferred_names();
-    let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
+    let can_spawn =
+        registered_tools.contains("spawn_agent") && wiring.subagents.max_resident_subagents > 0;
     let fallback_route = wiring
+        .routing
         .active_route
         .as_ref()
-        .or(wiring.startup_route.as_ref())
-        .or_else(|| wiring.routes.first());
+        .or(wiring.routing.startup_route.as_ref())
+        .or_else(|| wiring.routing.routes.first());
     let available_models = if can_spawn {
         match fallback_route {
-            Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
+            Some(route) => subagent_fork::available_model_options(&wiring.routing.routes, route),
             None => Vec::new(),
         }
     } else {
         Vec::new()
     };
     let available_roles = if can_spawn {
-        wiring.role_catalog.roles().into_iter().cloned().collect()
+        wiring
+            .subagents
+            .role_catalog
+            .roles()
+            .into_iter()
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
@@ -820,8 +956,8 @@ fn build_prompt_and_bridge(
         role_name: "default".to_string(),
         role_instructions: String::new(),
         can_background_bash: effective_can_bg && registered_tools.contains("bash"),
-        max_resident_subagents: wiring.max_resident_subagents,
-        wait_bounds: wiring.wait_bounds,
+        max_resident_subagents: wiring.subagents.max_resident_subagents,
+        wait_bounds: wiring.subagents.wait_bounds,
         available_roles,
         available_models,
         registered_tools,
@@ -987,7 +1123,7 @@ fn finish_session(
     changes: Option<Arc<crate::ChangesLedger>>,
     explicit_config_roles: Vec<agent::AgentRole>,
 ) -> crate::session::PreparedSession {
-    match wiring.permission_mode {
+    match wiring.prompt.permission_mode {
         PermissionMode::Bypass => permission.set_bypass(true),
         PermissionMode::Auto => permission.set_auto_approve(true),
         PermissionMode::AcceptEdits => permission.set_accept_edits(true),
@@ -996,22 +1132,23 @@ fn finish_session(
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let executor_session_id = session_stem(&chat.path());
     let (event_tx, event_rx) = session_event_channel();
-    if let Some(budget) = wiring.delivery_policy.budget() {
+    if let Some(budget) = wiring.runtime.delivery_policy.budget() {
         sampler.set_content_budget(Some(Arc::clone(budget)));
         event_tx.bind_identity(&executor_session_id, &executor_session_id, &chat.path(), 0);
     }
-    if let EventDeliveryPolicy::ReliablePrepared(_, admission) = &wiring.delivery_policy {
+    if let EventDeliveryPolicy::ReliablePrepared(_, admission) = &wiring.runtime.delivery_policy {
         let _ = admission.set_presentation_root(&chat.path(), &executor_session_id);
     }
-    let event_tx = event_tx.with_policy(wiring.delivery_policy.clone());
+    let event_tx = event_tx.with_policy(wiring.runtime.delivery_policy.clone());
     for text in boot.notices {
         let _ = event_tx.send(SessionEvent::Notice { text });
     }
     let rewind = Arc::new(
-        RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
+        RewindState::new(chat.path())
+            .with_writable_roots(wiring.workspace_config.policy.writable_roots.clone()),
     );
-    let is_remote = wiring.workspace.as_ref().map_or_else(
-        || wiring.policy.policy.uses_remote_paths(),
+    let is_remote = wiring.workspace_config.workspace.as_ref().map_or_else(
+        || wiring.workspace_config.policy.policy.uses_remote_paths(),
         |workspace| !matches!(workspace.namespace(), "native" | "local"),
     );
     let repo_root = if is_remote {
@@ -1019,33 +1156,41 @@ fn finish_session(
     } else {
         tools::git_root(&cwd)
     };
-    let subagents_enabled = wiring.subagents_enabled;
-    let mcp_servers = wiring.mcp_servers.clone();
+    let subagents_enabled = wiring.subagents.subagents_enabled;
+    let mcp_servers = wiring.extensions.mcp_servers.clone();
     let (extensions, tandrio_home, protected_skill_roots) = {
-        let explicit_discovery = wiring.backends.as_ref().is_some_and(|backends| {
-            crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
-        });
+        let explicit_discovery =
+            wiring
+                .workspace_config
+                .backends
+                .as_ref()
+                .is_some_and(|backends| {
+                    crate::discovery_backend::uses_explicit_discovery(
+                        backends.discovery_files.as_ref(),
+                    )
+                });
         let mut runtime = if explicit_discovery {
             ExtensionRuntime::without_skill_scan(
-                wiring.mcp_servers,
+                wiring.extensions.mcp_servers,
                 cwd.clone(),
-                wiring.skills,
-                wiring.skill_user_dir,
-                wiring.skill_home,
-                wiring.skill_config_dir,
+                wiring.extensions.skills,
+                wiring.extensions.skill_user_dir,
+                wiring.extensions.skill_home,
+                wiring.extensions.skill_config_dir,
             )
         } else {
             ExtensionRuntime::new(
-                wiring.mcp_servers,
+                wiring.extensions.mcp_servers,
                 cwd.clone(),
-                wiring.skills,
-                wiring.skill_user_dir,
-                wiring.skill_home,
-                wiring.skill_config_dir,
+                wiring.extensions.skills,
+                wiring.extensions.skill_user_dir,
+                wiring.extensions.skill_home,
+                wiring.extensions.skill_config_dir,
             )
         };
-        if runtime.mcp.is_some() || !wiring.mcp_bindings.is_empty() {
+        if runtime.mcp.is_some() || !wiring.extensions.mcp_bindings.is_empty() {
             let injected_names: std::collections::HashSet<_> = wiring
+                .extensions
                 .mcp_bindings
                 .iter()
                 .map(|binding| binding.config.name.clone())
@@ -1059,21 +1204,21 @@ fn finish_session(
                     transport: None,
                 })
                 .collect();
-            bindings.extend(wiring.mcp_bindings);
+            bindings.extend(wiring.extensions.mcp_bindings);
             runtime.mcp = Some(Arc::new(McpRuntime::from_bindings(
                 executor_session_id.clone(),
                 bindings,
                 cwd.clone(),
             )));
         }
-        if let Some(handler) = wiring.mcp_interaction.clone() {
+        if let Some(handler) = wiring.extensions.mcp_interaction.clone() {
             if let Some(mcp) = &runtime.mcp {
                 mcp.set_interaction(handler);
             }
         }
         let ops = match runtime.mcp {
             Some(mcp) => ExtensionOps::from_runtime(mcp),
-            None => wiring.extension_ops,
+            None => wiring.extensions.extension_ops,
         };
         let tandrio_home = runtime.discovery_roots.user_dir.clone();
         let protected_skill_roots =
@@ -1090,9 +1235,11 @@ fn finish_session(
     };
     let log_config = tools::TaskLogConfig {
         task_limit_bytes: wiring
+            .runtime
             .task_log_limit_bytes
             .unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
         session_limit_bytes: wiring
+            .runtime
             .session_log_limit_bytes
             .unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
         writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
@@ -1103,12 +1250,14 @@ fn finish_session(
         .bridge
         .bind_owner_session_id(executor_session_id.clone());
 
-    let live_root_policy = Some(Arc::new(std::sync::RwLock::new(wiring.policy.clone())));
+    let live_root_policy = Some(Arc::new(std::sync::RwLock::new(
+        wiring.workspace_config.policy.clone(),
+    )));
     let caller_taint = Some(Arc::new(CallerTaintSession::new_root(
         executor_session_id.clone(),
     )));
-    let root_wait_bounds = wiring.wait_bounds;
-    let root_max_resident = wiring.max_resident_subagents;
+    let root_wait_bounds = wiring.subagents.wait_bounds;
+    let root_max_resident = wiring.subagents.max_resident_subagents;
     let aux_live_slot = match &boot.live_route {
         Some(live) => Arc::new(Mutex::new(
             live.lock()
@@ -1139,14 +1288,18 @@ fn finish_session(
         }
     };
     let aux_model = build_aux_model_router(
-        wiring.small_model,
+        wiring.runtime.small_model,
         aux_live_slot,
-        wiring.aux_sampling_access.or(wiring.sampling_access),
+        wiring
+            .runtime
+            .aux_sampling_access
+            .or(wiring.routing.sampling_access),
         event_tx.budget(),
-        wiring.disabled_providers.clone(),
-        wiring.aux_llm_client,
+        wiring.routing.disabled_providers.clone(),
+        wiring.runtime.aux_llm_client,
     );
     let discovery_files = wiring
+        .workspace_config
         .backends
         .as_ref()
         .filter(|backends| {
@@ -1154,12 +1307,15 @@ fn finish_session(
         })
         .map(|backends| Arc::clone(&backends.discovery_files));
     let agents_md_enabled = built.profile.include_agents_md;
-    let role_catalog = Arc::new(std::sync::RwLock::new(wiring.role_catalog.clone()));
+    let role_catalog = Arc::new(std::sync::RwLock::new(
+        wiring.subagents.role_catalog.clone(),
+    ));
     let remote_workspace = wiring
+        .workspace_config
         .workspace
         .as_ref()
         .is_some_and(|ws| !matches!(ws.namespace(), "native" | "local"))
-        || wiring.policy.policy.uses_remote_paths();
+        || wiring.workspace_config.policy.policy.uses_remote_paths();
     let system_prompt_spec = Some(Arc::new(crate::session::SystemPromptRebuildSpec {
         profile: built.profile.clone(),
         base_capabilities: built.base_capabilities,
@@ -1177,9 +1333,9 @@ fn finish_session(
         bridge: built.bridge,
         permission,
         cwd,
-        workspace: wiring.authorized_workspace.clone(),
+        workspace: wiring.workspace_config.authorized_workspace.clone(),
         provider_scope: boot.state.provider_scope,
-        policy: wiring.policy,
+        policy: wiring.workspace_config.policy,
         events: event_tx,
         max_turns: boot.max_turns,
         rewind,
@@ -1203,9 +1359,9 @@ fn finish_session(
         changes,
         executor_session_id: executor_session_id.clone(),
         change_turn: TurnCtx::idle_change_turn(),
-        background_task_auto_wake: wiring.background_task_auto_wake,
+        background_task_auto_wake: wiring.runtime.background_task_auto_wake,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
-        inbox_drainer: wiring.inbox_drainer,
+        inbox_drainer: wiring.subagents.inbox_drainer,
         current_turn_id: TurnCtx::idle_current_turn_id(),
         live_root_policy,
         caller_taint,
@@ -1232,7 +1388,7 @@ fn finish_session(
         request_surfaces: TurnCtx::idle_request_surfaces(),
         inherited_fork_surface: None,
     };
-    let origins = wiring.subagent_origins.clone();
+    let origins = wiring.subagents.subagent_origins.clone();
     let mut prepared = session::prepare_session(
         built.profile,
         turn_ctx,
@@ -1243,7 +1399,7 @@ fn finish_session(
         origins,
     );
     prepared.set_subagent_tree_config(root_wait_bounds, root_max_resident);
-    prepared.set_restore_persisted_permission_mode(wiring.restore_persisted_permission_mode);
+    prepared.set_restore_persisted_permission_mode(wiring.prompt.restore_persisted_permission_mode);
     prepared
 }
 
@@ -1687,9 +1843,12 @@ impl AgentHost {
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let authorized_workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![])
             .map_err(|err| HostError::Resume(err.to_string()))?;
-        let workspace =
-            WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
-                .map_err(|err| HostError::Resume(err.to_string()))?;
+        let workspace = WorkspaceIdentity::new(
+            "native".into(),
+            cwd,
+            wiring.workspace_config.policy.writable_roots.clone(),
+        )
+        .map_err(|err| HostError::Resume(err.to_string()))?;
         Self::new_session_in_workspace_with_authorized_scope(
             SessionWorkspaceScopes {
                 workspace,
@@ -1715,9 +1874,12 @@ impl AgentHost {
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let authorized_workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![])
             .map_err(|err| HostError::Resume(err.to_string()))?;
-        let workspace =
-            WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
-                .map_err(|err| HostError::Resume(err.to_string()))?;
+        let workspace = WorkspaceIdentity::new(
+            "native".into(),
+            cwd,
+            wiring.workspace_config.policy.writable_roots.clone(),
+        )
+        .map_err(|err| HostError::Resume(err.to_string()))?;
         Self::new_session_in_workspace_with_authorized_scope(
             SessionWorkspaceScopes {
                 workspace,
@@ -1768,12 +1930,13 @@ impl AgentHost {
             authorized_workspace,
         } = scopes;
         let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
-        wiring.policy.policy = wiring
+        wiring.workspace_config.policy.policy = wiring
+            .workspace_config
             .policy
             .policy
             .clone()
             .with_workspace_path_mode(remote_workspace);
-        if wiring.backends.is_none() {
+        if wiring.workspace_config.backends.is_none() {
             if remote_workspace {
                 return Err(HostError::Resume(
                     "remote workspace requires bound backends".into(),
@@ -1781,39 +1944,43 @@ impl AgentHost {
             }
             wiring = install_native(&workspace, wiring);
         } else {
-            wiring.workspace = Some(workspace.clone());
-            if wiring.file_op_lock.is_none() {
+            wiring.workspace_config.workspace = Some(workspace.clone());
+            if wiring.workspace_config.file_op_lock.is_none() {
                 let authority = wiring
+                    .workspace_config
                     .backends
                     .as_ref()
                     .map(|backends| backends.files.authority())
                     .unwrap_or_else(|| "native".into());
-                wiring.file_op_lock = Some(workspace_mutations().lock_for(&authority));
+                wiring.workspace_config.file_op_lock =
+                    Some(workspace_mutations().lock_for(&authority));
             }
         }
-        wiring.authorized_workspace = Some(authorized_workspace);
+        wiring.workspace_config.authorized_workspace = Some(authorized_workspace);
         let cwd = workspace
             .roots()
             .first()
             .cloned()
             .ok_or_else(|| HostError::Resume("workspace has no root".into()))?;
         let auto_compact = sampler.auto_compact_threshold_percent;
-        let sampler_config = match &wiring.active_route {
+        let sampler_config = match &wiring.routing.active_route {
             Some(active) => {
                 sampler_config_from_route(active, auto_compact).map_err(HostError::Resume)?
             }
             None => sampler,
         };
-        wiring.provider_scope = sampler_config.provider_scope.clone();
-        let assemble = wiring.subagents_enabled && wiring.child_config_resolver.is_some();
+        wiring.routing.provider_scope = sampler_config.provider_scope.clone();
+        let assemble =
+            wiring.subagents.subagents_enabled && wiring.subagents.child_config_resolver.is_some();
         let slot = assemble.then(AgentControlSlot::new);
         let root_drainer_slot = assemble.then(AgentInboxDrainerSlot::new);
         if let Some(ref drainer) = root_drainer_slot {
-            if wiring.inbox_drainer.is_none() {
-                wiring.inbox_drainer = Some(Arc::clone(drainer) as Arc<dyn AgentInboxDrainer>);
+            if wiring.subagents.inbox_drainer.is_none() {
+                wiring.subagents.inbox_drainer =
+                    Some(Arc::clone(drainer) as Arc<dyn AgentInboxDrainer>);
             }
         }
-        let explicit_config_roles = extract_explicit_custom_roles(&wiring.role_catalog);
+        let explicit_config_roles = extract_explicit_custom_roles(&wiring.subagents.role_catalog);
         let agents = prepare_agents(&wiring, &workspace).await;
         let role_notices = prepare_roles(
             &mut wiring,
@@ -1842,12 +2009,12 @@ impl AgentHost {
                 path,
                 built.bundle.system_prompt.clone(),
                 Some(built.bundle.environment_context.clone()),
-                wiring.delivery_policy.budget().cloned(),
+                wiring.runtime.delivery_policy.budget().cloned(),
             )
             .await
             .map_err(|error| HostError::Resume(error.to_string()))?,
             None => {
-                let path = if let Some(layout) = &wiring.storage {
+                let path = if let Some(layout) = &wiring.workspace_config.storage {
                     chat::create_session(layout, &workspace)?.1
                 } else {
                     let home = dirs::home_dir().ok_or_else(|| {
@@ -1864,7 +2031,7 @@ impl AgentHost {
                     path,
                     built.bundle.system_prompt.clone(),
                     Some(built.bundle.environment_context.clone()),
-                    wiring.delivery_policy.budget().cloned(),
+                    wiring.runtime.delivery_policy.budget().cloned(),
                 )
                 .await?
             }
@@ -1877,7 +2044,7 @@ impl AgentHost {
                 handle.set_auto_compact_threshold_percent(
                     sampler_config.auto_compact_threshold_percent,
                 );
-                if let Some(active) = &wiring.active_route {
+                if let Some(active) = &wiring.routing.active_route {
                     handle
                         .update_endpoint(active.endpoint.clone())
                         .map_err(HostError::Resume)?;
@@ -1892,10 +2059,10 @@ impl AgentHost {
             let recorded = last_route(&items);
             let bind = bind_recorded_route(
                 &sampler,
-                &wiring.routes,
-                wiring.startup_route.as_ref(),
+                &wiring.routing.routes,
+                wiring.routing.startup_route.as_ref(),
                 recorded.as_ref(),
-                wiring.default_thinking_level,
+                wiring.routing.default_thinking_level,
                 boot.state.clone(),
             );
             boot.state = bind.state;
@@ -1903,9 +2070,9 @@ impl AgentHost {
             boot.notices = bind.notices;
             if !bind.sampling_blocked {
                 publish_in_effect(
-                    &wiring.live_route,
-                    &wiring.routes,
-                    wiring.startup_route.as_ref(),
+                    &wiring.routing.live_route,
+                    &wiring.routing.routes,
+                    wiring.routing.startup_route.as_ref(),
                     &boot.state,
                     in_effect_endpoint(&sampler, boot.state.accepts_images),
                 );
@@ -1914,6 +2081,7 @@ impl AgentHost {
         boot.notices.extend(role_notices);
         let loaded = if assemble {
             let resolver = wiring
+                .subagents
                 .child_config_resolver
                 .clone()
                 .ok_or_else(|| HostError::Resume("child config resolver missing".into()))?;
@@ -1955,7 +2123,7 @@ impl AgentHost {
             explicit_config_roles,
         );
         prepared.handle = prepared.handle.with_workspace(workspace.clone());
-        if let Some(backends) = wiring.backends.clone() {
+        if let Some(backends) = wiring.workspace_config.backends.clone() {
             prepared.handle = prepared
                 .handle
                 .with_discovery_files(Arc::clone(&backends.discovery_files));
@@ -1993,7 +2161,7 @@ impl AgentHost {
                 }
             }
         }
-        if let Some(budget) = wiring.delivery_policy.budget() {
+        if let Some(budget) = wiring.runtime.delivery_policy.budget() {
             prepared.handle = prepared.handle.with_budget(Arc::clone(budget));
         }
         if let Some((resolver, subagent_boot)) = loaded {
@@ -2032,7 +2200,7 @@ impl AgentHost {
         mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
-        if let Some(scope) = wiring.authorized_workspace.as_ref() {
+        if let Some(scope) = wiring.workspace_config.authorized_workspace.as_ref() {
             let remote = !matches!(scope.namespace(), "native" | "local");
             let contained = if !cwd.is_absolute() {
                 false
@@ -2046,10 +2214,10 @@ impl AgentHost {
                 let path = chat.path();
                 let session_id = session_stem(&path);
                 let (event_tx, event_rx) = session_event_channel();
-                if wiring.delivery_policy.budget().is_some() {
+                if wiring.runtime.delivery_policy.budget().is_some() {
                     event_tx.bind_identity(&session_id, &session_id, &path, 0);
                 }
-                let event_tx = event_tx.with_policy(wiring.delivery_policy.clone());
+                let event_tx = event_tx.with_policy(wiring.runtime.delivery_policy.clone());
                 let _ = event_tx.send(SessionEvent::Notice {
                     text: "session working directory is outside authorized workspace".into(),
                 });
@@ -2059,27 +2227,29 @@ impl AgentHost {
                     cmd_tx, event_rx, session_id, cwd, path, permission,
                 );
             }
-            wiring.policy.policy = wiring
+            wiring.workspace_config.policy.policy = wiring
+                .workspace_config
                 .policy
                 .policy
                 .clone()
                 .with_workspace_path_mode(remote);
         }
         let prepared_boot = take_prepared_boot(&wiring);
-        let assemble = wiring.subagents_enabled
-            && wiring.child_config_resolver.is_some()
+        let assemble = wiring.subagents.subagents_enabled
+            && wiring.subagents.child_config_resolver.is_some()
             && prepared_boot.is_some();
 
-        let remote_workspace = wiring.workspace.as_ref().map_or_else(
-            || wiring.policy.policy.uses_remote_paths(),
+        let remote_workspace = wiring.workspace_config.workspace.as_ref().map_or_else(
+            || wiring.workspace_config.policy.policy.uses_remote_paths(),
             |workspace| !matches!(workspace.namespace(), "native" | "local"),
         );
         let profile = wiring.prompt_profile();
         let (built, slot, root_drainer_slot) = if assemble {
             let slot = AgentControlSlot::new();
             let drainer = AgentInboxDrainerSlot::new();
-            if wiring.inbox_drainer.is_none() {
-                wiring.inbox_drainer = Some(Arc::clone(&drainer) as Arc<dyn AgentInboxDrainer>);
+            if wiring.subagents.inbox_drainer.is_none() {
+                wiring.subagents.inbox_drainer =
+                    Some(Arc::clone(&drainer) as Arc<dyn AgentInboxDrainer>);
             }
             let built = build_prompt_and_bridge(
                 cwd.clone(),
@@ -2115,7 +2285,7 @@ impl AgentHost {
             .file_read_initialization()
             .try_lock()
             .expect("unpublished bridge") = tools::FileReadInitialization::Pending;
-        let explicit_config_roles = extract_explicit_custom_roles(&wiring.role_catalog);
+        let explicit_config_roles = extract_explicit_custom_roles(&wiring.subagents.role_catalog);
         let mut prepared = finish_session(
             cwd,
             built,
@@ -2129,7 +2299,7 @@ impl AgentHost {
             changes,
             explicit_config_roles,
         );
-        if let Some(backends) = wiring.backends.as_ref() {
+        if let Some(backends) = wiring.workspace_config.backends.as_ref() {
             prepared.handle = prepared
                 .handle
                 .with_discovery_files(Arc::clone(&backends.discovery_files));
@@ -2137,7 +2307,7 @@ impl AgentHost {
         if assemble {
             if let (Some(subagent_boot), Some(resolver), Some(slot), Some(drainer)) = (
                 prepared_boot,
-                wiring.child_config_resolver.clone(),
+                wiring.subagents.child_config_resolver.clone(),
                 slot,
                 root_drainer_slot,
             ) {
@@ -2161,22 +2331,23 @@ impl AgentHost {
 }
 
 fn install_disabled_providers(handle: &SessionHandle, wiring: &SessionWiring) {
-    if let Some(providers) = wiring.disabled_providers.clone() {
+    if let Some(providers) = wiring.routing.disabled_providers.clone() {
         handle.hub().set_disabled_providers(providers);
     }
 }
 
 fn install_native(workspace: &WorkspaceIdentity, mut wiring: SessionWiring) -> SessionWiring {
     let lock = wiring
+        .workspace_config
         .file_op_lock
         .clone()
         .unwrap_or_else(|| workspace_mutations().lock_for(&"native".into()));
     let files = Arc::new(NativeFileBackend::new(
         workspace.clone(),
-        wiring.policy.clone(),
+        wiring.workspace_config.policy.clone(),
         lock.clone(),
     ));
-    wiring.file_op_lock = Some(lock);
+    wiring.workspace_config.file_op_lock = Some(lock);
     wiring.with_backends(
         workspace.clone(),
         ToolBackends {
@@ -2194,7 +2365,7 @@ async fn prepare_agents(
     crate::discovery_backend::RemoteStartupAgentsMd,
     Option<PathBuf>,
 )> {
-    let backends = wiring.backends.as_ref()?;
+    let backends = wiring.workspace_config.backends.as_ref()?;
     if !crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
         return None;
     }
@@ -2210,9 +2381,9 @@ async fn prepare_agents(
         DiscoveryRoots {
             cwd,
             git_root: git_root.clone(),
-            user_dir: wiring.skill_user_dir.clone(),
-            home: wiring.skill_home.clone(),
-            config_dir: wiring.skill_config_dir.clone(),
+            user_dir: wiring.extensions.skill_user_dir.clone(),
+            home: wiring.extensions.skill_home.clone(),
+            config_dir: wiring.extensions.skill_config_dir.clone(),
         },
         workspace,
     );
@@ -2232,15 +2403,15 @@ async fn prepare_roles(
     agents_git_root: Option<&Path>,
 ) -> Vec<String> {
     let cwd = workspace.roots().first().cloned().unwrap_or_default();
-    if let Some(backends) = wiring.backends.as_ref() {
+    if let Some(backends) = wiring.workspace_config.backends.as_ref() {
         if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
             let roots = crate::discovery_backend::filter_remote_discovery_roots(
                 DiscoveryRoots {
                     cwd,
                     git_root: agents_git_root.map(Path::to_path_buf),
-                    user_dir: wiring.skill_user_dir.clone(),
-                    home: wiring.skill_home.clone(),
-                    config_dir: wiring.skill_config_dir.clone(),
+                    user_dir: wiring.extensions.skill_user_dir.clone(),
+                    home: wiring.extensions.skill_home.clone(),
+                    config_dir: wiring.extensions.skill_config_dir.clone(),
                 },
                 workspace,
             );
@@ -2252,7 +2423,7 @@ async fn prepare_roles(
             return match agent::discover_custom_roles_with(
                 &source,
                 &roots,
-                &mut wiring.role_catalog,
+                &mut wiring.subagents.role_catalog,
             )
             .await
             {
@@ -2270,13 +2441,13 @@ async fn prepare_roles(
     let roots = DiscoveryRoots {
         git_root: tools::git_root(&cwd),
         cwd,
-        user_dir: wiring.skill_user_dir.clone(),
-        home: wiring.skill_home.clone(),
-        config_dir: wiring.skill_config_dir.clone(),
+        user_dir: wiring.extensions.skill_user_dir.clone(),
+        home: wiring.extensions.skill_home.clone(),
+        config_dir: wiring.extensions.skill_config_dir.clone(),
     };
     finish_role_discovery(agent::discover_custom_roles_local(
         &roots,
-        &mut wiring.role_catalog,
+        &mut wiring.subagents.role_catalog,
     ))
 }
 
@@ -2293,6 +2464,7 @@ fn finish_role_discovery(outcome: agent::RoleDiscoveryOutcome) -> Vec<String> {
 
 fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
     wiring
+        .routing
         .sampler_override
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2354,36 +2526,39 @@ fn build_child_factory_from_wiring(
     let host_tool_scope = handle
         .tool_bridge()
         .map(|b| b.tool_scope())
-        .unwrap_or_else(|| wiring.tool_scope.clone());
+        .unwrap_or_else(|| wiring.workspace_config.tool_scope.clone());
     let mut factory = ChildSessionFactory::new(handle.permission(), sessions_dir)
-        .with_host_interaction_mode(wiring.interaction_mode)
+        .with_host_interaction_mode(wiring.prompt.interaction_mode)
         .with_host_tool_scope(host_tool_scope)
         .with_changes_if_absent(handle.changes_ledger())
-        .with_task_log_limits(wiring.task_log_limit_bytes, wiring.session_log_limit_bytes)
-        .with_delivery(wiring.delivery_policy.clone())
-        .with_resident_budget(wiring.resident_budget.clone())
+        .with_task_log_limits(
+            wiring.runtime.task_log_limit_bytes,
+            wiring.runtime.session_log_limit_bytes,
+        )
+        .with_delivery(wiring.runtime.delivery_policy.clone())
+        .with_resident_budget(wiring.runtime.resident_budget.clone())
         .with_tandrio_home(handle.tandrio_home().map(Path::to_path_buf))
         .with_protected_skill_roots(handle.protected_skill_roots().to_vec())
-        .with_small_model(wiring.small_model.clone());
+        .with_small_model(wiring.runtime.small_model.clone());
     if let Some(inherited) = handle.inheritance() {
         factory = factory.with_inherited(inherited);
     }
-    if let Some(check) = wiring.child_turn_admission.clone() {
+    if let Some(check) = wiring.subagents.child_turn_admission.clone() {
         factory = factory.with_turn_admission(move |scope| check(scope));
     }
-    if let Some(providers) = wiring.disabled_providers.clone() {
+    if let Some(providers) = wiring.routing.disabled_providers.clone() {
         factory = factory.with_disabled_providers(providers);
     }
-    if let Some(access) = wiring.sampling_access.clone() {
+    if let Some(access) = wiring.routing.sampling_access.clone() {
         factory = factory.with_sampling_access(access);
     }
-    if let Some(access) = wiring.aux_sampling_access.clone() {
+    if let Some(access) = wiring.runtime.aux_sampling_access.clone() {
         factory = factory.with_aux_sampling_access(access);
     }
-    if let Some(client) = wiring.aux_llm_client.clone() {
+    if let Some(client) = wiring.runtime.aux_llm_client.clone() {
         factory = factory.with_aux_llm_client(client);
     }
-    if let Some(make) = wiring.child_sampler_factory.clone() {
+    if let Some(make) = wiring.subagents.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }
     attach_child_observer(factory, wiring)
@@ -2409,10 +2584,10 @@ fn bind_agent_tree_manager(
         resolver,
         AgentTreeManagerConfig {
             role_catalog: handle.role_catalog(),
-            default_thinking_level: wiring.default_thinking_level,
-            max_resident_subagents: wiring.max_resident_subagents,
-            wait_bounds: wiring.wait_bounds,
-            origins: wiring.subagent_origins.clone(),
+            default_thinking_level: wiring.routing.default_thinking_level,
+            max_resident_subagents: wiring.subagents.max_resident_subagents,
+            wait_bounds: wiring.subagents.wait_bounds,
+            origins: wiring.subagents.subagent_origins.clone(),
         },
     );
     root_drainer_slot.bind(manager.drainer_for_session(&handle.session_id()));
@@ -2427,18 +2602,18 @@ fn session_boot(
     wiring: &SessionWiring,
     max_turns: Option<u32>,
 ) -> SessionBoot {
-    let state = match &wiring.active_route {
+    let state = match &wiring.routing.active_route {
         Some(route) => memory_from_parts(
             route.route_name.clone(),
-            wiring.provider_scope.clone(),
+            wiring.routing.provider_scope.clone(),
             route.endpoint.accepts_images,
             route.reasoning,
-            thinking_for_snapshot(route, wiring.default_thinking_level),
+            thinking_for_snapshot(route, wiring.routing.default_thinking_level),
             route.thinking_map.clone(),
         ),
         None => memory_from_parts(
             String::new(),
-            wiring.provider_scope.clone(),
+            wiring.routing.provider_scope.clone(),
             sampler.accepts_images(),
             false,
             None,
@@ -2447,10 +2622,10 @@ fn session_boot(
     };
     SessionBoot {
         state,
-        routes: wiring.routes.clone(),
-        default_thinking_level: wiring.default_thinking_level,
-        startup_route: wiring.startup_route.clone(),
-        live_route: wiring.live_route.clone(),
+        routes: wiring.routing.routes.clone(),
+        default_thinking_level: wiring.routing.default_thinking_level,
+        startup_route: wiring.routing.startup_route.clone(),
+        live_route: wiring.routing.live_route.clone(),
         sampling_blocked: false,
         notices: Vec::new(),
         max_turns,
@@ -2461,16 +2636,16 @@ async fn write_new_session_route(
     chat: &ChatStateHandle,
     wiring: &SessionWiring,
 ) -> Result<(), HostError> {
-    if !wiring.persist_new_route {
+    if !wiring.routing.persist_new_route {
         return Ok(());
     }
-    let Some(active) = &wiring.active_route else {
+    let Some(active) = &wiring.routing.active_route else {
         return Ok(());
     };
     if active.route_name.is_empty() || active.model_id.is_empty() {
         return Ok(());
     }
-    let thinking = thinking_for_snapshot(active, wiring.default_thinking_level);
+    let thinking = thinking_for_snapshot(active, wiring.routing.default_thinking_level);
     chat.append_route(RouteItem {
         provider: active.route_name.clone(),
         model: active.model_id.clone(),
@@ -3158,5 +3333,265 @@ mod tests {
                 program: "/opt/remote/bash".into(),
             }
         );
+    }
+
+    #[test]
+    fn session_wiring_grouped_accessors_and_builders_stay_consistent() {
+        use crate::aux_model::SmallModelRoute;
+        use crate::subagents::{ConfigRef, ConfigSourceRef, ProviderOrigin};
+        use agent::{InteractionMode, SystemPromptBase};
+
+        struct NoopResolver;
+
+        #[async_trait::async_trait]
+        impl ChildConfigResolver for NoopResolver {
+            async fn resolve(
+                &self,
+                _: &crate::subagents::PersistedChildConfig,
+            ) -> Result<ChildSessionConfig, crate::subagents::ReloadConfigError> {
+                Err(crate::subagents::ReloadConfigError::SourceMissing)
+            }
+        }
+
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "primary", "gpt-5");
+        let defaults = SessionWiring::new(scope.clone());
+        assert_eq!(
+            defaults.prompt().interaction_mode,
+            InteractionMode::Interactive
+        );
+        assert_eq!(defaults.prompt().permission_mode, PermissionMode::Default);
+        assert_eq!(defaults.prompt().prompt_base, SystemPromptBase::Builtin);
+        assert!(defaults.prompt().include_agents_md);
+        assert!(defaults.prompt().restore_persisted_permission_mode);
+        assert_eq!(defaults.routing().provider_scope, scope);
+        assert_eq!(
+            defaults.routing().default_thinking_level,
+            ThinkingLevel::Medium
+        );
+        assert!(!defaults.routing().persist_new_route);
+        assert_eq!(defaults.workspace_config().tool_scope, ToolScope::All);
+        assert!(defaults.workspace_config().can_background_bash);
+        assert!(defaults.subagents().subagents_enabled);
+        assert_eq!(
+            defaults.subagents().max_resident_subagents,
+            DEFAULT_MAX_RESIDENT_SUBAGENTS
+        );
+        assert!(defaults.runtime().background_task_auto_wake);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws1 = WorkspaceIdentity::new("native".into(), root.clone(), vec![]).unwrap();
+        let ws2 = WorkspaceIdentity::new("local".into(), root.join("alt"), vec![]).unwrap();
+
+        let files1 = Arc::new(NativeFileBackend::new(
+            ws1.clone(),
+            SessionPolicy::default(),
+            FileOpLock::new(),
+        ));
+        let backends1 = ToolBackends {
+            files: files1.clone(),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: files1,
+        };
+        let files2 = Arc::new(NativeFileBackend::new(
+            ws2.clone(),
+            SessionPolicy::default(),
+            FileOpLock::new(),
+        ));
+        let backends2 = ToolBackends {
+            files: files2.clone(),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: files2,
+        };
+
+        let mut route = crate::route_snapshot_from_sampler(&unused_sampler(scope.clone()));
+        route.route_name = "primary".into();
+        let mut small_route = route.clone();
+        small_route.route_name = "small".into();
+        small_route.model_id = "gpt-5-mini".into();
+        let live_slot = Arc::new(Mutex::new(route.clone()));
+
+        let user_dir = root.join("user");
+        let home_dir = root.join("home");
+        let cfg_dir = root.join("cfg");
+        let mut origins = SubagentOrigins::default();
+        origins.providers.insert(
+            "primary".into(),
+            ProviderOrigin {
+                config_ref: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: "providers.primary".into(),
+                    revision: "rev-1".into(),
+                },
+                credential_refs: Vec::new(),
+            },
+        );
+        let policy = SessionPolicy {
+            writable_roots: vec![root.clone()],
+            ..SessionPolicy::default()
+        };
+        let restricted_scope = ToolScope::AllowSet(BTreeSet::from(["read_file".into()]));
+
+        let mut wiring = SessionWiring::new(scope.clone())
+            .with_interaction_mode(InteractionMode::Acp)
+            .with_permission_mode(PermissionMode::AcceptEdits)
+            .with_prompt_base(SystemPromptBase::Custom("custom base".into()))
+            .with_agents_md(false)
+            .with_restore_persisted_permission_mode(false)
+            .with_route_catalog(vec![route.clone()], ThinkingLevel::High)
+            .with_route_slots(route.clone(), Arc::clone(&live_slot))
+            .with_active_route(route.clone())
+            .with_persisted_routes(true)
+            .with_backends(ws1.clone(), backends1.clone())
+            .with_policy(policy)
+            .with_tool_scope(restricted_scope.clone())
+            .with_can_background_bash(false)
+            .with_skill_roots(
+                Some(user_dir.clone()),
+                Some(home_dir.clone()),
+                Some(cfg_dir.clone()),
+            )
+            .with_subagent_origins(origins.clone())
+            .with_child_config_resolver(Arc::new(NoopResolver))
+            .with_max_resident_subagents(2)
+            .with_subagents(false)
+            .with_small_model(SmallModelRoute::Available(small_route.clone()))
+            .with_task_log_limits(Some(1024), Some(2048))
+            .with_background_task_auto_wake(false);
+
+        assert_eq!(wiring.prompt().interaction_mode, InteractionMode::Acp);
+        assert_eq!(wiring.prompt().permission_mode, PermissionMode::AcceptEdits);
+        assert_eq!(
+            wiring.prompt().prompt_base,
+            SystemPromptBase::Custom("custom base".into())
+        );
+        assert!(!wiring.prompt().include_agents_md);
+        assert!(!wiring.prompt().restore_persisted_permission_mode);
+
+        assert_eq!(wiring.routing().provider_scope, scope);
+        assert_eq!(wiring.routing().routes.len(), 1);
+        assert_eq!(wiring.routing().routes[0].route_name, "primary");
+        assert_eq!(wiring.routing().default_thinking_level, ThinkingLevel::High);
+        assert_eq!(
+            wiring
+                .routing()
+                .startup_route
+                .as_ref()
+                .map(|r| r.route_name.as_str()),
+            Some("primary")
+        );
+        assert!(Arc::ptr_eq(
+            wiring.routing().live_route.as_ref().unwrap(),
+            &live_slot
+        ));
+        assert_eq!(
+            wiring
+                .routing()
+                .active_route
+                .as_ref()
+                .map(|r| r.route_name.as_str()),
+            Some("primary")
+        );
+        assert!(wiring.routing().persist_new_route);
+
+        assert_eq!(
+            wiring.workspace_config().policy.writable_roots,
+            vec![root.clone()]
+        );
+        assert_eq!(wiring.workspace_config().tool_scope, restricted_scope);
+        assert!(!wiring.workspace_config().can_background_bash);
+        assert_eq!(wiring.workspace_config().workspace.as_ref(), Some(&ws1));
+        assert_eq!(
+            wiring.workspace_config().authorized_workspace.as_ref(),
+            Some(&ws1)
+        );
+        assert!(Arc::ptr_eq(
+            &wiring.workspace_config().backends.as_ref().unwrap().files,
+            &backends1.files
+        ));
+
+        assert_eq!(wiring.extensions().skill_user_dir.as_ref(), Some(&user_dir));
+        assert_eq!(wiring.extensions().skill_home.as_ref(), Some(&home_dir));
+        assert_eq!(
+            wiring.extensions().skill_config_dir.as_ref(),
+            Some(&cfg_dir)
+        );
+
+        assert!(!wiring.subagents().subagents_enabled);
+        assert_eq!(wiring.subagents().max_resident_subagents, 2);
+        assert_eq!(&wiring.subagents().subagent_origins, &origins);
+        assert!(wiring.subagents().child_config_resolver.is_some());
+
+        assert!(matches!(
+            &wiring.runtime().small_model,
+            SmallModelRoute::Available(r) if r.route_name == "small" && r.model_id == "gpt-5-mini"
+        ));
+        assert_eq!(wiring.runtime().task_log_limit_bytes, Some(1024));
+        assert_eq!(wiring.runtime().session_log_limit_bytes, Some(2048));
+        assert!(!wiring.runtime().background_task_auto_wake);
+
+        // Mutate via *_mut() and verify existing getters and grouped readers reflect new values.
+        wiring.prompt_mut().interaction_mode = InteractionMode::Headless;
+        wiring.prompt_mut().prompt_base = SystemPromptBase::Builtin;
+        wiring.prompt_mut().include_agents_md = true;
+        assert_eq!(
+            wiring.prompt_profile(),
+            PromptProfile {
+                base: SystemPromptBase::Builtin,
+                interaction_mode: InteractionMode::Headless,
+                include_agents_md: true,
+            }
+        );
+
+        let new_user_dir = root.join("user-2");
+        wiring.extensions_mut().skill_user_dir = Some(new_user_dir.clone());
+        assert_eq!(
+            wiring.extensions().skill_user_dir.as_ref(),
+            Some(&new_user_dir)
+        );
+
+        let mut updated_route = route.clone();
+        updated_route.route_name = "secondary".into();
+        wiring.routing_mut().active_route = Some(updated_route);
+        assert_eq!(
+            wiring
+                .routing()
+                .active_route
+                .as_ref()
+                .map(|r| r.route_name.as_str()),
+            Some("secondary")
+        );
+
+        wiring.workspace_config_mut().tool_scope = ToolScope::All;
+        wiring.workspace_config_mut().workspace = Some(ws2.clone());
+        wiring.workspace_config_mut().backends = Some(backends2.clone());
+        assert_eq!(wiring.tool_scope(), &ToolScope::All);
+        assert_eq!(wiring.workspace(), Some(&ws2));
+        assert!(Arc::ptr_eq(
+            &wiring.backends().unwrap().files,
+            &backends2.files
+        ));
+
+        let mut updated_origins = SubagentOrigins::default();
+        updated_origins.mcp.insert(
+            "docs".into(),
+            ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: "mcp.docs".into(),
+                revision: "rev-2".into(),
+            },
+        );
+        wiring.subagents_mut().child_config_resolver = None;
+        wiring.subagents_mut().subagent_origins = updated_origins.clone();
+        assert!(wiring.child_config_resolver().is_none());
+        assert_eq!(wiring.subagent_origins(), &updated_origins);
+
+        wiring.runtime_mut().small_model = SmallModelRoute::Unconfigured;
+        wiring.runtime_mut().task_log_limit_bytes = Some(4096);
+        assert!(matches!(
+            wiring.small_model(),
+            SmallModelRoute::Unconfigured
+        ));
+        assert_eq!(wiring.runtime().task_log_limit_bytes, Some(4096));
     }
 }

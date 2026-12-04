@@ -98,10 +98,11 @@ pub(crate) struct RouteMemory {
 impl RouteMemory {
     pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
         let small_model = wiring.small_model().clone();
-        let startup_origin = wiring
+        let routing = wiring.routing();
+        let startup_origin = routing
             .startup_route
             .as_ref()
-            .or(wiring.active_route.as_ref())
+            .or(routing.active_route.as_ref())
             .and_then(|route| {
                 wiring
                     .subagent_origins()
@@ -115,14 +116,14 @@ impl RouteMemory {
         }
         let catalog = SharedRouteCatalog {
             inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
-                routes: wiring.routes.clone(),
-                default_thinking_level: wiring.default_thinking_level,
+                routes: routing.routes.clone(),
+                default_thinking_level: routing.default_thinking_level,
                 origins: wiring.subagent_origins().clone(),
                 child_resolver,
             })),
         };
-        if let Some(startup) = wiring.startup_route.clone() {
-            if let Some(live) = wiring.live_route.clone() {
+        if let Some(startup) = routing.startup_route.clone() {
+            if let Some(live) = routing.live_route.clone() {
                 return Self {
                     startup,
                     live,
@@ -134,11 +135,11 @@ impl RouteMemory {
                 };
             }
         }
-        let startup = match wiring.startup_route.clone() {
+        let startup = match routing.startup_route.clone() {
             Some(startup) => startup,
             None => route_snapshot_from_sampler(sampler),
         };
-        let live = match wiring.live_route.clone() {
+        let live = match routing.live_route.clone() {
             Some(live) => live,
             None => Arc::new(Mutex::new(startup.clone())),
         };
@@ -262,14 +263,15 @@ impl RouteMemory {
     /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.
     pub(crate) fn install(wiring: &mut SessionWiring, sampler: &SamplerConfig) -> Self {
         let memory = Self::from_wiring(wiring, sampler);
-        if wiring.startup_route.is_none() {
-            wiring.startup_route = Some(memory.startup.clone());
+        let routing = wiring.routing_mut();
+        if routing.startup_route.is_none() {
+            routing.startup_route = Some(memory.startup.clone());
         }
-        if wiring.live_route.is_none() {
-            wiring.live_route = Some(memory.live.clone());
+        if routing.live_route.is_none() {
+            routing.live_route = Some(memory.live.clone());
         }
-        if wiring.active_route.is_none() {
-            wiring.active_route = Some(memory.for_call(false));
+        if routing.active_route.is_none() {
+            routing.active_route = Some(memory.for_call(false));
         }
         memory
     }

@@ -585,7 +585,7 @@ model = "gpt-5"
     let scope = protocol::ProviderScope::new(cfg.api, "default", "gpt-5");
     let wiring = session_wiring_from_app_config(&cfg, work.path(), scope).unwrap();
     assert!(
-        !wiring.restore_persisted_permission_mode,
+        !wiring.prompt().restore_persisted_permission_mode,
         "CLI/headless wiring must not silently restore persisted auto permission mode from sidecars"
     );
 
