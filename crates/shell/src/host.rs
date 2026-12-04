@@ -1699,7 +1699,7 @@ fn finish_session(
                 .runtime
                 .aux_sampling_access
                 .or(wiring.routing.sampling_access),
-            disabled_providers: wiring.routing.disabled_providers.clone(),
+            disabled_providers: wiring.routing.disabled_providers,
             client_override: wiring.runtime.aux_llm_client,
             sync_catalog_routes: false,
         },

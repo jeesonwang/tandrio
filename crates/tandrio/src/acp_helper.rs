@@ -191,7 +191,7 @@ impl HelperBackendError {
         }
     }
 
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     fn into_message(self) -> String {
         match self {
             Self::Plain { message, .. } => message.into(),

@@ -124,7 +124,6 @@ fn take_save_fault(path: &std::path::Path) -> config_save_fault::Fault {
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-#[derive(Default)]
 struct DisabledSaveFault;
 
 #[cfg(not(any(test, feature = "test-support")))]

@@ -39,6 +39,7 @@ impl ChildOwnershipGuard {
         }
     }
 
+    #[cfg(test)]
     pub fn for_test_unanchored(leader_pid: i32, pgid: i32, ownership_valid: bool) -> Self {
         Self {
             child: None,

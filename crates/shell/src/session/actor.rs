@@ -4437,6 +4437,7 @@ impl SessionActor {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
+    #[inline(always)]
     async fn deliver_subagent_accept(
         &self,
         accept: oneshot::Sender<Result<String, String>>,
